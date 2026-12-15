@@ -9,7 +9,7 @@ alter role test_login set work_mem = '256MB'
 ```
 
 # Hover Results
-### `test_login`  
+**`test_login`**  
 ```plain  
 Permissions:  
 - 🔑 can login

@@ -25,7 +25,19 @@ pub enum NamePosition {
     NonReservedWord,
     /// A name after a dot (`attr_name`, a `ColLabel`): any keyword.
     ColLabel,
+    /// A name that PL/pgSQL reads outside the SQL of a function, a variable, a label or a
+    /// condition (`any_identifier`): any word but the few that PL/pgSQL reserves. Its scanner
+    /// doesn't know the keywords of SQL.
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_reserved_kwlist.h#L29
+    Plpgsql,
 }
+
+/// The words PL/pgSQL reserves.
+const PLPGSQL_RESERVED: &[&str] = &[
+    "all", "begin", "by", "case", "declare", "else", "end", "execute", "for", "foreach", "from",
+    "if", "in", "into", "loop", "not", "null", "or", "strict", "then", "to", "using", "when",
+    "while",
+];
 
 impl NamePosition {
     /// The identifier to write in SQL for `name` here: the name itself if Postgres reads it back
@@ -61,6 +73,9 @@ impl NamePosition {
         }
         if self == NamePosition::TypeFunctionName && name == "operator" {
             return true;
+        }
+        if self == NamePosition::Plpgsql {
+            return PLPGSQL_RESERVED.contains(&name);
         }
         match KeywordCategory::of(name) {
             None | Some(KeywordCategory::Unreserved) => false,
@@ -120,7 +135,10 @@ mod tests {
                 "{name}"
             );
             assert!(!ColLabel.needs_quotes(name), "{name}");
+            assert!(!Plpgsql.needs_quotes(name), "{name}");
         }
+        assert!(Plpgsql.needs_quotes("loop"));
+        assert!(Plpgsql.needs_quotes("Loop"));
     }
 
     /// Every keyword, written at each position, parses, e.g. a function named `operator` is

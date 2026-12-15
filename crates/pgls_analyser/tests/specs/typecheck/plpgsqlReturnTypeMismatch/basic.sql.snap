@@ -1,0 +1,170 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- Values, rows and queries that don't match the declared result of the function.
+create table typecheck_items (id bigint, name text);
+
+create function typecheck_ret_row(n int) returns typecheck_items language plpgsql as $$
+begin
+  if n = 0 then
+    -- expect_lint/plpgsqlReturnTypeMismatch
+    return n;
+  end if;
+  if n = 1 then
+    -- expect_lint/plpgsqlReturnTypeMismatch
+    return 42;
+  end if;
+  begin
+    -- expect_lint/plpgsqlReturnTypeMismatch
+    return (1::bigint, 'a'::text, 3);
+  exception when others then
+    -- expect_lint/plpgsqlReturnTypeMismatch
+    return (1, 'a'::text);
+  end;
+end
+$$;
+
+create function typecheck_ret_setof(n int) returns setof typecheck_items language plpgsql as $$
+begin
+  -- expect_lint/plpgsqlReturnTypeMismatch
+  return query select id from typecheck_items;
+  -- expect_lint/plpgsqlReturnTypeMismatch
+  return query select n, name from typecheck_items;
+  -- expect_lint/plpgsqlReturnTypeMismatch
+  return next n;
+  -- expect_lint/plpgsqlReturnTypeMismatch
+  return next 'x'::text;
+end
+$$;
+
+create function typecheck_ret_table() returns table (a int, b text) language plpgsql as $$
+begin
+  -- expect_lint/plpgsqlReturnTypeMismatch
+  return query select 1, 2;
+end
+$$;
+
+create function typecheck_ret_scalar_query() returns setof bigint language plpgsql as $$
+begin
+  -- expect_lint/plpgsqlReturnTypeMismatch
+  return query select 1;
+end
+$$;
+
+-- expect_lint/plpgsqlReturnTypeMismatch
+create function typecheck_ret_quoted() returns typecheck_items language plpgsql as '
+begin
+  return ''x''::text;
+end';
+
+```
+
+# Diagnostics
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The function returns rows, but this value is of type integer.
+  
+  i PL/pgSQL fails when a function that returns a composite type returns a value that isn't a row, unless it is NULL.
+  
+  i Return a row of the declared columns.
+  
+
+
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The function returns rows, but this value is of type integer.
+  
+  i PL/pgSQL fails when a function that returns a composite type returns a value that isn't a row, unless it is NULL.
+  
+  i Return a row of the declared columns.
+  
+
+
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The row has 3 columns, but the function returns 2.
+  
+  i PL/pgSQL matches the columns by position, and each must be of exactly the declared type. It fails when the statement runs.
+  
+  i Return the declared columns, and cast those of another type.
+  
+
+
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Column 1 of the row is of type integer, but the function returns bigint.
+  
+  i PL/pgSQL matches the columns by position, and each must be of exactly the declared type. It fails when the statement runs.
+  
+  i Return the declared columns, and cast those of another type.
+  
+
+
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × RETURN NEXT returns a single value, but each row of the function has 2 columns.
+  
+  i Return a row of the declared columns.
+  
+
+
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The function returns rows, but this value is of type text.
+  
+  i PL/pgSQL fails when a function that returns a composite type returns a value that isn't a row, unless it is NULL.
+  
+  i Return a row of the declared columns.
+  
+
+
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The query has 1 columns, but the function returns 2.
+  
+  i PL/pgSQL matches the columns by position, and each must be of exactly the declared type. It fails when the statement runs.
+  
+  i Return the declared columns, and cast those of another type.
+  
+
+
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Column 1 of the query is of type integer, but the function returns bigint.
+  
+  i PL/pgSQL matches the columns by position, and each must be of exactly the declared type. It fails when the statement runs.
+  
+  i Return the declared columns, and cast those of another type.
+  
+
+
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Column 2 of the query is of type integer, but the function returns text.
+  
+  i PL/pgSQL matches the columns by position, and each must be of exactly the declared type. It fails when the statement runs.
+  
+  i Return the declared columns, and cast those of another type.
+  
+
+
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Column 1 of the query is of type integer, but the function returns bigint.
+  
+  i PL/pgSQL matches the columns by position, and each must be of exactly the declared type. It fails when the statement runs.
+  
+  i Return the declared columns, and cast those of another type.
+  
+
+
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The function returns rows, but this value is of type text.
+  
+  i PL/pgSQL fails when a function that returns a composite type returns a value that isn't a row, unless it is NULL.
+  
+  i Return a row of the declared columns.

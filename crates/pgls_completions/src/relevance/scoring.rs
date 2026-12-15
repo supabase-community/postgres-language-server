@@ -97,14 +97,19 @@ impl CompletionScore<'_> {
     }
 
     fn check_is_keyword(&mut self) {
-        if matches!(self.data, CompletionRelevanceData::Keyword(_)) {
+        if matches!(
+            self.data,
+            CompletionRelevanceData::Keyword(_) | CompletionRelevanceData::PlpgsqlKeyword(_)
+        ) {
             self.score -= 10;
         }
     }
 
     fn check_matches_query_input(&mut self, ctx: &TreesitterContext, input: &TypedInput) {
         let typed = match self.data {
-            CompletionRelevanceData::Keyword(_) => input.word.as_deref(),
+            CompletionRelevanceData::Keyword(_)
+            | CompletionRelevanceData::PlpgsqlKeyword(_)
+            | CompletionRelevanceData::Type(_) => input.word.as_deref(),
             _ => input.node.as_deref(),
         };
         let Some(typed) = typed else {
@@ -119,7 +124,13 @@ impl CompletionScore<'_> {
             (Some(_), Some(_)) => None,
 
             // The filter only keeps the parameters qualified with the function's name.
-            (None, Some(_)) if matches!(self.data, CompletionRelevanceData::Parameter { .. }) => {
+            (None, Some(_))
+                if matches!(
+                    self.data,
+                    CompletionRelevanceData::Parameter { .. }
+                        | CompletionRelevanceData::Variable(_)
+                ) =>
+            {
                 None
             }
 
@@ -224,6 +235,8 @@ impl CompletionScore<'_> {
                 _ => -50,
             },
             CompletionRelevanceData::Function(_) => match clause_type {
+                // A call in the arguments of a call, in any clause.
+                _ if ctx.node_under_cursor_is_within_field(&["parameter"]) => 0,
                 WrappingClause::Select if !has_mentioned_tables => 15,
                 WrappingClause::Select if has_mentioned_tables => 0,
                 WrappingClause::From => 0,
@@ -250,17 +263,19 @@ impl CompletionScore<'_> {
                 }
                 _ => -15,
             },
-            CompletionRelevanceData::Parameter { .. } => match clause_type {
-                WrappingClause::Select
-                | WrappingClause::Where
-                | WrappingClause::Returning
-                | WrappingClause::Update
-                | WrappingClause::Delete
-                | WrappingClause::Merge
-                | WrappingClause::MergeWhen
-                | WrappingClause::Join { .. } => 10,
-                _ => -15,
-            },
+            CompletionRelevanceData::Parameter { .. } | CompletionRelevanceData::Variable(_) => {
+                match clause_type {
+                    WrappingClause::Select
+                    | WrappingClause::Where
+                    | WrappingClause::Returning
+                    | WrappingClause::Update
+                    | WrappingClause::Delete
+                    | WrappingClause::Merge
+                    | WrappingClause::MergeWhen
+                    | WrappingClause::Join { .. } => 10,
+                    _ => -15,
+                }
+            }
             CompletionRelevanceData::Schema(_) => match clause_type {
                 WrappingClause::From if !has_qualifier => 15,
                 WrappingClause::Join { .. } if !has_qualifier => 15,
@@ -282,7 +297,10 @@ impl CompletionScore<'_> {
                 _ => -50,
             },
 
-            CompletionRelevanceData::Keyword(_) => 0,
+            CompletionRelevanceData::NamedArgument(_)
+            | CompletionRelevanceData::Keyword(_)
+            | CompletionRelevanceData::PlpgsqlKeyword(_)
+            | CompletionRelevanceData::Type(_) => 0,
         }
     }
 
@@ -350,8 +368,12 @@ impl CompletionScore<'_> {
 
             CompletionRelevanceData::Schema(_)
             | CompletionRelevanceData::Parameter { .. }
+            | CompletionRelevanceData::Variable(_)
             | CompletionRelevanceData::Role(_)
-            | CompletionRelevanceData::Keyword(_) => None,
+            | CompletionRelevanceData::NamedArgument(_)
+            | CompletionRelevanceData::Keyword(_)
+            | CompletionRelevanceData::PlpgsqlKeyword(_)
+            | CompletionRelevanceData::Type(_) => None,
         };
 
         let Some(schema_from_qualifier) = schema_from_qualifier else {
@@ -378,10 +400,14 @@ impl CompletionScore<'_> {
             CompletionRelevanceData::Parameter { param, .. } => {
                 param.name.as_deref().unwrap_or_default()
             }
+            CompletionRelevanceData::Variable(name) => name,
             CompletionRelevanceData::Schema(s) => s.name.as_str(),
             CompletionRelevanceData::Policy(p) => p.name.as_str(),
             CompletionRelevanceData::Role(r) => r.name.as_str(),
+            CompletionRelevanceData::NamedArgument(arg) => arg.name.as_str(),
             CompletionRelevanceData::Keyword(k) => k.name,
+            CompletionRelevanceData::PlpgsqlKeyword(k) => k,
+            CompletionRelevanceData::Type(t) => t.name.as_str(),
         }
     }
 
@@ -393,8 +419,12 @@ impl CompletionScore<'_> {
             CompletionRelevanceData::Schema(s) => Some(s.name.as_str()),
             CompletionRelevanceData::Policy(p) => Some(p.schema_name.as_str()),
             CompletionRelevanceData::Parameter { .. } => None,
+            CompletionRelevanceData::Variable(_) => None,
             CompletionRelevanceData::Role(_) => None,
+            CompletionRelevanceData::NamedArgument(_) => None,
             CompletionRelevanceData::Keyword(_) => None,
+            CompletionRelevanceData::PlpgsqlKeyword(_) => None,
+            CompletionRelevanceData::Type(t) => Some(t.schema.as_str()),
         }
     }
 
@@ -410,8 +440,9 @@ impl CompletionScore<'_> {
     fn check_relations_in_stmt(&mut self, ctx: &TreesitterContext) {
         match self.data {
             CompletionRelevanceData::Table(_) | CompletionRelevanceData::Function(_) => return,
-            // The parameters are in scope like the columns of the relations of the statement.
-            CompletionRelevanceData::Parameter { .. } => {
+            // The parameters and variables are in scope like the columns of the relations of the
+            // statement.
+            CompletionRelevanceData::Parameter { .. } | CompletionRelevanceData::Variable(_) => {
                 self.score += 45;
                 return;
             }

@@ -3,16 +3,28 @@
 
 use std::sync::Arc;
 
-use crate::{FunctionSignature, Generated, Identity};
+use crate::{FunctionSignature, Generated, Identity, OperatorInfo};
 use pgls_query::QualifiedName;
 use pgls_query::{Node, NodeEnum, protobuf};
 use rustc_hash::FxHashSet;
 
-use super::{Catalog, Entry, Key, explicit_schemas, key};
+use super::{Catalog, Entry, Key, KeyRef, explicit_schemas, key};
 use crate::lookup::{
     ColumnInfo, FunctionInfo, FunctionKind, IndexInfo, Lookup, Origin, RelationInfo, RelationKind,
     TypeInfo,
 };
+
+/// The commutator or negator that [`Catalog::other_operator`] finds.
+pub(super) enum OtherOperator {
+    /// An operator that exists. It may be the new operator itself, as the shell it fills in.
+    Existing(OperatorInfo),
+    /// The shell operator it made.
+    Shell(OperatorInfo),
+    /// The new operator itself, which doesn't exist yet.
+    Itself,
+    /// We don't know whether it exists. The operators became incomplete.
+    Unknown,
+}
 
 impl Catalog {
     // ----- names of new objects -----
@@ -79,10 +91,68 @@ impl Catalog {
     pub(super) fn drop_schema(&mut self, name: &str) {
         self.schemas.insert(name.to_owned(), false);
         self.dropped_schemas.insert(name.to_owned());
+        self.renamed_schemas.remove(name);
         self.relations.retain(|(schema, _), _| schema != name);
         self.types.retain(|(schema, _), _| schema != name);
         self.functions.retain(|(schema, _), _| schema != name);
+        self.operators.retain(|(schema, _), _| schema != name);
         self.indexes.retain(|(schema, _), _| schema != name);
+    }
+
+    /// Renames a schema, like [`RenameSchema`]. Its objects follow it: the database's through
+    /// [`Catalog::renamed_schemas`], in O(1), and the file's by moving their entries, in
+    /// O(objects of the file). Postgres rejects the rename of a schema that doesn't exist, and to
+    /// a name that does, which change nothing. System schemas and names, and schemas we don't
+    /// know about, aren't followed.
+    ///
+    /// [`RenameSchema`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/schemacmds.c#L249
+    pub(super) fn rename_schema(&mut self, old: &str, new: &str) {
+        if old.starts_with("pg_") || new.starts_with("pg_") {
+            self.tainted = true;
+            return;
+        }
+        match (self.schema(old), self.schema(new)) {
+            (Lookup::Found(()), Lookup::Missing) => {}
+            (Lookup::Missing, _) | (_, Lookup::Found(())) => return,
+            _ => {
+                self.tainted = true;
+                return;
+            }
+        }
+        let database_schema = self.base_for(old).map(|(_, schema)| schema.to_owned());
+        self.schemas.insert(old.to_owned(), false);
+        self.schemas.insert(new.to_owned(), true);
+        self.dropped_schemas.insert(old.to_owned());
+        self.renamed_schemas.remove(old);
+        if let Some(database_schema) = database_schema {
+            self.renamed_schemas.insert(new.to_owned(), database_schema);
+        }
+
+        self.relations.move_schema(old, new, |entry| {
+            entry.change(|relation| new.clone_into(&mut relation.schema));
+        });
+        self.types.move_schema(old, new, |entry| {
+            entry.change(|type_info| new.clone_into(&mut type_info.schema));
+        });
+        self.indexes.move_schema(old, new, |entry| {
+            entry.change(|index| new.clone_into(&mut index.schema));
+        });
+        self.functions.move_schema(old, new, |entry| {
+            entry.change(|overloads| {
+                for overload in overloads {
+                    new.clone_into(&mut Arc::make_mut(overload).schema);
+                }
+            });
+        });
+        self.operators.move_schema(old, new, |entry| {
+            entry.change(|operators| {
+                for operator in operators {
+                    new.clone_into(&mut operator.schema);
+                }
+            });
+        });
+        self.children.move_schema(old, new);
+        self.children_with_own_columns.move_schema(old, new);
     }
 
     // ----- relations -----
@@ -94,11 +164,7 @@ impl Catalog {
             self.types.insert(
                 key.clone(),
                 Entry::defined(TypeInfo {
-                    schema: relation.schema.clone(),
-                    name: relation.name.clone(),
-                    attributes: relation.columns.clone(),
                     origin: Origin::File,
-
                     id: Some(
                         self.types
                             .get(&key)
@@ -108,13 +174,7 @@ impl Catalog {
                             })
                             .unwrap_or_else(|| self.allocate_type_id()),
                     ),
-                    kind: Some(crate::TypeKind::Composite),
-                    category: Some('C'),
-                    preferred: Some(false),
-                    element: None,
-                    array: None,
-                    base: None,
-                    relation: None,
+                    ..relation.row_type()
                 }),
             );
             self.ensure_array_type(&relation.schema, &relation.name, None);
@@ -152,9 +212,8 @@ impl Catalog {
             .values()
             .any(|children| children.contains(&key))
             || self
-                .base
-                .as_ref()
-                .is_some_and(|base| base.is_inheritance_child(&relation.schema, &relation.name))
+                .base_for(&relation.schema)
+                .is_some_and(|(base, schema)| base.is_inheritance_child(schema, &relation.name))
     }
 
     /// Whether partitions inherit the identity of their partitioned table's columns, and follow
@@ -231,9 +290,17 @@ impl Catalog {
     }
 
     fn is_database_relation(&self, relation: &RelationInfo) -> bool {
+        self.base_for(&relation.schema)
+            .is_some_and(|(base, schema)| base.relation(schema, &relation.name).is_some())
+    }
+
+    /// The partitions and inheritance children of the database, by their names in the file.
+    fn database_inheritance_children(&self) -> Vec<Key> {
         self.base
-            .as_ref()
-            .is_some_and(|base| base.relation(&relation.schema, &relation.name).is_some())
+            .iter()
+            .flat_map(|base| base.inheritance_children())
+            .filter_map(|(schema, name)| Some(key(self.file_schema(schema)?, name)))
+            .collect()
     }
 
     /// Moves a relation to a new schema or name.
@@ -316,11 +383,19 @@ impl Catalog {
                 _ => None,
             })
             .collect();
-        if let Some(base) = self.base_for(schema) {
+        if let Some((base, database_schema)) = self.base_for(schema) {
             indexes.extend(
-                base.table_indexes(schema, table)
-                    .filter(|index| !self.indexes.contains_key(&key(&index.schema, &index.name)))
-                    .cloned(),
+                base.table_indexes(database_schema, table)
+                    .filter(|index| {
+                        !self
+                            .indexes
+                            .contains_key(&(schema, &index.name) as &dyn KeyRef)
+                    })
+                    .map(|index| {
+                        let mut index = index.clone();
+                        schema.clone_into(&mut index.schema);
+                        index
+                    }),
             );
         }
         indexes
@@ -401,12 +476,7 @@ impl Catalog {
             }
         }
         if recurse && self.is_database_relation(relation) {
-            let children: Vec<Key> = self
-                .base
-                .iter()
-                .flat_map(|base| base.inheritance_children().cloned())
-                .collect();
-            for (schema, table) in children {
+            for (schema, table) in self.database_inheritance_children() {
                 for index in self.table_indexes(&schema, &table) {
                     self.indexes
                         .insert(key(&index.schema, &index.name), Entry::Unknown);
@@ -462,11 +532,7 @@ impl Catalog {
             .values()
             .flatten()
             .cloned()
-            .chain(
-                self.base
-                    .iter()
-                    .flat_map(|base| base.inheritance_children().cloned()),
-            )
+            .chain(self.database_inheritance_children())
             .collect();
         for (schema, table) in children {
             for index in self.table_indexes(&schema, &table) {
@@ -628,6 +694,7 @@ impl Catalog {
             .type_(name.schema, name.name, search_path)
             .found()
             .filter(|type_info| type_info.schema != "pg_catalog")
+            .map(Arc::unwrap_or_clone)
         else {
             return;
         };
@@ -645,7 +712,11 @@ impl Catalog {
         new_name: Option<&str>,
         search_path: &[String],
     ) {
-        let Some(mut type_info) = self.type_(name.schema, name.name, search_path).found() else {
+        let Some(mut type_info) = self
+            .type_(name.schema, name.name, search_path)
+            .found()
+            .map(Arc::unwrap_or_clone)
+        else {
             return;
         };
         let old_key = key(&type_info.schema, &type_info.name);
@@ -659,6 +730,160 @@ impl Catalog {
         self.types.insert(old_key, Entry::Dropped);
         let new_key = key(&type_info.schema, &type_info.name);
         self.types.insert(new_key, Entry::defined(type_info));
+    }
+
+    // ----- operators -----
+
+    /// The operator with the schema, name and argument types of `operator`, which Postgres
+    /// rejects another of.
+    pub(super) fn existing_operator(&self, operator: &OperatorInfo) -> Option<&OperatorInfo> {
+        let right = operator.right.as_ref()?;
+        self.stored_operators(&operator.schema, &operator.name)
+            .iter()
+            .find(|existing| existing.has_arguments(operator.left.as_ref(), right))
+    }
+
+    /// Adds an operator that the file creates. It fills in a shell with its name and argument
+    /// types, and keeps the shell's oid, like [`OperatorCreate`]. Postgres rejects it if an
+    /// operator that isn't a shell has them: that one stays.
+    ///
+    /// [`OperatorCreate`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_operator.c#L321
+    pub(super) fn add_operator(&mut self, mut operator: OperatorInfo) {
+        if self
+            .existing_operator(&operator)
+            .is_some_and(|existing| existing.result.is_some())
+        {
+            return;
+        }
+        let key = key(&operator.schema, &operator.name);
+        self.change_operators(key, |operators| {
+            match operators
+                .iter_mut()
+                .find(|existing| existing.is_same_operator(&operator))
+            {
+                Some(shell) => {
+                    operator.oid = shell.oid;
+                    *shell = operator;
+                }
+                None => operators.push(operator),
+            }
+        });
+    }
+
+    /// Removes an operator, by its schema, name and argument types.
+    pub(super) fn remove_operator(&mut self, operator: &OperatorInfo) {
+        let key = key(&operator.schema, &operator.name);
+        self.change_operators(key, |operators| {
+            operators.retain(|existing| !existing.is_same_operator(operator));
+        });
+    }
+
+    /// Changes the operators with a schema and name in place, after copying those of the
+    /// database into the overlay the first time.
+    fn change_operators(&mut self, key: Key, change: impl FnOnce(&mut Vec<OperatorInfo>)) {
+        if !matches!(self.operators.get(&key), Some(Entry::Defined(_))) {
+            let operators = self.operators_in(&key.0, &key.1, None);
+            self.operators
+                .insert(key.clone(), Entry::defined(operators));
+        }
+        if let Some(entry) = self.operators.get_mut(&key) {
+            entry.change(change);
+        }
+    }
+
+    /// The operator that `DROP OPERATOR` or `ALTER OPERATOR` names. `None` if there is none,
+    /// which Postgres rejects, or skips with `IF EXISTS`. If we don't know which operator it is,
+    /// the operators become incomplete.
+    pub(super) fn named_operator(
+        &mut self,
+        object: &protobuf::ObjectWithArgs,
+        search_path: &[String],
+    ) -> Option<OperatorInfo> {
+        match self.operator_with_args(object, search_path) {
+            Lookup::Found(operator) => Some(operator),
+            Lookup::Missing => None,
+            Lookup::Unknown => {
+                self.operators_incomplete = true;
+                None
+            }
+        }
+    }
+
+    /// `ALTER OPERATOR ... SET SCHEMA`, like [`AlterObjectNamespace_internal`]. Postgres rejects
+    /// it if the schema doesn't exist or has an operator with the name and argument types, and
+    /// moves into or out of a temporary or the TOAST schema ([`CheckSetNamespace`]). It does
+    /// nothing if the operator is in the schema.
+    ///
+    /// [`AlterObjectNamespace_internal`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/alter.c#L692
+    /// [`CheckSetNamespace`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/namespace.c#L3462
+    pub(super) fn move_operator(
+        &mut self,
+        object: &protobuf::ObjectWithArgs,
+        new_schema: &str,
+        search_path: &[String],
+    ) {
+        let unmovable =
+            |schema: &str| schema.starts_with("pg_temp") || schema.starts_with("pg_toast");
+        if unmovable(new_schema) {
+            return;
+        }
+        match self.schema(new_schema) {
+            Lookup::Found(()) => {}
+            Lookup::Missing => return,
+            Lookup::Unknown => {
+                self.operators_incomplete = true;
+                return;
+            }
+        }
+        let Some(operator) = self.named_operator(object, search_path) else {
+            return;
+        };
+        if unmovable(&operator.schema) {
+            return;
+        }
+        let moved = OperatorInfo {
+            schema: new_schema.to_owned(),
+            ..operator.clone()
+        };
+        if self.existing_operator(&moved).is_none() {
+            self.remove_operator(&operator);
+            self.add_operator(moved);
+        }
+    }
+
+    /// Finds the commutator or negator of `operator`, which `CREATE OPERATOR` creates, with the
+    /// argument types it must have. Makes a shell for it if it doesn't exist, unless it is
+    /// `operator` itself. Port of [`get_other_operator`].
+    ///
+    /// [`get_other_operator`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_operator.c#L622
+    pub(super) fn other_operator(
+        &mut self,
+        name: Option<QualifiedName>,
+        left: Option<crate::typing::TypeId>,
+        right: crate::typing::TypeId,
+        operator: &OperatorInfo,
+        search_path: &[String],
+    ) -> OtherOperator {
+        let lookup = match name {
+            Some(name) => self.operator(name, left.as_ref(), &right, search_path),
+            None => Lookup::Unknown,
+        };
+        match (lookup, name) {
+            (Lookup::Found(other), _) => OtherOperator::Existing(other),
+            (Lookup::Missing, Some(name)) => {
+                let (schema, name) = self.creation_key(name, search_path);
+                let shell = OperatorInfo::shell(schema, name, left, right);
+                if shell.is_same_operator(operator) {
+                    return OtherOperator::Itself;
+                }
+                self.add_operator(shell.clone());
+                OtherOperator::Shell(shell)
+            }
+            _ => {
+                self.operators_incomplete = true;
+                OtherOperator::Unknown
+            }
+        }
     }
 
     // ----- functions -----
@@ -683,6 +908,7 @@ impl Catalog {
                         existing.as_ref() == Some(&types)
                     })
                 });
+                let function = Arc::new(function);
                 if let Some(slot) = replaced.and_then(|position| overloads.get_mut(position)) {
                     *slot = function;
                 } else {
@@ -690,7 +916,7 @@ impl Catalog {
                 }
                 Entry::defined(overloads)
             }
-            Lookup::Missing => Entry::defined(vec![function]),
+            Lookup::Missing => Entry::defined(vec![Arc::new(function)]),
             Lookup::Unknown => Entry::Unknown,
         };
         self.functions.insert(key, entry);
@@ -702,7 +928,7 @@ impl Catalog {
         &mut self,
         object: &protobuf::ObjectWithArgs,
         search_path: &[String],
-    ) -> Option<FunctionInfo> {
+    ) -> Option<Arc<FunctionInfo>> {
         let name = QualifiedName::of(&object.objname)?;
         let key = self.function_key(name.schema, name.name, search_path)?;
         let Lookup::Found(mut overloads) = self.functions_in(&key.0, &key.1) else {
@@ -786,7 +1012,8 @@ impl Catalog {
     ) {
         let function = self.take_function(object, search_path);
         match function {
-            Some(mut function) => {
+            Some(function) => {
+                let mut function = Arc::unwrap_or_clone(function);
                 if let Some(schema) = new_schema {
                     function.schema = schema.to_owned();
                 }

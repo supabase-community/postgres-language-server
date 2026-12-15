@@ -113,7 +113,7 @@ create temporary table foo (
   f4 int
 );
 
-create index fooindex on foo using btree (f1 desc, f2 asc, f3 nulls first, f4 nulls last);
+create index fooindex on foo (f1 desc, f2 asc, f3 nulls first, f4 nulls last);
 
 select
   col,
@@ -135,7 +135,7 @@ from
 order by col,
   idx;
 
-create index foocover on foo using btree (f1) include (f2, f3);
+create index foocover on foo (f1) include (f2, f3);
 
 select
   col,

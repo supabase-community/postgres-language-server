@@ -54,7 +54,11 @@ impl LinterRule for RequireConcurrentDetachPartition {
                     )
                     .detail(
                         None,
-                        "Use DETACH PARTITION ... CONCURRENTLY (Postgres 14+) to avoid blocking reads and writes.",
+                        if ctx.in_do_block() {
+                            "DETACH PARTITION ... CONCURRENTLY can't run in a DO block. Detach the partition outside of it to detach it concurrently."
+                        } else {
+                            "Use DETACH PARTITION ... CONCURRENTLY (Postgres 14+) to avoid blocking reads and writes."
+                        },
                     ),
                 );
             }

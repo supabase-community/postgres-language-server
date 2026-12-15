@@ -3,6 +3,7 @@ use std::{borrow, collections::BTreeSet};
 use crate::{
     filter::RuleKey,
     metadata::{GroupCategory, RuleGroup, RuleMeta},
+    plpgsql_check::PlpgsqlCheckSwitch,
 };
 
 pub trait RegistryVisitor {
@@ -46,6 +47,9 @@ impl<'a> borrow::Borrow<(&'a str, &'a str)> for MetadataKey {
 #[derive(Debug, Default)]
 pub struct MetadataRegistry {
     inner: BTreeSet<MetadataKey>,
+    /// The rules that port a warning of plpgsql_check, with its class, see
+    /// [`RuleSource::plpgsql_check_switch`](crate::RuleSource::plpgsql_check_switch).
+    plpgsql_check: Vec<(&'static str, PlpgsqlCheckSwitch)>,
 }
 
 impl MetadataRegistry {
@@ -73,6 +77,15 @@ impl MetadataRegistry {
             .collect()
     }
 
+    /// The class of warnings of plpgsql_check that the rule `rule` ports a check of, see
+    /// [`RuleSource::plpgsql_check_switch`](crate::RuleSource::plpgsql_check_switch).
+    pub fn plpgsql_check_switch(&self, rule: &str) -> Option<PlpgsqlCheckSwitch> {
+        self.plpgsql_check
+            .iter()
+            .find(|(name, _)| *name == rule)
+            .map(|(_, switch)| *switch)
+    }
+
     pub(crate) fn insert_rule(&mut self, group: &'static str, rule: &'static str) {
         self.inner.insert(MetadataKey {
             inner: (group, rule),
@@ -86,5 +99,12 @@ impl RegistryVisitor for MetadataRegistry {
         R: RuleMeta + 'static,
     {
         self.insert_rule(<R::Group as RuleGroup>::NAME, R::METADATA.name);
+        if let Some(switch) = R::METADATA
+            .sources
+            .iter()
+            .find_map(|source| source.plpgsql_check_switch())
+        {
+            self.plpgsql_check.push((R::METADATA.name, switch));
+        }
     }
 }

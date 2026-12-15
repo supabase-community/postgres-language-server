@@ -1,35 +1,18 @@
+pub mod legacy;
 pub mod parser;
 pub mod suppression;
 
 use std::ops::Range;
 
 use pgls_analyse::RuleFilter;
-use pgls_diagnostics::{Category, Diagnostic, Location, MessageAndDescription};
+use pgls_analyser::PlpgsqlCheckScope;
+use pgls_diagnostics::{Diagnostic, MessageAndDescription, Severity};
 use pgls_text_size::{TextRange, TextSize};
 
 use crate::{
     parser::SuppressionsParser,
     suppression::{RangeSuppression, RuleSpecifier, Suppression, SuppressionDiagnostic},
 };
-
-/// A diagnostic that a check may still report, e.g. a check against the database of a statement
-/// that changed since it last ran. A suppression it would match isn't reported as unused, since
-/// whether it is used isn't known yet.
-#[derive(Debug, Clone, Copy)]
-pub struct PendingDiagnostic {
-    pub span: TextRange,
-    pub category: &'static Category,
-}
-
-impl Diagnostic for PendingDiagnostic {
-    fn category(&self) -> Option<&'static Category> {
-        Some(self.category)
-    }
-
-    fn location(&self) -> Location<'_> {
-        Location::builder().span(&self.span).build()
-    }
-}
 
 /// The suppressions of a file.
 ///
@@ -45,6 +28,9 @@ pub struct Suppressions {
     pub diagnostics: Vec<SuppressionDiagnostic>,
     /// The ranges of the top-level statements, in file order.
     statements: Vec<TextRange>,
+    /// Where the pragmas and in-comment options of plpgsql_check turn the rules that port its
+    /// checks off, sorted by start and, for the same start, the outer one first.
+    plpgsql_check_scopes: Vec<PlpgsqlCheckScope>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,10 +62,41 @@ impl Suppressions {
         self
     }
 
+    /// Adds the scopes where the pragmas and in-comment options of plpgsql_check turn checks off,
+    /// which the analyser found in the file's PL/pgSQL functions, see [`PlpgsqlCheckScope`]. A
+    /// lint diagnostic in such a scope is suppressed if the switches of the innermost scope that
+    /// contains it turn off its rule. They are not suppression comments: they are never unused,
+    /// and naming a disabled rule is no error.
+    pub fn with_plpgsql_check_scopes(mut self, scopes: &[PlpgsqlCheckScope]) -> Self {
+        self.plpgsql_check_scopes = scopes.to_vec();
+        self.plpgsql_check_scopes.sort_unstable_by_key(|scope| {
+            (scope.range.start(), std::cmp::Reverse(scope.range.end()))
+        });
+        self
+    }
+
     fn is_empty(&self) -> bool {
         self.file_suppressions.is_empty()
             && self.line_suppressions.is_empty()
             && self.range_suppressions.is_empty()
+            && self.plpgsql_check_scopes.is_empty()
+    }
+
+    /// The innermost scope of plpgsql_check's switches that contains `span`. The scopes of a
+    /// function nest, so it is the one with the greatest start among those that contain it.
+    ///
+    /// Cost: O(log S) to find the scopes that start before `span`, and a backward scan of them,
+    /// for S scopes in the file.
+    fn plpgsql_check_scope(&self, span: TextRange) -> Option<&PlpgsqlCheckScope> {
+        let before = self
+            .plpgsql_check_scopes
+            .partition_point(|scope| scope.range.start() <= span.start());
+        self.plpgsql_check_scopes
+            .get(..before)
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .find(|scope| scope.range.contains_range(span))
     }
 
     /// Some diagnostics can be turned off via the configuration.
@@ -105,17 +122,14 @@ impl Suppressions {
     ///
     /// One pass over the diagnostics marks the line suppressions that match each: O(D log L) for
     /// D diagnostics and L line suppressions, plus the suppressions within each diagnostic's lines.
-    ///
-    /// A suppression that one of `pending` would match isn't unused yet.
     pub fn get_unused_suppressions_as_errors<D: Diagnostic>(
         &self,
         diagnostics: &[D],
-        pending: &[PendingDiagnostic],
     ) -> Vec<SuppressionDiagnostic> {
         // Users may use many suppressions for a single diagnostic, like so:
         // ```
-        // -- pgt-ignore banDropTable
-        // -- pgt-ignore banDropColumn
+        // -- pgls-ignore banDropTable
+        // -- pgls-ignore banDropColumn
         // <statement causing two diagnostics>
         // ```
         // All of them target the first line that isn't a suppression.
@@ -127,9 +141,6 @@ impl Suppressions {
         for diagnostic in diagnostics {
             self.mark_line_suppressions_used(&mut used, diagnostic);
         }
-        for diagnostic in pending {
-            self.mark_line_suppressions_used(&mut used, diagnostic);
-        }
 
         self.line_suppressions
             .iter()
@@ -138,6 +149,7 @@ impl Suppressions {
             .map(|(line, _)| SuppressionDiagnostic {
                 span: line.suppression.suppression_range,
                 message: MessageAndDescription::from("This suppression has no effect.".to_string()),
+                severity: Severity::Warning,
             })
             .collect()
     }
@@ -164,14 +176,21 @@ impl Suppressions {
         }
     }
 
-    /// O(log L) for L line suppressions, plus the suppressions near the diagnostic and the range
-    /// suppressions. Without any suppression, it returns at once.
+    /// O(log L) for L line suppressions, plus the suppressions near the diagnostic, the range
+    /// suppressions and the scopes of plpgsql_check's switches. Without any suppression, it
+    /// returns at once.
     pub fn is_suppressed<D: Diagnostic>(&self, diagnostic: &D) -> bool {
         if self.is_empty() {
             return false;
         }
 
         let span = diagnostic.location().span;
+        if let Some(scope) = span.and_then(|span| self.plpgsql_check_scope(span))
+            && RuleSpecifier::of(diagnostic)
+                .is_some_and(|specifier| specifier.is_turned_off_by(&scope.switches))
+        {
+            return true;
+        }
         let mut candidates = self
             .file_suppressions
             .iter()
@@ -243,7 +262,7 @@ impl Suppressions {
 
 #[cfg(test)]
 mod tests {
-    use pgls_diagnostics::{Diagnostic, MessageAndDescription};
+    use pgls_diagnostics::{Diagnostic, MessageAndDescription, Severity};
     use pgls_text_size::{TextRange, TextSize};
 
     use crate::suppression::SuppressionDiagnostic;
@@ -258,7 +277,7 @@ mod tests {
     #[test]
     fn correctly_suppresses_diagnostics_at_top_level() {
         let doc = r#"
-        -- pgt-ignore-all lint
+        -- pgls-ignore-all lint
 
         select 1;
         "#;
@@ -277,7 +296,7 @@ mod tests {
         let doc = r#"
             select 2;
 
-            -- pgt-ignore lint
+            -- pgls-ignore lint
             select 1;
             "#;
 
@@ -334,7 +353,7 @@ mod tests {
 
     #[test]
     fn correctly_suppresses_diagnostics_when_target_line_is_inside_multiline_span() {
-        let doc = "alter table users\n-- pgt-ignore lint\ndrop column deprecated_field;";
+        let doc = "alter table users\n-- pgls-ignore lint\ndrop column deprecated_field;";
 
         let suppressions = super::Suppressions::from(doc);
 
@@ -345,26 +364,26 @@ mod tests {
         assert!(suppressions.is_suppressed(&diagnostic));
         assert!(
             suppressions
-                .get_unused_suppressions_as_errors(&[diagnostic], &[])
+                .get_unused_suppressions_as_errors(&[diagnostic])
                 .is_empty()
         );
     }
 
     #[test]
     fn line_suppression_above_a_statement_applies_to_all_of_its_lines() {
-        let doc = "-- pgt-ignore lint\ncreate table users (\n    id bigint,\n    name text\n);\nselect 1;";
-        let next = TextRange::new(72.into(), 81.into());
+        let doc = "-- pgls-ignore lint\ncreate table users (\n    id bigint,\n    name text\n);\nselect 1;";
+        let next = TextRange::new(73.into(), 82.into());
         let suppressions = super::Suppressions::from(doc)
-            .with_statements(vec![TextRange::new(19.into(), 71.into()), next]);
+            .with_statements(vec![TextRange::new(20.into(), 72.into()), next]);
 
         let on_a_later_line = TestDiagnostic {
-            span: TextRange::new(59.into(), 63.into()),
+            span: TextRange::new(60.into(), 64.into()),
         };
         assert_eq!(&doc[on_a_later_line.span], "name");
         assert!(suppressions.is_suppressed(&on_a_later_line));
         assert!(
             suppressions
-                .get_unused_suppressions_as_errors(&[on_a_later_line], &[])
+                .get_unused_suppressions_as_errors(&[on_a_later_line])
                 .is_empty()
         );
 
@@ -372,7 +391,7 @@ mod tests {
         assert!(!suppressions.is_suppressed(&TestDiagnostic { span: next }));
         assert!(
             !super::Suppressions::from(doc).is_suppressed(&TestDiagnostic {
-                span: TextRange::new(59.into(), 63.into()),
+                span: TextRange::new(60.into(), 64.into()),
             })
         );
     }
@@ -404,7 +423,7 @@ mod tests {
         for (i, diagnostic) in diagnostics.iter().enumerate() {
             assert_eq!(suppressions.is_suppressed(diagnostic), i % 2 == 0, "{i}");
         }
-        let unused = suppressions.get_unused_suppressions_as_errors(&diagnostics, &[]);
+        let unused = suppressions.get_unused_suppressions_as_errors(&diagnostics);
         assert_eq!(unused.len(), 50);
         assert!(
             unused
@@ -419,8 +438,8 @@ mod tests {
         let doc = r#"
             select 2;
 
-            -- pgt-ignore lint
-            -- pgt-ignore syntax
+            -- pgls-ignore lint
+            -- pgls-ignore syntax
             select 1;
             "#;
 
@@ -436,9 +455,9 @@ mod tests {
         let doc = r#"
             select 2;
 
-            -- pgt-ignore-start lint
+            -- pgls-ignore-start lint
             select 1;
-            -- pgt-ignore-end lint
+            -- pgls-ignore-end lint
             "#;
 
         let suppressions = super::Suppressions::from(doc);
@@ -453,7 +472,7 @@ mod tests {
         let doc = r#"
             select 2;
 
-            -- pgt-ignore banDropTable
+            -- pgls-ignore banDropTable
             select 1;
             "#;
 
@@ -468,8 +487,9 @@ mod tests {
         assert_eq!(
             disabled_diagnostics[0],
             SuppressionDiagnostic {
-                span: TextRange::new(36.into(), 62.into()),
-                message: MessageAndDescription::from("This rule has been disabled via the configuration. The suppression has no effect.".to_string())
+                span: TextRange::new(36.into(), 63.into()),
+                message: MessageAndDescription::from("This rule has been disabled via the configuration. The suppression has no effect.".to_string()),
+                severity: Severity::Warning,
             }
         );
     }
@@ -479,7 +499,7 @@ mod tests {
         let doc = r#"
             select 2;
 
-            -- pgt-ignore lint
+            -- pgls-ignore lint
             select 1;
             "#;
 
@@ -488,16 +508,79 @@ mod tests {
 
         let suppressions = super::Suppressions::from(doc);
 
-        let unused_diagnostics = suppressions.get_unused_suppressions_as_errors(&diagnostics, &[]);
+        let unused_diagnostics = suppressions.get_unused_suppressions_as_errors(&diagnostics);
 
         assert_eq!(unused_diagnostics.len(), 1);
 
         assert_eq!(
             unused_diagnostics[0],
             SuppressionDiagnostic {
-                span: TextRange::new(36.into(), 54.into()),
-                message: MessageAndDescription::from("This suppression has no effect.".to_string())
+                span: TextRange::new(36.into(), 55.into()),
+                message: MessageAndDescription::from("This suppression has no effect.".to_string()),
+                severity: Severity::Warning,
             }
         );
+    }
+
+    /// `-- pgls-ignore plpgsql_check` was removed in 1.0: it is an error at the comment, and
+    /// suppresses nothing.
+    #[test]
+    fn plpgsql_check_suppressions_are_errors() {
+        let doc = "-- pgls-ignore plpgsql_check\nselect 1;";
+        let suppressions = super::Suppressions::from(doc);
+
+        assert_eq!(suppressions.diagnostics.len(), 1);
+        let diagnostic = &suppressions.diagnostics[0];
+        assert_eq!(diagnostic.span, TextRange::new(0.into(), 28.into()));
+        assert_eq!(diagnostic.severity, Severity::Error);
+        assert!(
+            diagnostic
+                .message
+                .to_string()
+                .starts_with("`plpgsql_check` was removed in 1.0")
+        );
+        assert!(!suppressions.is_suppressed(&TestDiagnostic {
+            span: TextRange::new(29.into(), 38.into()),
+        }));
+    }
+
+    #[derive(Clone, Debug, Diagnostic)]
+    #[diagnostic(category = "lint/noUnreachableCode", severity = Warning)]
+    struct UnreachableDiagnostic {
+        #[location(span)]
+        span: TextRange,
+    }
+
+    #[test]
+    fn the_innermost_plpgsql_check_scope_decides() {
+        use pgls_analyse::PlpgsqlCheckSwitches;
+        use pgls_analyser::PlpgsqlCheckScope;
+
+        let mut extra_off = PlpgsqlCheckSwitches::default();
+        extra_off.apply_pragma("disable:extra_warnings");
+        let mut check_off = PlpgsqlCheckSwitches::default();
+        check_off.apply_pragma("disable:check");
+        let scope = |start: u32, end: u32, switches| PlpgsqlCheckScope {
+            range: TextRange::new(start.into(), end.into()),
+            switches,
+        };
+        // An inner scope turns the checks on again, the scope of another function turns all off.
+        let suppressions = super::Suppressions::default().with_plpgsql_check_scopes(&[
+            scope(200, 300, check_off),
+            scope(20, 50, PlpgsqlCheckSwitches::default()),
+            scope(0, 100, extra_off),
+        ]);
+        let suppressed = |start: u32, end: u32| {
+            suppressions.is_suppressed(&UnreachableDiagnostic {
+                span: TextRange::new(start.into(), end.into()),
+            })
+        };
+        assert!(suppressed(10, 15));
+        assert!(!suppressed(30, 35));
+        assert!(suppressed(60, 65));
+        // Across the start of the inner scope, only the outer one contains it.
+        assert!(suppressed(15, 30));
+        assert!(!suppressed(150, 160));
+        assert!(suppressed(250, 260));
     }
 }

@@ -1,3 +1,4 @@
+-- catalog: none
 -- Qualified columns, and the references that are not reported.
 -- expect_no_diagnostics
 select at.relid from pg_catalog.pg_statio_all_tables as at;

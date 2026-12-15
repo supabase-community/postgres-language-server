@@ -9,7 +9,7 @@ select users.id from users
 ```
 
 # Hover Results
-### `public.users.id`  
+**`public.users.id`**  
 ```plain  
 int4 - 🔑 primary key - not null
   

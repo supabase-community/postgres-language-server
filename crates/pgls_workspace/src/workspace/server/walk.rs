@@ -9,15 +9,15 @@ use std::sync::Arc;
 
 use pgls_catalog::{Catalog, CatalogBase, Origin, Snapshot};
 use pgls_fs::PgLSPath;
-use pgls_resolve::{ColumnSource, Reference};
+use pgls_resolve::{ColumnSource, FunctionContext, PlpgsqlSymbol, Reference};
 use pgls_text_size::{TextRange, TextSize};
 use pgls_walk::{
-    AnalysableStatement, AnalysedFileContext, ResolveOptions, STOP_CHECK_INTERVAL, Unit, WalkParams,
+    AnalysableStatement, AnalysedFileContext, CollectReferences, ResolveOptions, Unit, WalkParams,
 };
 
 use super::{
     WorkspaceServer,
-    document::{Document, DocumentStatement, StatementWalkInput},
+    document::{Document, DocumentStatement},
     document_cache::{CacheKey, MigrationContext, ResolvedStatement, WalkCache},
 };
 use crate::settings::Settings;
@@ -34,6 +34,28 @@ pub(super) struct EditorRequest<'a> {
     /// The migration sections of the document.
     sections: Vec<Unit>,
     context: MigrationContext,
+}
+
+/// A variable, parameter or label of a PL/pgSQL function and its uses, see
+/// [`WorkspaceServer::plpgsql_symbol_at`].
+pub(super) struct PlpgsqlSymbolUses {
+    /// Where it is declared in the document, if it was found.
+    pub(super) declaration: Option<TextRange>,
+    /// Where the statements and expressions of the function reference it in the document, in
+    /// order.
+    pub(super) references: Vec<TextRange>,
+}
+
+/// What hover at a position looks at, see [`WorkspaceServer::hover_references`].
+pub(super) struct HoverReferences {
+    /// The statement to hover in.
+    pub(super) stmt: DocumentStatement,
+    /// The references of the statement whose span contains the position.
+    pub(super) references: Vec<Reference>,
+    /// The database snapshot as the statement sees it.
+    pub(super) snapshot: Arc<Snapshot>,
+    /// The function whose parameters and variables the references can be.
+    pub(super) function: Option<FunctionContext>,
 }
 
 impl EditorRequest<'_> {
@@ -62,7 +84,7 @@ impl WorkspaceServer {
         EditorRequest {
             path,
             settings,
-            key: self.cache_key(project_key, Some(&snapshot)),
+            key: self.cache_key(project_key, doc, Some(&snapshot)),
             snapshot,
             context: MigrationContext::new(&sections, doc.statement_ranges()),
             sections,
@@ -71,6 +93,15 @@ impl WorkspaceServer {
 
     /// The indexed database snapshot, built once per snapshot.
     pub(super) fn catalog_base(&self, snapshot: &Arc<Snapshot>) -> Arc<CatalogBase> {
+        #[cfg(all(feature = "db", feature = "testing"))]
+        if let Some(base) = self
+            .database
+            .simulated
+            .as_ref()
+            .and_then(|simulated| simulated.catalog_base(snapshot))
+        {
+            return base;
+        }
         let mut cached = self.catalog_base.lock();
         if let Some(base) = cached.as_ref().filter(|base| base.is_built_from(snapshot)) {
             return Arc::clone(base);
@@ -88,8 +119,19 @@ impl WorkspaceServer {
     /// statements that were walked. `None` if the walk stopped because the document changed or
     /// the request was cancelled; it then records nothing.
     ///
-    /// Cost: O(statements between the checkpoint and `end`), plus a copy of the catalog's maps
-    /// for each checkpoint recorded.
+    /// The walk is given all statements of the file, like lint's: those before the checkpoint
+    /// and from `end` on aren't visited, but a statement sees them as in a walk of the whole
+    /// file from the start, like a trigger function sees the triggers before and after it, see
+    /// [`AnalysedFileContext::triggers_of`]. So what it resolves doesn't depend on where the walk
+    /// resumes or ends. The first statement that looks at the statements after it is recorded,
+    /// see [`WalkCache::record_lookahead`].
+    ///
+    /// Cost: the walk input, built once per edit and shared with the analysis, see
+    /// [`Document::document_walk_input`], O(statements between the checkpoint and `end`) for
+    /// the walk, plus a copy of the catalog's maps for each checkpoint recorded. At 20k top-level
+    /// statements (40k lines, release build), building the input takes about 20 ms, and a walk
+    /// resumed at the edited statement about 3 ms, against about 300 ms for a walk from the
+    /// start. A request whose result is cached doesn't walk.
     fn walk(
         &self,
         request: &EditorRequest,
@@ -101,7 +143,7 @@ impl WorkspaceServer {
         let should_stop = self.should_stop(request.path, doc);
         let search_path = request
             .settings
-            .map(|settings| settings.typecheck.search_path.clone())
+            .map(|settings| settings.db.search_path.clone())
             .unwrap_or_default();
         let sections = &request.sections;
 
@@ -120,41 +162,40 @@ impl WorkspaceServer {
         let checkpoints: Vec<TextSize> = edit_at.into_iter().chain([request_at]).collect();
         let from = request.with_walk(doc, |walk| walk.checkpoint_before(request_at, sections));
 
-        let mut stmts = Vec::new();
-        let mut unparsable = Vec::new();
+        let input = doc.document_walk_input(&should_stop)?;
+        let stmts = &input.stmts;
+        let unparsable = &input.unparsable;
         let walk_start = from.as_ref().map_or(TextSize::from(0), |from| from.at());
-        for (i, stmt) in doc.statements_from(walk_start).enumerate() {
-            if (i + 1).is_multiple_of(STOP_CHECK_INTERVAL) && should_stop() {
-                return None;
-            }
-            let StatementWalkInput {
-                analysable: stmt,
-                unparsable: skipped,
-                ..
-            } = doc.walk_input(stmt);
-            let Some(stmt_start) = stmt
-                .as_ref()
-                .map(|stmt| stmt.range.start())
-                .or_else(|| skipped.as_ref().map(|skipped| skipped.range.start()))
-            else {
-                continue;
-            };
-            if stmt_start >= end {
-                break;
-            }
-            stmts.extend(stmt);
-            unparsable.extend(skipped);
-        }
+        // The statements that the walk visits.
+        let visited_stmts = stmts.partition_point(|stmt| stmt.range.start() < walk_start)
+            ..stmts.partition_point(|stmt| stmt.range.start() < end);
         #[cfg(test)]
         self.walked_statements.fetch_add(
-            stmts.len() + unparsable.len(),
+            visited_stmts.len()
+                + unparsable
+                    .iter()
+                    .filter(|skipped| {
+                        walk_start <= skipped.range.start() && skipped.range.start() < end
+                    })
+                    .count(),
             std::sync::atomic::Ordering::Relaxed,
         );
 
+        // The start of the top-level statement of `stmt`.
+        let top_start = |stmt: &AnalysableStatement| {
+            ranges
+                .get(ranges.partition_point(|range| range.end() <= stmt.range.start()))
+                .map_or(stmt.range.start(), |range| range.start())
+        };
+        // The first top-level statement that looked at the statements after it.
+        let mut lookahead: Option<TextSize> = None;
+        let mut previous_top = None;
+        let mut visit = visit;
+
         let walk = pgls_walk::walk_statements(
             WalkParams {
-                stmts: &stmts,
-                unparsable: &unparsable,
+                stmts,
+                unparsable,
                 statement_ranges: ranges,
                 catalog_base: Some(self.catalog_base(&request.snapshot)),
                 search_path: &request.snapshot.expand_search_path(&search_path),
@@ -167,12 +208,26 @@ impl WorkspaceServer {
                 checkpoints: &checkpoints,
                 // The references of the statements, which the editor features read.
                 resolve: ResolveOptions {
-                    collect_references: true,
+                    collect_references: CollectReferences::All,
                     collect_lookups: false,
                 },
                 should_stop: &should_stop,
             },
-            visit,
+            |stmt, file_context| {
+                let top = top_start(stmt);
+                // What the walk looked at after visiting the previous statement, and before
+                // this one, like the triggers of a trigger function: counted from the earlier
+                // of the two.
+                if file_context.take_lookahead().any() {
+                    let at = previous_top.unwrap_or(top);
+                    lookahead = Some(lookahead.map_or(at, |first: TextSize| first.min(at)));
+                }
+                visit(stmt, file_context);
+                if file_context.take_lookahead().any() {
+                    lookahead = Some(lookahead.map_or(top, |first: TextSize| first.min(top)));
+                }
+                previous_top = Some(top);
+            },
         );
         if walk.stopped {
             return None;
@@ -181,8 +236,12 @@ impl WorkspaceServer {
             for state in walk.checkpoints {
                 cache.record_checkpoint(state);
             }
+            if let Some(at) = lookahead {
+                cache.record_lookahead(at);
+            }
         });
-        Some((walk.catalog, stmts))
+        let visited = stmts.get(visited_stmts).unwrap_or_default().to_vec();
+        Some((walk.catalog, visited))
     }
 
     /// The statements of the top-level statements that intersect `range` and start before its
@@ -232,7 +291,16 @@ impl WorkspaceServer {
             {
                 return;
             }
-            references.push((stmt.range, file_context.resolution(stmt).references.clone()));
+            // `NEW` and `OLD` as the statement's resolution sees them.
+            let trigger_row = file_context
+                .body_trigger_row()
+                .filter(|_| stmt.is_plpgsql())
+                .cloned();
+            references.push((
+                stmt.range,
+                file_context.resolution(stmt).references.clone(),
+                trigger_row,
+            ));
         });
 
         // An outdated or cancelled request has no result.
@@ -242,12 +310,15 @@ impl WorkspaceServer {
         // The statements were visited in order, so the references are in the same order.
         let mut resolved: Vec<Vec<ResolvedStatement>> = tops.iter().map(|_| Vec::new()).collect();
         let mut references = references.into_iter().peekable();
-        for stmt in stmts {
-            let Some((_, stmt_references)) =
-                references.next_if(|(stmt_range, _)| *stmt_range == stmt.range)
+        for mut stmt in stmts {
+            let Some((_, stmt_references, trigger_row)) =
+                references.next_if(|(stmt_range, _, _)| *stmt_range == stmt.range)
             else {
                 continue;
             };
+            if let Some(row) = trigger_row {
+                stmt.function = stmt.function.map(|function| function.with_trigger_row(row));
+            }
             if let Some(resolved) = top_of(&stmt).and_then(|top| resolved.get_mut(top)) {
                 resolved.push(ResolvedStatement {
                     stmt,
@@ -317,27 +388,78 @@ impl WorkspaceServer {
         (snapshot, Some(catalog))
     }
 
-    /// For hover on `stmt`: the references whose span contains `position`, and the database
-    /// snapshot as the statement sees it.
+    /// For hover at `position`: the statement to hover in, the references whose span contains
+    /// `position`, the database snapshot as the statement sees it, and the function whose
+    /// parameters and variables the references can be. The statement is the innermost one at
+    /// `position` (the body of a SQL function rather than its `CREATE FUNCTION`), and the function
+    /// the one whose body it is in, or the PL/pgSQL function that it creates, whose declarations
+    /// of variables are references too, see
+    /// [`PlpgsqlNames::declarations`](pgls_resolve::PlpgsqlNames::declarations). So are the names
+    /// that its statements name without an expression for them, like `x := ...` and `INTO x`, see
+    /// [`PlpgsqlNames::targets`](pgls_resolve::PlpgsqlNames::targets): hover on one is in the
+    /// statement that creates the function, also where the query of a statement blanks it, like
+    /// an `INTO` in its middle. `None` if no statement is at `position`.
+    ///
+    /// Cost: the resolved statements of the statement at `position`, see
+    /// [`Self::resolved_statements`], and in a PL/pgSQL function, O(targets).
     pub(super) fn hover_references(
         &self,
         request: &EditorRequest,
         doc: &Document,
-        stmt: &DocumentStatement,
         position: TextSize,
-    ) -> (Vec<Reference>, Arc<Snapshot>) {
+    ) -> Option<HoverReferences> {
+        let mut at = doc.statements_at(position);
+        let top = at.next()?;
+        let stmt = at.last().unwrap_or_else(|| top.clone());
         let resolved = self.resolved_statements(request, doc, stmt.range());
-        let Some(resolved) = resolved
-            .iter()
-            .flat_map(|statements| statements.iter())
-            .find(|resolved| resolved.stmt.range == stmt.range())
-        else {
+        let Some((statements, resolved)) = resolved.iter().find_map(|statements| {
+            let resolved = statements
+                .iter()
+                .find(|resolved| resolved.stmt.range == stmt.range())?;
+            Some((statements, resolved))
+        }) else {
             // A statement that doesn't parse, or that has identifier parameters.
-            return (Vec::new(), self.snapshot_before(request, doc, stmt));
+            let snapshot = self.snapshot_before(request, doc, &stmt);
+            return Some(HoverReferences {
+                stmt,
+                references: Vec::new(),
+                snapshot,
+                function: None,
+            });
+        };
+        let plpgsql = ResolvedStatement::plpgsql_function(statements);
+        let in_top = top.statement_offset(position);
+        let on_target = plpgsql
+            .and_then(|function| function.plpgsql.as_ref())
+            .is_some_and(|scope| {
+                scope.names.targets().iter().any(|target| {
+                    target
+                        .span()
+                        .is_some_and(|span| span.contains_inclusive(in_top))
+                })
+            });
+        let (stmt, resolved, function) = if on_target {
+            (top, statements.first()?, plpgsql)
+        } else {
+            (stmt, resolved, resolved.stmt.function.as_ref().or(plpgsql))
         };
         let position = resolved.stmt.statement_offset(position);
-        let (references, others): (Vec<_>, Vec<_>) =
-            resolved.references.iter().cloned().partition(|reference| {
+        // Only the statement that creates the function has its declarations and the targets of
+        // its statements.
+        let declarations = function
+            .filter(|_| resolved.stmt.function.is_none())
+            .and_then(|function| function.plpgsql.as_ref())
+            .into_iter()
+            .flat_map(|scope| {
+                let targets = scope.names.targets().iter().cloned();
+                scope.names.declarations().chain(targets)
+            });
+        let (references, others): (Vec<_>, Vec<_>) = resolved
+            .references
+            .iter()
+            .cloned()
+            .chain(declarations)
+            .partition(|reference| {
                 reference
                     .span()
                     .is_some_and(|span| span.contains_inclusive(position))
@@ -346,34 +468,37 @@ impl WorkspaceServer {
         let snapshot = if in_database(&references, &others) {
             Arc::clone(&request.snapshot)
         } else {
-            self.snapshot_before(request, doc, stmt)
+            self.snapshot_before(request, doc, &stmt)
         };
-        (references, snapshot)
+        Some(HoverReferences {
+            stmt,
+            references,
+            snapshot,
+            function: function.cloned(),
+        })
     }
 
-    /// The references whose span contains `position`, in the innermost statement at `position`
-    /// (the body of a SQL function rather than its `CREATE FUNCTION`). Their spans are relative
-    /// to the start of that statement, which is returned with them. Empty if the statement's
-    /// text isn't the source text, like a function body with escaped quotes, since the spans
-    /// would then not point into the document.
-    pub(super) fn references_at(
+    /// `f` of each reference whose span contains `position`, in the innermost statement at
+    /// `position` (the body of a SQL function rather than its `CREATE FUNCTION`), with that
+    /// statement. Spans are in the statement text, which [`AnalysableStatement::document_range`]
+    /// maps to the document, also in a function body with escaped quotes.
+    pub(super) fn references_at<T>(
         &self,
         request: &EditorRequest,
         doc: &Document,
         position: TextSize,
-    ) -> (TextSize, Vec<Reference>) {
+        mut f: impl FnMut(&AnalysableStatement, &Reference) -> Option<T>,
+    ) -> Vec<T> {
         let resolved = self.resolved_statements(request, doc, TextRange::empty(position));
         let Some(innermost) = resolved
             .iter()
             .flat_map(|statements| statements.iter())
             .rfind(|resolved| resolved.stmt.range.contains(position))
-            .filter(|resolved| resolved.stmt.offsets.is_verbatim())
         else {
-            return (TextSize::default(), Vec::new());
+            return Vec::new();
         };
-        let start = innermost.stmt.range.start();
-        let position = position - start;
-        let references = innermost
+        let position = innermost.stmt.statement_offset(position);
+        innermost
             .references
             .iter()
             .filter(|reference| {
@@ -381,9 +506,96 @@ impl WorkspaceServer {
                     .span()
                     .is_some_and(|span| span.contains_inclusive(position))
             })
-            .cloned()
-            .collect();
-        (start, references)
+            .filter_map(|reference| f(&innermost.stmt, reference))
+            .collect()
+    }
+
+    /// The variable, parameter or label of the PL/pgSQL function at `position` that the name at
+    /// `position` declares or references, with its uses in the function. `None` if `position`
+    /// isn't on such a name: a name that is a column, or that the resolver can't tell from one,
+    /// has no reference to a variable. On the label of a qualified name, like `outer` of
+    /// `outer.total`, the label.
+    ///
+    /// Cost: O(function at `position`) to locate its declarations, see
+    /// [`Document::plpgsql_declarations`], and the resolved statements of the function, see
+    /// [`Self::resolved_statements`].
+    pub(super) fn plpgsql_symbol_at(
+        &self,
+        request: &EditorRequest,
+        doc: &Document,
+        position: TextSize,
+    ) -> Option<PlpgsqlSymbolUses> {
+        let function = doc.statements_at(position).next()?;
+        let declarations = doc.plpgsql_declarations(&function)?;
+        // Where the labels are declared, by their index.
+        let mut labels = Vec::new();
+        // The uses of every variable and label of the function.
+        let mut uses = Vec::new();
+        for statements in self.resolved_statements(request, doc, function.range()) {
+            for resolved in statements.iter() {
+                let stmt = &resolved.stmt;
+                if !function.range().contains_range(stmt.range) {
+                    continue;
+                }
+                // The statement that creates the function has the targets of its statements.
+                let (context, references) = match &stmt.function {
+                    Some(context) if context.plpgsql.is_some() => {
+                        (context, resolved.references.as_slice())
+                    }
+                    Some(_) => continue,
+                    None => {
+                        let Some(context) = ResolvedStatement::plpgsql_function(&statements) else {
+                            continue;
+                        };
+                        let Some(scope) = &context.plpgsql else {
+                            continue;
+                        };
+                        labels = scope
+                            .names
+                            .labels
+                            .iter()
+                            .map(|label| label.declaration.map(|span| stmt.document_range(span)))
+                            .collect();
+                        (context, scope.names.targets())
+                    }
+                };
+                for reference in references {
+                    if let Some((symbol, span)) =
+                        context.plpgsql_symbol(reference).zip(reference.span())
+                    {
+                        uses.push((stmt.document_range(span), symbol));
+                    }
+                }
+            }
+        }
+        uses.sort_by_key(|(range, _)| range.start());
+        let on = |range: &TextRange| range.contains_inclusive(position);
+        let declared = |declarations: &[Option<TextRange>]| {
+            declarations
+                .iter()
+                .position(|declaration| declaration.as_ref().is_some_and(on))
+        };
+        // The innermost name: the label rather than `outer.total`.
+        let symbol = declared(&declarations)
+            .map(PlpgsqlSymbol::Datum)
+            .or_else(|| declared(&labels).map(PlpgsqlSymbol::Label))
+            .or_else(|| {
+                uses.iter()
+                    .filter(|(range, _)| on(range))
+                    .min_by_key(|(range, _)| range.len())
+                    .map(|(_, symbol)| *symbol)
+            })?;
+        let declaration = match symbol {
+            PlpgsqlSymbol::Datum(dno) => declarations.get(dno),
+            PlpgsqlSymbol::Label(index) => labels.get(index),
+        };
+        Some(PlpgsqlSymbolUses {
+            declaration: declaration.copied().flatten(),
+            references: uses
+                .into_iter()
+                .filter_map(|(range, of)| (of == symbol).then_some(range))
+                .collect(),
+        })
     }
 }
 
@@ -415,8 +627,13 @@ fn in_database(references: &[Reference], others: &[Reference]) -> bool {
             Reference::Type { type_info, .. } | Reference::EnumLiteral { type_info, .. } => {
                 type_info.origin == Origin::Database
             }
-            // Parameters belong to a function of the file.
-            Reference::Parameter { .. } => false,
+            // The catalog only has the operators of the database.
+            Reference::Operator { .. } => true,
+            // Parameters, variables and labels belong to a function of the file.
+            Reference::Parameter { .. }
+            | Reference::Variable { .. }
+            | Reference::Field { .. }
+            | Reference::Label { .. } => false,
             // The columns of a `*` can come from objects that the file changed, and so can the
             // relations behind CTEs and aliases.
             Reference::Star { .. } | Reference::Cte { .. } | Reference::Alias { .. } => false,

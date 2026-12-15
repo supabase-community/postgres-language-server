@@ -981,21 +981,21 @@ insert into num_data values (9, '-24926804.045047420');
 
 commit;
 
-create unique index num_exp_add_idx on num_exp_add using btree (id1, id2);
+create unique index num_exp_add_idx on num_exp_add (id1, id2);
 
-create unique index num_exp_sub_idx on num_exp_sub using btree (id1, id2);
+create unique index num_exp_sub_idx on num_exp_sub (id1, id2);
 
-create unique index num_exp_div_idx on num_exp_div using btree (id1, id2);
+create unique index num_exp_div_idx on num_exp_div (id1, id2);
 
-create unique index num_exp_mul_idx on num_exp_mul using btree (id1, id2);
+create unique index num_exp_mul_idx on num_exp_mul (id1, id2);
 
-create unique index num_exp_sqrt_idx on num_exp_sqrt using btree (id);
+create unique index num_exp_sqrt_idx on num_exp_sqrt (id);
 
-create unique index num_exp_ln_idx on num_exp_ln using btree (id);
+create unique index num_exp_ln_idx on num_exp_ln (id);
 
-create unique index num_exp_log10_idx on num_exp_log10 using btree (id);
+create unique index num_exp_log10_idx on num_exp_log10 (id);
 
-create unique index num_exp_power_10_ln_idx on num_exp_power_10_ln using btree (id);
+create unique index num_exp_power_10_ln_idx on num_exp_power_10_ln (id);
 
 vacuum (analyze) num_exp_add;
 

@@ -160,6 +160,7 @@ fn resolve_after(setup: &str, sql: &str, function: Option<&FunctionContext>) -> 
         catalog: &catalog,
         search_path: &search_path,
         function,
+        transition_tables: None,
         sql: Some(sql),
         collect_references: false,
         collect_lookups: false,
@@ -902,6 +903,7 @@ fn invalid_merge() {
             catalog: &catalog,
             search_path: &search_path,
             function: None,
+            transition_tables: None,
             sql: None,
             collect_references: false,
             collect_lookups: false,
@@ -1037,7 +1039,7 @@ fn natural_joins_merge_the_columns_both_sides_have() {
         catalog
             .type_(Some("pg_catalog"), name, &[])
             .found()
-            .and_then(|info| info.id)
+            .and_then(|info| info.id.clone())
             .map(pgls_catalog::typing::Type::Named)
     };
     assert_eq!(types, [builtin("int8"), builtin("text")]);
@@ -1209,13 +1211,16 @@ fn function_context_has_the_input_parameters() {
         };
         FunctionContext::from_create_function(&n).unwrap()
     };
-    let param =
-        |name: Option<&str>, type_schema: Option<&str>, type_name: &str, is_array| FunctionParam {
+    use pgls_query::protobuf::FunctionParameterMode as Mode;
+    let param = |name: Option<&str>, type_schema: Option<&str>, type_name: &str, is_array, mode| {
+        FunctionParam {
             name: name.map(Into::into),
             type_schema: type_schema.map(Into::into),
             type_name: type_name.into(),
             is_array,
-        };
+            mode,
+        }
+    };
 
     let add = context(
         "create function public.add(a integer[], int) returns int language sql as 'select 1'",
@@ -1224,15 +1229,33 @@ fn function_context_has_the_input_parameters() {
     assert_eq!(
         add.params,
         [
-            param(Some("a"), Some("pg_catalog"), "int4", true),
-            param(None, Some("pg_catalog"), "int4", false),
+            param(
+                Some("a"),
+                Some("pg_catalog"),
+                "int4",
+                true,
+                Mode::FuncParamDefault
+            ),
+            param(
+                None,
+                Some("pg_catalog"),
+                "int4",
+                false,
+                Mode::FuncParamDefault
+            ),
         ]
     );
     // `OUT` and `RETURNS TABLE` columns are not in scope, and don't count for `$n`.
     assert_eq!(
         context("create function f(p bigint) returns table(id bigint) language sql as 'select 1'")
             .params,
-        [param(Some("p"), Some("pg_catalog"), "int8", false)]
+        [param(
+            Some("p"),
+            Some("pg_catalog"),
+            "int8",
+            false,
+            Mode::FuncParamDefault
+        )]
     );
     assert_eq!(
         context(
@@ -1240,9 +1263,9 @@ fn function_context_has_the_input_parameters() {
         )
         .params,
         [
-            param(Some("a"), None, "text", false),
-            param(Some("b"), Some("pg_catalog"), "int4", false),
-            param(Some("c"), Some("pg_catalog"), "int4", true),
+            param(Some("a"), None, "text", false, Mode::FuncParamDefault),
+            param(Some("b"), Some("pg_catalog"), "int4", false, Mode::FuncParamInout),
+            param(Some("c"), Some("pg_catalog"), "int4", true, Mode::FuncParamVariadic),
         ]
     );
 }
@@ -1257,14 +1280,18 @@ fn function_bodies() {
                 type_schema: Some("public".into()),
                 type_name: "users".into(),
                 is_array: false,
+                mode: pgls_query::protobuf::FunctionParameterMode::FuncParamIn,
             },
             FunctionParam {
                 name: Some("prefix".into()),
                 type_schema: None,
                 type_name: "text".into(),
                 is_array: false,
+                mode: pgls_query::protobuf::FunctionParameterMode::FuncParamIn,
             },
         ],
+        plpgsql: None,
+        volatility: None,
     };
     let findings = |sql: &str| -> Vec<FindingKind> {
         resolve_after("", sql, Some(&function))
@@ -1285,66 +1312,6 @@ fn function_bodies() {
         findings("select row_arg.nope"),
         [unknown_column(Some("row_arg"), "nope")]
     );
-    assert!(!resolve_after("", "select row_arg.name", Some(&function)).database_only);
-}
-
-#[test]
-fn database_only() {
-    let database_only = |setup: &str, sql: &str| resolve_after(setup, sql, None).database_only;
-
-    assert!(database_only("", "select * from users"));
-    assert!(database_only("", "select 1"));
-    assert!(database_only(
-        "",
-        "insert into users (id) select id from posts"
-    ));
-    assert!(database_only("", "create view v as select id from users"));
-    assert!(database_only(
-        "",
-        "merge into users using posts on posts.user_id = users.id when matched then delete"
-    ));
-    assert!(database_only(
-        "",
-        "select count(*) from users join posts using (id)"
-    ));
-
-    assert!(!database_only(
-        "create table t2 (id int)",
-        "select * from t2"
-    ));
-    assert!(!database_only(
-        "alter table users add column x int",
-        "select * from users"
-    ));
-    assert!(!database_only(
-        "create table t (id int)",
-        "with t as (select id from t) select id from t"
-    ));
-    assert!(!database_only("", "select * from nope"));
-    assert!(!database_only("", "select 'users'::regclass"));
-    assert!(!database_only("", "explain select 1"));
-    assert!(!database_only("", "select id into t3 from users"));
-    assert!(!database_only("", "select xmlelement(name a)"));
-    assert!(!database_only("", "create table t4 (id int)"));
-    assert!(!database_only(
-        "do $$ begin end $$",
-        "select * from anything"
-    ));
-    // The database doesn't know the labels that the file adds to an enum or renames.
-    assert!(database_only("", "select 'happy'::mood"));
-    assert!(!database_only(
-        "alter type mood add value 'sad'",
-        "select 'sad'::mood"
-    ));
-    assert!(!database_only(
-        "alter type mood rename value 'happy' to 'glad'",
-        "select 'glad'::mood"
-    ));
-    assert!(!database_only(
-        "alter type mood add value 'sad'",
-        "merge into users u using posts p on u.id = p.user_id \
-         when matched then update set name = 'sad'::mood::text"
-    ));
 }
 
 #[test]

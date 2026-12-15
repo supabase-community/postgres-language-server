@@ -96,9 +96,7 @@ fn emit_aexpr_op(e: &mut EventEmitter, n: &AExpr) {
                     } else {
                         e.space();
                     }
-                    e.with_leading_comment_line_break(|e| {
-                        emit_operand_with_parens(e, rexpr, parent_info, OperandSide::Unary)
-                    });
+                    emit_operand_with_parens(e, rexpr, parent_info, OperandSide::Unary);
                 } else {
                     emit_simple_operator(e, op);
                     if operator_needs_space(op) {
@@ -121,9 +119,7 @@ fn emit_aexpr_op(e: &mut EventEmitter, n: &AExpr) {
                         // parameters (`pgls_lexer::convert_to_positional_params`).
                         e.space();
                     }
-                    e.with_leading_comment_line_break(|e| {
-                        emit_operand_with_parens(e, rexpr, parent_info, OperandSide::Unary)
-                    });
+                    emit_operand_with_parens(e, rexpr, parent_info, OperandSide::Unary);
                 }
             } else {
                 emit_operator(e, &n.name);
@@ -132,9 +128,7 @@ fn emit_aexpr_op(e: &mut EventEmitter, n: &AExpr) {
                 } else {
                     e.space();
                 }
-                e.with_leading_comment_line_break(|e| {
-                    emit_operand_with_parens(e, rexpr, parent_info, OperandSide::Unary)
-                });
+                emit_operand_with_parens(e, rexpr, parent_info, OperandSide::Unary);
             }
         }
         (Some(lexpr), None) => {

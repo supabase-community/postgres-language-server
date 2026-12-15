@@ -23,10 +23,8 @@ use pgls_text_size::{TextRange, TextSize};
 use pgls_workspace::{
     Workspace,
     features::{
-        code_actions::CodeActionsParams,
-        diagnostics::{DatabaseChecks, PullFileDiagnosticsParams},
-        inlay_hints::PullInlayHintsParams,
-        on_hover::OnHoverParams,
+        code_actions::CodeActionsParams, diagnostics::PullFileDiagnosticsParams,
+        inlay_hints::PullInlayHintsParams, on_hover::OnHoverParams,
         semantic_tokens::PullSemanticTokensParams,
     },
     workspace::{
@@ -215,11 +213,11 @@ fn diagnostics_and_code_actions(
             max_diagnostics: u32::MAX,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .unwrap();
     workspace
         .pull_code_actions(CodeActionsParams {
+            generation: None,
             project_key: *project_key,
             path: path.clone(),
             cursor_position: at,
@@ -239,6 +237,7 @@ fn hover_and_inlay_hints(
     let at = TextSize::try_from(offset + 9).unwrap();
     workspace
         .on_hover(OnHoverParams {
+            generation: None,
             project_key: *project_key,
             path: path.clone(),
             position: at,
@@ -247,6 +246,7 @@ fn hover_and_inlay_hints(
     let end = TextSize::try_from((offset + 2_000).min(sql.len())).unwrap();
     workspace
         .pull_inlay_hints(PullInlayHintsParams {
+            generation: None,
             project_key: *project_key,
             path: path.clone(),
             range: TextRange::new(TextSize::try_from(offset).unwrap(), end),
@@ -258,6 +258,7 @@ fn hover_and_inlay_hints(
 fn all_tokens((workspace, project_key): &(WorkspaceServer, ProjectKey), path: &PgLSPath) {
     workspace
         .pull_semantic_tokens(PullSemanticTokensParams {
+            generation: None,
             project_key: *project_key,
             path: path.clone(),
             range: None,

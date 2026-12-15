@@ -1,0 +1,10 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/single/xml_is_document_operand.sql
+---
+select
+  (not x is document) is document,
+  (not x in (select 1)) is document,
+  not (x is json) is document,
+  (x is document) is null,
+  y between ((not z is document) is document) and w;

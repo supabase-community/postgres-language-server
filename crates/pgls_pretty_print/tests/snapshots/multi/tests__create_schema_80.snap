@@ -1,7 +1,6 @@
 ---
 source: crates/pgls_pretty_print/tests/tests.rs
 input_file: crates/pgls_pretty_print/tests/data/multi/create_schema.sql
-snapshot_kind: text
 ---
 create role regress_create_schema_role superuser;
 
@@ -20,7 +19,7 @@ as select 1;
 
 create schema authorization regress_create_schema_role;
 
-create index on schema_not_existing.tab using btree (id);
+create index on schema_not_existing.tab (id);
 
 create schema authorization regress_create_schema_role;
 
@@ -47,7 +46,7 @@ as select 1;
 
 create schema authorization current_role;
 
-create index on schema_not_existing.tab using btree (id);
+create index on schema_not_existing.tab (id);
 
 create schema authorization current_role;
 
@@ -72,7 +71,7 @@ as select 1;
 
 create schema regress_schema_1 authorization current_role;
 
-create index on schema_not_existing.tab using btree (id);
+create index on schema_not_existing.tab (id);
 
 create schema regress_schema_1 authorization current_role;
 

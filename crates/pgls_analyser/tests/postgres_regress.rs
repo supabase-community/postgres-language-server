@@ -6,9 +6,9 @@
 //! statements Postgres rejected are snapshotted per version, so a change in what we detect shows
 //! up in review.
 //!
-//! The body of a `LANGUAGE sql` function is analysed like the workspace does it: right after the
-//! `CREATE FUNCTION`, with the function's parameters in scope. A finding in the body of a function
-//! Postgres accepted is a false positive too.
+//! The bodies of SQL and PL/pgSQL functions are analysed like the workspace does it: right after
+//! the `CREATE FUNCTION`, with the function's parameters and variables in scope. A finding in the
+//! body of a function Postgres accepted is a false positive too.
 //!
 //! The output columns that the resolver infers for the statements that return rows are compared
 //! with the types Postgres described for them, see [`output_types_agree_with_postgres`], and the
@@ -39,13 +39,56 @@ use pgls_console::StdDisplay;
 use pgls_diagnostics::{Diagnostic, PrintDiagnostic};
 use pgls_postgres_regress::{DatabaseObject, File, Verdict, Version};
 use pgls_query::{Node, NodeEnum, protobuf};
-use pgls_resolve::FunctionContext;
 use pgls_text_size::{TextRange, TextSize};
 use rayon::prelude::*;
 
-/// Findings on statements Postgres accepted only because an earlier statement of the file failed.
-/// The linter assumes every statement succeeds, like a migration that stops at the first error.
+/// Findings on statements Postgres accepted only because an earlier statement of the file failed,
+/// or in PL/pgSQL bodies, which Postgres checks only when the function runs, on errors that the
+/// test expects then. The linter assumes every statement succeeds, like a migration that stops at
+/// the first error. Also the functions that a test declares more stable than they are on
+/// purpose, which Postgres doesn't check.
 const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
+    (
+        "triggers",
+        "argstr := argstr || TG_argv[i]",
+        "`ALTER TABLE main_table DROP COLUMN b` is rolled back, so the trigger function of \
+         `main_view` still finds `b`",
+    ),
+    (
+        "plpgsql",
+        "create function excpt_test",
+        "`excpt_test1` and `excpt_test2` test that `SQLSTATE` and `SQLERRM` are only in \
+         exception handlers, which Postgres checks when they run",
+    ),
+    (
+        "plpgsql",
+        "declare x int;\nbegin\n  foreach x slice 1 in array $1",
+        "`foreach_test` tests that `FOREACH ... SLICE` into an integer variable fails when it runs",
+    ),
+    (
+        "plpgsql",
+        "declare x int := 42;\nbegin\n  return x;",
+        "`compos()` tests that returning an integer variable from a function returning \
+         `compostype` fails when it runs",
+    ),
+    (
+        "plpgsql",
+        "begin\n  return (1, 'hello');\nend",
+        "`compos()` tests that returning a row of an integer and an unknown literal from a \
+         function returning `compostype` fails when it runs",
+    ),
+    (
+        "plpgsql",
+        "rc constant refcursor;\nbegin\n    open rc",
+        "`constant_refcursor()` tests that `OPEN` of a `CONSTANT` refcursor without a value fails \
+         when it runs",
+    ),
+    (
+        "returning",
+        "RETURNING new.f1, new.f4 INTO new.f1, new.f4;  -- should fail",
+        "`joinview_upd_trig_fn` tests that `new.f1` in `RETURNING` is ambiguous between the \
+         field of `NEW` and the new row, which PL/pgSQL raises when it runs",
+    ),
     (
         "transactions",
         "writetest",
@@ -63,9 +106,27 @@ const KNOWN_ARTEFACTS: &[(&str, &str, &str)] = &[
         "`ALTER COLUMN a ADD GENERATED ALWAYS AS IDENTITY` fails because `a` has an invalid NOT \
          NULL constraint, so `a` is no identity column",
     ),
+    (
+        "vacuum",
+        "CREATE FUNCTION wrap_do_analyze",
+        "`wrap_do_analyze` is declared IMMUTABLE so that an index expression can call the \
+         VOLATILE `do_analyze`, to test `ANALYZE` while an index is built",
+    ),
+    (
+        "sqljson",
+        "CREATE FUNCTION mood_to_json",
+        "`mood_to_json` is declared IMMUTABLE while `to_json` is STABLE, for a cast that the test \
+         needs",
+    ),
+    (
+        "copy2",
+        "create function check_con_function",
+        "`check_con_function` is declared IMMUTABLE while `row_to_json` is STABLE, for a check \
+         constraint that the test needs",
+    ),
 ];
 
-/// Known false positives in the bodies of SQL functions Postgres accepted: the file, a snippet of
+/// Known false positives in the bodies of functions Postgres accepted: the file, a snippet of
 /// the function, the rule, and the root cause. Remove an entry once it is fixed; an entry that
 /// matches nothing fails the test.
 const KNOWN_FALSE_POSITIVES: &[(&str, &str, &str, &str)] = &[];
@@ -148,7 +209,7 @@ fn typecheck_reports_nothing_postgres_accepts() {
 
 struct Analysed {
     statements: usize,
-    /// The statements in SQL function bodies.
+    /// The statements in function bodies.
     body_statements: usize,
 }
 
@@ -162,7 +223,7 @@ struct Finding {
     /// Where the statement starts.
     line: usize,
     col: usize,
-    /// Whether the finding is in the body of a SQL function.
+    /// Whether the finding is in the body of a function.
     in_body: bool,
     rule: String,
     message: String,
@@ -190,10 +251,14 @@ fn check(catalog: &Arc<CatalogBase>, file: &File) -> Checked {
     let rules = [
         RuleFilter::Group(TYPECHECK_GROUP),
         RuleFilter::Rule("correctness", "banDuplicateColumnAssignments"),
+        RuleFilter::Rule("correctness", "invalidFormatString"),
     ];
     let analyser = Analyser::new(AnalyserConfig {
         options: &options,
-        filter: AnalysisFilter::from_enabled_rules(&rules),
+        filter: AnalysisFilter {
+            disabled_rules: TYPECHECK_ADVICE_RULES,
+            ..AnalysisFilter::from_enabled_rules(&rules)
+        },
     });
     let Statements {
         stmts,
@@ -202,7 +267,7 @@ fn check(catalog: &Arc<CatalogBase>, file: &File) -> Checked {
     } = Statements::of(file, &file.statements);
     let diagnostics = analyser
         .analyse(AnalyserParams {
-            stmts,
+            stmts: stmts.into(),
             unparsable,
             catalog_base: Some(catalog.clone()),
             search_path: vec!["public".into()],
@@ -246,11 +311,11 @@ fn check(catalog: &Arc<CatalogBase>, file: &File) -> Checked {
 
 /// The statements of a file as the workspace analyses them: statements our parser doesn't
 /// understand (newer syntax) are passed on as unparsable, and the statements of the body of a SQL
-/// function follow its `CREATE FUNCTION`.
+/// or PL/pgSQL function follow its `CREATE FUNCTION`.
 struct Statements {
     stmts: Vec<AnalysableStatement>,
     unparsable: Vec<UnparsableStatement>,
-    /// The ranges of the statements in SQL function bodies.
+    /// The ranges of the statements in function bodies.
     bodies: Vec<TextRange>,
 }
 
@@ -267,7 +332,7 @@ impl Statements {
             let sql = file.sql(statement);
             match parse(sql) {
                 Ok(Some((root, has_identifier_parameters))) => {
-                    let body = sql_function_body(&root, sql, statement.range);
+                    let body = AnalysableStatement::function_body(&root, sql, statement.range);
                     stmts.push(
                         AnalysableStatement::new(root, statement.range)
                             .with_sql(sql)
@@ -354,25 +419,6 @@ fn parse(sql: &str) -> Result<Option<(NodeEnum, bool)>, ()> {
         .map(|root| (root, conversion.has_identifier_parameters)))
 }
 
-/// The statements in the body of a SQL function, as the workspace extracts and analyses them.
-fn sql_function_body(root: &NodeEnum, sql: &str, range: TextRange) -> Vec<AnalysableStatement> {
-    let NodeEnum::CreateFunctionStmt(create_fn) = root else {
-        return Vec::new();
-    };
-    let function = FunctionContext::from_create_function(create_fn);
-    pgls_query_ext::function_body::sql_function_body(root, sql)
-        .iter()
-        .filter_map(|statement| {
-            let (root, has_identifier_parameters) = parse(&statement.sql).ok()??;
-            Some(
-                AnalysableStatement::embedded(root, range.start(), statement)
-                    .with_function(function.clone())
-                    .with_identifier_parameters(has_identifier_parameters),
-            )
-        })
-        .collect()
-}
-
 fn known_false_positive(finding: &Finding) -> Option<usize> {
     KNOWN_FALSE_POSITIVES
         .iter()
@@ -405,7 +451,7 @@ fn report(
         *counts.entry((&finding.rule, state)).or_default() += 1;
     }
     let mut report = format!(
-        "{}: {} statements and {} in SQL function bodies, {} findings on statements Postgres rejected\n\n",
+        "{}: {} statements and {} in function bodies, {} findings on statements Postgres rejected\n\n",
         version.tag,
         analysed.statements,
         analysed.body_statements,
@@ -447,6 +493,155 @@ fn truncate(sql: &str, max: usize) -> String {
     } else {
         format!("{}…", sql.chars().take(max).collect::<String>())
     }
+}
+
+/// The rules over whole PL/pgSQL functions, which report advice on functions Postgres accepts,
+/// like unreachable code.
+const PLPGSQL_FUNCTION_RULES: &[RuleFilter<'static>] = &[
+    RuleFilter::Rule("correctness", "noUnreachableCode"),
+    RuleFilter::Rule("correctness", "noReraiseOutsideHandler"),
+    RuleFilter::Rule("correctness", "noStackedDiagnosticsOutsideHandler"),
+    RuleFilter::Rule("correctness", "noLabeledExpression"),
+    RuleFilter::Rule("correctness", "noQueryInExpression"),
+    RuleFilter::Rule("correctness", "noMultiColumnExpression"),
+    RuleFilter::Rule("performance", "preferAssignment"),
+    RuleFilter::Rule("style", "noRefcursorName"),
+    RuleFilter::Rule("correctness", "noTransactionControlInFunction"),
+    RuleFilter::Rule("correctness", "noCopyClientInFunction"),
+    RuleFilter::Rule("correctness", "requireSelectInto"),
+    RuleFilter::Rule("correctness", "noIntoWithoutReturning"),
+    RuleFilter::Rule("correctness", "noWriteInStableFunction"),
+    RuleFilter::Rule("typecheck", "noConstantAssignment"),
+    RuleFilter::Rule("correctness", "requireReturn"),
+    RuleFilter::Rule("style", "noShadowedParameters"),
+    RuleFilter::Rule("style", "noShadowedVariables"),
+    RuleFilter::Rule("style", "noReservedKeywordNames"),
+    RuleFilter::Rule("correctness", "noUnusedVariables"),
+    RuleFilter::Rule("correctness", "noUnreadVariables"),
+    RuleFilter::Rule("correctness", "noUnusedParameters"),
+    RuleFilter::Rule("correctness", "noUnreadParameters"),
+    RuleFilter::Rule("correctness", "noUnassignedOutParameters"),
+    RuleFilter::Rule("correctness", "noAutomaticVariableAssignment"),
+    RuleFilter::Rule("performance", "noCompositeOutParameter"),
+    RuleFilter::Rule("security", "noUnsafeDynamicSql"),
+    RuleFilter::Rule("correctness", "noUndefinedExecuteParameters"),
+    RuleFilter::Rule("correctness", "noUnusedExecuteParameters"),
+    RuleFilter::Rule("performance", "noConstantExecute"),
+    RuleFilter::Rule("typecheck", "intoTargetMismatch"),
+    RuleFilter::Rule("performance", "noImplicitAssignmentCast"),
+    RuleFilter::Rule("correctness", "noUnassignedRecord"),
+    RuleFilter::Rule("performance", "preferLowerVolatility"),
+];
+
+/// The typecheck rules of [`PLPGSQL_FUNCTION_RULES`], which report functions Postgres accepts.
+const TYPECHECK_ADVICE_RULES: &[RuleFilter<'static>] =
+    &[RuleFilter::Rule("typecheck", "intoTargetMismatch")];
+
+/// Why the rules over whole PL/pgSQL functions are right where they report on Postgres'
+/// regression suite: the file, a text of the function, and the reason.
+const PLPGSQL_FUNCTION_FINDINGS: &[(&str, &str, &str)] = &[
+    (
+        "plpgsql",
+        "create function missing_return_expr()",
+        "tests the error `control reached end of function without RETURN`",
+    ),
+    (
+        "object_address",
+        "CREATE FUNCTION addr_nsp.trig()",
+        "an empty trigger function that the test attaches to list the trigger's address, and \
+         never fires",
+    ),
+    (
+        "triggers",
+        "create function my_trigger_function()",
+        "an empty trigger function for a trigger on a view that Postgres rejects",
+    ),
+    (
+        "triggers",
+        "create function trigger_nothing()",
+        "an empty trigger function that the test attaches to partitioned tables to check how \
+         triggers are created and dropped, and never fires",
+    ),
+    (
+        "triggers",
+        "create function trigger_parted_trigfunc()",
+        "an empty trigger function that the test leaves attached to an empty table for other \
+         tests, and never fires",
+    ),
+];
+
+/// Runs the rules over whole PL/pgSQL functions on the functions and `DO` blocks Postgres
+/// accepted, on the newest version, and snapshots what they report with the reason from
+/// [`PLPGSQL_FUNCTION_FINDINGS`], for review: each finding must be right. The analyser checks in
+/// debug builds that their spans are in their statement.
+#[test]
+fn plpgsql_function_rules_on_accepted_functions() {
+    let version = pgls_postgres_regress::versions()
+        .pop()
+        .expect("the regression suite of a version");
+    let catalog = catalog(&version);
+    let options = LinterOptions::default();
+    let analyser = Analyser::new(AnalyserConfig {
+        options: &options,
+        filter: AnalysisFilter::from_enabled_rules(PLPGSQL_FUNCTION_RULES),
+    });
+    let mut functions = 0;
+    let mut findings = Vec::new();
+    for file in version.files() {
+        let Statements {
+            stmts, unparsable, ..
+        } = Statements::accepted(&file);
+        functions += stmts
+            .iter()
+            .filter(|stmt| {
+                stmt.function.is_none()
+                    && stmt
+                        .plpgsql_body()
+                        .is_some_and(|body| body.function().is_some())
+            })
+            .count();
+        let ranges: Vec<TextRange> = stmts.iter().map(|stmt| stmt.range).collect();
+        let diagnostics = analyser
+            .analyse(AnalyserParams {
+                stmts: stmts.into(),
+                unparsable,
+                catalog_base: Some(catalog.clone()),
+                search_path: vec!["public".into()],
+                typecheck: true,
+                ..Default::default()
+            })
+            .diagnostics;
+        findings.extend(diagnostics.iter().map(|diagnostic| {
+            let span = diagnostic.location().span.expect("findings have a span");
+            let (line, _) = file.line_col_at(span.start());
+            let finding = format!(
+                "{}.sql:{line} {}: {}",
+                file.name,
+                diagnostic.get_category_name().trim_start_matches("lint/"),
+                &file.source[span]
+            );
+            let statement = ranges
+                .iter()
+                .find(|range| range.contains_range(span))
+                .map(|range| &file.source[*range])
+                .expect("findings are in a statement");
+            // The findings of the other rules were reviewed in the snapshot without a reason.
+            match PLPGSQL_FUNCTION_FINDINGS
+                .iter()
+                .find(|(name, function, _)| file.name == *name && statement.contains(function))
+            {
+                Some((_, _, reason)) => format!("{finding}\n  {reason}"),
+                None => finding,
+            }
+        }));
+    }
+    insta::assert_snapshot!(
+        format!("plpgsql_function_rules_{}", version.major),
+        format!(
+            "{functions} PL/pgSQL functions and DO blocks\n\n{}",
+            findings.join("\n")
+        )
+    );
 }
 
 /// Compares the output columns that the resolver infers with the types that Postgres described
@@ -603,7 +798,8 @@ impl OutputTypes {
     }
 }
 
-/// Rewrites each output column of the accepted `SELECT`s whose type the resolver infers, in ways
+/// Rewrites each output column of the accepted `SELECT`s, and of the RETURNING lists of the
+/// accepted INSERT, UPDATE, DELETE and MERGE statements, whose type the resolver infers, in ways
 /// that keep its type in Postgres, and checks that the resolver keeps it too, with no new finding:
 ///
 /// - `coalesce(e)`: the common type of one input is its type, and `text` for an unknown literal
@@ -613,7 +809,12 @@ impl OutputTypes {
 /// - `e::T`, with `T` the inferred type, unless it is a pseudo-type.
 ///
 /// `(e)` is the same tree as `e`. The rewritten column keeps its name, which `ORDER BY` and
-/// `GROUP BY` may refer to.
+/// `GROUP BY` may refer to. A `*` is as many columns as it expands to.
+///
+/// Then every expression below the select list or RETURNING list entries, in the other clauses,
+/// in subqueries, FROM items and CTEs is wrapped in `coalesce(..)` at once
+/// ([`Rewrite::coalesce_subexpressions`]): each output column must keep its type, with no finding
+/// more. This applies to the statements without RETURNING too.
 ///
 /// [`select_common_type`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_coerce.c#L1345
 /// [`transformCaseExpr`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_expr.c#L1739
@@ -694,7 +895,7 @@ impl Rewrite {
                 if info.kind == Some(TypeKind::Pseudo) {
                     return None;
                 }
-                let names = [info.schema, info.name]
+                let names = [info.schema.clone(), info.name.clone()]
                     .into_iter()
                     .map(|sval| node(NodeEnum::String(protobuf::String { sval })))
                     .collect();
@@ -713,97 +914,510 @@ impl Rewrite {
         Some((node(rewritten), common))
     }
 
-    /// The rewrites of the accepted `SELECT`s of `file` that change the inferred type or add a
-    /// finding.
+    /// The rewrites of the accepted `SELECT`, INSERT, UPDATE, DELETE and MERGE statements of
+    /// `file` that change the inferred type or add a finding.
     fn check(catalog: &Arc<CatalogBase>, file: &File) -> Vec<String> {
         let mut failures = Vec::new();
         Statements::accepted(file).walk(catalog, |stmt, file_context| {
             if stmt.function.is_some() || stmt.has_identifier_parameters {
                 return;
             }
-            let NodeEnum::SelectStmt(select) = &*stmt.root else {
+            let Some(target_list) = Self::target_list(&stmt.root) else {
                 return;
             };
             let resolution = file_context.resolution(stmt);
-            let Some(columns) = resolution.output.as_ref().and_then(|x| x.columns()) else {
-                return;
-            };
-            let values = select
-                .target_list
-                .iter()
-                .map(|target| match &target.node {
-                    Some(NodeEnum::ResTarget(target)) => target.val.as_deref(),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>();
-            // Without a `*`, each entry of the select list is one column.
-            let Some(values) = values.filter(|values| {
-                values.len() == columns.len()
-                    && values
-                        .iter()
-                        .all(|value| value.node.as_ref().is_some_and(|x| !x.is_star()))
-            }) else {
-                return;
-            };
+            let output = resolution.output.as_ref();
+            let columns = output.and_then(|output| output.columns());
             let catalog = file_context.catalog();
-            for (position, (value, column)) in values.iter().zip(&columns).enumerate() {
+            let resolve = |root: &NodeEnum| {
+                pgls_resolve::resolve(pgls_resolve::ResolveParams {
+                    stmt: root,
+                    catalog,
+                    search_path: file_context.session().search_path(),
+                    function: None,
+                    transition_tables: None,
+                    sql: None,
+                    collect_references: false,
+                    collect_lookups: false,
+                })
+            };
+            let mut fail = |what: String, after: &pgls_resolve::Resolution| {
+                let statement = file
+                    .statements
+                    .binary_search_by_key(&stmt.range.start(), |x| x.range.start())
+                    .ok()
+                    .and_then(|index| file.statements.get(index))
+                    .expect("an accepted statement is in the file");
+                let (line, col) = file.line_col(statement);
+                let findings = after
+                    .findings
+                    .iter()
+                    .map(|x| format!("{:?}", x.kind))
+                    .collect::<Vec<_>>();
+                failures.push(format!(
+                    "{}.sql:{line}:{col}: {what}, findings {findings:?}\n  {}",
+                    file.name,
+                    truncate(&file.sql(statement).replace('\n', " "), 200)
+                ));
+            };
+
+            // The select list entries that are one column, with their output position. A `*`
+            // is as many columns as it expands to.
+            let mut position = 0;
+            let mut entries = Vec::new();
+            let targets = output
+                .filter(|_| columns.is_some())
+                .map_or(&[][..], |x| &x.targets);
+            for (index, target) in targets.iter().enumerate() {
+                let width = target.columns.as_ref().map_or(0, Vec::len);
+                if let (None, Some([column])) = (&target.star, target.columns.as_deref())
+                    && let Some(Node {
+                        node: Some(NodeEnum::ResTarget(entry)),
+                    }) = target_list.get(index)
+                    && let Some(value) = entry.val.as_deref()
+                {
+                    entries.push((index, position, value, column));
+                }
+                position += width;
+            }
+            for (index, position, value, column) in entries {
                 let Some(ty) = &column.ty else { continue };
                 for rewrite in Rewrite::ALL {
                     let Some((rewritten, expected)) = rewrite.apply(catalog, value, ty) else {
                         continue;
                     };
                     let mut root = (*stmt.root).clone();
-                    let NodeEnum::SelectStmt(select) = &mut root else {
-                        continue;
-                    };
-                    if let Some(NodeEnum::ResTarget(target)) = select
-                        .target_list
-                        .get_mut(position)
+                    if let Some(NodeEnum::ResTarget(target)) = Self::target_list_mut(&mut root)
+                        .and_then(|list| list.get_mut(index))
                         .and_then(|x| x.node.as_mut())
                     {
                         target.val = Some(Box::new(rewritten));
                         target.name.clone_from(&column.name);
                     }
-                    let after = pgls_resolve::resolve(pgls_resolve::ResolveParams {
-                        stmt: &root,
-                        catalog,
-                        search_path: file_context.session().search_path(),
-                        function: None,
-                        sql: None,
-                        collect_references: false,
-                        collect_lookups: false,
-                    });
+                    let after = resolve(&root);
                     let inferred = after
                         .output
                         .as_ref()
                         .and_then(|x| x.columns())
                         .and_then(|columns| columns.into_iter().nth(position)?.ty);
-                    let changed = inferred.as_ref() != Some(&expected);
-                    let added = after.findings.len() > resolution.findings.len();
-                    if changed || added {
-                        let statement = file
-                            .statements
-                            .binary_search_by_key(&stmt.range.start(), |x| x.range.start())
-                            .ok()
-                            .and_then(|index| file.statements.get(index))
-                            .expect("an accepted statement is in the file");
-                        let (line, col) = file.line_col(statement);
-                        let findings = after
-                            .findings
-                            .iter()
-                            .map(|x| format!("{:?}", x.kind))
-                            .collect::<Vec<_>>();
-                        failures.push(format!(
-                            "{}.sql:{line}:{col}: {rewrite:?} of column {position}: {expected:?} \
-                             became {inferred:?}, findings {findings:?}\n  {}",
-                            file.name,
-                            truncate(&file.sql(statement).replace('\n', " "), 200)
-                        ));
+                    if inferred.as_ref() != Some(&expected)
+                        || after.findings.len() > resolution.findings.len()
+                    {
+                        fail(
+                            format!(
+                                "{rewrite:?} of column {position}: {expected:?} became {inferred:?}"
+                            ),
+                            &after,
+                        );
                     }
                 }
             }
+
+            // Every subexpression at once in `coalesce(..)`.
+            let mut root = (*stmt.root).clone();
+            if Self::coalesce_subexpressions(&mut root) == 0 {
+                return;
+            }
+            // The output names come from the left-most select, and `ORDER BY` may refer to them.
+            if let NodeEnum::SelectStmt(rewritten) = &mut root
+                && let Some(output) = output
+            {
+                let mut leftmost = &mut **rewritten;
+                while leftmost.larg.is_some() {
+                    let Some(larg) = leftmost.larg.as_deref_mut() else {
+                        break;
+                    };
+                    leftmost = larg;
+                }
+                for (entry, target) in leftmost.target_list.iter_mut().zip(&output.targets) {
+                    if let (Some(NodeEnum::ResTarget(entry)), None, Some([column])) =
+                        (entry.node.as_mut(), &target.star, target.columns.as_deref())
+                    {
+                        entry.name.clone_from(&column.name);
+                    }
+                }
+            }
+            let after = resolve(&root);
+            let inferred = after.output.as_ref().and_then(|x| x.columns());
+            let changed = columns
+                .iter()
+                .flatten()
+                .enumerate()
+                .find(|(position, column)| {
+                    column.ty.is_some()
+                        && inferred
+                            .as_ref()
+                            .and_then(|inferred| inferred.get(*position))
+                            .map(|x| &x.ty)
+                            != Some(&column.ty)
+                });
+            if let Some((position, column)) = changed {
+                let inferred = inferred
+                    .as_ref()
+                    .and_then(|inferred| inferred.get(position)?.ty.clone());
+                fail(
+                    format!(
+                        "subexpressions in coalesce: column {position}: {:?} became {inferred:?}",
+                        column.ty
+                    ),
+                    &after,
+                );
+            } else if after.findings.len() > resolution.findings.len() {
+                fail("subexpressions in coalesce".to_owned(), &after);
+            }
         });
         failures
+    }
+
+    /// The select list of a `SELECT`, or the RETURNING list of INSERT, UPDATE, DELETE or MERGE:
+    /// the entries of the statement's output. `None` for other statements.
+    fn target_list(root: &NodeEnum) -> Option<&[Node]> {
+        let returning = match root {
+            NodeEnum::SelectStmt(select) => return Some(&select.target_list),
+            NodeEnum::InsertStmt(insert) => &insert.returning_clause,
+            NodeEnum::UpdateStmt(update) => &update.returning_clause,
+            NodeEnum::DeleteStmt(delete) => &delete.returning_clause,
+            NodeEnum::MergeStmt(merge) => &merge.returning_clause,
+            _ => return None,
+        };
+        Some(returning.as_ref().map_or(&[], |clause| &clause.exprs))
+    }
+
+    /// The entries of [`Rewrite::target_list`], to rewrite them.
+    fn target_list_mut(root: &mut NodeEnum) -> Option<&mut Vec<Node>> {
+        match root {
+            NodeEnum::SelectStmt(select) => Some(&mut select.target_list),
+            NodeEnum::InsertStmt(insert) => Some(&mut insert.returning_clause.as_mut()?.exprs),
+            NodeEnum::UpdateStmt(update) => Some(&mut update.returning_clause.as_mut()?.exprs),
+            NodeEnum::DeleteStmt(delete) => Some(&mut delete.returning_clause.as_mut()?.exprs),
+            NodeEnum::MergeStmt(merge) => Some(&mut merge.returning_clause.as_mut()?.exprs),
+            _ => None,
+        }
+    }
+
+    /// Wraps every expression of a `SELECT`, INSERT, UPDATE, DELETE or MERGE in `coalesce(..)`,
+    /// below its select list or RETURNING list entries and in its other clauses, subqueries,
+    /// FROM items and CTEs, and returns how many. `coalesce(e)` has the type of `e`, domains
+    /// included ([`select_common_type`]), unless `e` is an unknown literal, so constants and
+    /// parameters stay as they are, and so does a bare name in `ORDER BY`, `GROUP BY` and
+    /// `DISTINCT ON`, which may refer to an output column. Rows stay too, since a comparison of
+    /// two rows compares their fields, and so does the index predicate of `ON CONFLICT`, which
+    /// must match the predicate of an index as written ([`infer_arbiter_indexes`]). A value
+    /// assigned to a column keeps its type, so it is coerced the same way.
+    ///
+    /// The columns of a subquery in FROM or of a CTE are named after their entries
+    /// ([`FigureColname`]), and that name can come from a part of the entry: from the argument
+    /// of a cast, a `COLLATE`, a subscript, from the `ELSE` of a CASE or from the select list of
+    /// a subquery. Those entries stay as they are, unless they are named with `AS`.
+    ///
+    /// [`select_common_type`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_coerce.c#L1345
+    /// [`infer_arbiter_indexes`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/util/plancat.c#L713
+    /// [`FigureColname`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_target.c#L1752
+    fn coalesce_subexpressions(root: &mut NodeEnum) -> usize {
+        let mut wrapped = 0;
+        let mut stack = Vec::new();
+        Slot::push_statement(root, &mut stack);
+        while let Some(slot) = stack.pop() {
+            match slot {
+                Slot::Select(select) => Slot::push_select(select, false, &mut stack),
+                Slot::Subquery(select) => Slot::push_select(select, true, &mut stack),
+                Slot::From(node) => match node.node.as_mut() {
+                    Some(NodeEnum::JoinExpr(join)) => {
+                        stack.extend(join.quals.as_deref_mut().map(Slot::Expr));
+                        stack.extend(join.larg.as_deref_mut().map(Slot::From));
+                        stack.extend(join.rarg.as_deref_mut().map(Slot::From));
+                    }
+                    Some(NodeEnum::RangeSubselect(subselect)) => {
+                        if let Some(NodeEnum::SelectStmt(select)) = subselect
+                            .subquery
+                            .as_deref_mut()
+                            .and_then(|x| x.node.as_mut())
+                        {
+                            stack.push(Slot::Subquery(select));
+                        }
+                    }
+                    // The function of each entry is `[call, column definitions]`.
+                    Some(NodeEnum::RangeFunction(function)) => {
+                        for entry in &mut function.functions {
+                            if let Some(NodeEnum::List(entry)) = entry.node.as_mut()
+                                && let Some(call) = entry.items.first_mut()
+                                && matches!(call.node, Some(NodeEnum::FuncCall(_)))
+                            {
+                                stack.push(Slot::Children(call));
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                Slot::Item(node) => match &node.node {
+                    Some(NodeEnum::GroupingSet(_)) => {
+                        if let Some(NodeEnum::GroupingSet(set)) = node.node.as_mut() {
+                            stack.extend(set.content.iter_mut().map(Slot::Item));
+                        }
+                    }
+                    Some(NodeEnum::ColumnRef(column)) if column.fields.len() == 1 => {}
+                    _ => stack.push(Slot::Expr(node)),
+                },
+                Slot::Children(node) => Slot::push_children(node, &mut stack),
+                Slot::Expr(node) if Slot::wraps(node) => {
+                    wrapped += 1;
+                    let inner = std::mem::take(node);
+                    node.node = Some(NodeEnum::CoalesceExpr(Box::new(protobuf::CoalesceExpr {
+                        args: vec![inner],
+                        location: -1,
+                        ..Default::default()
+                    })));
+                    if let Some(NodeEnum::CoalesceExpr(coalesce)) = node.node.as_mut()
+                        && let Some(inner) = coalesce.args.first_mut()
+                    {
+                        Slot::push_children(inner, &mut stack);
+                    }
+                }
+                Slot::Expr(node) => Slot::push_children(node, &mut stack),
+            }
+        }
+        wrapped
+    }
+}
+
+/// A part of a statement that [`Rewrite::coalesce_subexpressions`] visits.
+enum Slot<'a> {
+    /// A query whose output names don't matter.
+    Select(&'a mut protobuf::SelectStmt),
+    /// A subquery in FROM or a CTE, whose output names do.
+    Subquery(&'a mut protobuf::SelectStmt),
+    /// An entry of FROM: the conditions of its joins, its subqueries and the arguments of its
+    /// functions.
+    From(&'a mut Node),
+    /// An entry of `ORDER BY`, `GROUP BY` or `DISTINCT ON`.
+    Item(&'a mut Node),
+    /// An expression whose children are visited, but that stays itself.
+    Children(&'a mut Node),
+    Expr(&'a mut Node),
+}
+
+impl<'a> Slot<'a> {
+    /// Whether an expression is wrapped: not a constant, parameter, row, `*` or anything that
+    /// isn't an expression.
+    fn wraps(node: &Node) -> bool {
+        match &node.node {
+            Some(NodeEnum::ColumnRef(_) | NodeEnum::AIndirection(_)) => {
+                node.node.as_ref().is_some_and(|x| !x.is_star())
+            }
+            Some(
+                NodeEnum::FuncCall(_)
+                | NodeEnum::AExpr(_)
+                | NodeEnum::TypeCast(_)
+                | NodeEnum::CaseExpr(_)
+                | NodeEnum::CoalesceExpr(_)
+                | NodeEnum::MinMaxExpr(_)
+                | NodeEnum::BoolExpr(_)
+                | NodeEnum::NullTest(_)
+                | NodeEnum::BooleanTest(_)
+                | NodeEnum::SubLink(_)
+                | NodeEnum::AArrayExpr(_)
+                | NodeEnum::SqlvalueFunction(_),
+            ) => true,
+            _ => false,
+        }
+    }
+
+    /// The clauses of a statement.
+    fn push_statement(root: &'a mut NodeEnum, stack: &mut Vec<Slot<'a>>) {
+        let entries = |list: &'a mut Vec<Node>| list.iter_mut().map(Slot::Children);
+        let returning = |clause: Option<&'a mut protobuf::ReturningClause>| {
+            clause
+                .into_iter()
+                .flat_map(|clause| entries(&mut clause.exprs))
+        };
+        match root {
+            NodeEnum::SelectStmt(select) => stack.push(Slot::Select(select)),
+            NodeEnum::InsertStmt(insert) => {
+                Self::push_with(insert.with_clause.as_mut(), stack);
+                if let Some(NodeEnum::SelectStmt(select)) = insert
+                    .select_stmt
+                    .as_deref_mut()
+                    .and_then(|x| x.node.as_mut())
+                {
+                    stack.push(Slot::Select(select));
+                }
+                if let Some(on_conflict) = insert.on_conflict_clause.as_deref_mut() {
+                    Self::push_assignments(&mut on_conflict.target_list, stack);
+                    stack.extend(on_conflict.where_clause.as_deref_mut().map(Slot::Expr));
+                }
+                stack.extend(returning(insert.returning_clause.as_mut()));
+            }
+            NodeEnum::UpdateStmt(update) => {
+                Self::push_with(update.with_clause.as_mut(), stack);
+                Self::push_assignments(&mut update.target_list, stack);
+                stack.extend(update.from_clause.iter_mut().map(Slot::From));
+                stack.extend(update.where_clause.as_deref_mut().map(Slot::Expr));
+                stack.extend(returning(update.returning_clause.as_mut()));
+            }
+            NodeEnum::DeleteStmt(delete) => {
+                Self::push_with(delete.with_clause.as_mut(), stack);
+                stack.extend(delete.using_clause.iter_mut().map(Slot::From));
+                stack.extend(delete.where_clause.as_deref_mut().map(Slot::Expr));
+                stack.extend(returning(delete.returning_clause.as_mut()));
+            }
+            NodeEnum::MergeStmt(merge) => {
+                Self::push_with(merge.with_clause.as_mut(), stack);
+                stack.extend(merge.source_relation.as_deref_mut().map(Slot::From));
+                stack.extend(merge.join_condition.as_deref_mut().map(Slot::Expr));
+                for when in &mut merge.merge_when_clauses {
+                    if let Some(NodeEnum::MergeWhenClause(when)) = when.node.as_mut() {
+                        stack.extend(when.condition.as_deref_mut().map(Slot::Expr));
+                        Self::push_assignments(&mut when.target_list, stack);
+                        stack.extend(when.values.iter_mut().map(Slot::Expr));
+                    }
+                }
+                stack.extend(returning(merge.returning_clause.as_mut()));
+            }
+            _ => {}
+        }
+    }
+
+    /// The values of `SET a = ..` and `SET (a, b) = ..`.
+    fn push_assignments(targets: &'a mut [Node], stack: &mut Vec<Slot<'a>>) {
+        for target in targets {
+            if let Some(NodeEnum::ResTarget(target)) = target.node.as_mut() {
+                stack.extend(target.val.as_deref_mut().map(Slot::Expr));
+            }
+        }
+    }
+
+    fn push_with(with: Option<&'a mut protobuf::WithClause>, stack: &mut Vec<Slot<'a>>) {
+        for cte in with.into_iter().flat_map(|with| &mut with.ctes) {
+            if let Some(NodeEnum::CommonTableExpr(cte)) = cte.node.as_mut()
+                && let Some(NodeEnum::SelectStmt(select)) =
+                    cte.ctequery.as_deref_mut().and_then(|x| x.node.as_mut())
+            {
+                stack.push(Slot::Subquery(select));
+            }
+        }
+    }
+
+    /// The clauses of a query. With `named`, the entries named after a part of them stay as
+    /// they are (see [`Rewrite::coalesce_subexpressions`]).
+    fn push_select(select: &'a mut protobuf::SelectStmt, named: bool, stack: &mut Vec<Slot<'a>>) {
+        for target in &mut select.target_list {
+            if let Some(NodeEnum::ResTarget(target)) = target.node.as_mut() {
+                let named_after_a_part = target.name.is_empty()
+                    && matches!(
+                        target.val.as_deref().and_then(|x| x.node.as_ref()),
+                        Some(
+                            NodeEnum::TypeCast(_)
+                                | NodeEnum::CollateClause(_)
+                                | NodeEnum::AIndirection(_)
+                                | NodeEnum::CaseExpr(_)
+                                | NodeEnum::SubLink(_)
+                        )
+                    );
+                if named && named_after_a_part {
+                    continue;
+                }
+                stack.extend(target.val.as_deref_mut().map(Slot::Children));
+            }
+        }
+        Self::push_with(select.with_clause.as_mut(), stack);
+        stack.extend(select.from_clause.iter_mut().map(Slot::From));
+        stack.extend(select.where_clause.as_deref_mut().map(Slot::Expr));
+        stack.extend(select.group_clause.iter_mut().map(Slot::Item));
+        stack.extend(select.having_clause.as_deref_mut().map(Slot::Expr));
+        stack.extend(select.distinct_clause.iter_mut().map(Slot::Item));
+        for sort in &mut select.sort_clause {
+            if let Some(NodeEnum::SortBy(sort)) = sort.node.as_mut() {
+                stack.extend(sort.node.as_deref_mut().map(Slot::Item));
+            }
+        }
+        for window in &mut select.window_clause {
+            if let Some(NodeEnum::WindowDef(window)) = window.node.as_mut() {
+                Self::push_window(window, stack);
+            }
+        }
+        stack.extend(select.values_lists.iter_mut().map(Slot::Children));
+        stack.extend(select.limit_count.as_deref_mut().map(Slot::Expr));
+        stack.extend(select.limit_offset.as_deref_mut().map(Slot::Expr));
+        let query = if named { Slot::Subquery } else { Slot::Select };
+        stack.extend(select.larg.as_deref_mut().map(query));
+        stack.extend(select.rarg.as_deref_mut().map(query));
+    }
+
+    fn push_window(window: &'a mut protobuf::WindowDef, stack: &mut Vec<Slot<'a>>) {
+        stack.extend(window.partition_clause.iter_mut().map(Slot::Expr));
+        stack.extend(window.order_clause.iter_mut().map(Slot::Expr));
+    }
+
+    fn push_children(node: &'a mut Node, stack: &mut Vec<Slot<'a>>) {
+        let exprs = |nodes: &'a mut Vec<Node>| nodes.iter_mut().map(Slot::Expr);
+        match node.node.as_mut() {
+            Some(NodeEnum::List(list)) => stack.extend(exprs(&mut list.items)),
+            Some(NodeEnum::AExpr(expr)) => {
+                stack.extend(expr.lexpr.as_deref_mut().map(Slot::Expr));
+                stack.extend(expr.rexpr.as_deref_mut().map(Slot::Expr));
+            }
+            Some(NodeEnum::BoolExpr(expr)) => stack.extend(exprs(&mut expr.args)),
+            Some(NodeEnum::FuncCall(call)) => {
+                for arg in &mut call.args {
+                    if matches!(arg.node, Some(NodeEnum::NamedArgExpr(_))) {
+                        if let Some(NodeEnum::NamedArgExpr(named)) = arg.node.as_mut() {
+                            stack.extend(named.arg.as_deref_mut().map(Slot::Expr));
+                        }
+                    } else {
+                        stack.push(Slot::Expr(arg));
+                    }
+                }
+                stack.extend(exprs(&mut call.agg_order));
+                stack.extend(call.agg_filter.as_deref_mut().map(Slot::Expr));
+                if let Some(window) = call.over.as_deref_mut() {
+                    Self::push_window(window, stack);
+                }
+            }
+            Some(NodeEnum::SortBy(sort)) => stack.extend(sort.node.as_deref_mut().map(Slot::Expr)),
+            Some(NodeEnum::TypeCast(cast)) => stack.extend(cast.arg.as_deref_mut().map(Slot::Expr)),
+            Some(NodeEnum::CollateClause(collate)) => {
+                stack.extend(collate.arg.as_deref_mut().map(Slot::Expr));
+            }
+            Some(NodeEnum::CaseExpr(case)) => {
+                stack.extend(case.arg.as_deref_mut().map(Slot::Expr));
+                stack.extend(exprs(&mut case.args));
+                stack.extend(case.defresult.as_deref_mut().map(Slot::Expr));
+            }
+            Some(NodeEnum::CaseWhen(when)) => {
+                stack.extend(when.expr.as_deref_mut().map(Slot::Expr));
+                stack.extend(when.result.as_deref_mut().map(Slot::Expr));
+            }
+            Some(NodeEnum::CoalesceExpr(coalesce)) => stack.extend(exprs(&mut coalesce.args)),
+            Some(NodeEnum::MinMaxExpr(minmax)) => stack.extend(exprs(&mut minmax.args)),
+            Some(NodeEnum::NullTest(test)) => stack.extend(test.arg.as_deref_mut().map(Slot::Expr)),
+            Some(NodeEnum::BooleanTest(test)) => {
+                stack.extend(test.arg.as_deref_mut().map(Slot::Expr));
+            }
+            Some(NodeEnum::SubLink(link)) => {
+                stack.extend(link.testexpr.as_deref_mut().map(Slot::Expr));
+                if let Some(NodeEnum::SelectStmt(select)) =
+                    link.subselect.as_deref_mut().and_then(|x| x.node.as_mut())
+                {
+                    stack.push(Slot::Select(select));
+                }
+            }
+            Some(NodeEnum::AIndirection(indirection)) => {
+                stack.extend(indirection.arg.as_deref_mut().map(Slot::Expr));
+                for index in &mut indirection.indirection {
+                    if let Some(NodeEnum::AIndices(indices)) = index.node.as_mut() {
+                        stack.extend(indices.lidx.as_deref_mut().map(Slot::Expr));
+                        stack.extend(indices.uidx.as_deref_mut().map(Slot::Expr));
+                    }
+                }
+            }
+            Some(NodeEnum::AArrayExpr(array)) => stack.extend(exprs(&mut array.elements)),
+            Some(NodeEnum::RowExpr(row)) => stack.extend(exprs(&mut row.args)),
+            // `SET (a, b) = (select ..)` or `SET (a, b) = (x, y)`: the row stays.
+            Some(NodeEnum::MultiAssignRef(assign)) => {
+                stack.extend(assign.source.as_deref_mut().map(Slot::Children));
+            }
+            _ => {}
+        }
     }
 }
 

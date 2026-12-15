@@ -1,0 +1,28 @@
+---
+source: crates/pgls_postgres_regress/tests/plpgsql.rs
+expression: report.to_string(&version.tag)
+---
+REL_18_6: 565 PL/pgSQL functions and DO blocks
+  accepted, parsed: 505
+  rejected, failed: 14
+  rejected, failed without a catalog: 1
+  rejected, parsed: 45
+
+event_trigger.sql:
+  17:1 rejected 42P13, failed: Invalid statement: event trigger functions cannot have declared arguments
+
+plpgsql.sql:
+  1683:1 rejected 42804, failed: Invalid statement: RETURN cannot have a parameter in function with OUT parameters
+  2002:1 rejected 42601, failed: Invalid statement: value for parameter "param2" of cursor "c1" specified more than once
+  2011:1 rejected 42601, failed: Invalid statement: value for parameter "param1" of cursor "c1" specified more than once
+  2020:1 rejected 42601, failed: Invalid statement: value for parameter "p2" of cursor "c1" specified more than once
+  2030:1 rejected 42601, failed: Invalid statement: not enough arguments for cursor "c1"
+  2085:1 rejected 42601, failed: Invalid statement: too many parameters specified for RAISE
+  2092:1 rejected 42601, failed: Invalid statement: too few parameters specified for RAISE
+  2137:1 rejected 42601, failed: Invalid statement: syntax error at or near "Johnny"
+  2146:1 rejected 42601, failed: Invalid statement: syntax error at or near "the"
+  2157:1 rejected 42601, failed: Invalid statement: missing expression at or near ";"
+  2162:1 rejected 42804, failed: Invalid statement: RETURN cannot have a parameter in function returning void
+  3027:1 rejected 42601, failed: Invalid statement: cursor FOR loop must use a bound cursor variable
+  3830:1 rejected 42804, failed: Invalid statement: RETURN cannot have a parameter in function returning void
+  4774:1 rejected 42601, failed without a catalog: Invalid statement: "x" is not a scalar variable

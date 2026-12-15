@@ -1,6 +1,6 @@
 # Upgrading to 0.27
 
-Version 0.27 gives every linter rule a flat name and adds static type checking. Existing configurations and suppression comments keep working, but print deprecation warnings. This guide shows how to move to the new forms.
+Version 0.27 gives every linter rule a flat name and adds static type checking. Existing configurations and suppression comments keep working, but print deprecation warnings. This guide shows how to move to the new forms. Since 1.0, the old forms are errors that name the new form.
 
 ## Rule names
 

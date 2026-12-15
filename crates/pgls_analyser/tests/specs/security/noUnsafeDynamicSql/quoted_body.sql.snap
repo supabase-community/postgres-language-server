@@ -1,0 +1,22 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noUnsafeDynamicSql
+create function app.purge(tab text) returns void language plpgsql as '
+begin
+  execute ''delete from '' || tab;
+end';
+
+```
+
+# Diagnostics
+lint/noUnsafeDynamicSql ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Parameter tab is concatenated into dynamic SQL without quoting.
+  
+  i This statement runs the string as SQL, so a caller can pass SQL in the parameter.
+  
+  i Quote it with quote_ident for a name or quote_literal for a value, or pass a value with USING.

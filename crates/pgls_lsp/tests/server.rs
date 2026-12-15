@@ -19,7 +19,6 @@ use pgls_configuration::PartialConfiguration;
 use pgls_configuration::StringSet;
 use pgls_configuration::database::PartialDatabaseConfiguration;
 use pgls_configuration::migrations::{MigrationTool, PartialMigrationsConfiguration};
-use pgls_configuration::plpgsql_check::PartialPlPgSqlCheckConfiguration;
 use pgls_configuration::{PartialLinterConfiguration, PartialTypecheckConfiguration};
 use pgls_fs::{ConfigName, MemoryFileSystem, OsFileSystem};
 use pgls_lsp::DebounceDurations;
@@ -114,6 +113,88 @@ async fn client_disconnecting_mid_request_does_not_panic() -> Result<()> {
     Ok(())
 }
 
+/// The `pgls/*` methods that write files don't write the file of a document that the client has
+/// open, which only the session's steps write, and write it again once the document is closed.
+#[tokio::test]
+async fn workspace_methods_dont_write_open_documents() -> Result<()> {
+    use pgls_fs::PgLSPath;
+    use pgls_workspace::workspace::{
+        ChangeFileParams, CloseFileParams, GetFileContentParams, OpenFileParams, OpenFileResult,
+        ProjectKey,
+    };
+
+    let factory = ServerFactory::default();
+    let (service, client) = factory
+        .create_with_fs(None, DynRef::Owned(Box::new(MemoryFileSystem::default())))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    server.initialize().await?;
+    server.initialized().await?;
+    server.open_document("select 1;").await?;
+
+    let project_key = ProjectKey::default();
+    let path = PgLSPath::new(Server::uri("document.sql").to_file_path().unwrap());
+    let open = OpenFileParams {
+        project_key,
+        path: path.clone(),
+        content: "select 2;".into(),
+        version: 7,
+    };
+    let change = ChangeFileParams {
+        project_key,
+        path: path.clone(),
+        version: 7,
+        content: "select 2;".into(),
+    };
+    let close = CloseFileParams {
+        project_key,
+        path: path.clone(),
+    };
+    let content = GetFileContentParams {
+        project_key,
+        path: path.clone(),
+        generation: None,
+    };
+    let refused = |response: Option<Response>| {
+        let error = response.and_then(|response| response.into_parts().1.err());
+        error.is_some_and(|error| error.message.contains("is protected"))
+    };
+
+    let opened = server.send_request("pgls/open_file", "open", &open).await?;
+    assert!(refused(opened.await?));
+    let changed = server
+        .send_request("pgls/change_file", "change", &change)
+        .await?;
+    assert!(refused(changed.await?));
+    let closed = server
+        .send_request("pgls/close_file", "close", &close)
+        .await?;
+    assert!(refused(closed.await?));
+    let text: Option<String> = server
+        .request("pgls/get_file_content", "content", &content)
+        .await?;
+    assert_eq!(text.as_deref(), Some("select 1;"));
+
+    server.close_document().await?;
+    server
+        .request::<_, OpenFileResult>("pgls/open_file", "reopen", &open)
+        .await?;
+    let text: Option<String> = server
+        .request("pgls/get_file_content", "reopened", &content)
+        .await?;
+    assert_eq!(text.as_deref(), Some("select 2;"));
+    server
+        .request::<_, ()>("pgls/close_file", "reclose", &close)
+        .await?;
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
 #[pgls_test_utils::db_test]
 async fn test_database_connection(test_db: PgPool) -> Result<()> {
     let factory = ServerFactory::default();
@@ -205,7 +286,8 @@ async fn diagnostics_are_debounced() -> Result<()> {
     // Long enough that the second change comes within the debounce of the first.
     let debounce = Duration::from_secs(1);
     let factory = ServerFactory::default().with_debounce(DebounceDurations {
-        diagnostics: debounce,
+        diagnostics_min: debounce,
+        diagnostics_max: debounce,
         ..DebounceDurations::default()
     });
     let mut fs = MemoryFileSystem::default();
@@ -290,7 +372,7 @@ fn is_database_backed(diagnostic: &lsp::Diagnostic) -> bool {
 /// Drops every notification that is already queued, so that a later assertion cannot be satisfied
 /// by a stale one.
 fn drain_notifications(receiver: &mut Receiver<ServerNotification>) {
-    while let Ok(Some(_)) = receiver.try_next() {}
+    while receiver.try_recv().is_ok() {}
 }
 
 /// Waits for the diagnostics of the given document version.
@@ -450,7 +532,7 @@ async fn server_shutdown() -> Result<()> {
     let cancellation = factory.cancellation();
     let cancellation = cancellation.notified();
 
-    // this is called when `postgrestools stop` is run by the user
+    // this is called when `postgres-language-server stop` is run by the user
     server.pgls_shutdown().await?;
 
     cancellation.await;
@@ -644,15 +726,12 @@ async fn hover_reports_why_the_schema_could_not_be_loaded(test_db: PgPool) -> Re
         .unwrap()
         .to_string();
     test_db
-        .execute(
-            format!(
-                r#"
+        .execute(sqlx::AssertSqlSafe(format!(
+            r#"
                 revoke select on pg_catalog.pg_proc from public;
                 alter database "{database}" set role = 'test_login';
                 "#
-            )
-            .as_str(),
-        )
+        )))
         .await?;
 
     let (mut server, reader) = server_with_database(
@@ -668,6 +747,113 @@ async fn hover_reports_why_the_schema_could_not_be_loaded(test_db: PgPool) -> Re
     assert!(
         text.starts_with("Cannot load the database schema: permission denied for table pg_proc"),
         "unexpected hover: {text}"
+    );
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// Go to definition and find references on a variable of a PL/pgSQL function.
+#[pgls_test_utils::db_test]
+async fn definition_and_references_of_plpgsql_variables(test_db: PgPool) -> Result<()> {
+    let database = test_db
+        .connect_options()
+        .get_database()
+        .unwrap()
+        .to_string();
+    let text = "create function f(a int) returns int language plpgsql as $$
+declare
+  total int := a;
+begin
+  total := total * 2;
+  return total + 1;
+end $$;
+";
+    let (mut server, reader) = server_with_database(
+        PartialDatabaseConfiguration {
+            database: Some(database),
+            ..Default::default()
+        },
+        text,
+    )
+    .await?;
+    let uri = Server::uri("document.sql");
+    let at = |position| TextDocumentPositionParams {
+        text_document: TextDocumentIdentifier { uri: uri.clone() },
+        position,
+    };
+    let location = |line, start, end| {
+        lsp::Location::new(
+            uri.clone(),
+            Range::new(Position::new(line, start), Position::new(line, end)),
+        )
+    };
+
+    // On `total` in `return total + 1`, and on the target of `total := total * 2`.
+    for position in [Position::new(5, 10), Position::new(4, 3)] {
+        let definition: Option<Option<lsp::GotoDefinitionResponse>> = server
+            .request(
+                "textDocument/definition",
+                "definition",
+                lsp::GotoDefinitionParams {
+                    text_document_position_params: at(position),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                },
+            )
+            .await?;
+        assert_eq!(
+            definition,
+            Some(Some(lsp::GotoDefinitionResponse::Array(vec![location(
+                2, 2, 7
+            )])))
+        );
+    }
+
+    // On the declaration of `total`.
+    let references: Option<Option<Vec<lsp::Location>>> = server
+        .request(
+            "textDocument/references",
+            "references",
+            lsp::ReferenceParams {
+                text_document_position: at(Position::new(2, 3)),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+                context: lsp::ReferenceContext {
+                    include_declaration: true,
+                },
+            },
+        )
+        .await?;
+    assert_eq!(
+        references,
+        Some(Some(vec![
+            location(2, 2, 7),
+            location(4, 2, 7),
+            location(4, 11, 16),
+            location(5, 9, 14)
+        ]))
+    );
+
+    // `f` is no variable, but the label of the function's parameters, so it is its own
+    // definition.
+    let definition: Option<Option<lsp::GotoDefinitionResponse>> = server
+        .request(
+            "textDocument/definition",
+            "definition",
+            lsp::GotoDefinitionParams {
+                text_document_position_params: at(Position::new(0, 16)),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+            },
+        )
+        .await?;
+    assert_eq!(
+        definition,
+        Some(Some(lsp::GotoDefinitionResponse::Array(vec![location(
+            0, 16, 17
+        )])))
     );
 
     server.shutdown().await?;
@@ -875,125 +1061,6 @@ async fn test_semantic_tokens(test_db: PgPool) -> Result<()> {
     Ok(())
 }
 
-/// The checks against the database run when a document is opened or saved, on the statements
-/// whose result can have changed since. A change reuses what they found for the statements it
-/// didn't touch, without querying the database.
-#[cfg(target_os = "linux")]
-#[pgls_test_utils::db_test]
-async fn database_checks_run_on_open_and_save(test_db: PgPool) -> Result<()> {
-    const FUNCTION: &str = "create function public.f1() returns int language plpgsql as $$
-begin
-    return missing_var;
-end;
-$$;
-";
-    let is_plpgsql_check = |diagnostic: &lsp::Diagnostic| {
-        matches!(
-            &diagnostic.code,
-            Some(lsp::NumberOrString::String(code)) if code == "plpgsql_check"
-        )
-    };
-
-    test_db
-        .execute("create extension if not exists plpgsql_check;")
-        .await
-        .expect("Failed to setup test database");
-
-    let factory = ServerFactory::default();
-    let mut fs = MemoryFileSystem::default();
-    let mut conf = PartialConfiguration::init();
-    conf.merge_with(PartialConfiguration {
-        db: Some(PartialDatabaseConfiguration {
-            database: Some(
-                test_db
-                    .connect_options()
-                    .get_database()
-                    .unwrap()
-                    .to_string(),
-            ),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    fs.insert(
-        Server::uri("postgres-language-server.jsonc")
-            .to_file_path()
-            .unwrap()
-            .into_owned(),
-        serde_json::to_string_pretty(&conf).unwrap(),
-    );
-
-    let (service, client) = factory
-        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
-        .into_inner();
-    let (stream, sink) = client.split();
-    let mut server = Server::new(service);
-    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(Client::run(stream, sink, sender));
-
-    server.initialize().await?;
-    server.initialized().await?;
-    server.load_configuration().await?;
-
-    server.open_document(FUNCTION).await?;
-    assert!(
-        wait_for_diagnostics(&mut receiver, 0)
-            .await?
-            .diagnostics
-            .iter()
-            .any(is_plpgsql_check),
-        "opening the document checks it against the database"
-    );
-
-    drain_notifications(&mut receiver);
-    server
-        .replace_document(1, format!("select 1;\n{FUNCTION}"))
-        .await?;
-    let changed = wait_for_diagnostics(&mut receiver, 1).await?;
-    let reused: Vec<_> = changed
-        .diagnostics
-        .iter()
-        .filter(|diagnostic| is_plpgsql_check(diagnostic))
-        .collect();
-    assert_eq!(reused.len(), 1, "a change reuses the result: {changed:?}");
-    // The statement moved down by a line.
-    assert_eq!(reused[0].range.start.line, 3, "{reused:?}");
-
-    // The edited function has no result until the document is saved.
-    drain_notifications(&mut receiver);
-    server
-        .replace_document(
-            2,
-            format!(
-                "select 1;\n{}",
-                FUNCTION.replace("missing_var", "other_var")
-            ),
-        )
-        .await?;
-    let edited = wait_for_diagnostics(&mut receiver, 2).await?;
-    assert!(
-        !edited.diagnostics.iter().any(is_plpgsql_check),
-        "an edited function has no result until the next check: {edited:?}"
-    );
-
-    drain_notifications(&mut receiver);
-    server.save_document().await?;
-    let saved = wait_for_diagnostics(&mut receiver, 2).await?;
-    assert!(
-        saved
-            .diagnostics
-            .iter()
-            .any(|diagnostic| is_plpgsql_check(diagnostic)
-                && diagnostic.message.contains("other_var")),
-        "saving the document checks the edited function against the database: {saved:?}"
-    );
-
-    server.shutdown().await?;
-    reader.abort();
-
-    Ok(())
-}
-
 /// A request that the client cancels while the server works on it answers `RequestCancelled`,
 /// and the server answers the next requests.
 #[pgls_test_utils::db_test]
@@ -1026,11 +1093,6 @@ async fn cancelled_requests_answer_request_cancelled(test_db: PgPool) -> Result<
         }),
         typecheck: Some(PartialTypecheckConfiguration {
             enabled: Some(false),
-            ..Default::default()
-        }),
-        plpgsql_check: Some(PartialPlPgSqlCheckConfiguration {
-            enabled: Some(false),
-            ..Default::default()
         }),
         ..Default::default()
     });
@@ -2161,7 +2223,7 @@ async fn cancel_request_cancels_the_executed_statement(test_db: PgPool) -> Resul
 }
 
 #[pgls_test_utils::db_test]
-async fn test_invalidate_schema_cache(test_db: PgPool) -> Result<()> {
+async fn test_invalidate_snapshot(test_db: PgPool) -> Result<()> {
     let factory = ServerFactory::default();
     let mut fs = MemoryFileSystem::default();
 
@@ -2273,7 +2335,7 @@ async fn test_invalidate_schema_cache(test_db: PgPool) -> Result<()> {
     // Invalidate the schemas loaded from database connections
     server
         .request::<_, ()>(
-            "pgls/invalidate_schema_cache",
+            "pgls/invalidate_snapshot",
             "_invalidate_cache",
             serde_json::json!({ "scope": "connections" }),
         )
@@ -2314,7 +2376,7 @@ async fn test_invalidate_schema_cache(test_db: PgPool) -> Result<()> {
 
     assert!(
         has_name_after,
-        "Column 'name' should be in completions after schema cache invalidation"
+        "Column 'name' should be in completions after the snapshot is invalidated"
     );
 
     server.shutdown().await?;
@@ -3281,15 +3343,16 @@ $$;
                     if msg.diagnostics.iter().any(|d| {
                         d.message
                             .contains("Invalid statement: syntax error at or near \"declre\"")
+                            // At the token, not over the whole body.
                             && d.range
                                 == Range {
                                     start: Position {
-                                        line: 5,
-                                        character: 9,
+                                        line: 6,
+                                        character: 4,
                                     },
                                     end: Position {
-                                        line: 11,
-                                        character: 0,
+                                        line: 6,
+                                        character: 10,
                                     },
                                 }
                     }) {
@@ -3869,7 +3932,7 @@ async fn semantic_token_count(server: &mut Server) -> Result<usize> {
     })
 }
 
-/// Inlay hints and semantic tokens are refreshed when the schema cache is invalidated and when the
+/// Inlay hints and semantic tokens are refreshed when the snapshot is invalidated and when the
 /// configuration changes, and the configuration can turn them off.
 #[pgls_test_utils::db_test]
 async fn test_editor_features_refresh_and_settings(test_db: PgPool) -> Result<()> {
@@ -3945,7 +4008,7 @@ async fn test_editor_features_refresh_and_settings(test_db: PgPool) -> Result<()
             "workspace/executeCommand",
             "_invalidate",
             ExecuteCommandParams {
-                command: "pgls.invalidateSchemaCache".to_string(),
+                command: "pgls.invalidateSnapshot".to_string(),
                 arguments: vec![],
                 ..Default::default()
             },
@@ -5349,6 +5412,90 @@ async fn a_change_of_an_extended_file_reloads_the_configuration() -> Result<()> 
         )
         .await?;
     wait_for_severities(&mut receiver, &document, &[lsp::DiagnosticSeverity::ERROR]).await?;
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// Writes the schema of `pool` to `path`, like `schema-export`.
+async fn export_schema(pool: &PgPool, path: &Path) -> Result<()> {
+    let snapshot = pgls_catalog::Snapshot::load(pool).await?;
+    std::fs::write(path, serde_json::to_string(&snapshot)?)?;
+    Ok(())
+}
+
+/// Without a database, the type checks use the catalog of `db.schemaFile`, and a change of the
+/// file reloads it.
+#[pgls_test_utils::db_test]
+async fn a_change_of_the_schema_file_reloads_it(test_db: PgPool) -> Result<()> {
+    test_db
+        .execute("create table schema_file_items (id int)")
+        .await?;
+    let root = tempfile::tempdir()?;
+    let schema_file = root.path().join("schema.json");
+    export_schema(&test_db, &schema_file).await?;
+    std::fs::write(
+        root.path().join(ConfigName::pgls_jsonc()),
+        r#"{ "db": { "disableConnection": true, "schemaFile": "schema.json" } }"#,
+    )?;
+
+    let factory = ServerFactory::default();
+    let (service, client) = factory
+        .create_with_fs(
+            None,
+            DynRef::Owned(Box::new(OsFileSystem::new(root.path().to_path_buf()))),
+        )
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+
+    server
+        .initialize_with_root(Uri::from_file_path(root.path()).unwrap())
+        .await?;
+    server.initialized().await?;
+
+    let document = Uri::from_file_path(root.path().join("a.sql")).unwrap();
+    server
+        .open_named_document(
+            "select name from schema_file_items;",
+            document.clone(),
+            "sql",
+        )
+        .await?;
+    let unknown_column =
+        |diagnostics: &[lsp::Diagnostic]| diagnostics.iter().any(is_database_backed);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !unknown_column(&wait_for_diagnostics_of(&mut receiver, &document).await?) {}
+        anyhow::Ok(())
+    })
+    .await
+    .context("the type checks didn't use the schema file")??;
+
+    test_db
+        .execute("alter table schema_file_items add column name text")
+        .await?;
+    export_schema(&test_db, &schema_file).await?;
+    drain_notifications(&mut receiver);
+    server
+        .notify(
+            "workspace/didChangeWatchedFiles",
+            DidChangeWatchedFilesParams {
+                changes: vec![FileEvent {
+                    uri: Uri::from_file_path(&schema_file).unwrap(),
+                    typ: FileChangeType::CHANGED,
+                }],
+            },
+        )
+        .await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while unknown_column(&wait_for_diagnostics_of(&mut receiver, &document).await?) {}
+        anyhow::Ok(())
+    })
+    .await
+    .context("the schema file wasn't reloaded")??;
 
     server.shutdown().await?;
     reader.abort();

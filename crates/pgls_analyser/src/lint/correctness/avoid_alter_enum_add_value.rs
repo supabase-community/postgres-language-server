@@ -17,7 +17,7 @@ declare_lint_rule! {
     ///
     /// ### Invalid
     ///
-    /// ```sql,expect_diagnostic
+    /// ```sql,expect_diagnostic,no_catalog
     /// alter type my_enum add value 'new_value';
     /// ```
     ///

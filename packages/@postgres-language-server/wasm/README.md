@@ -14,10 +14,10 @@ bun add @postgres-language-server/wasm
 
 This package provides two separate APIs. Choose the one that fits your use case:
 
-| API                | Use Case                                    | Import Path                                |
-| ------------------ | ------------------------------------------- | ------------------------------------------ |
-| **Workspace**      | Direct parse, lint, format, complete, hover | `@postgres-language-server/wasm/workspace` |
-| **LanguageServer** | Full LSP JSON-RPC protocol                  | `@postgres-language-server/wasm/lsp`       |
+| API                | Use Case                                                            | Import Path                                |
+| ------------------ | ------------------------------------------------------------------- | ------------------------------------------ |
+| **Workspace**      | Direct parse, lint, format, complete, hover, definition, references | `@postgres-language-server/wasm/workspace` |
+| **LanguageServer** | Full LSP JSON-RPC protocol                                          | `@postgres-language-server/wasm/lsp`       |
 
 Each API manages its own workspace independently. Use one or the other, not both.
 
@@ -83,7 +83,7 @@ Configure the workspace like a project, with an object in the shape of
 
 ```typescript
 const workspace = await createWorkspace({
-  configuration: { migrations: { sectionMarkers: "dbmate" } },
+  configuration: { migrations: { tool: "dbmate" } },
 });
 
 // Later: replaces the configuration above
@@ -97,11 +97,12 @@ options of `format` and `formatSql` go on top of the `format` section.
 
 ### With Schema
 
-For schema-aware completions and hover, provide your database schema.
-TypeScript types exported as `SchemaCache`:
+For schema-aware completions and hover, provide your database schema, as
+`postgres-language-server schema-export` writes it. A schema without `typing_metadata: true`,
+exported by a version before 0.27, is rejected. TypeScript types exported as `Snapshot`:
 
 ```typescript
-import type { SchemaCache } from '@postgres-language-server/wasm';
+import type { Snapshot } from '@postgres-language-server/wasm';
 
 const workspace = await createWorkspace();
 
@@ -113,7 +114,8 @@ workspace.setSchema(JSON.stringify({
   functions: [],
   types: [],
   // ...
-} satisfies SchemaCache));
+  typing_metadata: true,
+} satisfies Snapshot));
 
 workspace.insertFile('/query.sql', 'SELECT * FROM ');
 const completions = workspace.complete('/query.sql', 14);
@@ -174,7 +176,7 @@ Use the `pgls/setSchema` notification:
 lsp.handleMessage({
   jsonrpc: "2.0",
   method: "pgls/setSchema",
-  params: { schema: JSON.stringify(schemaCache) },
+  params: { schema: JSON.stringify(snapshot) },
 });
 ```
 
@@ -189,7 +191,7 @@ configuration is reported with `window/showMessage` and ignored.
 lsp.handleMessage({
   jsonrpc: "2.0",
   method: "workspace/didChangeConfiguration",
-  params: { settings: { migrations: { sectionMarkers: "dbmate" } } },
+  params: { settings: { migrations: { tool: "dbmate" } } },
 });
 ```
 
@@ -197,21 +199,23 @@ lsp.handleMessage({
 
 ### Workspace
 
-| Method                      | Description                                 |
-| --------------------------- | ------------------------------------------- |
-| `parse(sql: string)`        | Parse SQL, returns array of error messages  |
-| `splitStatements(sql)`      | Split SQL into statements with byte offsets |
-| `insertFile(path, content)` | Add or update a file in the workspace       |
-| `removeFile(path)`          | Remove a file from the workspace            |
-| `lint(path)`                | Get diagnostics for a file                  |
-| `format(path, options?)`    | Format a file, returns `FormatResult`       |
-| `formatSql(sql, options?)`  | Format a SQL string, returns `FormatResult` |
-| `complete(path, offset)`    | Get completions at position                 |
-| `hover(path, offset)`       | Get hover info at position                  |
-| `configure(configuration)`  | Set the configuration                       |
-| `setSchema(json)`           | Set database schema                         |
-| `clearSchema()`             | Clear the current schema                    |
-| `version()`                 | Get library version                         |
+| Method                                         | Description                                 |
+| ---------------------------------------------- | ------------------------------------------- |
+| `parse(sql: string)`                           | Parse SQL, returns array of error messages  |
+| `splitStatements(sql)`                         | Split SQL into statements with byte offsets |
+| `insertFile(path, content)`                    | Add or update a file in the workspace       |
+| `removeFile(path)`                             | Remove a file from the workspace            |
+| `lint(path)`                                   | Get diagnostics for a file                  |
+| `format(path, options?)`                       | Format a file, returns `FormatResult`       |
+| `formatSql(sql, options?)`                     | Format a SQL string, returns `FormatResult` |
+| `complete(path, offset)`                       | Get completions at position                 |
+| `hover(path, offset)`                          | Get hover info at position                  |
+| `definition(path, offset)`                     | Get the declaration of the name at position |
+| `references(path, offset, includeDeclaration)` | Get the uses of the name at position        |
+| `configure(configuration)`                     | Set the configuration                       |
+| `setSchema(json)`                              | Set database schema                         |
+| `clearSchema()`                                | Clear the current schema                    |
+| `version()`                                    | Get library version                         |
 
 The top-level `format(sql, options?)` function returns a `Promise<string>` with the formatted SQL.
 
@@ -230,6 +234,7 @@ The top-level `format(sql, options?)` function returns a `Promise<string>` with 
 - `textDocument/didClose`
 - `textDocument/completion`
 - `textDocument/hover`
+- `textDocument/definition`, `textDocument/references`: variables, parameters and labels of PL/pgSQL functions
 - `textDocument/codeAction`: the fixes of the lint diagnostics at the cursor, an action that suppresses each of them, and with `context.only` set to `source.fixAll.pgls`, an action that applies all safe fixes
 - `workspace/didChangeConfiguration`, with the configuration as `settings`
 - `pgls/setSchema` (custom notification)

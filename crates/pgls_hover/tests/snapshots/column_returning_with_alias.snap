@@ -9,7 +9,7 @@ delete from hover_users returning with (old as o) o.name
 ```
 
 # Hover Results
-### `public.hover_users.name`  
+**`public.hover_users.name`**  
 ```plain  
 text - not null
   

@@ -1,7 +1,6 @@
 ---
 source: crates/pgls_pretty_print/tests/tests.rs
 input_file: crates/pgls_pretty_print/tests/data/multi/incremental_sort.sql
-snapshot_kind: text
 ---
 select * from (select * from tenk1 order by four) as t order by four, ten limit 1;
 
@@ -307,7 +306,7 @@ create table t (
 
 insert into t select mod(i, 10), mod(i, 10), i from generate_series(1, 10000) as s (i);
 
-create index on t using btree (a);
+create index on t (a);
 
 analyze t;
 
@@ -462,9 +461,9 @@ create table prt_tbl_2 partition of prt_tbl for values from (100) to (200);
 
 insert into prt_tbl select i % 200, i from generate_series(1, 1000) as i;
 
-create index on prt_tbl_1 using btree (a);
+create index on prt_tbl_1 (a);
 
-create index on prt_tbl_2 using btree (a, b);
+create index on prt_tbl_2 (a, b);
 
 analyze prt_tbl;
 

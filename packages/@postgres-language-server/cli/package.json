@@ -36,6 +36,7 @@
   "optionalDependencies": {
     "@postgres-language-server/cli-aarch64-apple-darwin": "<placeholder>",
     "@postgres-language-server/cli-aarch64-linux-gnu": "<placeholder>",
+    "@postgres-language-server/cli-aarch64-linux-musl": "<placeholder>",
     "@postgres-language-server/cli-aarch64-windows-msvc": "<placeholder>",
     "@postgres-language-server/cli-x86_64-apple-darwin": "<placeholder>",
     "@postgres-language-server/cli-x86_64-linux-gnu": "<placeholder>",

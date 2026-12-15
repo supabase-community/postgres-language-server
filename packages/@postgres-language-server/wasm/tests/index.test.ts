@@ -360,7 +360,7 @@ describe("Configuration", () => {
 
   test("an invalid configuration throws", () => {
     expect(() =>
-      workspace.configure({ migrations: { sectionMarkers: "flyway" } } as unknown as Configuration),
+      workspace.configure({ migrations: { tool: "flyway" } } as unknown as Configuration),
     ).toThrow("Invalid configuration");
   });
 
@@ -547,7 +547,7 @@ describe("LanguageServer API", () => {
     // Without section markers, the fix is unsafe.
     expect(fixAll()).toEqual([]);
 
-    const messages = changeConfiguration({ migrations: { sectionMarkers: "dbmate" } });
+    const messages = changeConfiguration({ migrations: { tool: "dbmate" } });
     expect(messages.map((m) => m.method)).toContain("textDocument/publishDiagnostics");
     const actions = fixAll();
     expect(actions.map((action) => action.title)).toEqual(["Apply all safe fixes"]);
@@ -588,7 +588,7 @@ describe("LanguageServer API", () => {
 
 /**
  * Sample schema for testing completions and hover.
- * This matches the Rust SchemaCache struct format.
+ * This matches the Rust Snapshot struct format.
  */
 const TEST_SCHEMA = {
   schemas: [
@@ -601,7 +601,6 @@ const TEST_SCHEMA = {
       table_count: 1,
       view_count: 0,
       function_count: 0,
-      total_size: "0 bytes",
       comment: null,
     },
   ],
@@ -614,8 +613,6 @@ const TEST_SCHEMA = {
       rls_forced: false,
       replica_identity: "Default",
       table_kind: "Ordinary",
-      bytes: 0,
-      size: "0 bytes",
       live_rows_estimate: 0,
       dead_rows_estimate: 0,
       comment: "User accounts table",
@@ -628,8 +625,6 @@ const TEST_SCHEMA = {
       rls_forced: false,
       replica_identity: "Default",
       table_kind: "Ordinary",
-      bytes: 0,
-      size: "0 bytes",
       live_rows_estimate: 0,
       dead_rows_estimate: 0,
       comment: null,
@@ -746,9 +741,10 @@ const TEST_SCHEMA = {
   extensions: [],
   triggers: [],
   roles: [],
+  typing_metadata: true,
 };
 
-describe("Schema-based Workspace completions and hover", () => {
+describe("Schema-based Workspace completions, hover, definition and references", () => {
   let workspace: Workspace;
 
   beforeAll(async () => {
@@ -809,6 +805,37 @@ describe("Schema-based Workspace completions and hover", () => {
     expect(hover?.toLowerCase()).toContain("text");
   });
 
+  test("definition and references of a PL/pgSQL variable", () => {
+    const sql =
+      "create function f(n int) returns int language plpgsql as $$ declare x int := n; begin return x; end $$;";
+    workspace.insertFile("/definition-variable.sql", sql);
+    const declaration = sql.indexOf("x int");
+    const use = sql.lastIndexOf("x;");
+
+    expect(workspace.definition("/definition-variable.sql", use)).toEqual([
+      { start: declaration, end: declaration + 1 },
+    ]);
+    expect(workspace.references("/definition-variable.sql", use, true)).toEqual([
+      { start: declaration, end: declaration + 1 },
+      { start: use, end: use + 1 },
+    ]);
+    expect(workspace.references("/definition-variable.sql", use, false)).toEqual([
+      { start: use, end: use + 1 },
+    ]);
+  });
+
+  test("definition and references of a table are empty", () => {
+    workspace.insertFile("/definition-table.sql", "SELECT * FROM users;");
+    // Only PL/pgSQL variables, parameters and labels have them
+    expect(workspace.definition("/definition-table.sql", 14)).toEqual([]);
+    expect(workspace.references("/definition-table.sql", 14, true)).toEqual([]);
+  });
+
+  test("definition of a file that doesn't exist throws", () => {
+    expect(() => workspace.definition("/missing.sql", 0)).toThrow();
+    expect(() => workspace.references("/missing.sql", 0, true)).toThrow();
+  });
+
   test("clearSchema removes schema and hover returns null", () => {
     // First verify hover works with schema (set by beforeEach)
     workspace.insertFile("/with-schema.sql", "SELECT * FROM users;");
@@ -820,5 +847,18 @@ describe("Schema-based Workspace completions and hover", () => {
     workspace.insertFile("/no-schema.sql", "SELECT * FROM users;");
     const hoverWithoutSchema = workspace.hover("/no-schema.sql", 14);
     expect(hoverWithoutSchema).toBeNull();
+  });
+});
+
+// =============================================================================
+// Loading Tests
+// =============================================================================
+
+describe("loadWasm", () => {
+  test("concurrent callers share one module", async () => {
+    // A fresh copy of common.ts, whose module isn't loaded yet.
+    const { loadWasm } = await import("../src/common.ts?concurrent-callers");
+    const [first, second] = await Promise.all([loadWasm(), loadWasm()]);
+    expect(first).toBe(second);
   });
 });

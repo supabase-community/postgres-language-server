@@ -53,6 +53,7 @@ fn check_with_guard(ctx: &TraversalOptions, workspace_file: &mut WorkspaceFile) 
                 let fixed = ctx
                     .workspace
                     .fix_file(FixFileParams {
+                        generation: None,
                         project_key: ctx.project_key,
                         path: PgLSPath::new(&workspace_file.path),
                         fix_file_mode,

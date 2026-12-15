@@ -1,7 +1,6 @@
 ---
 source: crates/pgls_pretty_print/tests/tests.rs
 input_file: crates/pgls_pretty_print/tests/data/multi/partition_info.sql
-snapshot_kind: text
 ---
 select * from pg_partition_tree(null);
 
@@ -50,39 +49,39 @@ select pg_partition_root('ptif_test01');
 
 select pg_partition_root('ptif_test3');
 
-create index ptif_test_index on only ptif_test using btree (a);
+create index ptif_test_index on only ptif_test (a);
 
-create index ptif_test0_index on only ptif_test0 using btree (a);
+create index ptif_test0_index on only ptif_test0 (a);
 
 alter index ptif_test_index
   attach partition
   ptif_test0_index;
 
-create index ptif_test01_index on ptif_test01 using btree (a);
+create index ptif_test01_index on ptif_test01 (a);
 
 alter index ptif_test0_index
   attach partition
   ptif_test01_index;
 
-create index ptif_test1_index on only ptif_test1 using btree (a);
+create index ptif_test1_index on only ptif_test1 (a);
 
 alter index ptif_test_index
   attach partition
   ptif_test1_index;
 
-create index ptif_test11_index on ptif_test11 using btree (a);
+create index ptif_test11_index on ptif_test11 (a);
 
 alter index ptif_test1_index
   attach partition
   ptif_test11_index;
 
-create index ptif_test2_index on ptif_test2 using btree (a);
+create index ptif_test2_index on ptif_test2 (a);
 
 alter index ptif_test_index
   attach partition
   ptif_test2_index;
 
-create index ptif_test3_index on ptif_test3 using btree (a);
+create index ptif_test3_index on ptif_test3 (a);
 
 alter index ptif_test_index
   attach partition

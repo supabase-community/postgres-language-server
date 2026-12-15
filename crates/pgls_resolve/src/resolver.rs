@@ -12,17 +12,18 @@ use pgls_query::{
 };
 
 use super::{
-    Finding, FindingKind, FunctionContext, FunctionParam, Reference, Resolution,
-    ResolvedCallArgument,
+    Finding, FindingKind, FunctionContext, PlpgsqlScope, Reference, Resolution,
+    ResolvedCallArgument, TransitionTable, VariableConflict,
     column_name::target_name_with,
     lookups::{LookupKind, SearchPathLookup},
     output::QueryOutput,
+    plpgsql::PlpgsqlName,
     scope::{Cte, Level, OutputNames},
     span::Tokens,
 };
 use pgls_catalog::TypeKind;
-use pgls_catalog::typing::{ResolvedFunction, Type, TypeId};
-use pgls_catalog::{Lookup, Origin};
+use pgls_catalog::typing::{Decision, ResolvedFunction, Type, TypeId, type_is_rowtype};
+use pgls_catalog::{Lookup, OperatorInfo, TypeInfo};
 
 pub(super) struct Resolver<'a> {
     pub catalog: &'a Catalog,
@@ -32,9 +33,6 @@ pub(super) struct Resolver<'a> {
     /// The tokens of `sql`, scanned when the first span is needed.
     tokens: OnceCell<Option<Tokens<'a>>>,
     findings: Vec<Finding>,
-    /// Cleared as soon as the statement references something that doesn't come unchanged from
-    /// the database, or something the resolver doesn't understand.
-    database_only: bool,
     /// The FROM items of the enclosing query levels, innermost last. See
     /// [`Resolver::in_level`].
     levels: Vec<Level>,
@@ -57,6 +55,22 @@ pub(super) struct Resolver<'a> {
     /// subquery's node, so that typing a sublink doesn't resolve its subquery again. Resolving
     /// it again at every level of nested subqueries took time exponential in their depth.
     subquery_outputs: FxHashMap<usize, Option<QueryOutput>>,
+    /// Whether a name that is both a PL/pgSQL variable and a column is reported. See
+    /// [`Resolver::reporting_variable_conflicts`].
+    variable_conflicts: bool,
+    /// See [`Resolver::with_transition_tables`].
+    transition_tables: Option<&'a [TransitionTable]>,
+}
+
+/// What a name in a function body that may not be a column means: a parameter, a variable of a
+/// PL/pgSQL function, or a name that an `ALIAS FOR` declaration may give to either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FunctionName {
+    /// The parameter at this index of [`FunctionContext::params`].
+    Param(usize),
+    /// The variable at this index of [`crate::PlpgsqlNames::variables`].
+    Variable(usize),
+    Alias,
 }
 
 /// What the clause being resolved allows, including in its subqueries.
@@ -84,7 +98,6 @@ impl<'a> Resolver<'a> {
             sql,
             tokens: OnceCell::new(),
             findings: Vec::new(),
-            database_only: true,
             levels: Vec::new(),
             ctes: Vec::new(),
             references: None,
@@ -94,7 +107,25 @@ impl<'a> Resolver<'a> {
             context: Context::default(),
             query_depth: 0,
             subquery_outputs: FxHashMap::default(),
+            variable_conflicts: false,
+            transition_tables: None,
         }
+    }
+
+    /// Sets the transition tables of the triggers that run the PL/pgSQL trigger function being
+    /// resolved, if they are known, see [`Self::may_be_transition_table`].
+    pub(crate) fn with_transition_tables(mut self, tables: Option<&'a [TransitionTable]>) -> Self {
+        self.transition_tables = tables;
+        self
+    }
+
+    /// Reports names that are both a PL/pgSQL variable and a column under
+    /// `#variable_conflict error`. Postgres only resolves variables in the statements it parses
+    /// with PL/pgSQL's hooks, not in utility statements such as `CREATE VIEW`, which it parses
+    /// when it runs them.
+    pub(crate) fn reporting_variable_conflicts(mut self, report: bool) -> Self {
+        self.variable_conflicts = report;
+        self
     }
 
     /// Collects the references and the search path lookups of the statement too.
@@ -105,19 +136,14 @@ impl<'a> Resolver<'a> {
     }
 
     /// The resolution of a statement: what the resolver found, with the output columns of its
-    /// query. `checks_database` is whether the database can check the statement at all.
-    pub(crate) fn into_resolution(
-        self,
-        output: Option<QueryOutput>,
-        checks_database: bool,
-    ) -> Resolution {
+    /// query.
+    pub(crate) fn into_resolution(self, output: Option<QueryOutput>) -> Resolution {
         let mut lookups = self.lookups.unwrap_or_default();
         lookups.sort_by_key(|lookup| lookup.location);
 
         Resolution {
             // `Resolver::report_with_span` keeps each finding once.
             findings: self.findings,
-            database_only: checks_database && self.database_only,
             references: self.references.unwrap_or_default(),
             lookups,
             output,
@@ -244,38 +270,292 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// The parameter of the SQL function with this name.
-    pub(crate) fn function_param(&self, name: &str) -> Option<&'a FunctionParam> {
-        let index = self.function_param_index(name)?;
-        self.function?.params.get(index)
-    }
-
     /// The index of the parameter of the SQL function with this name.
     pub(crate) fn function_param_index(&self, name: &str) -> Option<usize> {
-        self.function?
-            .params
-            .iter()
-            .position(|param| param.name.as_deref() == Some(name))
+        self.function?.param_index(name)
     }
 
-    /// SQL function bodies are only checked against the database if their parameters have
-    /// scalar types from the database: composite parameters can't be replaced by literals.
-    pub(crate) fn check_function_params(&mut self) {
-        let Some(function) = self.function else {
+    /// The names in scope in the expression of a PL/pgSQL function being resolved.
+    pub(crate) fn plpgsql(&self) -> Option<&'a PlpgsqlScope> {
+        self.function?.plpgsql.as_ref()
+    }
+
+    /// What `name` means in the function body if it isn't a column: the innermost variable of a
+    /// PL/pgSQL function, which shadows parameters, or else a parameter, or else a name that
+    /// an `ALIAS FOR` declaration may give to a variable.
+    pub(crate) fn function_name(&self, name: &str) -> Option<FunctionName> {
+        let variable = self.plpgsql().and_then(|scope| scope.lookup(name));
+        match variable {
+            Some(PlpgsqlName::Variable(index)) => Some(FunctionName::Variable(index)),
+            Some(PlpgsqlName::Param(index)) => Some(FunctionName::Param(index)),
+            // An alias may shadow a parameter of the same name.
+            Some(PlpgsqlName::Alias) => Some(FunctionName::Alias),
+            None => self.function_param_index(name).map(FunctionName::Param),
+        }
+    }
+
+    /// What a name that is both a variable and a column resolves to. In a SQL function, a column
+    /// takes precedence over a parameter ([`sql_fn_post_column_ref`]). In PL/pgSQL, the body's
+    /// `#variable_conflict` option decides, or else the database's `plpgsql.variable_conflict`
+    /// setting, `error` without a database.
+    ///
+    /// [`sql_fn_post_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/functions.c#L353
+    pub(crate) fn variable_conflict(&self) -> VariableConflict {
+        self.plpgsql().map_or(VariableConflict::UseColumn, |scope| {
+            scope.names.variable_conflict.unwrap_or_else(|| {
+                VariableConflict::of_setting(self.catalog.plpgsql_variable_conflict())
+            })
+        })
+    }
+
+    /// Whether names that are both a variable and a column are reported, see
+    /// [`Self::reporting_variable_conflicts`].
+    pub(crate) fn reports_variable_conflicts(&self) -> bool {
+        self.variable_conflicts && self.variable_conflict() == VariableConflict::Error
+    }
+
+    /// Whether PL/pgSQL may read `qualifier.name` as something other than a column: a variable
+    /// in the block labelled `qualifier`, a field of the record variable `qualifier`, or a
+    /// parameter of the function `qualifier` ([`resolve_column_ref`]).
+    ///
+    /// [`resolve_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1253
+    pub(crate) fn is_plpgsql_qualifier(&self, qualifier: &str) -> bool {
+        self.plpgsql().is_some_and(|scope| {
+            scope.has_label(qualifier)
+                || scope.lookup(qualifier).is_some()
+                || self.function_param_index(qualifier).is_some()
+                || self
+                    .function
+                    .is_some_and(|function| function.function_name == qualifier)
+        })
+    }
+
+    /// Whether PL/pgSQL certainly reads `qualifier.name` as its own: a field of the record
+    /// variable `qualifier`, or the variable `name` of the block labelled `qualifier`
+    /// ([`resolve_column_ref`]). Not a name that an `ALIAS FOR` may give.
+    ///
+    /// [`resolve_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1083
+    pub(crate) fn is_plpgsql_qualified_name(&self, qualifier: &str, name: &str) -> bool {
+        matches!(
+            self.function_qualified_name(&[qualifier, name]),
+            Some((FunctionName::Variable(_), _))
+        )
+    }
+
+    /// What the qualified name `names`, of two or three names, means in the function body if it
+    /// isn't a column, with how many of the names it takes: one for a record or parameter, whose
+    /// field is the next name, two for a variable or parameter qualified with the label of its
+    /// block or the function's name, as in `label.name` or `label.record.field`. In PL/pgSQL see
+    /// [`crate::PlpgsqlScope::lookup_qualified`] ([`resolve_column_ref`]); in a SQL function,
+    /// `function.param`, `param.field` and `function.param.field` ([`sql_fn_post_column_ref`]).
+    ///
+    /// [`resolve_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1083
+    /// [`sql_fn_post_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/functions.c#L353
+    pub(crate) fn function_qualified_name(&self, names: &[&str]) -> Option<(FunctionName, usize)> {
+        let function = self.function?;
+        if let Some(scope) = self.plpgsql() {
+            let (found, used) =
+                scope.lookup_qualified(names, &function.params, self.catalog, self.search_path)?;
+            let found = match found {
+                PlpgsqlName::Variable(index) => FunctionName::Variable(index),
+                PlpgsqlName::Param(index) => FunctionName::Param(index),
+                PlpgsqlName::Alias => FunctionName::Alias,
+            };
+            return Some((found, used));
+        }
+        match names {
+            [first, second, ..] if *first == function.function_name => self
+                .function_param_index(second)
+                .map(|index| (FunctionName::Param(index), 2)),
+            [first, _] => self
+                .function_param_index(first)
+                .map(|index| (FunctionName::Param(index), 1)),
+            _ => None,
+        }
+    }
+
+    /// The composite type of what `name` means, whose fields its fields are, if it is certain:
+    /// that of a record variable, see [`crate::PlpgsqlScope::row_type`], or of a parameter, see
+    /// [`FunctionParam::row_type`].
+    ///
+    /// Cost: a type lookup.
+    pub(crate) fn function_name_row_type(&self, name: FunctionName) -> Option<TypeInfo> {
+        match name {
+            FunctionName::Variable(index) => {
+                self.plpgsql()?
+                    .row_type(index, self.catalog, self.search_path)
+            }
+            FunctionName::Param(index) => self
+                .function?
+                .params
+                .get(index)?
+                .row_type(self.catalog, self.search_path),
+            FunctionName::Alias => None,
+        }
+    }
+
+    /// Whether a relation may be a transition table of a trigger that calls the PL/pgSQL trigger
+    /// function being resolved, like `new_table` in `REFERENCING NEW TABLE AS new_table`, which
+    /// queries reference by unqualified name ([`scanNameSpaceForENR`]). Without the names of the
+    /// transition tables of its triggers, any name may be one, even that of a relation in the
+    /// catalog.
+    ///
+    /// [`scanNameSpaceForENR`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_relation.c#L210
+    pub(crate) fn may_be_transition_table(&self, schema: Option<&str>, name: &str) -> bool {
+        schema.is_none()
+            && self.plpgsql().is_some_and(|scope| scope.names.dml_trigger)
+            && self
+                .transition_tables
+                .is_none_or(|tables| tables.iter().any(|table| table.name == name))
+    }
+
+    /// The known transition table that an unqualified relation is, of the triggers that call the
+    /// PL/pgSQL trigger function being resolved, see [`Self::may_be_transition_table`].
+    pub(crate) fn transition_table(&self, name: &str) -> Option<&'a TransitionTable> {
+        if !self.plpgsql().is_some_and(|scope| scope.names.dml_trigger) {
+            return None;
+        }
+        self.transition_tables?
+            .iter()
+            .find(|table| table.name == name)
+    }
+
+    /// The type of what `name` means, if it is certain.
+    pub(crate) fn function_name_type(&self, name: FunctionName) -> Option<Type> {
+        match name {
+            FunctionName::Param(index) => self
+                .function?
+                .params
+                .get(index)?
+                .type_in(self.catalog, self.search_path),
+            FunctionName::Variable(index) => self
+                .plpgsql()?
+                .variable(index)?
+                .type_in(self.catalog, self.search_path),
+            FunctionName::Alias => None,
+        }
+    }
+
+    /// Whether `name` is a variable or parameter of a PL/pgSQL function of a type that is
+    /// certainly not a row, which PL/pgSQL skips as the first of several names: in
+    /// `n.x`, `n` names no variable then ([`plpgsql_ns_lookup`]). A variable of a type that
+    /// the catalog doesn't know may be a record, see [`crate::PlpgsqlVariable::is_scalar_in`].
+    ///
+    /// Cost: a type lookup, and one per domain.
+    ///
+    /// [`plpgsql_ns_lookup`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_funcs.c#L130
+    pub(crate) fn is_scalar_plpgsql_name(&self, name: FunctionName) -> bool {
+        let Some(scope) = self.plpgsql() else {
+            return false;
+        };
+        match name {
+            FunctionName::Variable(index) => scope
+                .variable(index)
+                .is_some_and(|variable| variable.is_scalar_in(self.catalog, self.search_path)),
+            FunctionName::Param(_) => self
+                .function_name_type(name)
+                .is_some_and(|ty| type_is_rowtype(self.catalog, &ty) == Decision::Known(false)),
+            FunctionName::Alias => false,
+        }
+    }
+
+    /// Records the parameter or variable that the first `parts` names of the (possibly
+    /// qualified) name at `location` reference, like `outer.r` of `outer.r.id`.
+    pub(crate) fn record_function_name(&mut self, name: FunctionName, location: i32, parts: usize) {
+        match name {
+            FunctionName::Param(index) => self.record_parameter(index, location, parts),
+            FunctionName::Variable(index) => self.record_variable(index, location, parts),
+            FunctionName::Alias => {}
+        }
+    }
+
+    /// Records a reference to the PL/pgSQL variable at `index` by the first `parts` names of
+    /// the name at `location`.
+    pub(crate) fn record_variable(&mut self, index: usize, location: i32, parts: usize) {
+        if !self.collects_references() {
+            return;
+        }
+        self.record(Reference::Variable {
+            location,
+            span: self.name_parts_span(location, parts),
+            index,
+        });
+    }
+
+    /// Records a reference to the field `name` of `record`, a parameter or variable whose type
+    /// is `row`, by the name at `part`, counted from 0, of the qualified name at `location`, like
+    /// `id` of `outer.r.id` for 2. Only if the name is certainly a field: PL/pgSQL reads the name
+    /// after a record as its field, whether or not the record has it ([`resolve_column_ref`]),
+    /// but skips a scalar. Elsewhere, a field that the row type doesn't have may be a function.
+    ///
+    /// [`resolve_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1083
+    pub(crate) fn record_field(
+        &mut self,
+        record: FunctionName,
+        row: Option<&TypeInfo>,
+        name: &str,
+        location: i32,
+        part: usize,
+    ) {
+        if !self.collects_references() {
+            return;
+        }
+        let has_field = row
+            .and_then(|row| row.attributes.as_ref())
+            .is_some_and(|fields| fields.iter().any(|field| field.name == name));
+        if !has_field && (self.plpgsql().is_none() || self.is_scalar_plpgsql_name(record)) {
+            return;
+        }
+        let record = match record {
+            FunctionName::Param(index) => index,
+            FunctionName::Variable(index) => {
+                match self.plpgsql().and_then(|scope| scope.variable(index)) {
+                    Some(variable) => variable.dno,
+                    None => return,
+                }
+            }
+            FunctionName::Alias => return,
+        };
+        let span = usize::try_from(location)
+            .ok()
+            .and_then(|start| self.tokens()?.name_part(start, part))
+            .and_then(|(start, end)| {
+                Some(TextRange::new(
+                    TextSize::try_from(start).ok()?,
+                    TextSize::try_from(end).ok()?,
+                ))
+            });
+        let location = span
+            .and_then(|span| i32::try_from(u32::from(span.start())).ok())
+            .unwrap_or(location);
+        self.record(Reference::Field {
+            location,
+            span,
+            record,
+            name: name.to_owned(),
+        });
+    }
+
+    /// Records a reference to the label that the qualified name `names` at `location` takes its
+    /// first name as, like `outer` of `outer.total`, see
+    /// [`crate::PlpgsqlScope::qualifying_label`].
+    pub(crate) fn record_label(&mut self, names: &[&str], location: i32) {
+        if !self.collects_references() {
+            return;
+        }
+        let (Some(scope), Some(function)) = (self.plpgsql(), self.function) else {
             return;
         };
-        for param in &function.params {
-            let lookup = self.catalog.type_(
-                param.type_schema.as_deref(),
-                &param.type_name,
-                self.search_path,
-            );
-            match lookup {
-                Lookup::Found(type_info)
-                    if type_info.origin == Origin::Database && type_info.attributes.is_none() => {}
-                _ => self.database_only = false,
-            }
-        }
+        let Some(index) =
+            scope.qualifying_label(names, &function.params, self.catalog, self.search_path)
+        else {
+            return;
+        };
+        self.record(Reference::Label {
+            location,
+            span: self.name_parts_span(location, 1),
+            index,
+        });
     }
 
     /// The name of a select list entry: its alias, or else the name Postgres chooses for it
@@ -409,15 +689,28 @@ impl<'a> Resolver<'a> {
         });
     }
 
-    /// Records that the parameter `index` of the SQL function is referenced at `location`, when
-    /// references are being collected.
-    pub(crate) fn record_parameter(&mut self, index: usize, location: i32) {
+    /// Records that the operator expression at `location` applies `operator`, when references
+    /// are being collected.
+    pub(crate) fn record_operator(&mut self, operator: &OperatorInfo, location: i32) {
+        if !self.collects_references() {
+            return;
+        }
+        self.record(Reference::Operator {
+            location,
+            span: self.operator_span(location),
+            operator: operator.clone(),
+        });
+    }
+
+    /// Records that the parameter `index` of the function is referenced by the first `parts`
+    /// names of the name at `location`, when references are being collected.
+    pub(crate) fn record_parameter(&mut self, index: usize, location: i32, parts: usize) {
         if !self.collects_references() {
             return;
         }
         self.record(Reference::Parameter {
             location,
-            span: self.name_span(location),
+            span: self.name_parts_span(location, parts),
             index,
         });
     }
@@ -443,20 +736,8 @@ impl<'a> Resolver<'a> {
         self.record(Reference::EnumLiteral {
             location: constant.location,
             span: self.literal_span(constant.location),
-            type_info,
+            type_info: TypeInfo::clone(&type_info),
         });
-    }
-
-    /// Marks the statement as depending on something that is not an unchanged database object.
-    pub(crate) fn depends_on_file(&mut self) {
-        self.database_only = false;
-    }
-
-    /// Records the origin of a found object.
-    pub(crate) fn uses(&mut self, origin: Origin) {
-        if origin != Origin::Database {
-            self.database_only = false;
-        }
     }
 
     pub(crate) fn report(&mut self, kind: FindingKind, location: i32) {
@@ -465,7 +746,6 @@ impl<'a> Resolver<'a> {
     }
 
     pub(crate) fn report_with_span(&mut self, kind: FindingKind, span: Option<TextRange>) {
-        self.database_only = false;
         // Some expressions are typed more than once, e.g. VALUES rows in INSERT.
         let finding = Finding { kind, span };
         if !self.findings.contains(&finding) {
@@ -497,6 +777,14 @@ impl<'a> Resolver<'a> {
     /// The span of the token starting at `location`.
     pub(crate) fn token_span(&self, location: i32) -> Option<TextRange> {
         self.span_to(location, Tokens::token_end)
+    }
+
+    /// The span of the first `parts` names of the qualified name starting at `location`, like
+    /// `outer.r` of `outer.r.id`.
+    pub(crate) fn name_parts_span(&self, location: i32, parts: usize) -> Option<TextRange> {
+        self.span_to(location, |tokens, start| {
+            tokens.name_parts_end(start, parts)
+        })
     }
 
     /// The span of the keywords of the SQL construct starting at `location` that end with `last`,
@@ -585,7 +873,7 @@ impl<'a> Resolver<'a> {
     fn span_to(
         &self,
         location: i32,
-        end_fn: fn(&Tokens<'a>, usize) -> Option<usize>,
+        end_fn: impl FnOnce(&Tokens<'a>, usize) -> Option<usize>,
     ) -> Option<TextRange> {
         let start = usize::try_from(location).ok()?;
         let end = end_fn(self.tokens()?, start)?;
@@ -612,10 +900,7 @@ impl<'a> Resolver<'a> {
                 );
                 true
             }
-            Lookup::Unknown => {
-                self.depends_on_file();
-                false
-            }
+            Lookup::Unknown => false,
             Lookup::Found(()) => false,
         }
     }

@@ -36,8 +36,11 @@ pub(crate) fn format_hover_markdown<T: ToHoverMarkdown>(
 ) -> Result<String, std::fmt::Error> {
     let mut markdown = String::new();
 
-    write!(markdown, "### ")?;
+    // Bold rather than a heading: editors that draw the markdown themselves, like Neovim, hide
+    // the `**` but show a heading's `###`.
+    write!(markdown, "**")?;
     item.hover_headline(&mut markdown, snapshot)?;
+    write!(markdown, "**")?;
     markdown_newline(&mut markdown)?;
 
     write!(markdown, "```{}", item.body_markdown_type())?;

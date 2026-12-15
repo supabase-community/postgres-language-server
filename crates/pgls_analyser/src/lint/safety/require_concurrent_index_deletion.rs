@@ -58,7 +58,11 @@ impl LinterRule for RequireConcurrentIndexDeletion {
                     markup! {
                         "Dropping an index non-concurrently blocks reads and writes to the table."
                     },
-                ).detail(None, "Use DROP INDEX CONCURRENTLY to avoid blocking concurrent operations on the table.")
+                ).detail(None, if ctx.in_do_block() {
+                    "DROP INDEX CONCURRENTLY can't run in a DO block. Drop the index outside of it to drop it concurrently."
+                } else {
+                    "Use DROP INDEX CONCURRENTLY to avoid blocking concurrent operations on the table."
+                })
                 .maybe_fix(add_concurrently(ctx, stmt)));
         }
 

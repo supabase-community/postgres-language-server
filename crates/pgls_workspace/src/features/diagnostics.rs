@@ -13,29 +13,6 @@ pub struct PullFileDiagnosticsParams {
     pub max_diagnostics: u32,
     pub only: Vec<RuleSelector>,
     pub skip: Vec<RuleSelector>,
-    /// Whether to check the statements against the database. Defaults to
-    /// [`DatabaseChecks::Run`].
-    #[serde(default)]
-    pub database_checks: DatabaseChecks,
-}
-
-/// Whether a diagnostics pull checks the statements against the database: EXPLAIN for the
-/// statements whose references all come unchanged from the database, and plpgsql_check for
-/// PL/pgSQL functions. The checks take a round trip per statement, seconds on long files, so the
-/// language server runs them when a file is opened or saved, and reuses their results while the
-/// user types.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub enum DatabaseChecks {
-    /// Check against the database, and keep the results of each statement for
-    /// [`DatabaseChecks::Reuse`].
-    #[default]
-    Run,
-    /// Don't query the database: report what the last [`DatabaseChecks::Run`] found for the
-    /// statements whose text is unchanged since. An edited statement has no results until the
-    /// next run.
-    Reuse,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, Default)]
@@ -51,6 +28,10 @@ pub struct PullDiagnosticsResult {
     /// document changed, e.g. by an edit or by a settings change. It has no diagnostics then,
     /// which doesn't mean that the document has none.
     pub stopped: bool,
+    /// Whether the settings use a database that the pull couldn't use, e.g. because it can't be
+    /// reached: the diagnostics lack those that need its catalog.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub without_database: bool,
 }
 
 impl PullDiagnosticsResult {
@@ -80,6 +61,7 @@ impl PullDiagnosticsResult {
             skipped_diagnostics: u32::try_from(skipped).unwrap_or(u32::MAX),
             version: None,
             stopped: false,
+            without_database: false,
         }
     }
 }
@@ -97,6 +79,10 @@ pub struct CheckDatabaseConnectionParams {
 pub struct CheckDatabaseConnectionResult {
     /// Why the configured databases cannot be used, one message per database that can't.
     pub errors: Vec<String>,
+    /// In how many milliseconds the first of the databases that can't be used is tried again,
+    /// if they are backed off. A check before then finds them unusable without connecting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

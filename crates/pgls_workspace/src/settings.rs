@@ -5,15 +5,17 @@ use pgls_diagnostics::Category;
 use std::str::FromStr;
 use std::{
     borrow::Cow,
+    collections::HashMap,
     num::NonZeroU64,
     ops::Deref,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tracing::{trace, warn};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use pgls_catalog::Snapshot;
 use pgls_configuration::{
     ConfigurationDiagnostic, LinterConfiguration, PartialConfiguration, TypecheckConfiguration,
     database::PartialDatabaseConfiguration,
@@ -28,13 +30,15 @@ use pgls_configuration::{
         MigrationTool, MigrationVersion, MigrationsConfiguration, PartialMigrationsConfiguration,
     },
     pglinter::PglinterConfiguration,
-    plpgsql_check::PlPgSqlCheckConfiguration,
     semantic_tokens::SemanticTokensConfiguration,
     splinter::SplinterConfiguration,
     templating::{Template, TemplatingConfiguration},
 };
 use pgls_fs::{PgLSPath, normalize_path};
 use pgls_matcher::Matcher;
+use pgls_migrations::MigrationsDir;
+
+use crate::workspace::server::analyser::{LinterRuleSet, LinterRuleSets};
 #[cfg(feature = "db")]
 use sqlx::postgres::PgConnectOptions;
 
@@ -43,7 +47,7 @@ use crate::{
     workspace::{ProjectKey, WorkspaceData},
 };
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 /// The information tracked for each project
 pub struct ProjectData {
     /// The root path of the project. This path should be **absolute**.
@@ -126,7 +130,7 @@ impl Deref for PathSettings<'_> {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 /// Type that manages different projects inside the workspace.
 pub struct WorkspaceSettings {
     /// The data of the projects
@@ -192,7 +196,10 @@ impl WorkspaceSettings {
 
     /// The root settings of a project.
     pub fn get_settings_mut(&mut self, key: ProjectKey) -> Option<&mut Settings> {
-        self.data.get_mut(key).map(|project| &mut project.settings)
+        self.data.get_mut(key).map(|project| {
+            project.settings.linter_rule_sets.clear();
+            &mut project.settings
+        })
     }
 
     /// The settings of a project that apply to `path`, so that a file uses the nearest
@@ -235,56 +242,8 @@ impl WorkspaceSettings {
     }
 }
 
-#[derive(Debug)]
-pub struct WorkspaceSettingsHandle<'a> {
-    inner: RwLockReadGuard<'a, WorkspaceSettings>,
-}
-
-impl<'a> WorkspaceSettingsHandle<'a> {
-    pub(crate) fn new(settings: &'a RwLock<WorkspaceSettings>) -> Self {
-        Self {
-            inner: settings.read(),
-        }
-    }
-
-    /// The root settings of a project.
-    #[cfg(feature = "db")]
-    pub(crate) fn settings(&self, key: ProjectKey) -> Option<&Settings> {
-        self.inner.get_settings(key)
-    }
-
-    /// The settings of a project that apply to the file at `path`.
-    pub(crate) fn settings_for(&self, key: ProjectKey, path: &Path) -> Option<PathSettings<'_>> {
-        self.inner.get_settings_for_path(key, path)
-    }
-}
-
-impl AsRef<WorkspaceSettings> for WorkspaceSettingsHandle<'_> {
-    fn as_ref(&self) -> &WorkspaceSettings {
-        &self.inner
-    }
-}
-
-pub struct WorkspaceSettingsHandleMut<'a> {
-    inner: RwLockWriteGuard<'a, WorkspaceSettings>,
-}
-
-impl<'a> WorkspaceSettingsHandleMut<'a> {
-    pub(crate) fn new(settings: &'a RwLock<WorkspaceSettings>) -> Self {
-        Self {
-            inner: settings.write(),
-        }
-    }
-}
-
-impl AsMut<WorkspaceSettings> for WorkspaceSettingsHandleMut<'_> {
-    fn as_mut(&mut self) -> &mut WorkspaceSettings {
-        &mut self.inner
-    }
-}
-
 /// Global settings for the entire workspace
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Settings {
     /// Filesystem settings for the workspace
     pub files: FilesSettings,
@@ -307,9 +266,6 @@ pub struct Settings {
     /// Type checking settings for the workspace
     pub typecheck: TypecheckSettings,
 
-    /// plpgsql_check settings for the workspace
-    pub plpgsql_check: PlPgSqlCheckSettings,
-
     /// Migrations settings
     pub migrations: Option<MigrationSettings>,
 
@@ -321,6 +277,9 @@ pub struct Settings {
 
     /// Semantic token settings for the workspace
     pub semantic_tokens: SemanticTokensSettings,
+
+    /// The lint and typecheck rules of each selection, see [`Settings::linter_rule_set`].
+    pub(crate) linter_rule_sets: LinterRuleSets,
 }
 
 impl Settings {
@@ -333,6 +292,7 @@ impl Settings {
         vcs_path: Option<PathBuf>,
         gitignore_matches: &[String],
     ) -> Result<(), WorkspaceError> {
+        self.linter_rule_sets.clear();
         // Filesystem settings
         if let Some(files) = to_file_settings(
             working_directory.clone(),
@@ -361,7 +321,7 @@ impl Settings {
 
         // formatter part
         if let Some(format) = configuration.format {
-            self.formatter = to_formatter_settings(
+            self.formatter = FormatterSettings::new(
                 working_directory.clone(),
                 FormatConfiguration::from(format),
             )?;
@@ -375,12 +335,6 @@ impl Settings {
         // typecheck part
         if let Some(typecheck) = configuration.typecheck {
             self.typecheck = to_typecheck_settings(TypecheckConfiguration::from(typecheck));
-        }
-
-        // plpgsql_check part
-        if let Some(plpgsql_check) = configuration.plpgsql_check {
-            self.plpgsql_check =
-                to_plpgsql_check_settings(PlPgSqlCheckConfiguration::from(plpgsql_check));
         }
 
         // inlay hints part
@@ -421,6 +375,18 @@ impl Settings {
     /// Retrieves the settings of the linter
     pub fn linter(&self) -> &LinterSettings {
         &self.linter
+    }
+
+    /// The lint and typecheck rules that `only` and `skip` select with these settings, built
+    /// once per selection. Every change of the settings in a [`WorkspaceSettings`] goes through
+    /// [`WorkspaceSettings::get_settings_mut`] or [`Settings::merge_with_configuration`], which
+    /// drop them, or replaces the settings.
+    pub(crate) fn linter_rule_set(
+        &self,
+        only: &[pgls_configuration::RuleSelector],
+        skip: &[pgls_configuration::RuleSelector],
+    ) -> Arc<LinterRuleSet> {
+        self.linter_rule_sets.get(self, only, skip)
     }
 
     /// Returns the rule settings of the linter.
@@ -484,31 +450,6 @@ impl TryFrom<SplinterConfiguration> for SplinterSettings {
     }
 }
 
-fn to_formatter_settings(
-    working_directory: Option<PathBuf>,
-    conf: FormatConfiguration,
-) -> Result<FormatterSettings, WorkspaceError> {
-    Ok(FormatterSettings {
-        enabled: conf.enabled,
-        line_width: conf.line_width.get(),
-        indent_size: conf.indent_size.get(),
-        indent_style: conf.indent_style,
-        keyword_case: conf.keyword_case,
-        constant_case: conf.constant_case,
-        type_case: conf.type_case,
-        comma_style: conf.comma_style,
-        logical_operator_placement: conf.logical_operator_placement,
-        layout: conf.layout,
-        values_row_layout: conf.values_row_layout,
-        cast_style: conf.cast_style,
-        clause_body_style: conf.clause_body_style,
-        isolate_semicolon: conf.isolate_semicolon,
-        function_argument_groups: conf.function_argument_groups,
-        skip_fn_bodies: conf.skip_fn_bodies,
-        paths: PathFilter::new(working_directory, &conf.include, &conf.ignore)?,
-    })
-}
-
 fn to_pglinter_settings(conf: PglinterConfiguration) -> PglinterSettings {
     PglinterSettings {
         enabled: conf.enabled,
@@ -518,25 +459,7 @@ fn to_pglinter_settings(conf: PglinterConfiguration) -> PglinterSettings {
 
 fn to_typecheck_settings(conf: TypecheckConfiguration) -> TypecheckSettings {
     TypecheckSettings {
-        search_path: conf.search_path.into_iter().collect(),
         enabled: conf.enabled,
-    }
-}
-
-fn to_plpgsql_check_settings(conf: PlPgSqlCheckConfiguration) -> PlPgSqlCheckSettings {
-    PlPgSqlCheckSettings {
-        enabled: conf.enabled,
-        fatal_errors: conf.fatal_errors,
-        other_warnings: conf.other_warnings,
-        extra_warnings: conf.extra_warnings,
-        performance_warnings: conf.performance_warnings,
-        security_warnings: conf.security_warnings,
-        compatibility_warnings: conf.compatibility_warnings,
-        without_warnings: conf.without_warnings,
-        all_warnings: conf.all_warnings,
-        use_incomment_options: conf.use_incomment_options,
-        incomment_options_usage_warning: conf.incomment_options_usage_warning,
-        constant_tracing: conf.constant_tracing,
     }
 }
 
@@ -620,7 +543,7 @@ pub fn to_matcher(
 }
 
 /// Linter settings for the entire workspace
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LinterSettings {
     /// Enabled by default
     pub enabled: bool,
@@ -654,7 +577,7 @@ impl Default for LinterSettings {
 }
 
 /// Splinter (database linter) settings for the entire workspace
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SplinterSettings {
     /// Enabled by default
     pub enabled: bool,
@@ -688,9 +611,9 @@ impl SplinterSettings {
 }
 
 /// Formatter settings for the entire workspace
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FormatterSettings {
-    /// Disabled by default (beta)
+    /// Enabled by default
     pub enabled: bool,
 
     /// Maximum line width before breaking. Default: 100.
@@ -736,7 +659,8 @@ pub struct FormatterSettings {
     /// Function names mapped to the number of adjacent arguments in one logical group.
     pub function_argument_groups: pgls_configuration::FunctionArgumentGroups,
 
-    /// If true, skip formatting of SQL function bodies (keep them verbatim). Default: false.
+    /// If true, skip formatting of SQL and PL/pgSQL function and `DO` bodies (keep them
+    /// verbatim). Default: false.
     pub skip_fn_bodies: bool,
 
     /// The files that are formatted: `format.include` and `format.ignore`.
@@ -744,7 +668,7 @@ pub struct FormatterSettings {
 }
 
 /// The files that are format strings of a host language.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct TemplatingSettings {
     /// `templating.syntax`.
     pub syntax: Template,
@@ -776,6 +700,37 @@ impl TemplatingSettings {
 }
 
 impl FormatterSettings {
+    /// The settings of `format`, with globs relative to `working_directory`.
+    pub fn new(
+        working_directory: Option<PathBuf>,
+        conf: FormatConfiguration,
+    ) -> Result<Self, WorkspaceError> {
+        let paths = PathFilter::new(working_directory, &conf.include, &conf.ignore)?;
+        Ok(Self::with_paths(conf, paths))
+    }
+
+    fn with_paths(conf: FormatConfiguration, paths: PathFilter) -> Self {
+        Self {
+            enabled: conf.enabled,
+            line_width: conf.line_width.get(),
+            indent_size: conf.indent_size.get(),
+            indent_style: conf.indent_style,
+            keyword_case: conf.keyword_case,
+            constant_case: conf.constant_case,
+            type_case: conf.type_case,
+            comma_style: conf.comma_style,
+            logical_operator_placement: conf.logical_operator_placement,
+            layout: conf.layout,
+            values_row_layout: conf.values_row_layout,
+            cast_style: conf.cast_style,
+            clause_body_style: conf.clause_body_style,
+            isolate_semicolon: conf.isolate_semicolon,
+            function_argument_groups: conf.function_argument_groups,
+            skip_fn_bodies: conf.skip_fn_bodies,
+            paths,
+        }
+    }
+
     /// Whether the file at `path` is formatted.
     pub fn is_formatted(&self, path: &Path) -> bool {
         self.enabled && self.paths.contains(path)
@@ -783,31 +738,15 @@ impl FormatterSettings {
 }
 
 impl Default for FormatterSettings {
+    /// The settings of a configuration without a `format` section: those of
+    /// [`FormatConfiguration::default`], which formats every file.
     fn default() -> Self {
-        Self {
-            enabled: false, // Disabled by default during beta
-            line_width: 100,
-            indent_size: 2,
-            indent_style: IndentStyle::Spaces,
-            keyword_case: KeywordCase::default(),
-            constant_case: KeywordCase::default(),
-            type_case: KeywordCase::default(),
-            comma_style: CommaStyle::default(),
-            logical_operator_placement: LogicalOperatorPlacement::default(),
-            layout: Layout::default(),
-            values_row_layout: Layout::default(),
-            cast_style: CastStyle::default(),
-            clause_body_style: ClauseBodyStyle::default(),
-            isolate_semicolon: false,
-            function_argument_groups: Default::default(),
-            skip_fn_bodies: false,
-            paths: PathFilter::default(),
-        }
+        Self::with_paths(FormatConfiguration::default(), PathFilter::default())
     }
 }
 
 /// Pglinter (database linter via pglinter extension) settings for the entire workspace
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PglinterSettings {
     /// Disabled by default (pglinter extension might not be installed)
     pub enabled: bool,
@@ -853,57 +792,16 @@ impl Default for SemanticTokensSettings {
     }
 }
 
-/// plpgsql_check settings for the entire workspace
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlPgSqlCheckSettings {
-    pub enabled: bool,
-    pub fatal_errors: bool,
-    pub other_warnings: bool,
-    pub extra_warnings: bool,
-    pub performance_warnings: bool,
-    pub security_warnings: bool,
-    pub compatibility_warnings: bool,
-    pub without_warnings: bool,
-    pub all_warnings: bool,
-    pub use_incomment_options: bool,
-    pub incomment_options_usage_warning: bool,
-    pub constant_tracing: bool,
-}
-
-impl Default for PlPgSqlCheckSettings {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            fatal_errors: true,
-            other_warnings: true,
-            extra_warnings: true,
-            performance_warnings: false,
-            security_warnings: false,
-            compatibility_warnings: false,
-            without_warnings: false,
-            all_warnings: false,
-            use_incomment_options: true,
-            incomment_options_usage_warning: false,
-            constant_tracing: true,
-        }
-    }
-}
-
 /// Type checking settings for the entire workspace
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TypecheckSettings {
     /// Enabled by default
     pub enabled: bool,
-    /// Default search path schemas for type checking
-    pub search_path: Vec<String>,
 }
 
 impl Default for TypecheckSettings {
     fn default() -> Self {
-        Self {
-            enabled: true,
-            search_path: vec!["public".to_string()],
-        }
+        Self { enabled: true }
     }
 }
 
@@ -922,6 +820,8 @@ pub struct DatabaseSettings {
     /// it up in the password file and falls back to [`DEFAULT_DATABASE_PASSWORD`].
     pub password: Option<String>,
     pub database: String,
+    /// The schemas that unqualified names are looked up in, from `db.searchPath`.
+    pub search_path: Vec<String>,
     pub conn_timeout_secs: Duration,
     /// How long an executed statement may run. `None` keeps the `statement_timeout` of the
     /// database.
@@ -931,11 +831,19 @@ pub struct DatabaseSettings {
     pub invalid_statement_execution_patterns: Vec<String>,
     /// Why `db.connectionString` is invalid. The connection is disabled then.
     pub connection_string_error: Option<String>,
+    /// The catalog of `db.schemaFile`, which requests use when the database can't be. The
+    /// workspace loads it when it applies the settings, see [`SchemaFiles`].
+    pub schema_file: Option<SchemaFile>,
 }
 
 impl DatabaseSettings {
     /// Why statements cannot be executed against this database, or `None` if they can.
     pub fn statement_execution_disabled_reason(&self) -> Option<String> {
+        if !self.enable_connection && self.schema_file.is_some() {
+            return Some(format!(
+                "Executing a statement {SCHEMA_FILE_NEEDS_DATABASE}"
+            ));
+        }
         if self.allow_statement_executions {
             return None;
         }
@@ -981,6 +889,7 @@ impl std::fmt::Debug for DatabaseSettings {
             .field("username", &self.username)
             .field("password", &"[redacted]")
             .field("database", &self.database)
+            .field("search_path", &self.search_path)
             .field("conn_timeout_secs", &self.conn_timeout_secs)
             .field("statement_timeout", &self.statement_timeout)
             .field(
@@ -992,6 +901,13 @@ impl std::fmt::Debug for DatabaseSettings {
                 &self.invalid_statement_execution_patterns,
             )
             .field("connection_string_error", &self.connection_string_error)
+            .field(
+                "schema_file",
+                &self
+                    .schema_file
+                    .as_ref()
+                    .map(|schema_file| &schema_file.path),
+            )
             .finish()
     }
 }
@@ -1006,11 +922,13 @@ impl Default for DatabaseSettings {
             username: "postgres".to_string(),
             password: None,
             database: "postgres".to_string(),
+            search_path: vec!["public".to_string()],
             conn_timeout_secs: Duration::from_secs(10),
             statement_timeout: Some(Duration::from_secs(60)),
             allow_statement_executions: false,
             invalid_statement_execution_patterns: Vec::new(),
             connection_string_error: None,
+            schema_file: None,
         }
     }
 }
@@ -1112,6 +1030,9 @@ impl From<PartialDatabaseConfiguration> for DatabaseSettings {
             password: value.password.filter(|password| !password.is_empty()),
             database,
             host,
+            search_path: value
+                .search_path
+                .map_or(d.search_path, |set| set.into_iter().collect()),
 
             conn_timeout_secs: value
                 .conn_timeout_secs
@@ -1126,6 +1047,130 @@ impl From<PartialDatabaseConfiguration> for DatabaseSettings {
             allow_statement_executions,
             invalid_statement_execution_patterns,
             connection_string_error,
+            schema_file: None,
+        }
+    }
+}
+
+/// The end of the error of a feature that needs a database when only `db.schemaFile` is set.
+pub const SCHEMA_FILE_NEEDS_DATABASE: &str = "needs a database connection: `db.schemaFile` only \
+     serves the type checks, the lint rules, completions, hover and inlay hints.";
+
+/// How large the file of `db.schemaFile` may be. The export of a database with 20,000 tables of
+/// 10 columns and 20,000 functions has 90 MB and loads in 0.65 s, so a larger file is more likely
+/// the wrong file than a schema, and would take seconds to load on every reload.
+pub const SCHEMA_FILE_BYTES_MAX: u64 = 256 * 1024 * 1024;
+
+/// The catalog of `db.schemaFile`, a file that `postgres-language-server schema-export` wrote.
+#[derive(Clone)]
+pub struct SchemaFile {
+    /// The absolute path of the file.
+    pub path: PathBuf,
+    pub catalog: Arc<Snapshot>,
+}
+
+impl SchemaFile {
+    /// The path of `db.schemaFile` in `configuration`, relative to `directory`, the folder of the
+    /// configuration file.
+    pub fn path_in(
+        configuration: &PartialConfiguration,
+        directory: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let file = configuration
+            .db
+            .as_ref()?
+            .schema_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|file| !file.is_empty())?;
+        Some(normalize_path(&match directory {
+            Some(directory) => directory.join(file),
+            None => PathBuf::from(file),
+        }))
+    }
+
+    /// Reads and parses the schema file at `path`.
+    ///
+    /// Cost: O(size of the file), once per application of the settings that name it, before the
+    /// workspace locks its state: 20 ms for the 4.6 MB export of an empty database, 130 ms for
+    /// 12 MB (2,000 tables of 10 columns and 2,000 functions), 650 ms for 90 MB (20,000 of each),
+    /// in a release build. `check` of a file of 20,000 statements takes 0.5 s without a schema
+    /// file, and 0.9 s, 1.2 s and 1.6 s with these, most of it the type checks that then run.
+    ///
+    /// ## Errors
+    ///
+    /// The file can't be read, is larger than [`SCHEMA_FILE_BYTES_MAX`], isn't a schema export,
+    /// or was exported by a version before 0.27.
+    fn load(path: &Path) -> Result<Self, String> {
+        let size = std::fs::metadata(path)
+            .map_err(|err| err.to_string())?
+            .len();
+        if size > SCHEMA_FILE_BYTES_MAX {
+            warn!(
+                "Not loading the schema file {}: {size} bytes is more than {SCHEMA_FILE_BYTES_MAX}",
+                path.display()
+            );
+            return Err(format!(
+                "it has {size} bytes, more than the {SCHEMA_FILE_BYTES_MAX} a schema file may have"
+            ));
+        }
+        let json = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
+        let catalog = Snapshot::from_json(&json)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            catalog: Arc::new(catalog),
+        })
+    }
+}
+
+/// The schema files that some configurations name, loaded before they are applied, so that the
+/// workspace doesn't read them while it holds the lock that requests wait for. Each file is
+/// loaded once, also if several configurations name it.
+#[derive(Default)]
+pub struct SchemaFiles {
+    files: HashMap<PathBuf, Result<SchemaFile, String>>,
+}
+
+impl SchemaFiles {
+    /// Loads the schema files of `configurations`, each with the folder of its configuration file.
+    pub fn load<'a>(
+        configurations: impl IntoIterator<Item = (&'a PartialConfiguration, Option<&'a Path>)>,
+    ) -> Self {
+        let mut files = HashMap::new();
+        for (configuration, directory) in configurations {
+            if let Some(path) = SchemaFile::path_in(configuration, directory) {
+                files
+                    .entry(path)
+                    .or_insert_with_key(|path| SchemaFile::load(path));
+            }
+        }
+        Self { files }
+    }
+
+    /// The schema file of `configuration`, whose folder is `directory`, if it names one.
+    ///
+    /// ## Errors
+    ///
+    /// The schema file couldn't be loaded, or wasn't loaded by [`Self::load`].
+    pub fn get(
+        &self,
+        configuration: &PartialConfiguration,
+        directory: Option<&Path>,
+    ) -> Result<Option<SchemaFile>, WorkspaceError> {
+        let Some(path) = SchemaFile::path_in(configuration, directory) else {
+            return Ok(None);
+        };
+        match self.files.get(&path) {
+            Some(Ok(schema_file)) => Ok(Some(schema_file.clone())),
+            Some(Err(reason)) => Err(ConfigurationDiagnostic::invalid_configuration(format!(
+                "Couldn't load the schema file {} of `db.schemaFile`: {reason}",
+                path.display()
+            ))
+            .into()),
+            None => Err(WorkspaceError::runtime(&format!(
+                "The schema file {} of `db.schemaFile` wasn't loaded.",
+                path.display()
+            ))),
         }
     }
 }
@@ -1169,7 +1214,7 @@ pub fn connection_string_error(configuration: &PartialDatabaseConfiguration) -> 
 }
 
 /// Filesystem settings for the entire workspace
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FilesSettings {
     /// File size limit in bytes
     pub max_size: NonZeroU64,
@@ -1182,9 +1227,9 @@ pub struct FilesSettings {
 }
 
 /// Migration settings
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MigrationSettings {
-    pub path: Option<PathBuf>,
+    pub path: Option<MigrationsDir>,
     pub after: Option<MigrationVersion>,
     pub tool: MigrationTool,
     pub lint_down: bool,
@@ -1205,7 +1250,9 @@ impl From<PartialMigrationsConfiguration> for MigrationSettings {
     fn from(value: PartialMigrationsConfiguration) -> Self {
         Self {
             tool: value.migration_tool(),
-            path: value.migrations_dir.map(PathBuf::from),
+            path: value
+                .migrations_dir
+                .map(|migrations_dir| MigrationsDir::new(PathBuf::from(migrations_dir))),
             after: value.after,
             lint_down: value.lint_down.unwrap_or(true),
         }
@@ -1243,8 +1290,9 @@ fn to_migration_settings(
     MigrationSettings {
         tool: conf.migration_tool(),
         // The migrations directory is relative to the working directory.
-        path: working_directory
-            .map(|working_directory| working_directory.join(conf.migrations_dir)),
+        path: working_directory.map(|working_directory| {
+            MigrationsDir::new(working_directory.join(conf.migrations_dir))
+        }),
         after: Some(conf.after),
         lint_down: conf.lint_down,
     }
@@ -1292,7 +1340,7 @@ fn is_dir(path: &Path) -> bool {
 
 /// The files that a section of the configuration applies to, from its `include` and `ignore`
 /// globs.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct PathFilter {
     /// The globs of `include`. Without any, every path is included.
     pub included: Matcher,

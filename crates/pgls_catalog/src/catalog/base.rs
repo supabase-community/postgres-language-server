@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
-use crate::typing::{Type, TypeId};
+use crate::typing::{Polymorphic, Type, TypeId};
 use crate::{CastInfo, FunctionArgument, FunctionArgumentMode, FunctionSignature, OperatorInfo};
 use crate::{Extension, FunctionArg, Generated, Identity, ProcKind, Snapshot, TableKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{Key, key};
+use super::{Key, KeyRef, key};
 use crate::lookup::{
     ColumnInfo, FunctionInfo, FunctionKind, IndexInfo, Lookup, Origin, RelationInfo, RelationKind,
     TypeInfo,
@@ -26,9 +26,17 @@ pub struct CatalogBase {
     indexes: FxHashMap<Key, IndexInfo>,
     /// The indexes of each table, by the key of the table.
     table_indexes: FxHashMap<Key, Vec<Key>>,
-    types: FxHashMap<Key, TypeInfo>,
-    functions: FxHashMap<Key, Vec<FunctionInfo>>,
-    types_by_id: FxHashMap<i64, TypeInfo>,
+    /// Shared with [`CatalogBase::types_by_id`], and with the lookups that return them.
+    types: FxHashMap<Key, Arc<TypeInfo>>,
+    /// Shared with the lookups that return them.
+    functions: FxHashMap<Key, Vec<Arc<FunctionInfo>>>,
+    /// The position in the snapshot's functions of each function, by its `pg_proc.oid`.
+    function_positions: FxHashMap<i64, usize>,
+    types_by_id: FxHashMap<i64, Arc<TypeInfo>>,
+    /// The identity of each type of [`Polymorphic::ALL`], in its order, if the snapshot has the
+    /// type: what a lookup of `pg_catalog.<name>` finds. Looked up once, since typing needs them
+    /// for every call and operator.
+    polymorphic_types: [Option<Option<TypeId>>; 12],
     /// `None` for a cast whose context or method we don't know.
     casts: FxHashMap<(i64, i64), Option<CastInfo>>,
     operators: FxHashMap<Key, Vec<OperatorInfo>>,
@@ -184,7 +192,7 @@ impl CatalogBase {
         }
         let sequence_columns = sequence_columns(|name| {
             types
-                .get(&key("pg_catalog", name))
+                .get(&("pg_catalog", name) as &dyn KeyRef)
                 .and_then(|type_: &TypeInfo| type_.id.clone())
         });
         for sequence in &snapshot.sequences {
@@ -219,7 +227,7 @@ impl CatalogBase {
             );
         }
 
-        let mut functions: FxHashMap<Key, Vec<FunctionInfo>> = FxHashMap::default();
+        let mut functions: FxHashMap<Key, Vec<Arc<FunctionInfo>>> = FxHashMap::default();
         for function in &snapshot.functions {
             let args = &function.args.args;
             let kind = match function.kind {
@@ -279,7 +287,7 @@ impl CatalogBase {
             functions
                 .entry(key(&function.schema, &function.name))
                 .or_default()
-                .push(FunctionInfo {
+                .push(Arc::new(FunctionInfo {
                     schema: function.schema.clone(),
                     name: function.name.clone(),
                     // Only a procedure is ever treated differently, and the signature of a
@@ -326,13 +334,29 @@ impl CatalogBase {
                             .map(TypeId::Snapshot),
                         returns_set: function.is_set_returning_function,
                     }),
-                });
+                }));
         }
 
+        let function_positions = snapshot
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(position, function)| (function.id, position))
+            .collect();
+
+        let types: FxHashMap<Key, Arc<TypeInfo>> = types
+            .into_iter()
+            .map(|(key, info)| (key, Arc::new(info)))
+            .collect();
+        let polymorphic_types = Polymorphic::ALL.map(|polymorphic| {
+            types
+                .get(&("pg_catalog", polymorphic.name()) as &dyn KeyRef)
+                .map(|info| info.id.clone())
+        });
         let types_by_id = types
             .values()
             .filter_map(|info| match info.id.as_ref() {
-                Some(TypeId::Snapshot(id)) => Some((*id, info.clone())),
+                Some(TypeId::Snapshot(id)) => Some((*id, Arc::clone(info))),
                 _ => None,
             })
             .collect();
@@ -371,6 +395,7 @@ impl CatalogBase {
                 left: (op.left != 0).then_some(TypeId::Snapshot(op.left)),
                 right: (op.right != 0).then_some(TypeId::Snapshot(op.right)),
                 result: (op.result != 0).then_some(TypeId::Snapshot(op.result)),
+                volatility: op.volatility.get(),
             });
         }
         Self {
@@ -384,6 +409,8 @@ impl CatalogBase {
             table_indexes,
             types,
             functions,
+            function_positions,
+            polymorphic_types,
             types_by_id,
             casts,
             operators,
@@ -425,11 +452,12 @@ impl CatalogBase {
     }
 
     pub(super) fn relation(&self, schema: &str, name: &str) -> Option<&RelationInfo> {
-        self.relations.get(&key(schema, name))
+        self.relations.get(&(schema, name) as &dyn KeyRef)
     }
 
     pub(super) fn is_inheritance_child(&self, schema: &str, name: &str) -> bool {
-        self.inheritance_children.contains(&key(schema, name))
+        self.inheritance_children
+            .contains(&(schema, name) as &dyn KeyRef)
     }
 
     /// The partitions and inheritance children of the snapshot.
@@ -438,11 +466,12 @@ impl CatalogBase {
     }
 
     pub(super) fn may_have_relation(&self, schema: &str, name: &str) -> bool {
-        self.possible_relations.contains(&key(schema, name))
+        self.possible_relations
+            .contains(&(schema, name) as &dyn KeyRef)
     }
 
     pub(super) fn index(&self, schema: &str, name: &str) -> Option<&IndexInfo> {
-        self.indexes.get(&key(schema, name))
+        self.indexes.get(&(schema, name) as &dyn KeyRef)
     }
 
     /// The indexes on a table.
@@ -452,7 +481,7 @@ impl CatalogBase {
         table: &str,
     ) -> impl Iterator<Item = &IndexInfo> {
         self.table_indexes
-            .get(&key(schema, table))
+            .get(&(schema, table) as &dyn KeyRef)
             .into_iter()
             .flatten()
             .filter_map(|index| self.indexes.get(index))
@@ -468,15 +497,29 @@ impl CatalogBase {
         }
     }
 
-    pub(super) fn type_(&self, schema: &str, name: &str) -> Option<&TypeInfo> {
-        self.types.get(&key(schema, name))
+    pub(super) fn type_(&self, schema: &str, name: &str) -> Option<&Arc<TypeInfo>> {
+        self.types.get(&(schema, name) as &dyn KeyRef)
     }
 
-    pub(super) fn functions(&self, schema: &str, name: &str) -> Option<&[FunctionInfo]> {
-        self.functions.get(&key(schema, name)).map(Vec::as_slice)
+    /// What a lookup of each type of [`Polymorphic::ALL`] in `pg_catalog` finds, in its order:
+    /// its identity, if the snapshot has the type.
+    pub(super) fn polymorphic_types(&self) -> &[Option<Option<TypeId>>; 12] {
+        &self.polymorphic_types
     }
 
-    pub(super) fn type_by_id(&self, id: &TypeId) -> Option<&TypeInfo> {
+    pub(super) fn functions(&self, schema: &str, name: &str) -> Option<&[Arc<FunctionInfo>]> {
+        self.functions
+            .get(&(schema, name) as &dyn KeyRef)
+            .map(Vec::as_slice)
+    }
+
+    /// The function of the snapshot whose `pg_proc.oid` is `id`.
+    pub(super) fn function_by_id(&self, id: i64) -> Option<&crate::Function> {
+        let position = *self.function_positions.get(&id)?;
+        self.snapshot.functions.get(position)
+    }
+
+    pub(super) fn type_by_id(&self, id: &TypeId) -> Option<&Arc<TypeInfo>> {
         match id {
             TypeId::Snapshot(id) => self.types_by_id.get(id),
             TypeId::File(_) => None,
@@ -506,12 +549,15 @@ impl CatalogBase {
     }
 
     pub(super) fn operators(&self, schema: &str, name: &str) -> Option<&[OperatorInfo]> {
-        self.operators.get(&key(schema, name)).map(Vec::as_slice)
+        self.operators
+            .get(&(schema, name) as &dyn KeyRef)
+            .map(Vec::as_slice)
     }
 
     /// Whether an operator with this name has a kind we don't know, like a postfix operator.
     pub(super) fn has_operator_of_unknown_kind(&self, schema: &str, name: &str) -> bool {
-        self.operators_of_unknown_kind.contains(&key(schema, name))
+        self.operators_of_unknown_kind
+            .contains(&(schema, name) as &dyn KeyRef)
     }
 
     pub(super) fn has_installed_extension(&self, name: &str) -> bool {

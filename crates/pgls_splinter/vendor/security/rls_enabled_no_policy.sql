@@ -37,6 +37,7 @@ from
         on c.relnamespace = n.oid
     left join pg_catalog.pg_depend dep
         on c.oid = dep.objid
+        and dep.classid = 'pg_catalog.pg_class'::regclass
         and dep.deptype = 'e'
 where
     c.relkind = 'r' -- regular tables

@@ -2,6 +2,8 @@ pub mod code_actions;
 pub mod completions;
 pub mod diagnostics;
 pub mod format;
+pub mod goto_definition;
 pub mod inlay_hints;
 pub mod on_hover;
+pub mod references;
 pub mod semantic_tokens;

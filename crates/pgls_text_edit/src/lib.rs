@@ -10,13 +10,13 @@
 )]
 
 mod range_edit;
+mod words_diff;
 
 use std::{cmp::Ordering, num::NonZeroU32, ops::Range};
 
 use pgls_text_size::{TextRange, TextSize};
 pub use range_edit::RangeEdit;
 pub use similar::ChangeTag;
-use similar::{TextDiff, utils::TextDiffRemapper};
 
 #[derive(Default, Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -114,6 +114,27 @@ impl TextEdit {
         &self.dictionary[range]
     }
 
+    /// The length of the text of `old_string`, the text the edit was made for, that a
+    /// [`CompressedOp::EqualLines`] of `line_count` lines at `offset` covers: the rest of the line
+    /// at `offset` and `line_count` lines after it. Its lines end at `\n` only, like the lines
+    /// that the diff compresses, also where a lone `\r` ends a line of the LSP. `None` if `offset`
+    /// isn't in `old_string`.
+    ///
+    /// Cost: O(covered text).
+    pub fn equal_lines_len(
+        old_string: &str,
+        offset: TextSize,
+        line_count: NonZeroU32,
+    ) -> Option<TextSize> {
+        let rest = old_string.get(usize::from(offset)..)?;
+        Some(
+            rest.split_inclusive('\n')
+                .take(line_count.get() as usize + 1)
+                .map(TextSize::of)
+                .sum(),
+        )
+    }
+
     /// Return the content of the "new" revision of the text represented in
     /// this [TextEdit]. This methods needs to be provided with the "old"
     /// revision of the string since [TextEdit] doesn't store the content of
@@ -151,14 +172,15 @@ impl TextEdit {
                     input_position += range.len();
                 }
                 CompressedOp::EqualLines { line_count } => {
-                    let start = u32::from(input_position) as usize;
-                    let input = &old_string[start..];
-
-                    let line_break_count = line_count.get() as usize + 1;
-                    for line in input.split_inclusive('\n').take(line_break_count) {
-                        output.push_str(line);
-                        input_position += TextSize::of(line);
-                    }
+                    let len = Self::equal_lines_len(old_string, input_position, *line_count)
+                        .unwrap_or_default();
+                    let range = TextRange::at(input_position, len);
+                    output.push_str(
+                        old_string
+                            .get(Range::<usize>::from(range))
+                            .unwrap_or_default(),
+                    );
+                    input_position += len;
                 }
             }
         }
@@ -292,26 +314,11 @@ impl TextEditBuilder {
     /// A higher level utility function for the text edit builder to generate
     /// mutiple text edit steps (equal, delete and insert) to represent the
     /// diff from the old string to the new string.
+    ///
+    /// The words are aligned ignoring their whitespace and ASCII case (see `words_diff.rs`): the
+    /// cost is linear in the length of the texts plus quadratic in the words that differ.
     pub fn with_unicode_words_diff(&mut self, old: &str, new: &str) {
-        let diff = TextDiff::configure()
-            .newline_terminated(true)
-            .diff_unicode_words(old, new);
-
-        let remapper = TextDiffRemapper::from_text_diff(&diff, old, new);
-
-        for (tag, text) in diff.ops().iter().flat_map(|op| remapper.iter_slices(op)) {
-            match tag {
-                ChangeTag::Equal => {
-                    self.equal(text);
-                }
-                ChangeTag::Delete => {
-                    self.delete(text);
-                }
-                ChangeTag::Insert => {
-                    self.insert(text);
-                }
-            }
-        }
+        words_diff::unicode_words_diff(self, old, new);
     }
 }
 

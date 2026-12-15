@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 /// A data structure to use when there's need to match a string or a path a against
 /// a unix shell style patterns
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Matcher {
     root: Option<PathBuf>,
     patterns: Vec<Pattern>,

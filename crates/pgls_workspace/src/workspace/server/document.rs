@@ -1,17 +1,18 @@
 use std::num::NonZeroU64;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
 
 use pgls_diagnostics::{Diagnostic, DiagnosticExt, serde::Diagnostic as SDiagnostic};
 use pgls_lexer::SyntaxKind;
 use pgls_pretty_print::Terminator;
-use pgls_query_ext::{diagnostics::SyntaxDiagnostic, function_body::OffsetMap};
-use pgls_statement_splitter::{SplitResult, TextChange};
+use pgls_query_ext::{
+    diagnostics::SyntaxDiagnostic,
+    function_body::{EmbeddedKind, OffsetMap},
+    plpgsql_body::{PlpgsqlBody, UncompiledStatement},
+};
+use pgls_statement_splitter::{SplitResult, TextChange, plpgsql::PlpgsqlSlot};
 use pgls_suppressions::Suppressions;
 use pgls_text_size::{TextRange, TextSize};
-use pgls_walk::{AnalysableStatement, UnparsableStatement};
+use pgls_walk::{AnalysableStatement, STOP_CHECK_INTERVAL, UnparsableStatement};
 use rustc_hash::FxHashSet;
 
 use pgls_migrations::{MigrationTool, Preprocessed, PsqlSyntaxDiagnostic, Script, Unit};
@@ -33,6 +34,9 @@ pub(crate) struct Document {
     /// Changes on every change of the content or of the migration tool, see
     /// [`Document::generation`].
     generation: u64,
+    /// The generation that the last change of the content got, see
+    /// [`Document::content_generation`].
+    content_generation: u64,
     version: i32,
     /// The statements of `content`, kept to split the next version of it incrementally.
     split: SplitResult,
@@ -60,47 +64,119 @@ pub(crate) struct Document {
     too_large: bool,
 }
 
-/// A generation that no document had before, see [`Document::generation`].
-fn next_generation() -> u64 {
-    static GENERATIONS: AtomicU64 = AtomicU64::new(0);
-    GENERATIONS.fetch_add(1, Ordering::Relaxed)
+/// Hands out the generations of documents, see [`Document::generation`]. The open documents get
+/// theirs from the one of [`super::state::WorkspaceState`].
+#[derive(Debug, Default)]
+#[cfg_attr(test, derive(Clone))]
+pub(crate) struct Generations {
+    next: u64,
+}
+
+impl Generations {
+    /// A generation that no document of this counter had before.
+    pub(crate) fn next(&mut self) -> u64 {
+        let generation = self.next;
+        self.next += 1;
+        generation
+    }
+}
+
+/// A document whose content was read, see [`Document::read_content`], before it is opened.
+pub(crate) struct ReadDocument(Document);
+
+impl ReadDocument {
+    /// The version of the settings it was read with.
+    pub(crate) fn settings_version(&self) -> u64 {
+        self.0.settings_version
+    }
+
+    /// Reads the content again with other settings.
+    pub(crate) fn reread(self, settings: DocumentSettings) -> ReadDocument {
+        let Document {
+            content, version, ..
+        } = self.0;
+        Document::read_content(settings, content, version)
+    }
+
+    /// The document, with a generation from `generations` and an empty cache of it.
+    pub(crate) fn open(self, generations: &mut Generations) -> Document {
+        let mut document = self.0;
+        let generation = generations.next();
+        document.generation = generation;
+        document.content_generation = generation;
+        document.cache = Arc::new(DocumentCache::new(generation));
+        document
+    }
+}
+
+/// What a document takes from the settings that apply to its file, see [`Document::open`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DocumentSettings {
+    /// The project whose settings they are.
+    pub(crate) project_key: ProjectKey,
+    /// The version of the settings they are from, see [`Document::has_migration_tool_of`].
+    pub(crate) settings_version: u64,
+    /// The migration tool that runs the file.
+    pub(crate) migration_tool: MigrationTool,
+    /// The format strings of a host language that the file is.
+    pub(crate) template: Template,
+    /// `files.maxSize`.
+    pub(crate) max_size: NonZeroU64,
 }
 
 impl Document {
     /// A document without a project, and so without a migration tool: it is one migration.
     #[cfg(test)]
-    pub(crate) fn new(content: String, version: i32) -> Document {
+    pub(crate) fn new(content: String, version: i32, generations: &mut Generations) -> Document {
         Self::open(
-            ProjectKey::default(),
-            0,
-            MigrationTool::Plain,
-            Template::None,
-            NonZeroU64::MAX,
+            DocumentSettings {
+                project_key: ProjectKey::default(),
+                settings_version: 0,
+                migration_tool: MigrationTool::Plain,
+                template: Template::None,
+                max_size: NonZeroU64::MAX,
+            },
             content,
             version,
+            generations,
         )
     }
 
-    /// A document of the project `project_key`, whose settings at `settings_version` make
-    /// `migration_tool` run the file, make it a `template`, and limit its size to `max_size`.
-    /// When the settings or the project change, [`Document::set_settings`] applies them.
+    /// A document whose `settings` make their migration tool run the file, make it a template,
+    /// and limit its size. When the settings or the project change, [`Document::set_settings`]
+    /// applies them. Its generations come from `generations`.
     pub(crate) fn open(
-        project_key: ProjectKey,
-        settings_version: u64,
-        migration_tool: MigrationTool,
-        template: Template,
-        max_size: NonZeroU64,
+        settings: DocumentSettings,
         content: String,
         version: i32,
+        generations: &mut Generations,
     ) -> Document {
-        let generation = next_generation();
+        Self::read_content(settings, content, version).open(generations)
+    }
+
+    /// Reads `content` like [`Document::open`]: runs the migration tool on it, splits it and
+    /// finds its suppressions, which takes O(content). It needs no generation, so that the
+    /// workspace does it without its lock, see [`ReadDocument::open`].
+    pub(crate) fn read_content(
+        DocumentSettings {
+            project_key,
+            settings_version,
+            migration_tool,
+            template,
+            max_size,
+        }: DocumentSettings,
+        content: String,
+        version: i32,
+    ) -> ReadDocument {
         let mut document = Document {
             split: pgls_statement_splitter::split(""),
             diagnostics: Vec::new(),
             content,
-            generation,
+            // Given by `ReadDocument::open`.
+            generation: 0,
+            content_generation: 0,
             version,
-            cache: Arc::new(DocumentCache::new(generation)),
+            cache: Arc::new(DocumentCache::new(0)),
             suppressions: Suppressions::default(),
             project_key,
             settings_version,
@@ -112,7 +188,7 @@ impl Document {
             too_large: false,
         };
         document.read();
-        document
+        ReadDocument(document)
     }
 
     /// Splits the whole content, unless it is larger than `max_size`. Returns the previous
@@ -160,9 +236,9 @@ impl Document {
     /// Splits the whole content again after it changed from `old_content` or the settings
     /// changed, unlike [`Document::update_content`], which splits only around the change.
     /// Returns what is no longer current in the cache, for the caller to drop.
-    fn reread(&mut self, old_content: &str) -> StaleEntries {
+    fn reread(&mut self, old_content: &str, generations: &mut Generations) -> StaleEntries {
         let (old_script, old_split) = self.read();
-        self.generation = next_generation();
+        self.generation = generations.next();
         self.edited_at = Some(TextSize::from(0));
         let stale = self.cache.content_changed(
             ContentChange {
@@ -183,12 +259,19 @@ impl Document {
 
     /// Replaces the content of the document. Returns what the change invalidated in its cache,
     /// for the caller to drop, see [`StaleEntries::drop_in_background`].
-    pub(crate) fn update_content(&mut self, content: String, version: i32) -> StaleEntries {
+    pub(crate) fn update_content(
+        &mut self,
+        content: String,
+        version: i32,
+        generations: &mut Generations,
+    ) -> StaleEntries {
         // A content larger than `max_size` has no statements to split the other version from.
         if self.too_large || self.exceeds_max_size(&content) {
             let old_content = std::mem::replace(&mut self.content, content);
             self.version = version;
-            return self.reread(&old_content);
+            let stale = self.reread(&old_content, generations);
+            self.content_generation = self.generation;
+            return stale;
         }
         let migration_script = self.script(&content);
         // The text that is split is the content with the placeholders of the migration tool.
@@ -216,7 +299,8 @@ impl Document {
         let old_script = std::mem::replace(&mut self.migration_script, migration_script);
         let old_split = std::mem::replace(&mut self.split, split);
         self.version = version;
-        self.generation = next_generation();
+        self.generation = generations.next();
+        self.content_generation = self.generation;
         self.edited_at = Some(unchanged);
 
         let ranges = &self.split.ranges;
@@ -230,22 +314,6 @@ impl Document {
             },
             self.generation,
         );
-        // The statements around the change are new to the checks against the database, which
-        // only run on save, see `DatabaseResults`.
-        #[cfg(feature = "db")]
-        {
-            let after = old_split.ranges.len().saturating_sub(changed.end);
-            let added = changed.start..self.split.ranges.len().saturating_sub(after);
-            let text = self.text();
-            self.cache.statements_edited(
-                self.split
-                    .ranges
-                    .get(added)
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|range| text.get(std::ops::Range::<usize>::from(*range))),
-            );
-        }
         // The statements around the change that are no longer in the document drop what was
         // cached for them, with the statements of their function bodies. The other statements
         // have the same text as before.
@@ -276,6 +344,13 @@ impl Document {
         self.generation
     }
 
+    /// Which content this is: the generation of the last change of the content, which a change of
+    /// the settings keeps. `open_file` and `change_file` return it, and a read that names it only
+    /// works on this content, see [`super::state::FileSnapshot::document`].
+    pub(crate) fn content_generation(&self) -> u64 {
+        self.content_generation
+    }
+
     /// Where the last change of the content starts.
     pub(crate) fn edited_at(&self) -> Option<TextSize> {
         self.edited_at
@@ -286,16 +361,19 @@ impl Document {
         &self.cache
     }
 
-    /// Applies the migration tool, the template syntax and the size limit of the settings of
-    /// `project_key` at `settings_version`. Returns what the change invalidated in the cache, for
-    /// the caller to drop, see [`StaleEntries::drop_in_background`].
+    /// Applies the migration tool, the template syntax and the size limit of `settings`. Returns
+    /// what the change invalidated in the cache, for the caller to drop, see
+    /// [`StaleEntries::drop_in_background`].
     pub(crate) fn set_settings(
         &mut self,
-        project_key: ProjectKey,
-        settings_version: u64,
-        migration_tool: MigrationTool,
-        template: Template,
-        max_size: NonZeroU64,
+        DocumentSettings {
+            project_key,
+            settings_version,
+            migration_tool,
+            template,
+            max_size,
+        }: DocumentSettings,
+        generations: &mut Generations,
     ) -> StaleEntries {
         self.project_key = project_key;
         self.settings_version = settings_version;
@@ -307,7 +385,7 @@ impl Document {
             // Settings change rarely, so the copy is cheaper than keeping the statements' texts
             // apart from the content.
             let content = self.content.clone();
-            return self.reread(&content);
+            return self.reread(&content, generations);
         }
         let migration_script = self.script(&self.content);
         let resplit = migration_script.preprocessed != self.migration_script.preprocessed;
@@ -323,7 +401,7 @@ impl Document {
         // new settings before they reached the document, so the document gets a new generation:
         // requests that still run with the old tool are outdated and don't cache what they
         // compute. The parse results only depend on the text, and stay.
-        self.generation = next_generation();
+        self.generation = generations.next();
         let stale = self.cache.content_changed(
             ContentChange {
                 unchanged: TextSize::from(0),
@@ -354,16 +432,6 @@ impl Document {
         settings_version: u64,
     ) -> bool {
         self.project_key == project_key && self.settings_version == settings_version
-    }
-
-    /// Whether the document has the settings of `project_key` at `settings_version` or at a
-    /// later version.
-    pub(crate) fn has_settings_since(
-        &self,
-        project_key: ProjectKey,
-        settings_version: u64,
-    ) -> bool {
-        self.project_key == project_key && self.settings_version >= settings_version
     }
 
     pub(crate) fn project_key(&self) -> ProjectKey {
@@ -418,16 +486,6 @@ impl Document {
     /// The ranges of the top-level statements, in file order.
     pub(crate) fn statement_ranges(&self) -> &[TextRange] {
         &self.split.ranges
-    }
-
-    /// The text and the range of each top-level statement, in file order.
-    #[cfg(feature = "db")]
-    pub(crate) fn top_level_statements(&self) -> impl Iterator<Item = (&str, TextRange)> {
-        let text = self.text();
-        self.split
-            .ranges
-            .iter()
-            .filter_map(|range| Some((text.get(std::ops::Range::<usize>::from(*range))?, *range)))
     }
 
     pub(crate) fn get_document_content(&self) -> &str {
@@ -503,7 +561,8 @@ impl Document {
         let Some(gap) = content.get(usize::from(range.end())..gap_end) else {
             return Some(Terminator::Semicolon);
         };
-        let ends_at_meta_command = pgls_lexer::lex(gap)
+        let ends_at_meta_command = pgls_lexer::Lexer::without_copy_data(gap)
+            .lex()
             .tokens()
             .find(|kind| !kind.is_trivia())
             .is_some_and(|kind| kind == SyntaxKind::META_COMMAND);
@@ -535,18 +594,6 @@ impl Document {
     /// Cost: finding the embedded statements parses each top-level statement on a cold cache.
     pub(crate) fn statements(&self) -> impl Iterator<Item = DocumentStatement> + '_ {
         self.statements_in(&self.split.ranges)
-    }
-
-    /// The statements from the first top-level statement that starts at or after `offset` on.
-    pub(crate) fn statements_from(
-        &self,
-        offset: TextSize,
-    ) -> impl Iterator<Item = DocumentStatement> + '_ {
-        let first = self
-            .split
-            .ranges
-            .partition_point(|range| range.start() < offset);
-        self.statements_in(self.split.ranges.get(first..).unwrap_or_default())
     }
 
     /// The statements that contain `position`, outermost first: the top-level statement, and the
@@ -585,6 +632,77 @@ impl Document {
             .filter(move |stmt| stmt.completes_at(position))
     }
 
+    /// The statement that a completion at `position` in `stmt` completes, with its tree: `stmt`,
+    /// unless `position` is in the body of the PL/pgSQL function that the top-level statement
+    /// `stmt` creates, or of the `DO` block it is.
+    ///
+    /// At the start of a statement of the body and at the type of a declaration, the statement
+    /// is the word at `position`, with where it is, see [`PlpgsqlBody::slot_at`]. Elsewhere, if
+    /// the body compiles, its statements and expressions are embedded statements, and the rest
+    /// of it is PL/pgSQL, where nothing is completed: keywords, labels and names. If it doesn't,
+    /// like while a statement is typed, the statement or expression at `position` is read from
+    /// the text of the body, with the variables declared before it, see
+    /// [`PlpgsqlBody::uncompiled_at`]. Only completions see these statements, and their trees
+    /// aren't cached: their text changes with every keystroke, and nothing removes them from the
+    /// cache.
+    ///
+    /// Cost: the cached body of `stmt`, and a lookup of the word at `position` in its split. At
+    /// a word or in a body that doesn't compile, a tree-sitter parse of the statement at
+    /// `position`.
+    pub(crate) fn completion_statement(
+        &self,
+        stmt: DocumentStatement,
+        position: TextSize,
+    ) -> Option<(
+        DocumentStatement,
+        Arc<tree_sitter::Tree>,
+        Option<PlpgsqlSlot>,
+    )> {
+        let body = if stmt.is_embedded() {
+            None
+        } else {
+            self.cache
+                .plpgsql(&stmt.id, self.generation)
+                .filter(|body| (body.range() + stmt.range.start()).contains_inclusive(position))
+                .map(|body| (self.parse(&stmt), body))
+        };
+        let Some((parsed, body)) = body else {
+            let tree = self.tree(&stmt);
+            return Some((stmt, tree, None));
+        };
+        if let Some((word, slot)) = body.slot_at(position - stmt.range.start()) {
+            let word = DocumentStatement {
+                id: stmt.id.create_child(&word.sql),
+                range: word.range + stmt.range.start(),
+                offsets: word.offsets,
+                kind: Some(word.kind),
+                function: None,
+            };
+            let tree = self.cache.uncached_tree(&word.id);
+            return Some((word, tree, Some(slot)));
+        }
+        if body.function().is_some() {
+            return None;
+        }
+        let ast = parsed.as_ref().as_ref().ok()?;
+        let UncompiledStatement {
+            statement,
+            blocks,
+            labels,
+        } = body.uncompiled_at(position - stmt.range.start())?;
+        let function =
+            pgls_resolve::FunctionContext::uncompiled_plpgsql(ast, &body, blocks, labels);
+        let uncompiled = DocumentStatement {
+            id: stmt.id.create_child(&statement.sql),
+            range: statement.range + stmt.range.start(),
+            offsets: statement.offsets,
+            kind: Some(statement.kind),
+            function: function.map(Arc::new),
+        };
+        let tree = self.cache.uncached_tree(&uncompiled.id);
+        Some((uncompiled, tree, None))
+    }
+
     /// The first statement with the id `id`. Only the top-level statement that it is or that it
     /// is embedded in is parsed.
     ///
@@ -614,10 +732,12 @@ impl Document {
                 .cache
                 .embedded(&root_id, self.generation)
                 .iter()
-                .map(|embedded| DocumentStatement {
+                .map(|(embedded, function)| DocumentStatement {
                     id: root_id.create_child(&embedded.sql),
                     range: embedded.range + range.start(),
                     offsets: embedded.offsets.clone(),
+                    kind: Some(embedded.kind),
+                    function: function.clone(),
                 })
                 .collect();
             std::iter::once(DocumentStatement::top_level(root_id, *range)).chain(embedded)
@@ -640,26 +760,116 @@ impl Document {
         self.cache.tree(&stmt.id, self.generation)
     }
 
-    /// The SQL function whose body `id` is a statement of. Its parameters are in scope there.
-    pub(crate) fn function(&self, id: &StatementId) -> Option<pgls_resolve::FunctionContext> {
-        let parent = self.cache.parse(&id.parent()?, self.generation);
-        let Ok(pgls_query::NodeEnum::CreateFunctionStmt(create_fn)) = parent.as_ref().as_deref()
-        else {
-            return None;
-        };
-        pgls_resolve::FunctionContext::from_create_function(create_fn)
+    /// The body of the PL/pgSQL function that `stmt` creates, or of the PL/pgSQL `DO` block it
+    /// is, split and compiled, see [`PlpgsqlBody::of`]: the one the walk and the analyser read,
+    /// cached per text of the statement. `None` for other statements and where the body isn't
+    /// found.
+    ///
+    /// Cost: a lookup for a body that was read; else a scan of the statement, a split of the
+    /// body and one compilation (two for a type that libpg_query doesn't know).
+    pub(crate) fn plpgsql_body(&self, stmt: &DocumentStatement) -> Option<Arc<PlpgsqlBody>> {
+        self.cache.plpgsql(&stmt.id, self.generation)
+    }
+
+    /// Where the datums of the PL/pgSQL function that the top-level statement `stmt` creates,
+    /// or of the `DO` block it is, are declared in the document, by `dno`: the parameters by
+    /// their name in the signature, the variables that the body declares by their name in the
+    /// body. `None` for one that isn't found, like `found`. `None` if `stmt` is neither or its
+    /// body doesn't compile.
+    ///
+    /// Cost: O(statement), to locate the declarations of the body, see [`PlpgsqlBody::locate`].
+    /// The body is cached.
+    pub(crate) fn plpgsql_declarations(
+        &self,
+        stmt: &DocumentStatement,
+    ) -> Option<Vec<Option<TextRange>>> {
+        let body = self.cache.plpgsql(&stmt.id, self.generation)?;
+        let function = body.function()?;
+        // The parameters are the first datums. A `DO` block has none.
+        let parameters = body.parameter_names();
+        let locations = body.locate(function);
+        let declarations = locations
+            .variables
+            .iter()
+            .enumerate()
+            .map(|(dno, variable)| {
+                let name = match parameters.get(dno) {
+                    Some(parameter) => *parameter,
+                    None => variable.name,
+                };
+                name.map(|name| stmt.document_range(name))
+            })
+            .collect();
+        Some(declarations)
+    }
+
+    /// What the walks take of every statement of the document, see [`Self::walk_input`]: built
+    /// once per generation of the content, and shared by the analysis and the walks of the
+    /// editor features, see [`DocumentCache::walk_input`]. `None` if `should_stop` said to stop
+    /// before it was built.
+    ///
+    /// Cost: what is cached is shared. Otherwise O(statements) parse-cache lookups and a scan of
+    /// each statement's text for its parameters, about 20 ms at 20k top-level statements (40k
+    /// lines, release build).
+    pub(crate) fn document_walk_input(
+        &self,
+        should_stop: &dyn Fn() -> bool,
+    ) -> Option<Arc<DocumentWalkInput>> {
+        self.cache.walk_input(self.generation, || {
+            let mut stmts = Vec::new();
+            let mut syntax_errors = Vec::new();
+            let mut unparsable = Vec::new();
+            for (i, stmt) in self.statements().enumerate() {
+                if (i + 1).is_multiple_of(STOP_CHECK_INTERVAL) && should_stop() {
+                    return None;
+                }
+                let StatementWalkInput {
+                    analysable,
+                    syntax_error,
+                    unparsable: skipped,
+                } = self.walk_input(stmt);
+                stmts.extend(analysable);
+                syntax_errors.extend(syntax_error);
+                unparsable.extend(skipped);
+            }
+            Some(DocumentWalkInput {
+                stmts: stmts.into(),
+                syntax_errors,
+                unparsable,
+            })
+        })
     }
 
     /// What the walk takes of `stmt`: the statement if it parses, its syntax error, and the
-    /// statement again if it is a top-level statement that doesn't parse.
+    /// statement again if it is a top-level statement that doesn't parse. A statement of a
+    /// PL/pgSQL body has no syntax error of its own, since the body compiled: one that doesn't
+    /// parse, or whose function can't be read, is left out. Constant dynamic SQL, which
+    /// Postgres only parses when it runs, has its own.
     pub(crate) fn walk_input(&self, stmt: DocumentStatement) -> StatementWalkInput {
-        let DocumentStatement { id, range, offsets } = stmt;
+        let plpgsql = stmt.is_plpgsql();
+        let dynamic = stmt.kind == Some(EmbeddedKind::PlpgsqlDynamicStatement);
+        let DocumentStatement {
+            id,
+            range,
+            offsets,
+            function,
+            kind,
+            ..
+        } = stmt;
+        if plpgsql && function.is_none() {
+            return StatementWalkInput {
+                analysable: None,
+                syntax_error: None,
+                unparsable: None,
+            };
+        }
         let maybe_node = self.cache.parse(&id, self.generation);
 
+        let mut plpgsql_body = None;
         let (ast_option, syntax_error) = match &*maybe_node {
             Ok(node) => {
-                let plpgsql_result = self.cache.plpgsql_parse(&id, self.generation);
-                if let Some(Err(diag)) = plpgsql_result {
+                plpgsql_body = self.cache.plpgsql(&id, self.generation);
+                if let Some(diag) = plpgsql_body.as_deref().and_then(PlpgsqlBody::syntax_error) {
                     // offset the pgpsql diagnostic from the parent statement start
                     let span = diag.location().span.map(|sp| sp + range.start());
                     (Some(node.clone()), Some(diag.span(span.unwrap_or(range))))
@@ -667,6 +877,7 @@ impl Document {
                     (Some(node.clone()), None)
                 }
             }
+            Err(_) if plpgsql && !dynamic => (None, None),
             Err(diag) => (None, Some(diag.clone().span(range))),
         };
         // A template placeholder that can't be read where it is makes the statement a syntax
@@ -687,30 +898,21 @@ impl Document {
                 sql: id.content().to_owned(),
             });
 
-        let function = self.function(&id);
-
         StatementWalkInput {
             analysable: ast_option.map(|root| {
-                let conversion =
-                    pgls_lexer::convert_to_positional_params_with_metadata(id.content());
-                // A placeholder after a type name, like psql's `at :x` or Go's `at %s`, is what
-                // the host writes there, not the typed literal that libpg_query reads.
-                let literal_placeholder = !conversion.value_replacements.is_empty()
-                    && root
-                        .literal_parameters()
-                        .any(|param| conversion.replaces_value(param.number));
+                let parameters = self.cache.parameters(&id, self.generation);
                 AnalysableStatement {
                     offsets,
+                    kind,
                     ..AnalysableStatement::new(root, range).with_sql(id.content())
                 }
-                .with_function(function)
-                .with_identifier_parameters(conversion.has_identifier_parameters)
-                // psql fills in the string of a `:'name'` when it runs the statement.
+                .with_function(function.as_deref().cloned())
+                .with_plpgsql(plpgsql_body)
+                .with_identifier_parameters(parameters.identifier_parameters)
                 // Two arguments of a template that got the same placeholder are one parameter.
                 .with_unknown_values(
-                    self.touches_unknown_value(range)
-                        || !conversion.string_replacements.is_empty()
-                        || literal_placeholder
+                    parameters.unknown_values
+                        || self.touches_unknown_value(range)
                         || self
                             .preprocessed()
                             .is_some_and(|preprocessed| preprocessed.shares_names_in(range)),
@@ -720,6 +922,17 @@ impl Document {
             unparsable,
         }
     }
+}
+
+/// What the walks take of all statements of a document, in file order, see
+/// [`Document::document_walk_input`].
+pub(crate) struct DocumentWalkInput {
+    /// The statements that parse, in the order of [`Document::statements`].
+    pub stmts: Arc<[AnalysableStatement]>,
+    /// Why statements don't parse, see [`StatementWalkInput::syntax_error`].
+    pub syntax_errors: Vec<SyntaxDiagnostic>,
+    /// The top-level statements that don't parse.
+    pub unparsable: Vec<UnparsableStatement>,
 }
 
 /// What the walk takes of a statement, see [`Document::walk_input`].
@@ -745,6 +958,11 @@ pub(crate) struct DocumentStatement {
     /// to the start of `range`. They only differ for embedded statements whose text isn't the
     /// source text, like a function body with escaped quotes.
     offsets: OffsetMap,
+    /// What an embedded statement is, `None` for a top-level statement.
+    kind: Option<EmbeddedKind>,
+    /// The function whose body the statement is in, see
+    /// [`Embedded`](super::document_cache::Embedded).
+    function: Option<Arc<pgls_resolve::FunctionContext>>,
 }
 
 impl DocumentStatement {
@@ -753,7 +971,29 @@ impl DocumentStatement {
             id,
             range,
             offsets: OffsetMap::default(),
+            kind: None,
+            function: None,
         }
+    }
+
+    /// Whether the statement is a statement or an expression of a PL/pgSQL body. The formatter
+    /// and executing a statement skip them: their SQL refers to the function's variables.
+    pub(crate) fn is_plpgsql(&self) -> bool {
+        self.kind.is_some_and(EmbeddedKind::is_plpgsql)
+    }
+
+    /// The function whose body the statement is in: its parameters, and in a PL/pgSQL body the
+    /// names in scope at the statement.
+    pub(crate) fn function(&self) -> Option<&pgls_resolve::FunctionContext> {
+        self.function.as_deref()
+    }
+
+    /// Whether the statement is an expression of a PL/pgSQL body with nothing typed after its
+    /// head yet, like `x := ;` or `perform ;`, which PL/pgSQL compiles. It ends right after its
+    /// head, and its text is only the `SELECT` that stands for it, see
+    /// [`EmbeddedStatement::into_select`](pgls_query_ext::function_body::EmbeddedStatement::into_select).
+    fn is_plpgsql_head(&self) -> bool {
+        self.is_plpgsql() && self.id.content().trim_end().eq_ignore_ascii_case("select")
     }
 
     /// The id of the statement, which clients pass back to execute it.
@@ -811,8 +1051,16 @@ impl DocumentStatement {
     /// ```sql
     /// select * from users; | <-- no autocompletions here.
     /// ```
+    ///
+    /// A statement or expression of a PL/pgSQL body ends before the `;` or keyword that follows
+    /// it, so it only completes up to its end, unless nothing is typed after its head yet, see
+    /// [`Self::is_plpgsql_head`]: like an unterminated statement, it then completes the token
+    /// written after it.
     fn completes_at(&self, position: TextSize) -> bool {
         let range = self.range;
+        if self.is_plpgsql() && !self.is_plpgsql_head() {
+            return range.contains_inclusive(position);
+        }
         let measuring_range = if self.id.content().ends_with(';') {
             range
         } else {
@@ -895,9 +1143,23 @@ fn split_diagnostics(split: &SplitResult) -> Vec<SDiagnostic> {
 mod tests {
     use super::*;
     use pgls_line_index::{LineIndex, PositionEncoding, WideEncoding, WideLineCol};
+    use pgls_test_utils::scaling::{CpuTime, LinearTime};
     use proptest::prelude::*;
 
     impl Document {
+        /// The kind, source text and parsed text of each embedded statement.
+        fn embedded(&self) -> Vec<(EmbeddedKind, &str, String)> {
+            self.statements()
+                .filter_map(|stmt| {
+                    Some((
+                        stmt.kind?,
+                        &self.text()[stmt.range()],
+                        stmt.id().content().to_owned(),
+                    ))
+                })
+                .collect()
+        }
+
         /// The walk input of every statement.
         fn walk_inputs(&self) -> Vec<StatementWalkInput> {
             self.statements()
@@ -910,13 +1172,16 @@ mod tests {
         /// embedded statements and parse results from the cache, and every range inside the text.
         fn equals_a_fresh_document(&self) -> Result<(), TestCaseError> {
             let fresh = Document::open(
-                self.project_key,
-                self.settings_version,
-                self.migration_tool,
-                self.template,
-                self.max_size,
+                DocumentSettings {
+                    project_key: self.project_key,
+                    settings_version: self.settings_version,
+                    migration_tool: self.migration_tool,
+                    template: self.template,
+                    max_size: self.max_size,
+                },
                 self.content.clone(),
                 self.version,
+                &mut Generations::default(),
             );
             let text = self.text();
             prop_assert_eq!(text, fresh.text());
@@ -1122,14 +1387,18 @@ mod tests {
             events in proptest::collection::vec(DocumentEvent::arbitrary(), 1..12),
         ) {
             let mut content = content;
+            let mut generations = Generations::default();
             let mut d = Document::open(
-                ProjectKey::default(),
-                0,
-                tool,
-                template,
-                max_size,
+                DocumentSettings {
+                    project_key: ProjectKey::default(),
+                    settings_version: 0,
+                    migration_tool: tool,
+                    template,
+                    max_size,
+                },
                 content.clone(),
                 0,
+                &mut generations,
             );
             d.equals_a_fresh_document()?;
             for (version, event) in (1..).zip(events) {
@@ -1138,15 +1407,19 @@ mod tests {
                         for change in &changes {
                             change.apply(&mut content);
                         }
-                        d.update_content(content.clone(), version).drop_in_background();
+                        d.update_content(content.clone(), version, &mut generations)
+                            .drop_in_background();
                     }
                     DocumentEvent::Settings(tool, template, max_size) => {
                         d.set_settings(
-                            ProjectKey::default(),
-                            version.unsigned_abs().into(),
-                            tool,
-                            template,
-                            max_size,
+                            DocumentSettings {
+                                project_key: ProjectKey::default(),
+                                settings_version: version.unsigned_abs().into(),
+                                migration_tool: tool,
+                                template,
+                                max_size,
+                            },
+                            &mut generations,
                         )
                         .drop_in_background();
                     }
@@ -1165,7 +1438,7 @@ mod tests {
     IMMUTABLE
     RETURNS NULL ON NULL INPUT;";
 
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         let stmts = d.statements().collect::<Vec<_>>();
 
@@ -1177,7 +1450,7 @@ mod tests {
     fn sql_function_body_sees_the_parameters() {
         let input =
             "CREATE FUNCTION add(a int, b int) RETURNS int AS 'SELECT a + $2;' LANGUAGE sql;";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         let results = d.walk_inputs();
 
@@ -1200,7 +1473,7 @@ mod tests {
     #[test]
     fn sql_function_body_with_several_statements() {
         let input = "create function f(a int) returns int language sql as $$\n  insert into t values (a);\n  select a;\n$$;";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         let results = d.walk_inputs();
 
@@ -1233,7 +1506,7 @@ mod tests {
             "create function return(p int) returns int return p + 1;",
             "create function f(return int) returns int return return + 1;",
         ] {
-            let d = Document::new(input.to_string(), 1);
+            let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
             let results = d.walk_inputs();
 
@@ -1248,7 +1521,7 @@ mod tests {
     #[test]
     fn empty_sql_function_body_has_no_syntax_error() {
         let input = "create function f() returns void language sql as $$ $$;";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         let results = d.walk_inputs();
 
@@ -1270,7 +1543,7 @@ BEGIN
 END;
 $$;";
 
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
         let results = d.walk_inputs();
 
         assert_eq!(results.len(), 1);
@@ -1291,6 +1564,62 @@ $$;";
         );
     }
 
+    /// The body of a `DO` block is read once: the walk, the analyser and the formatter share it.
+    #[test]
+    fn a_do_block_body_is_compiled_once() {
+        let input = "do $$\nbegin\n  retrun;\nend $$;";
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
+
+        let results = d.walk_inputs();
+
+        assert_eq!(results.len(), 1);
+        let walked = results[0].analysable.as_ref().unwrap().plpgsql.clone();
+        let stmt = d.statements().next().unwrap();
+        let formatted = d.plpgsql_body(&stmt);
+        assert!(
+            walked
+                .zip(formatted)
+                .is_some_and(|(walked, formatted)| Arc::ptr_eq(&walked, &formatted))
+        );
+        let diagnostic = results[0].syntax_error.as_ref().expect("a syntax error");
+        let span = diagnostic.location().span.expect("a span");
+        assert_eq!(&input[span], "retrun");
+    }
+
+    #[test]
+    fn plpgsql_syntax_errors_are_at_their_line() {
+        // The error is on line 3 of the body, counted from the line of its opening quote.
+        for (input, near) in [
+            (
+                "select 1;\ncreate function f() returns void language plpgsql as $$\nbegin\n  raise notice 'x' 'y';\nend $$;",
+                "'y'",
+            ),
+            (
+                "select 1;\r\ncreate function f() returns void language plpgsql as $body$\r\nbegin\r\n  raise notice 'x' 'y';\r\nend $body$;",
+                "'y'",
+            ),
+            (
+                "select 1;\ncreate function f() returns void language plpgsql as 'begin\n  null;\n  raise notice ''x'' ''y'';\nend';",
+                "''y''",
+            ),
+            (
+                "select 1;\ncreate function f() returns void language plpgsql as $$\nbegin null;\n  retur 1;\nend $$;",
+                "retur",
+            ),
+        ] {
+            let d = Document::new(input.to_string(), 1, &mut Generations::default());
+            let results = d.walk_inputs();
+            let diagnostic = results[1].syntax_error.as_ref().expect(input);
+            let span = diagnostic.location().span.expect("a span");
+            assert_eq!(&input[span], near, "{input}");
+            let index = LineIndex::new(input);
+            let body_start = TextSize::try_from(input.find(" as ").unwrap()).unwrap();
+            let body_line = index.line_col(body_start).unwrap().line;
+            let line = index.line_col(span.start()).unwrap().line;
+            assert_eq!(line - body_line + 1, 3, "{input}");
+        }
+    }
+
     #[test]
     fn walk_input_of_a_valid_plpgsql_function() {
         let input = "
@@ -1305,10 +1634,20 @@ BEGIN
 END;
 $$;";
 
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
         let results = d.walk_inputs();
 
-        assert_eq!(results.len(), 1);
+        // The function, and the expressions `5` and `x * 2` of its body, with `x` in scope.
+        assert_eq!(results.len(), 3);
+        let expressions: Vec<_> = results[1..]
+            .iter()
+            .map(|input| {
+                let stmt = input.analysable.as_ref().unwrap();
+                assert!(stmt.is_plpgsql() && input.syntax_error.is_none());
+                stmt.sql.as_deref().unwrap()
+            })
+            .collect();
+        assert_eq!(expressions, ["SELECT 5", "SELECT x * 2"]);
         let StatementWalkInput {
             analysable: ast,
             syntax_error: diagnostic,
@@ -1334,7 +1673,7 @@ BEGIN
 END;
 $$;";
 
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         let results1 = d.walk_inputs();
         assert_eq!(results1.len(), 1);
@@ -1350,7 +1689,7 @@ $$;";
     #[test]
     fn statements_have_their_text_and_range() {
         let input = "SELECT 1; INSERT INTO users VALUES (1);";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         let results = d.statements().collect::<Vec<_>>();
         assert_eq!(results.len(), 2);
@@ -1365,7 +1704,7 @@ $$;";
     #[test]
     fn hstore_delete_function_has_no_syntax_diagnostic() {
         let input = "SELECT delete(resource_attributes, 'gen_ai.system');";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         assert!(d.document_diagnostics().is_empty());
 
@@ -1378,7 +1717,7 @@ $$;";
     #[test]
     fn statements_parse_or_have_a_syntax_error() {
         let input = "SELECT 1; INVALID SYNTAX HERE;";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         let results = d.statements().collect::<Vec<_>>();
         assert_eq!(results.len(), 2);
@@ -1401,10 +1740,11 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;";
 
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
         let results = d.statements().collect::<Vec<_>>();
 
-        assert_eq!(results.len(), 1);
+        // The function and the expression `42` of its body.
+        assert_eq!(results.len(), 2);
         assert!(d.parse(&results[0]).is_ok());
         assert_eq!(d.tree(&results[0]).root_node().kind(), "program");
     }
@@ -1413,7 +1753,7 @@ $$ LANGUAGE plpgsql;";
     fn statements_of_a_sql_function_body_parse() {
         let input =
             "CREATE FUNCTION add(a int, b int) RETURNS int AS 'SELECT $1 + $2;' LANGUAGE sql;";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         let results = d.statements().collect::<Vec<_>>();
         assert_eq!(results.len(), 2);
@@ -1426,9 +1766,251 @@ $$ LANGUAGE plpgsql;";
     }
 
     #[test]
+    fn statements_of_a_plpgsql_body_are_embedded() {
+        use EmbeddedKind::{PlpgsqlExpression as Expression, PlpgsqlStatement as Statement};
+        let input = "select 1;
+create function f(n int) returns int language plpgsql as $$
+declare
+  total int := n * 2;
+begin
+  select count(*) into total from t where a = n;
+  if total > 0 then
+    begin
+      insert into log values (total);
+    end;
+  end if;
+  return total + 1;
+end $$;";
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
+        assert_eq!(
+            d.embedded(),
+            [
+                // Expressions are `SELECT`s of their value.
+                (Expression, "n * 2", "SELECT n * 2".to_owned()),
+                (
+                    Statement,
+                    "select count(*) into total from t where a = n",
+                    // PL/pgSQL blanks the `INTO` target.
+                    "select count(*)            from t where a = n".to_owned()
+                ),
+                (Expression, "total > 0", "SELECT total > 0".to_owned()),
+                (
+                    Statement,
+                    "insert into log values (total)",
+                    "insert into log values (total)".to_owned()
+                ),
+                (Expression, "total + 1", "SELECT total + 1".to_owned()),
+            ]
+        );
+
+        let input = "create function f() returns void language plpgsql as 'declare x text := ''a''; begin if x = ''b'' then perform 1; end if; end';";
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
+        assert_eq!(
+            d.embedded(),
+            [
+                (Expression, "''a''", "SELECT 'a'".to_owned()),
+                (Expression, "x = ''b''", "SELECT x = 'b'".to_owned()),
+                (Statement, "perform 1", "SELECT 1".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn constant_dynamic_sql_of_a_plpgsql_body_is_embedded() {
+        use EmbeddedKind::{PlpgsqlDynamicStatement as Dynamic, PlpgsqlExpression as Expression};
+        let input = "create function f(n int) returns setof int language plpgsql as $$
+declare r record;
+begin
+  execute 'insert into t values ($1); delete from u' using n;
+  for r in execute 'select a from t' loop end loop;
+  return query execute E'select \\'x\\'';
+  execute 'select ' || n;
+end $$;";
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
+        assert_eq!(
+            d.embedded(),
+            [
+                (
+                    Expression,
+                    "'insert into t values ($1); delete from u'",
+                    "SELECT 'insert into t values ($1); delete from u'".to_owned()
+                ),
+                (
+                    Dynamic,
+                    "insert into t values ($1);",
+                    "insert into t values ($1);".to_owned()
+                ),
+                (Dynamic, "delete from u", "delete from u".to_owned()),
+                (Expression, "n", "SELECT n".to_owned()),
+                (
+                    Expression,
+                    "'select a from t'",
+                    "SELECT 'select a from t'".to_owned()
+                ),
+                (Dynamic, "select a from t", "select a from t".to_owned()),
+                (
+                    Expression,
+                    "E'select \\'x\\''",
+                    "SELECT E'select \\'x\\''".to_owned()
+                ),
+                (Dynamic, "select \\'x\\'", "select 'x'".to_owned()),
+                (
+                    Expression,
+                    "'select ' || n",
+                    "SELECT 'select ' || n".to_owned()
+                ),
+            ]
+        );
+        // Its statements are walked, and see none of the function's names.
+        let walked: Vec<_> = d
+            .walk_inputs()
+            .into_iter()
+            .filter_map(|input| input.analysable)
+            .filter(|stmt| stmt.sql.as_deref() == Some("select a from t"))
+            .collect();
+        let [stmt] = walked.as_slice() else {
+            panic!("{walked:?}");
+        };
+        assert!(stmt.is_plpgsql());
+        let function = stmt.function.as_ref().unwrap();
+        assert!(function.params.is_empty());
+        assert!(
+            function
+                .plpgsql
+                .as_ref()
+                .unwrap()
+                .names
+                .variables
+                .is_empty()
+        );
+
+        // In a quoted body, the quotes of the constant are doubled again.
+        let input = "create function f() returns void language plpgsql as 'begin execute ''select ''''a''''''; end';";
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
+        assert_eq!(
+            d.embedded()
+                .into_iter()
+                .filter(|(kind, ..)| *kind == Dynamic)
+                .collect::<Vec<_>>(),
+            [(Dynamic, "select ''''a''''", "select 'a'".to_owned())]
+        );
+    }
+
+    #[test]
+    fn constant_dynamic_sql_has_syntax_errors() {
+        let input = "create function f() returns void language plpgsql as $$
+begin
+  execute 'select from from';
+end $$;";
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
+        let errors: Vec<_> = d
+            .walk_inputs()
+            .into_iter()
+            .filter_map(|input| input.syntax_error)
+            .map(|error| &input[error.location().span.expect("a span")])
+            .collect();
+        assert_eq!(errors, ["select from from"]);
+    }
+
+    #[test]
+    fn identical_expressions_of_a_plpgsql_body_are_separate_statements() {
+        let input = "create function f(n int) returns int language plpgsql as $$
+begin
+  if n > 0 then return 1; end if;
+  if n > 0 then return 2; end if;
+  return 3;
+end $$;";
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
+        let checks: Vec<_> = d
+            .statements()
+            .filter(|stmt| d.sql(stmt) == "SELECT n > 0")
+            .collect();
+        let [first, second] = checks.as_slice() else {
+            panic!("{checks:?}");
+        };
+        // The id is the text: both share the cached parse result, and their ranges tell them
+        // apart.
+        assert_eq!(first.id(), second.id());
+        assert!(Arc::ptr_eq(&d.parse(first), &d.parse(second)));
+        assert_ne!(first.range(), second.range());
+        assert_eq!(&input[first.range()], "n > 0");
+        assert_eq!(&input[second.range()], "n > 0");
+        assert!(first.range().end() <= second.range().start());
+    }
+
+    #[test]
+    fn statements_of_a_plpgsql_body_are_walked_but_not_executed() {
+        let input = "create function f(n int) returns int language plpgsql as $$
+begin
+  insert into log values (n);
+  return n + 1;
+end $$;";
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
+        let statements: Vec<_> = d.statements().collect();
+        assert_eq!(statements.len(), 3, "{statements:?}");
+        for stmt in &statements[1..] {
+            assert!(stmt.is_plpgsql());
+            let input = d.walk_input(stmt.clone());
+            let analysable = input.analysable.expect("the walk gets the statement");
+            assert!(analysable.is_plpgsql(), "{analysable:?}");
+            assert!(input.syntax_error.is_none() && input.unparsable.is_none());
+        }
+        let cursor = TextSize::try_from(input.find("log").unwrap()).unwrap();
+        let actions = crate::features::code_actions::execute_statement::execute_statement_actions(
+            &d, cursor, None,
+        );
+        assert_eq!(actions.len(), 1, "only the function: {actions:?}");
+    }
+
+    /// Locating the statements of PL/pgSQL bodies takes O(body), once per function: functions
+    /// with five statements and expressions each. In a release build, 20,000 such functions take
+    /// 1.3 s the first time, 0.5 s of it to locate their statements, and 11 ms once they are
+    /// cached.
+    #[test]
+    fn plpgsql_bodies_are_located_in_linear_time() {
+        LinearTime::new(
+            "locating PL/pgSQL statements",
+            |functions| {
+                let input = (0..functions)
+                    .map(|i| {
+                        format!(
+                            "create function f{i}(a int) returns int language plpgsql as $$
+declare
+  b int := a + {i};
+begin
+  insert into t values (a);
+  if b > 0 then
+    return b + 1;
+  end if;
+  return a * 2;
+end $$;\n"
+                        )
+                    })
+                    .collect::<String>();
+                (functions, input)
+            },
+            |(functions, input)| {
+                let input = input.clone();
+                let start = CpuTime::now();
+                let d = Document::new(input, 1, &mut Generations::default());
+                let statements = d.statements().count();
+                let elapsed = start.elapsed();
+                assert_eq!(statements, functions * 6);
+                // The second time, the statements are cached.
+                let start = CpuTime::now();
+                assert_eq!(d.statements().count(), statements);
+                assert!(start.elapsed() < elapsed, "{:?}", start.elapsed());
+                elapsed
+            },
+        )
+        .calibrated_to(std::time::Duration::from_millis(30))
+        .assert();
+    }
+
+    #[test]
     fn statements_near_a_completion() {
         let input = "SELECT * FROM users; INSERT INTO";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         // No completions after the semicolon of the first statement.
         assert_eq!(d.statements_near(20.into()).count(), 0);
@@ -1443,7 +2025,7 @@ $$ LANGUAGE plpgsql;";
     fn statements_at_yields_the_statements_at_the_position() {
         let input =
             "select 1;\ncreate function f() returns int language sql as 'select 2;';\nselect 3;";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
         let at = |needle: &str| {
             let position = TextSize::try_from(input.find(needle).unwrap()).unwrap();
             d.statements_at(position)
@@ -1472,14 +2054,15 @@ $$ LANGUAGE plpgsql;";
 
     #[test]
     fn keeps_the_parsed_statements_that_are_still_in_the_document() {
-        let mut d = Document::new("select 1;\nselect 2;".to_string(), 1);
+        let mut generations = Generations::default();
+        let mut d = Document::new("select 1;\nselect 2;".to_string(), 1, &mut generations);
         let first = StatementId::new("select 1;");
         let second = StatementId::new("select 2;");
         let first_ast = d.cache.parse(&first, d.generation);
         let second_ast = d.cache.parse(&second, d.generation);
         let first_tree = d.cache.tree(&first, d.generation);
 
-        d.update_content("select 1;\nselect 3;".to_string(), 2)
+        d.update_content("select 1;\nselect 3;".to_string(), 2, &mut generations)
             .drop_in_background();
 
         assert!(Arc::ptr_eq(
@@ -1501,7 +2084,7 @@ $$ LANGUAGE plpgsql;";
     fn statement_finds_the_statement_with_the_id() {
         let input =
             "SELECT 1; SELECT 2;\ncreate function f() returns int language sql as 'select 3;';";
-        let d = Document::new(input.to_string(), 1);
+        let d = Document::new(input.to_string(), 1, &mut Generations::default());
 
         let all = d.statements().collect::<Vec<_>>();
         assert_eq!(all.len(), 4);
@@ -1555,13 +2138,14 @@ $$ LANGUAGE plpgsql;";
             .map(|i| statements[i % statements.len()])
             .collect::<Vec<_>>()
             .join("\n");
-        let mut d = Document::new(content.clone(), 0);
+        let mut generations = Generations::default();
+        let mut d = Document::new(content.clone(), 0, &mut generations);
         for version in 1..1_000 {
             let at = below(content.len() + 1);
             let end = (at + below(20)).min(content.len());
             let inserted = snippets[below(snippets.len())];
             content = format!("{}{inserted}{}", &content[..at], &content[end..]);
-            d.update_content(content.clone(), version)
+            d.update_content(content.clone(), version, &mut generations)
                 .drop_in_background();
 
             let whole = pgls_statement_splitter::split(&content);
@@ -1598,30 +2182,22 @@ $$ LANGUAGE plpgsql;";
             (1, "-- +goose ENVSUB ON"),
         ];
         let mut lines = lines.map(str::to_string);
-        let mut d = Document::open(
-            ProjectKey::default(),
-            0,
-            goose,
-            Template::None,
-            NonZeroU64::MAX,
-            lines.join("\n"),
-            0,
-        );
+        let settings = DocumentSettings {
+            project_key: ProjectKey::default(),
+            settings_version: 0,
+            migration_tool: goose,
+            template: Template::None,
+            max_size: NonZeroU64::MAX,
+        };
+        let mut generations = Generations::default();
+        let mut d = Document::open(settings, lines.join("\n"), 0, &mut generations);
         for (version, (line, text)) in (1..).zip(edits) {
             lines[line] = text.to_string();
             let content = lines.join("\n");
-            d.update_content(content.clone(), version)
+            d.update_content(content.clone(), version, &mut generations)
                 .drop_in_background();
 
-            let whole = Document::open(
-                ProjectKey::default(),
-                0,
-                goose,
-                Template::None,
-                NonZeroU64::MAX,
-                content.clone(),
-                0,
-            );
+            let whole = Document::open(settings, content.clone(), 0, &mut generations);
             assert_eq!(d.split, whole.split, "{content}");
             assert_eq!(d.text(), whole.text(), "{content}");
         }
@@ -1652,7 +2228,8 @@ $$ LANGUAGE plpgsql;";
             .map(|i| statements[i % statements.len()])
             .collect::<Vec<_>>()
             .join("\n");
-        let mut d = Document::new(content.clone(), 0);
+        let mut generations = Generations::default();
+        let mut d = Document::new(content.clone(), 0, &mut generations);
         let fill = |d: &Document| {
             for stmt in d.statements() {
                 d.tree(&stmt);
@@ -1665,7 +2242,7 @@ $$ LANGUAGE plpgsql;";
             let end = (at + below(30)).min(content.len());
             let inserted = snippets[below(snippets.len())];
             content = format!("{}{inserted}{}", &content[..at], &content[end..]);
-            d.update_content(content.clone(), version)
+            d.update_content(content.clone(), version, &mut generations)
                 .drop_in_background();
             // Nothing is cached for a statement that isn't in the document.
             let stats = d.cache_stats();
@@ -1740,10 +2317,11 @@ $$ LANGUAGE plpgsql;";
 
     #[test]
     fn requests_on_a_previous_version_add_nothing_to_the_cache() {
-        let previous = Document::new("select 1;\nselect 2;".into(), 1);
+        let mut generations = Generations::default();
+        let previous = Document::new("select 1;\nselect 2;".into(), 1, &mut generations);
         let mut current = previous.clone();
         current
-            .update_content("select 1;\nselect 3;".into(), 2)
+            .update_content("select 1;\nselect 3;".into(), 2, &mut generations)
             .drop_in_background();
         // `select 2;` is no longer in the document, so it stays out of the cache.
         for stmt in previous.statements() {
@@ -1770,10 +2348,11 @@ $$ LANGUAGE plpgsql;";
             server::document_cache::{CacheKey, MigrationContext, ResolvedStatement},
         };
 
-        let previous = Document::new("select 1;".into(), 1);
+        let mut generations = Generations::default();
+        let previous = Document::new("select 1;".into(), 1, &mut generations);
         let mut current = previous.clone();
         current
-            .update_content("select 2;".into(), 2)
+            .update_content("select 2;".into(), 2, &mut generations)
             .drop_in_background();
         let key = CacheKey::new(0, ProjectKey::default(), None);
         let context = MigrationContext::default();

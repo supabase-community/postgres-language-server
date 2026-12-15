@@ -137,6 +137,15 @@ impl<'app> CliSession<'app> {
                     write,
                 },
             ),
+            PgLSCommand::Migrate {
+                cli_options,
+                write,
+                paths,
+            } => commands::migrate::migrate(
+                self,
+                &cli_options,
+                commands::migrate::MigrateArgs { write, paths },
+            ),
             PgLSCommand::Parse {
                 templating,
                 config_path,
@@ -267,10 +276,6 @@ impl<'app> CliSession<'app> {
 
     fn print_configuration_notice(&mut self, notice: &ConfigurationNotice) {
         match notice {
-            ConfigurationNotice::DeprecatedFileName(_) => self.console().log(markup! {
-                <Warn>"Warning: "</Warn>
-                "Deprecated config filename detected. Use 'postgres-language-server.jsonc'.\n"
-            }),
             // On stderr, so that it doesn't end up in the output of a reporter or of `format`.
             ConfigurationNotice::UserConfiguration { file_path, .. } => {
                 self.console().error(markup! {
@@ -378,6 +383,10 @@ fn resolve_path_arguments(configuration: &mut PartialConfiguration, working_dire
             .as_mut()
             .and_then(|migrations| migrations.migrations_dir.as_mut()),
         configuration.vcs.as_mut().and_then(|vcs| vcs.root.as_mut()),
+        configuration
+            .db
+            .as_mut()
+            .and_then(|db| db.schema_file.as_mut()),
     ];
     for path in paths.into_iter().flatten() {
         if !path.is_empty() && Path::new(path.as_str()).is_relative() {

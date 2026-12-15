@@ -10,31 +10,34 @@ pub fn generate_env_variables(docs_dir: &Path) -> Result<()> {
 
     let mut content = vec![];
 
-    writeln!(content, "\n",)?;
-
+    writeln!(content, "\n| Variable | Description |\n| --- | --- |")?;
     for variable in pgls_env::VARIABLES {
         writeln!(
             content,
-            "### `{}`\n\n {}\n",
+            "| `{}` | {} |",
             variable.name(),
-            variable.description()
+            // One line with its pipes escaped, so it stays inside its table cell.
+            variable
+                .description()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .replace('|', "\\|")
         )?;
     }
 
-    writeln!(content, "## Deprecated\n")?;
+    writeln!(content, "\n## Removed\n")?;
     writeln!(
         content,
-        "The names from before the rename to Postgres Language Server still work. Use the `PGLS_*` names above instead.\n"
+        "1.0 removed the names from before the rename to Postgres Language Server. If one of them is set, the CLI and the language server stop with an error that names the `PGLS_*` name to set instead.\n"
     )?;
+    writeln!(content, "| Removed | Use instead |\n| --- | --- |")?;
     for variable in pgls_env::VARIABLES {
-        if let Some(alias) = variable.deprecated_alias() {
-            writeln!(
-                content,
-                "### `{alias}`\n\n Deprecated, use `{}` instead.\n",
-                variable.name()
-            )?;
+        if let Some(removed) = variable.removed_name() {
+            writeln!(content, "| `{removed}` | `{}` |", variable.name())?;
         }
     }
+    writeln!(content)?;
 
     let data = fs::read_to_string(&file_path)?;
 

@@ -77,9 +77,9 @@ select o.id, a| from public.one o join public.two on o.id = t.id;
 Results:
 o.a - public.one.a (Column)
 array - array (Keyword)
-installed_on - public._sqlx_migrations.installed_on (Column)
 auth - auth (Schema)
 information_schema - information_schema (Schema)
+pg_catalog - pg_catalog (Schema)
 
 --------------
 
@@ -119,9 +119,9 @@ select o.id, a, b, c| from public.one o join public.two on o.id = t.id;
 Results:
 c - public.two.c (Column)
 cast - cast (Keyword)
-checksum - public._sqlx_migrations.checksum (Column)
-description - public._sqlx_migrations.description (Column)
-execution_time - public._sqlx_migrations.execution_time (Column)
+public - public (Schema)
+pg_catalog - pg_catalog (Schema)
+information_schema - information_schema (Schema)
 
 --------------
 
@@ -142,8 +142,6 @@ Results:
 d - public.two.d (Column)
 id - public.two.id (Column)
 o.id - public.one.id (Column)
-description - public._sqlx_migrations.description (Column)
-installed_on - public._sqlx_migrations.installed_on (Column)
 
 --------------
 
@@ -163,9 +161,8 @@ select o.id, a, b, c, d, e| from public.one o join public.two on o.id = t.id;
 Results:
 e - public.two.e (Column)
 exists - exists (Keyword)
-execution_time - public._sqlx_migrations.execution_time (Column)
-checksum - public._sqlx_migrations.checksum (Column)
-description - public._sqlx_migrations.description (Column)
+one - public.one (Table)
+information_schema - information_schema (Schema)
 
 --------------
 
@@ -212,8 +209,8 @@ Results:
 id - public.two.id (Column)
 o.id - public.one.id (Column)
 interval - interval (Keyword)
-installed_on - public._sqlx_migrations.installed_on (Column)
-description - public._sqlx_migrations.description (Column)
+information_schema - information_schema (Schema)
+public - public (Schema)
 
 --------------
 
@@ -233,9 +230,9 @@ select id, a| from public.one o join public.two on o.id = t.id;
 Results:
 o.a - public.one.a (Column)
 array - array (Keyword)
-installed_on - public._sqlx_migrations.installed_on (Column)
 auth - auth (Schema)
 information_schema - information_schema (Schema)
+pg_catalog - pg_catalog (Schema)
 
 --------------
 
@@ -274,9 +271,9 @@ select id, a, b, c| from public.one o join public.two on o.id = t.id;
 Results:
 c - public.two.c (Column)
 cast - cast (Keyword)
-checksum - public._sqlx_migrations.checksum (Column)
-description - public._sqlx_migrations.description (Column)
-execution_time - public._sqlx_migrations.execution_time (Column)
+public - public (Schema)
+pg_catalog - pg_catalog (Schema)
+information_schema - information_schema (Schema)
 
 --------------
 
@@ -297,8 +294,6 @@ Results:
 d - public.two.d (Column)
 id - public.two.id (Column)
 o.id - public.one.id (Column)
-description - public._sqlx_migrations.description (Column)
-installed_on - public._sqlx_migrations.installed_on (Column)
 
 --------------
 
@@ -318,9 +313,8 @@ select id, a, b, c, d, e| from public.one o join public.two on o.id = t.id;
 Results:
 e - public.two.e (Column)
 exists - exists (Keyword)
-execution_time - public._sqlx_migrations.execution_time (Column)
-checksum - public._sqlx_migrations.checksum (Column)
-description - public._sqlx_migrations.description (Column)
+one - public.one (Table)
+information_schema - information_schema (Schema)
 
 --------------
 

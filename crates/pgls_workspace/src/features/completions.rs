@@ -3,6 +3,7 @@ use std::{borrow::Cow, sync::Arc};
 use pgls_completions::CompletionItem;
 use pgls_fs::PgLSPath;
 use pgls_query_ext::function_body::{OffsetMap, Quoting};
+use pgls_statement_splitter::plpgsql::PlpgsqlSlot;
 use pgls_text_size::TextSize;
 
 use crate::workspace::{Document, DocumentStatement};
@@ -15,6 +16,11 @@ pub struct GetCompletionsParams {
     pub path: PgLSPath,
     /// The Cursor position in the file for which a completion is requested.
     pub position: TextSize,
+    /// The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has
+    /// another one, the request fails with `DocumentChanged`. `None` reads the content the file
+    /// has.
+    #[serde(default)]
+    pub generation: Option<u64>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, Default)]
@@ -85,10 +91,16 @@ impl IntoIterator for CompletionsResult {
     }
 }
 
+/// The statement that a completion at `position` completes, with its tree, and where it is in
+/// a PL/pgSQL body if it is a word there, see [`Document::completion_statement`].
 pub(crate) fn get_statement_for_completions(
     doc: &Document,
     position: TextSize,
-) -> Option<(DocumentStatement, Arc<tree_sitter::Tree>)> {
+) -> Option<(
+    DocumentStatement,
+    Arc<tree_sitter::Tree>,
+    Option<PlpgsqlSlot>,
+)> {
     // Only whether the document has no statement, one, or more matters.
     let count = doc.statements().take(2).count();
     // no arms no cookies
@@ -111,10 +123,13 @@ pub(crate) fn get_statement_for_completions(
              * select 1 |select 1;
              *
              * This is however ok if the current statement is a child of the previous one,
-             * such as in CREATE FUNCTION bodies.
+             * such as in CREATE FUNCTION bodies, or inside it, such as the SQL of an EXECUTE
+             * inside its string constant.
              */
             if prev_stmt.as_ref().is_some_and(|prev| {
-                current_stmt.range().contains(position) && !current_stmt.is_embedded_in(prev)
+                current_stmt.range().contains(position)
+                    && !current_stmt.is_embedded_in(prev)
+                    && !prev.range().contains_range(current_stmt.range())
             }) {
                 return None;
             }
@@ -124,8 +139,7 @@ pub(crate) fn get_statement_for_completions(
 
         prev_stmt
     }?;
-    let tree = doc.tree(&stmt);
-    Some((stmt, tree))
+    doc.completion_statement(stmt, position)
 }
 
 #[cfg(test)]
@@ -133,7 +147,7 @@ mod tests {
     use pgls_completions::{CompletionItem, CompletionItemKind, CompletionText};
     use pgls_text_size::{TextRange, TextSize};
 
-    use crate::workspace::Document;
+    use crate::workspace::{Document, Generations};
 
     use super::{CompletionsResult, get_statement_for_completions};
 
@@ -147,7 +161,11 @@ mod tests {
         let pos: u32 = pos.try_into().unwrap();
 
         (
-            Document::new(sql.replace(QueryWithCursorPosition::cursor_marker(), ""), 5),
+            Document::new(
+                sql.replace(QueryWithCursorPosition::cursor_marker(), ""),
+                5,
+                &mut Generations::default(),
+            ),
             TextSize::new(pos),
         )
     }
@@ -156,7 +174,7 @@ mod tests {
     /// text, and how they come out in the document.
     fn completed(function: &str, texts: &[(&str, bool)]) -> Vec<(String, String)> {
         let (doc, position) = get_doc_and_pos(function);
-        let (stmt, _) =
+        let (stmt, _, _) =
             get_statement_for_completions(&doc, position).expect("a statement at the cursor");
         assert!(stmt.is_embedded(), "the body of the function");
         let at = stmt.statement_offset(position);
@@ -244,7 +262,7 @@ mod tests {
             "create function f() returns int language sql as 'select {} from t'",
             QueryWithCursorPosition::cursor_marker()
         ));
-        let (stmt, _) = get_statement_for_completions(&doc, position).expect("a statement");
+        let (stmt, _, _) = get_statement_for_completions(&doc, position).expect("a statement");
         let item = |label: &str| CompletionItem {
             label: label.to_string(),
             description: String::new(),
@@ -277,7 +295,8 @@ mod tests {
 
         let (doc, position) = get_doc_and_pos(sql.as_str());
 
-        let (stmt, _) = get_statement_for_completions(&doc, position).expect("Expected Statement");
+        let (stmt, _, _) =
+            get_statement_for_completions(&doc, position).expect("Expected Statement");
 
         assert_eq!(doc.sql(&stmt), "update users set email = 'myemail@com';")
     }
@@ -315,7 +334,8 @@ mod tests {
 
         let (doc, position) = get_doc_and_pos(sql.as_str());
 
-        let (stmt, _) = get_statement_for_completions(&doc, position).expect("Expected Statement");
+        let (stmt, _, _) =
+            get_statement_for_completions(&doc, position).expect("Expected Statement");
 
         assert_eq!(doc.sql(&stmt), "select * from          ;")
     }
@@ -326,7 +346,8 @@ mod tests {
 
         let (doc, position) = get_doc_and_pos(sql.as_str());
 
-        let (stmt, _) = get_statement_for_completions(&doc, position).expect("Expected Statement");
+        let (stmt, _, _) =
+            get_statement_for_completions(&doc, position).expect("Expected Statement");
 
         assert_eq!(doc.sql(&stmt), "select * from")
     }
@@ -349,9 +370,211 @@ mod tests {
 
         let (doc, position) = get_doc_and_pos(sql);
 
-        let (stmt, _) = get_statement_for_completions(&doc, position).expect("Expected Statement");
+        let (stmt, _, _) =
+            get_statement_for_completions(&doc, position).expect("Expected Statement");
 
         assert_eq!(doc.sql(&stmt).trim(), "select  from cool;")
+    }
+
+    #[test]
+    fn identifies_constant_dynamic_sql() {
+        let sql = format!(
+            "create function one() returns void language plpgsql as $$\nbegin\n  execute 'select {} from cool';\nend $$;",
+            QueryWithCursorPosition::cursor_marker()
+        );
+
+        let (doc, position) = get_doc_and_pos(&sql);
+
+        let (stmt, _, _) =
+            get_statement_for_completions(&doc, position).expect("Expected Statement");
+
+        assert!(stmt.is_plpgsql());
+        assert_eq!(doc.sql(&stmt), "select  from cool");
+    }
+
+    #[test]
+    fn identifies_statements_of_plpgsql_bodies() {
+        let sql = format!(
+            "create function one() returns void language plpgsql as $$\nbegin\n  perform 1;\n  select {} from cool;\nend $$;",
+            QueryWithCursorPosition::cursor_marker()
+        );
+
+        let (doc, position) = get_doc_and_pos(&sql);
+
+        let (stmt, _, _) =
+            get_statement_for_completions(&doc, position).expect("Expected Statement");
+
+        assert!(stmt.is_plpgsql());
+        assert_eq!(doc.sql(&stmt), "select  from cool");
+    }
+
+    #[test]
+    fn completes_in_plpgsql_bodies_only_in_their_statements() {
+        let sql = "create function one(n int) returns int language plpgsql as $$
+declare
+  total int := n;
+begin
+  if total > 0 then
+    total := total + 1;
+  end if;
+  return total;
+end $$;";
+        let doc = Document::new(sql.to_owned(), 1, &mut Generations::default());
+        let at = |needle: &str, offset: usize| {
+            let position = sql.find(needle).expect(needle) + offset;
+            get_statement_for_completions(&doc, TextSize::new(position as u32))
+                .map(|(stmt, _, _)| sql[stmt.range()].to_owned())
+        };
+
+        // In and at the end of a statement or expression.
+        assert_eq!(at("total > 0", 2).as_deref(), Some("total > 0"));
+        assert_eq!(at("total > 0", 9).as_deref(), Some("total > 0"));
+        assert_eq!(
+            at("total := total + 1", 18).as_deref(),
+            Some("total := total + 1")
+        );
+        // Not after it, in its `;` or keyword, between statements or in the declarations.
+        for (needle, offset) in [
+            ("total > 0", 10),
+            ("total := total + 1;", 19),
+            ("end if", 0),
+            ("total int", 2),
+            ("begin", 3),
+            ("end $$", 2),
+        ] {
+            assert_eq!(at(needle, offset), None, "{needle} + {offset}");
+        }
+        // The rest of the function is the `CREATE FUNCTION`.
+        assert_eq!(at("returns", 2).as_deref(), Some(sql));
+    }
+
+    /// PL/pgSQL compiles an assignment and a `PERFORM` with nothing typed after their head yet.
+    /// The expression ends right after its head, and the cursor after it is where the next token
+    /// is written, like after an unterminated statement.
+    #[test]
+    fn completes_after_the_head_of_an_empty_plpgsql_expression() {
+        for (body, head) in [("total := |;", "total :="), ("perform |;", "perform")] {
+            let sql = format!(
+                "create function one(n int) returns int language plpgsql as $$\ndeclare total int;\nbegin\n  {body}\n  return total;\nend $$;"
+            );
+            let position = sql.find('|').unwrap();
+            let sql = sql.replace('|', "");
+            let doc = Document::new(sql.clone(), 1, &mut Generations::default());
+            let position = TextSize::new(position as u32);
+            let (stmt, _, _) =
+                get_statement_for_completions(&doc, position).expect("the statement at the cursor");
+            assert!(stmt.is_plpgsql(), "{body}");
+            assert_eq!(&sql[stmt.range()], head, "{body}");
+            assert_eq!(
+                stmt.statement_offset(position),
+                TextSize::of(doc.sql(&stmt)) + TextSize::from(1),
+                "{body}"
+            );
+        }
+
+        // PL/pgSQL rejects an `IF` or a `RETURN` of a value with nothing typed yet, so they are
+        // never in a body that compiles.
+        for body in [
+            "if | then null; end if;",
+            "if |; then null; end if;",
+            "return |;",
+        ] {
+            let sql = format!(
+                "create function one(n int) returns int language plpgsql as $$\nbegin\n  {body}\n  return n;\nend $$;"
+            )
+            .replace('|', "");
+            assert!(pgls_query::parse_plpgsql(&sql).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn completes_in_plpgsql_bodies_that_do_not_compile_from_their_text() {
+        let sql = "select 1;
+create function one(n int) returns int language plpgsql as $$
+declare
+  total int := n;
+begin
+  select count(*) into total from users where id = 
+  return total;
+end $$;";
+        let doc = Document::new(sql.to_owned(), 1, &mut Generations::default());
+        let position = sql.find("id = ").unwrap() + "id = ".len();
+        let (stmt, tree, _) = get_statement_for_completions(&doc, TextSize::new(position as u32))
+            .expect("the statement at the cursor");
+        // It ends at its last token, and the cursor is where the next one is written.
+        assert_eq!(
+            &sql[stmt.range()],
+            "select count(*) into total from users where id ="
+        );
+        assert_eq!(
+            stmt.statement_offset(TextSize::new(position as u32)),
+            TextSize::of(doc.sql(&stmt)) + TextSize::from(1)
+        );
+        assert_eq!(doc.sql(&stmt), &sql[stmt.range()]);
+        assert_eq!(tree.root_node().end_byte(), doc.sql(&stmt).len());
+        let function = stmt.function().expect("the function");
+        assert_eq!(function.params.len(), 1);
+        let names: Vec<_> = function
+            .plpgsql
+            .as_ref()
+            .expect("the names in scope")
+            .visible_variables()
+            .into_iter()
+            .map(|variable| (variable.name.as_str(), variable.type_name.as_deref()))
+            .collect();
+        assert_eq!(names, [("total", Some("int")), ("found", Some("bool"))]);
+        // The statement isn't one of the document's: the walk and the rules don't see it.
+        assert!(doc.statements().all(|other| other.id() != stmt.id()));
+
+        // Between statements and in the declarations, nothing; outside of the body, the
+        // `CREATE FUNCTION`.
+        let at = |needle: &str| {
+            let position = sql.find(needle).expect(needle);
+            get_statement_for_completions(&doc, TextSize::new(position as u32))
+                .map(|(stmt, _, _)| sql[stmt.range()].to_owned())
+        };
+        assert_eq!(at("total int"), None);
+        assert_eq!(at("end $$"), None);
+        assert_eq!(at("returns").as_deref(), sql.get(10..));
+    }
+
+    /// Finding the statement at the cursor in a body that doesn't compile scans the body and
+    /// parses the statement with tree-sitter on every request, on top of what any completion
+    /// costs: splitting the file and parsing the top-level statement at the cursor, which are
+    /// cached. A file of 2,200 PL/pgSQL functions has about 20,000 statements and expressions.
+    #[test]
+    fn completes_in_a_plpgsql_body_that_does_not_compile_in_a_large_file() {
+        let function = |i: usize, condition: &str| {
+            format!(
+                "create function f{i}(a int) returns int language plpgsql as $$
+declare
+  b int := a + {i};
+begin
+  insert into plpgsql_timing values (a);
+  if {condition} then
+    b := b + 1;
+  end if;
+  for i in 1..b loop b := b - i; end loop;
+  return b;
+end $$;\n"
+            )
+        };
+        let mut sql: String = (0..2_199).map(|i| function(i, "b > 0")).collect();
+        sql.push_str(&function(2_199, "b > "));
+        let position = TextSize::new(u32::try_from(sql.rfind("b > ").unwrap() + 4).unwrap());
+        let doc = Document::new(sql, 1, &mut Generations::default());
+
+        let find = || {
+            let start = std::time::Instant::now();
+            let (stmt, _, _) =
+                get_statement_for_completions(&doc, position).expect("the statement");
+            assert_eq!(doc.sql(&stmt), "SELECT b >");
+            start.elapsed()
+        };
+        let first = find();
+        let next = find();
+        eprintln!("first: {first:?}, next: {next:?}");
+        assert!(next < std::time::Duration::from_secs(1), "{next:?}");
     }
 
     #[test]
@@ -383,7 +606,7 @@ mod tests {
     #[test]
     fn finds_the_statement_like_a_filter_over_all_statements() {
         let sql = "select 1;\nselect * from\nselect 2 select 3;\n\ncreate function f() returns int language sql as $$ select 4; select  $$;\ninsert into t values (1)\n\nupdate t set a = 1;select\n";
-        let doc = Document::new(sql.into(), 1);
+        let doc = Document::new(sql.into(), 1, &mut Generations::default());
         for position in 0..=sql.len() {
             let position = TextSize::new(position as u32);
             // The lookup before it filtered all statements: those that contain the position,
@@ -409,7 +632,7 @@ mod tests {
             }
             assert_eq!(
                 get_statement_for_completions(&doc, position)
-                    .map(|(stmt, _)| (stmt.id().clone(), stmt.range())),
+                    .map(|(stmt, _, _)| (stmt.id().clone(), stmt.range())),
                 expected.map(|stmt| (stmt.id().clone(), stmt.range())),
                 "at {position:?}"
             );

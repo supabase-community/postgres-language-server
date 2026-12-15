@@ -11,10 +11,11 @@ pub mod diagnostics;
 pub mod files;
 pub mod format;
 pub mod inlay_hints;
+mod legacy;
 pub mod linter;
 pub mod migrations;
 pub mod pglinter;
-pub mod plpgsql_check;
+pub mod removed;
 pub mod rules;
 pub mod semantic_tokens;
 pub mod splinter;
@@ -27,6 +28,7 @@ pub use utils::merge::Merge;
 pub use utils::string_set::StringSet;
 
 pub use crate::diagnostics::ConfigurationDiagnostic;
+pub use crate::legacy::ConfigurationMigration;
 
 use std::path::PathBuf;
 
@@ -55,10 +57,6 @@ use pglinter::{
 };
 use pgls_configuration_macros::{Merge, Partial};
 use pgls_env::{PGLS_WEBSITE, VERSION};
-use plpgsql_check::{
-    PartialPlPgSqlCheckConfiguration, PlPgSqlCheckConfiguration,
-    partial_pl_pg_sql_check_configuration,
-};
 pub use rules::{
     AnalyzerGroup, RuleConfiguration, RuleFixConfiguration, RulePlainConfiguration, RuleSelector,
     RuleWithFixOptions, RuleWithOptions,
@@ -139,10 +137,6 @@ pub struct Configuration {
     #[partial(type, bpaf(external(partial_typecheck_configuration), optional))]
     pub typecheck: TypecheckConfiguration,
 
-    /// The configuration for plpgsql_check
-    #[partial(type, bpaf(external(partial_pl_pg_sql_check_configuration), optional))]
-    pub plpgsql_check: PlPgSqlCheckConfiguration,
-
     /// The configuration of the database connection
     #[partial(
         type,
@@ -204,7 +198,7 @@ impl PartialConfiguration {
                 ..Default::default()
             }),
             format: Some(PartialFormatConfiguration {
-                enabled: Some(false), // Disabled by default during beta
+                enabled: Some(true),
                 ..Default::default()
             }),
             pglinter: Some(PartialPglinterConfiguration {
@@ -213,11 +207,6 @@ impl PartialConfiguration {
             }),
             typecheck: Some(PartialTypecheckConfiguration {
                 enabled: Some(true),
-                ..Default::default()
-            }),
-            plpgsql_check: Some(PartialPlPgSqlCheckConfiguration {
-                enabled: Some(true),
-                ..Default::default()
             }),
             db: Some(PartialDatabaseConfiguration {
                 connection_string: None,
@@ -226,9 +215,11 @@ impl PartialConfiguration {
                 username: Some("postgres".to_string()),
                 password: Some("postgres".to_string()),
                 database: Some("postgres".to_string()),
+                search_path: None,
                 allow_statement_executions_against: Default::default(),
                 conn_timeout_secs: Some(10),
                 statement_timeout_secs: None,
+                schema_file: None,
                 disable_connection: Some(false),
             }),
             inlay_hints: None,
@@ -236,26 +227,9 @@ impl PartialConfiguration {
         }
     }
 
-    /// A message for each deprecated setting in use.
+    /// A message for each deprecated setting in use. 1.0 has none.
     pub fn deprecations(&self) -> Vec<String> {
-        let mut deprecations = match &self.linter {
-            Some(linter) => {
-                let rules = linter.get_rules();
-                let groups = linter.groups.clone().unwrap_or_default();
-                LinterRuleSettings::new(&rules, &groups).deprecations()
-            }
-            None => Vec::new(),
-        };
-        if self
-            .migrations
-            .as_ref()
-            .is_some_and(|migrations| migrations.section_markers.is_some())
-        {
-            deprecations.push(
-                "`migrations.sectionMarkers` is deprecated. Use `migrations.tool` instead.".into(),
-            );
-        }
-        deprecations
+        Vec::new()
     }
 }
 
@@ -332,19 +306,5 @@ mod tests {
             empty_objects.is_empty(),
             "init() configuration should not contain empty objects. Found at: {empty_objects:?}"
         );
-    }
-
-    #[test]
-    fn section_markers_are_deprecated() {
-        let config: PartialConfiguration =
-            serde_json::from_str(r#"{ "migrations": { "sectionMarkers": "goose" } }"#).unwrap();
-        assert_eq!(
-            config.deprecations(),
-            ["`migrations.sectionMarkers` is deprecated. Use `migrations.tool` instead."]
-        );
-
-        let config: PartialConfiguration =
-            serde_json::from_str(r#"{ "migrations": { "tool": "goose" } }"#).unwrap();
-        assert!(config.deprecations().is_empty());
     }
 }

@@ -12,6 +12,10 @@ pub(super) fn emit_range_table_func(e: &mut EventEmitter, n: &RangeTableFunc) {
 
     e.token(TokenKind::XMLTABLE_KW);
     e.token(TokenKind::L_PAREN);
+    // XMLNAMESPACES has no node, so the comments written before it lead the first namespace.
+    if let Some(first) = n.namespaces.first() {
+        emit_comments_before_keyword(e, "xmlnamespaces", first);
+    }
     e.line(LineType::Soft);
     e.indent_start();
 
@@ -24,8 +28,12 @@ pub(super) fn emit_range_table_func(e: &mut EventEmitter, n: &RangeTableFunc) {
             // If name is empty, it's a DEFAULT namespace
             if let Some(NodeEnum::ResTarget(rt)) = node.node.as_ref() {
                 if rt.name.is_empty() {
-                    // DEFAULT namespace
+                    // DEFAULT namespace. The ResTarget is at DEFAULT and printed without
+                    // emit_node, so this is the only place that can emit the comments written
+                    // before DEFAULT and between DEFAULT and the URI.
+                    emitter.take_leading_comments_at(rt.location);
                     emitter.token(TokenKind::DEFAULT_KW);
+                    emitter.take_trailing_comments_at(rt.location);
                     emitter.space();
                     if let Some(ref val) = rt.val {
                         emit_b_expr(emitter, val);

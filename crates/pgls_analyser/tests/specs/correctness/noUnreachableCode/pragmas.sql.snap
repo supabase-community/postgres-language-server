@@ -1,0 +1,35 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noUnreachableCode
+create function f() returns int language plpgsql as $$
+begin
+  return 1;
+  -- plpgsql_check's pragmas are no code.
+  perform plpgsql_check_pragma('disable:check');
+  perform 'PRAGMA:enable:check';
+  -- The first statement after them is.
+  raise notice 'never';
+end
+$$;
+
+create function g() returns int language plpgsql as $$
+begin
+  return 1;
+  perform plpgsql_check_pragma('disable:check');
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noUnreachableCode ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This code is unreachable.
+  
+  i Control doesn't continue after this statement.
+  
+  i Remove the code, or fix the statement before it.

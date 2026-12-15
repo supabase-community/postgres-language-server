@@ -18,10 +18,7 @@ use pgls_templating::Template;
 use pgls_test_utils::scaling::{CpuTime, LinearTime};
 use pgls_workspace::{
     Workspace,
-    features::{
-        diagnostics::{DatabaseChecks, PullFileDiagnosticsParams},
-        semantic_tokens::PullSemanticTokensParams,
-    },
+    features::{diagnostics::PullFileDiagnosticsParams, semantic_tokens::PullSemanticTokensParams},
     testing::TemplateFormat,
     workspace::{
         ChangeFileParams, OpenFileParams, ProjectKey, RegisterProjectFolderParams,
@@ -60,12 +57,12 @@ fn formatting_a_file_takes_linear_time() {
         let first_line = unit.lines().next().unwrap_or_default();
         LinearTime::new(
             format!("formatting {template:?} `{first_line}`"),
-            |repeats| {
-                let sql = unit.repeat(repeats);
+            |repeats| unit.repeat(repeats),
+            |sql| {
                 let start = CpuTime::now();
-                let formatted = format.format(&sql, None);
+                let formatted = format.format(sql, None);
                 let elapsed = start.elapsed();
-                assert_ne!(formatted, sql, "the file wasn't formatted");
+                assert_ne!(&formatted, sql, "the file wasn't formatted");
                 elapsed
             },
         )
@@ -76,12 +73,18 @@ fn formatting_a_file_takes_linear_time() {
 
 #[test]
 fn an_edit_takes_linear_time() {
-    LinearTime::new("an edit, its diagnostics and semantic tokens", |repeats| {
-        let file = EditedFile::open(&STATEMENTS.repeat(repeats));
-        let start = CpuTime::now();
-        file.type_space_in_the_middle();
-        start.elapsed()
-    })
+    // Each run opens the file again, since a second edit to the same content would find the
+    // work of the first one done.
+    LinearTime::new(
+        "an edit, its diagnostics and semantic tokens",
+        |repeats| STATEMENTS.repeat(repeats),
+        |content| {
+            let file = EditedFile::open(content);
+            let start = CpuTime::now();
+            file.type_space_in_the_middle();
+            start.elapsed()
+        },
+    )
     .calibrated_to(CALIBRATED_TIME_MIN)
     .assert();
 }
@@ -154,6 +157,7 @@ impl EditedFile {
         self.pull_diagnostics();
         self.workspace
             .pull_semantic_tokens(PullSemanticTokensParams {
+                generation: None,
                 project_key: self.project_key,
                 path: self.path.clone(),
                 range: None,
@@ -170,7 +174,6 @@ impl EditedFile {
                 max_diagnostics: u32::MAX,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Reuse,
             })
             .unwrap();
     }

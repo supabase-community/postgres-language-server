@@ -8,4 +8,5 @@ select
     FROM
       pg_stat_activity
   ) AS active_connections,
-  current_setting('max_connections') :: int8 AS max_connections;
+  current_setting('max_connections') :: int8 AS max_connections,
+  current_setting('plpgsql.variable_conflict', true) AS plpgsql_variable_conflict;

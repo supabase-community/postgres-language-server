@@ -502,7 +502,7 @@ update rf_tbl_abcd_nopk set a = 1;
 alter table rf_tbl_abcd_pk
   alter column c set not null;
 
-create unique index idx_abcd_pk_c on rf_tbl_abcd_pk using btree (c);
+create unique index idx_abcd_pk_c on rf_tbl_abcd_pk (c);
 
 alter table rf_tbl_abcd_pk
   replica identity using index idx_abcd_pk_c;
@@ -510,7 +510,7 @@ alter table rf_tbl_abcd_pk
 alter table rf_tbl_abcd_nopk
   alter column c set not null;
 
-create unique index idx_abcd_nopk_c on rf_tbl_abcd_nopk using btree (c);
+create unique index idx_abcd_nopk_c on rf_tbl_abcd_nopk (c);
 
 alter table rf_tbl_abcd_nopk
   replica identity using index idx_abcd_nopk_c;
@@ -578,7 +578,7 @@ create table testpub_gencol (
   b int generated always as (a + 1) stored not null
 );
 
-create unique index testpub_gencol_idx on testpub_gencol using btree (b);
+create unique index testpub_gencol_idx on testpub_gencol (b);
 
 alter table testpub_gencol
   replica identity using index testpub_gencol_idx;
@@ -666,7 +666,7 @@ alter table testpub_tbl5
 
 alter publication testpub_fortable_insert add table testpub_tbl5 (b, c);
 
-create unique index testpub_tbl5_b_key on testpub_tbl5 using btree (b, c);
+create unique index testpub_tbl5_b_key on testpub_tbl5 (b, c);
 
 alter table testpub_tbl5
   alter column b set not null,
@@ -1001,7 +1001,7 @@ update rf_tbl_abcd_nopk set a = 1;
 alter table rf_tbl_abcd_pk
   alter column c set not null;
 
-create unique index idx_abcd_pk_c on rf_tbl_abcd_pk using btree (c);
+create unique index idx_abcd_pk_c on rf_tbl_abcd_pk (c);
 
 alter table rf_tbl_abcd_pk
   replica identity using index idx_abcd_pk_c;
@@ -1009,7 +1009,7 @@ alter table rf_tbl_abcd_pk
 alter table rf_tbl_abcd_nopk
   alter column c set not null;
 
-create unique index idx_abcd_nopk_c on rf_tbl_abcd_nopk using btree (c);
+create unique index idx_abcd_nopk_c on rf_tbl_abcd_nopk (c);
 
 alter table rf_tbl_abcd_nopk
   replica identity using index idx_abcd_nopk_c;
@@ -1139,7 +1139,7 @@ alter publication testpub_default add table pub_test.testpub_addpk;
 
 insert into pub_test.testpub_addpk values (1, 11);
 
-create unique index testpub_addpk_id_idx on pub_test.testpub_addpk using btree (id);
+create unique index testpub_addpk_id_idx on pub_test.testpub_addpk (id);
 
 update pub_test.testpub_addpk set id = 2;
 

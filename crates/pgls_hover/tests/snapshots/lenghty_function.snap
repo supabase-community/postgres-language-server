@@ -9,7 +9,7 @@ select public.func()
 ```
 
 # Hover Results
-### `public.func(cool_stuff text, something_else integer, a_third_thing text) → void`  
+**`public.func(cool_stuff text, something_else integer, a_third_thing text) → void`**  
 ```plain  
 Function - Stable - Security INVOKER  
 ```  

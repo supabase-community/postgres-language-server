@@ -38,21 +38,28 @@ const REPEATS_MAX: usize = 1 << 22;
 /// How many runs of each input are timed; the fastest counts.
 const TIMED_RUNS: usize = 3;
 
-/// Work that grows with a number of repeats, timed by `run`.
-pub struct LinearTime<F> {
+/// Work that grows with a number of repeats, on the input that `input` builds and timed by `run`.
+pub struct LinearTime<I, R> {
     name: String,
-    /// Runs the work once on the input of the given number of repeats, and returns how long the
-    /// work took by [`CpuTime`], without building the input or anything else the work needs.
-    run: F,
+    /// Builds the input of the given number of repeats, once for all the timed runs of that
+    /// number: building the input often takes longer than the work.
+    input: I,
+    /// Runs the work once on the input, and returns how long the work took by [`CpuTime`],
+    /// without anything else the run needs, like a copy of the input that the work consumes.
+    run: R,
     calibrated_time_min: Duration,
+    /// The most repeats of the larger input.
+    large_repeats_max: usize,
 }
 
-impl<F: FnMut(usize) -> Duration> LinearTime<F> {
-    pub fn new(name: impl Into<String>, run: F) -> Self {
+impl<T, I: FnMut(usize) -> T, R: FnMut(&T) -> Duration> LinearTime<I, R> {
+    pub fn new(name: impl Into<String>, input: I, run: R) -> Self {
         Self {
             name: name.into(),
+            input,
             run,
             calibrated_time_min: CALIBRATED_TIME_MIN,
+            large_repeats_max: REPEATS_MAX * SCALE,
         }
     }
 
@@ -60,6 +67,14 @@ impl<F: FnMut(usize) -> Duration> LinearTime<F> {
     /// overhead per run that would hide a quadratic part at a small input.
     pub fn calibrated_to(mut self, time: Duration) -> Self {
         self.calibrated_time_min = time;
+        self
+    }
+
+    /// Keeps the larger input at most `repeats` instead of `SCALE` times `REPEATS_MAX`, for work
+    /// that gives up above a limit of its own. A nightly calibration of cheap work reaches that
+    /// limit, and the larger input then tests the work that gives up instead.
+    pub fn repeats_at_most(mut self, repeats: usize) -> Self {
+        self.large_repeats_max = repeats;
         self
     }
 
@@ -71,13 +86,13 @@ impl<F: FnMut(usize) -> Duration> LinearTime<F> {
         // small that the overhead and the noise dominate.
         let mut repeats = 1;
         let mut small = self.fastest(repeats);
-        while repeats < REPEATS_MAX && small < calibrated_time_min {
+        while repeats * 2 * SCALE <= self.large_repeats_max && small < calibrated_time_min {
             repeats *= 2;
             small = self.fastest(repeats);
         }
         if small < calibrated_time_min {
             println!(
-                "{}: the calibration stops at {REPEATS_MAX} repeats, {small:?} instead of \
+                "{}: the calibration stops at {repeats} repeats, {small:?} instead of \
                  {calibrated_time_min:?}",
                 self.name
             );
@@ -107,10 +122,11 @@ impl<F: FnMut(usize) -> Duration> LinearTime<F> {
         }
     }
 
-    /// The fastest of `TIMED_RUNS` runs with `repeats`.
+    /// The fastest of `TIMED_RUNS` runs on the input of `repeats`.
     fn fastest(&mut self, repeats: usize) -> Duration {
+        let input = (self.input)(repeats);
         (0..TIMED_RUNS)
-            .map(|_| (self.run)(repeats))
+            .map(|_| (self.run)(&input))
             .min()
             .unwrap_or_default()
     }

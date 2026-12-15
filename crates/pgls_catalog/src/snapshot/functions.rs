@@ -1,3 +1,4 @@
+use pgls_query::protobuf::{CreateFunctionStmt, DefElem, Node};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 #[cfg(feature = "db")]
@@ -48,6 +49,40 @@ pub enum Behavior {
     /// The results of the function might change at any time.
     #[default]
     Volatile,
+}
+
+impl Behavior {
+    /// The volatility that the options of `CREATE FUNCTION` or `ALTER FUNCTION` set, if any.
+    pub fn of_options(options: &[Node]) -> Option<Self> {
+        let def = DefElem::find(options, "volatility")?;
+        match def.arg.as_deref().and_then(Node::string_value)? {
+            "immutable" => Some(Self::Immutable),
+            "stable" => Some(Self::Stable),
+            "volatile" => Some(Self::Volatile),
+            _ => None,
+        }
+    }
+
+    /// The volatility of the function that `create` creates, after `later`, the actions of the
+    /// `ALTER FUNCTION` statements after it: that of the last one that sets it, or `VOLATILE`,
+    /// the default.
+    pub fn of_function(create: &CreateFunctionStmt, later: &[&[Node]]) -> Self {
+        later
+            .iter()
+            .rev()
+            .chain([&create.options.as_slice()])
+            .find_map(|options| Self::of_options(options))
+            .unwrap_or(Self::Volatile)
+    }
+
+    /// The keyword of the volatility, like `IMMUTABLE`.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Immutable => "IMMUTABLE",
+            Self::Stable => "STABLE",
+            Self::Volatile => "VOLATILE",
+        }
+    }
 }
 
 impl From<Option<String>> for Behavior {

@@ -1,0 +1,9 @@
+---
+source: crates/pgls_configuration/tests/migration.rs
+expression: snapshot
+---
+{
+  "$schema": "https://pg-language-server.com/latest/schema.json",
+  "db": { "searchPath": ["app"] },
+  "linter": { "rules": { "banDropColumn": "off" } }
+}

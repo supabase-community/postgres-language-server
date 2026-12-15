@@ -36,6 +36,8 @@ declare_lint_rule! {
 impl LinterRule for OperatorTypeMismatch {
     type Options = ();
 
+    const IN_PLPGSQL_BODIES: bool = true;
+
     fn run(ctx: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic> {
         let mut diagnostics = Vec::new();
         for finding in ctx.findings() {

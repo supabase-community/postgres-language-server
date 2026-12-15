@@ -1,0 +1,11 @@
+{
+  "linter": {
+    "rules": {
+      "recommended": false,
+      "safety": {
+        "recommended": true,
+        "all": true
+      }
+    }
+  }
+}

@@ -10,7 +10,7 @@ select slug from hover_users u join hover_orgs o on o.id = u.id
 ```
 
 # Hover Results
-### `public.hover_orgs.slug`  
+**`public.hover_orgs.slug`**  
 ```plain  
 text - nullable
   

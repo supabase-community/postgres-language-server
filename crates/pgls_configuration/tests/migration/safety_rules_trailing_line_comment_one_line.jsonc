@@ -1,0 +1,9 @@
+{
+  "linter": {
+    "rules": {
+      "safety": {
+        "banDropColumn": "off" // Until the backfill is done.
+      }, "recommended": true
+    }
+  }
+}

@@ -92,7 +92,12 @@ impl LinterRule for LockTimeoutWarning {
                     },
                 )
                 .detail(None, detail)
-                .note("Run 'SET LOCAL lock_timeout = '2s';' before this statement, or use CREATE INDEX CONCURRENTLY to avoid blocking writes.")
+                .note(if ctx.in_do_block() {
+                    // CREATE INDEX CONCURRENTLY can't run in a DO block.
+                    "Run 'SET LOCAL lock_timeout = '2s';' before this statement."
+                } else {
+                    "Run 'SET LOCAL lock_timeout = '2s';' before this statement, or use CREATE INDEX CONCURRENTLY to avoid blocking writes."
+                })
             }
             _ => LinterDiagnostic::new(
                 rule_category!(),

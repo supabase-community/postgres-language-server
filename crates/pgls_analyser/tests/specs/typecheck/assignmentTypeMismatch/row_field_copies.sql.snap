@@ -1,0 +1,46 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- Fields of variables declared `x%TYPE` of a row variable, and of domains over composite types,
+-- have the types of the columns.
+create table orders (id int, total numeric, created date);
+create domain order_row as orders;
+create function order_check(o orders) returns int language plpgsql as $$
+declare
+  c o%type;
+  d order_row;
+  n int;
+begin
+  c := o;
+  d := o;
+  -- expect_lint/assignmentTypeMismatch
+  n := c.created;
+  -- expect_lint/assignmentTypeMismatch
+  n := d.created;
+  return n;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable n is of type integer but the value is of type date.
+  
+  i There is no assignment cast from date to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable or of the result.
+  
+
+
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable n is of type integer but the value is of type date.
+  
+  i There is no assignment cast from date to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable or of the result.

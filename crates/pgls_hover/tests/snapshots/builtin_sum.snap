@@ -9,7 +9,7 @@ select sum(id) from users
 ```
 
 # Hover Results
-### `pg_catalog.sum(bigint) → numeric`  
+**`pg_catalog.sum(bigint) → numeric`**  
 ```plain  
 Aggregate - Immutable - Security INVOKER  
 ```  
@@ -20,7 +20,7 @@ Aggregate - Immutable - Security INVOKER
 
 ---
 
-### `pg_catalog.sum(integer) → bigint`  
+**`pg_catalog.sum(integer) → bigint`**  
 ```plain  
 Aggregate - Immutable - Security INVOKER  
 ```  
@@ -31,7 +31,7 @@ Aggregate - Immutable - Security INVOKER
 
 ---
 
-### `pg_catalog.sum(smallint) → bigint`  
+**`pg_catalog.sum(smallint) → bigint`**  
 ```plain  
 Aggregate - Immutable - Security INVOKER  
 ```  
@@ -42,7 +42,7 @@ Aggregate - Immutable - Security INVOKER
 
 ---
 
-### `pg_catalog.sum(real) → real`  
+**`pg_catalog.sum(real) → real`**  
 ```plain  
 Aggregate - Immutable - Security INVOKER  
 ```  
@@ -53,7 +53,7 @@ Aggregate - Immutable - Security INVOKER
 
 ---
 
-### `pg_catalog.sum(double precision) → double precision`  
+**`pg_catalog.sum(double precision) → double precision`**  
 ```plain  
 Aggregate - Immutable - Security INVOKER  
 ```  
@@ -64,7 +64,7 @@ Aggregate - Immutable - Security INVOKER
 
 ---
 
-### `pg_catalog.sum(money) → money`  
+**`pg_catalog.sum(money) → money`**  
 ```plain  
 Aggregate - Immutable - Security INVOKER  
 ```  
@@ -75,7 +75,7 @@ Aggregate - Immutable - Security INVOKER
 
 ---
 
-### `pg_catalog.sum(interval) → interval`  
+**`pg_catalog.sum(interval) → interval`**  
 ```plain  
 Aggregate - Immutable - Security INVOKER  
 ```  
@@ -86,7 +86,7 @@ Aggregate - Immutable - Security INVOKER
 
 ---
 
-### `pg_catalog.sum(numeric) → numeric`  
+**`pg_catalog.sum(numeric) → numeric`**  
 ```plain  
 Aggregate - Immutable - Security INVOKER  
 ```  

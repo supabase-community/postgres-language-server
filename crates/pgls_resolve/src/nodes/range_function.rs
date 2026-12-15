@@ -41,7 +41,6 @@ pub(super) fn resolve_range_function(
         for entry in &n.functions {
             // Each entry is a list of the function call and its column definitions.
             let Some(NodeEnum::List(entry)) = entry.node.as_ref() else {
-                r.depends_on_file();
                 columns = None;
                 continue;
             };
@@ -260,16 +259,16 @@ fn typed_return_columns(r: &mut Resolver, n: &RangeFunction) -> Option<Vec<Typed
             output.extend(column_definitions(r, definitions)?);
             continue;
         }
-        match selected.function.return_columns {
+        match &selected.function.return_columns {
             // A single output parameter of a composite type expands to its attributes.
             Some(columns) if columns.len() == 1 => {
-                let column = columns.into_iter().next()?;
+                let column = columns.first()?;
                 match row_columns(r, column.ty.as_ref()?)? {
                     Some(attributes) => output.extend(attributes),
-                    None => output.push(column.into()),
+                    None => output.push(column.clone().into()),
                 }
             }
-            Some(columns) => output.extend(columns.into_iter().map(TypedColumn::from)),
+            Some(columns) => output.extend(columns.iter().cloned().map(TypedColumn::from)),
             None => match row_columns(r, selected.result.as_ref()?)? {
                 Some(attributes) => output.extend(attributes),
                 // A scalar function yields one column, named by `chooseScalarFunctionAlias`.

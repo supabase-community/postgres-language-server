@@ -21,9 +21,6 @@
   "typecheck": {
     "enabled": true
   },
-  "plpgsqlCheck": {
-    "enabled": true
-  },
   // you can write comments here :))
   "db": {
     "host": "127.0.0.1",

@@ -9,7 +9,7 @@ select * from users u join posts p on u.id = p.user_id
 ```
 
 # Hover Results
-### `public.posts.user_id`  
+**`public.posts.user_id`**  
 ```plain  
 int4 - not null
   

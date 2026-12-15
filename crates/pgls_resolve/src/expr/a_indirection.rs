@@ -53,7 +53,7 @@ pub(crate) fn infer_indirection(
                         return None;
                     };
                     // Only true arrays: types like jsonb have their own subscripting.
-                    let element = info.element?;
+                    let element = info.element.clone()?;
                     Type::Named(if slice { array } else { element })
                 }
                 NodeEnum::String(field) => field_type(r, &ty, &field.sval)?,

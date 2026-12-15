@@ -1,0 +1,78 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- A string without a statement returns no rows, so RETURN QUERY EXECUTE and a cursor can't run it.
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+create function f() returns setof int language plpgsql as $$
+declare
+  r record;
+  c refcursor;
+begin
+  return query execute '';
+  return query execute '  -- nothing to run
+  ';
+  return query execute ';';
+  open c for execute '/* nothing */';
+  for r in execute ' ' loop
+    null;
+  end loop;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This RETURN QUERY EXECUTE runs a string without a statement.
+  
+  i Postgres fails with "empty query does not return tuples" when it runs it.
+  
+  i Return the rows of a query.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This RETURN QUERY EXECUTE runs a string without a statement.
+  
+  i Postgres fails with "empty query does not return tuples" when it runs it.
+  
+  i Return the rows of a query.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This RETURN QUERY EXECUTE runs a string without a statement.
+  
+  i Postgres fails with "empty query does not return tuples" when it runs it.
+  
+  i Return the rows of a query.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This OPEN opens a cursor over a string without a statement.
+  
+  i Postgres fails with "cannot open multi-query plan as cursor" when it runs it.
+  
+  i Open the cursor over a query.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This FOR loop opens a cursor over a string without a statement.
+  
+  i Postgres fails with "cannot open multi-query plan as cursor" when it runs it.
+  
+  i Open the cursor over a query.

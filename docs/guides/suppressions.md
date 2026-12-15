@@ -18,7 +18,6 @@ The accepted specifiers are:
 - `lint` — all lint rules.
 - `banDropTable` or `lint/banDropTable` — one rule.
 - `destructive` or `lint/destructive` — all rules in a group.
-- `typecheck` — typecheck diagnostics and lint rules in the `typecheck` group.
 - Other non-lint diagnostic categories, such as `syntax`, continue to work as category suppressions.
 
 A colon adds an optional explanation:
@@ -56,9 +55,30 @@ Multiple comments can suppress multiple rules for a statement:
 alter table tasks drop column created_at;
 ```
 
+## plpgsql_check Pragmas and Options
+
+Code written for [plpgsql_check](https://github.com/okbob/plpgsql_check) keeps its switches: the rules that port a plpgsql_check check follow them like plpgsql_check does.
+
+```sql
+create function f() returns int language plpgsql as $$
+begin
+  perform plpgsql_check_pragma('disable:extra_warnings');
+  return 1;
+  raise notice 'unreachable, but not reported';
+end
+$$;
+```
+
+- `PERFORM plpgsql_check_pragma('disable:<switch>')`, `'enable:<switch>'`, and `PERFORM 'PRAGMA:disable:<switch>'` hold from that statement to the end of its list of statements, like the end of its block or branch, or to the next pragma there. In the default of a variable, like `aux int := plpgsql_check_pragma('disable:extra_warnings')`, a pragma holds to the end of the variable's block.
+- `disable:check` suppresses all lint rules. `disable:other_warnings`, `extra_warnings`, `performance_warnings`, `security_warnings`, `extra_security_warnings` and `compatibility_warnings` suppress the rules that port a check of that class; their docs name the check under their sources.
+- `@plpgsql_check_options: extra_warnings = false, …` in a comment of the body suppresses the classes it turns off for the whole function. Options that turn a class on don't enable rules: the configuration does.
+- Other pragmas, like `type:`, `table:` and `echo:`, and unknown ones are ignored.
+
 ## Backward Compatibility
 
-Legacy `lint/<group>/<rule>` and `lint/<group>` forms still work, but report a deprecation warning that names the flat form. `lint/safety` keeps its former meaning: it suppresses every lint rule, like `lint`, because all rules used to be in that group. Use `safety` for today's safety group. Removed rule names `preferBigintOverInt` and `preferBigintOverSmallint` map to `preferBigInt`, also with a warning. The legacy `pgt-ignore` comment prefix still works.
+Comments from before 0.27, like `lint/safety/banDropColumn`, and the `pgt-ignore` prefix are errors since 1.0: they suppress nothing, and the error names what to write instead. See [Upgrading to 0.27](upgrading_to_0_27.md#suppression-comments).
+
+`-- pgls-ignore plpgsql_check` is an error since 1.0: the plpgsql_check integration is removed, and the rules that port its checks report under their own names. Suppress the rule instead, like `-- pgls-ignore noUnusedVariables`.
 
 ## Notes
 

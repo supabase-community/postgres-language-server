@@ -6,7 +6,9 @@ select
  p.proname as "proc_name!",
  proc_ns.nspname as "proc_schema!",
  table_ns.nspname as "table_schema!",
- t.tgtype as "details_bitmask!"
+ t.tgtype as "details_bitmask!",
+ t.tgoldtable as "old_table?",
+ t.tgnewtable as "new_table?"
 from
  pg_catalog.pg_trigger t
 -- inner joins skip orphaned triggers whose function, table or namespaces are gone

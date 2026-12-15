@@ -3,11 +3,18 @@
 **Group** [`typecheck`](../rules.md#typecheck) · **Recommended** · **Needs a database connection** · **Since** `0.27.0`  
 **Diagnostic** `lint/unknownColumn` · **Postgres error** `42703`
 
+**Sources**: inspired by [`plpgsql_check/record-no-field`](https://github.com/okbob/plpgsql_check)
+
 ## Description
 A column does not exist on the relation or record it is taken from.
 
 Columns are resolved against the relations in scope: tables, views, subqueries, CTEs,
-functions in `FROM`, and the parameters of SQL functions.
+functions in `FROM`, and the parameters of SQL functions. In a PL/pgSQL function, a field
+of a parameter or variable of a composite type, a domain over one, or of a `%ROWTYPE`
+variable, that a statement reads or assigns, like `v.x := 1`, fails when the statement
+runs: `record "v" has no field "x"`, and so does a field of `NEW` or `OLD` in a trigger
+function that the table of its triggers doesn't have, where all of them are on one table
+and fire for each row. The fields of `record` variables aren't checked.
 
 Postgres raises `42703 undefined_column` for these statements.
 

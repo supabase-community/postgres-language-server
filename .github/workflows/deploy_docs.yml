@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@v4
         with:
@@ -57,3 +57,20 @@ jobs:
           else
             uv run mike deploy --push main
           fi
+
+      # llms-full.txt leaves out the per-rule pages (the "Optional" section of llms.txt), which would
+      # nearly triple its size; llms.txt still links them. mike only writes the version folders, so a
+      # release also copies its llms.txt and llms-full.txt to the root.
+      - name: Trim llms-full.txt and copy llms.txt to the root
+        env:
+          VERSION: ${{ github.event.release.tag_name || 'main' }}
+        run: |
+          git worktree add "$RUNNER_TEMP/gh-pages" gh-pages
+          cd "$RUNNER_TEMP/gh-pages"
+          sed -i '/^# Optional$/,$d' "$VERSION/llms-full.txt"
+          if [ "${{ github.event_name }}" = "release" ]; then
+            cp "$VERSION/llms.txt" "$VERSION/llms-full.txt" .
+          fi
+          git add -A
+          git commit -m "Trim llms-full.txt of $VERSION"
+          git push origin gh-pages

@@ -1,0 +1,15 @@
+---
+source: crates/pgls_configuration/tests/migration.rs
+expression: snapshot
+---
+{
+  "linter": {
+    "rules": {
+      "banDropColumn": "off", // Until the backfill is done.
+      /* Truncating is fine in tests. */
+      "banTruncate": "off",
+      // Revisit after the release.
+      "recommended": true
+    }
+  }
+}

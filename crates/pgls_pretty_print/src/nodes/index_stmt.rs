@@ -45,15 +45,18 @@ pub(super) fn emit_index_stmt(e: &mut EventEmitter, n: &IndexStmt) {
         super::emit_range_var(e, relation);
     }
 
-    // USING access_method
+    // USING access_method. Without the clause the parser fills in `btree`, so that one is left out:
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8266
     if !n.access_method.is_empty() {
         if let Some(ref relation) = n.relation {
             emit_comments_before_keyword_after(e, "using", relation.location);
         }
-        e.line(LineType::SoftOrSpace);
-        e.token(TokenKind::USING_KW);
-        e.space();
-        emit_identifier_maybe_quoted(e, &n.access_method);
+        if n.access_method != "btree" {
+            e.line(LineType::SoftOrSpace);
+            e.token(TokenKind::USING_KW);
+            e.space();
+            emit_identifier_maybe_quoted(e, &n.access_method);
+        }
     }
 
     e.indent_end();

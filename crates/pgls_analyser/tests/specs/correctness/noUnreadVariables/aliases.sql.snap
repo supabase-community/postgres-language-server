@@ -1,0 +1,26 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- An alias reads the variable it names.
+-- expect_lint/noUnreadVariables
+create function check_slot() returns trigger language plpgsql as $$
+declare
+  found_rec record;
+  ps alias for new;
+begin
+  select into found_rec * from pg_class where relname = ps.relname;
+  return ps;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noUnreadVariables ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The variable found_rec is assigned but never read.
+  
+  i Use its value, or remove the variable and its assignments.

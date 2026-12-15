@@ -1,0 +1,20 @@
+---
+source: crates/pgls_hover/tests/hover_integration_tests.rs
+expression: snapshot
+---
+# Input
+```sql
+create procedure bump(amount integer, inout total integer) language sql as 'select total + amount';
+call bump(1, 2);
+       ↑ hovered here
+```
+
+# Hover Results
+**`public.bump(IN amount integer, INOUT total integer) → void`**  
+```plain  
+Procedure - Security INVOKER  
+```  
+---    
+```sql  
+  
+```

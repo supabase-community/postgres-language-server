@@ -1,3 +1,4 @@
+-- catalog: none
 -- The table was created in a transaction that committed, so other transactions can see it.
 -- expect_lint/addingFieldWithDefault
 BEGIN;

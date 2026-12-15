@@ -59,6 +59,49 @@ fn check_into_a_closed_pipe_does_not_panic() {
     assert_eq!(output.status.code(), expected.status.code(), "{stderr}");
 }
 
+/// Diagnostics go to stderr and the summary to stdout. The console flushes every message as it
+/// prints it, so on one terminal they come out in the order they were printed.
+#[cfg(unix)]
+#[test]
+fn check_prints_to_stdout_and_stderr_in_order() {
+    use std::io::{Read, Seek};
+
+    let mut output = tempfile::tempfile().expect("failed to create the output file");
+    let status =
+        std::process::Command::new(assert_cmd::cargo::cargo_bin!("postgres-language-server"))
+            .args([
+                "check",
+                "--config-path",
+                CONFIG_PATH,
+                "--log-level",
+                "none",
+                "--disable-db",
+                "tests/fixtures/test.sql",
+            ])
+            .stdout(output.try_clone().expect("failed to share the output file"))
+            .stderr(output.try_clone().expect("failed to share the output file"))
+            .status()
+            .expect("failed to run CLI");
+    let mut printed = String::new();
+    output.rewind().expect("failed to rewind the output file");
+    output
+        .read_to_string(&mut printed)
+        .expect("failed to read the output file");
+
+    let positions = [
+        "Invalid statement",
+        "Checked 1 file",
+        "Some errors were emitted",
+    ]
+    .map(|text| {
+        printed
+            .find(text)
+            .unwrap_or_else(|| panic!("{text}: {printed}"))
+    });
+    assert!(!status.success(), "{printed}");
+    assert!(positions.is_sorted(), "{printed}");
+}
+
 #[test]
 #[cfg_attr(
     target_os = "windows",
@@ -350,7 +393,7 @@ fn check_fails_when_database_is_unreachable() {
             "127.0.0.1",
             "--port",
             "1",
-            "--conn_timeout_secs",
+            "--conn-timeout-secs",
             "1",
             UNKNOWN_COLUMN_PATH,
         ],
@@ -371,7 +414,7 @@ fn check_stdin_fails_when_database_is_unreachable() {
             "127.0.0.1",
             "--port",
             "1",
-            "--conn_timeout_secs",
+            "--conn-timeout-secs",
             "1",
             "--stdin-file-path",
             "virtual.sql",
@@ -481,7 +524,7 @@ fn check_without_database_succeeds_with_disable_db() {
             "127.0.0.1",
             "--port",
             "1",
-            "--conn_timeout_secs",
+            "--conn-timeout-secs",
             "1",
             "--disable-db",
             UNKNOWN_COLUMN_PATH,
@@ -530,13 +573,13 @@ async fn check_reads_the_password_from_pgpassfile(test_db: PgPool) {
     let port = opts.get_port().to_string();
     let database = opts.get_database().unwrap_or("postgres").to_string();
     let role = format!("pgls_pgpass_{}", std::process::id());
-    sqlx::query(&format!("drop role if exists {role}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop role if exists {role}")))
         .execute(&test_db)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "create role {role} login password 'pgpass:secret'"
-    ))
+    )))
     .execute(&test_db)
     .await
     .unwrap();
@@ -565,7 +608,7 @@ async fn check_reads_the_password_from_pgpassfile(test_db: PgPool) {
     );
 
     std::fs::remove_file(&passfile).unwrap();
-    sqlx::query(&format!("drop role {role}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop role {role}")))
         .execute(&test_db)
         .await
         .unwrap();
@@ -970,6 +1013,54 @@ fn diagnostics_that_are_not_printed_still_fail_the_run() {
     assert!(!success, "{output}");
 }
 
+/// The workers render the diagnostics of the terminal reporter: they print exactly
+/// `--max-diagnostics` of them, and with `--colors=force` in color.
+#[test]
+fn check_prints_exactly_max_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    for index in 0..6 {
+        std::fs::write(dir.path().join(format!("{index}.sql")), "selec 1;\n").unwrap();
+    }
+    for limit in [0, 2, 6] {
+        let (success, output) = check_in(
+            dir.path(),
+            &[".", "--max-diagnostics", &limit.to_string()],
+            &[],
+        );
+        assert!(!success, "{output}");
+        assert_eq!(
+            output.matches("Invalid statement").count(),
+            limit,
+            "{output}"
+        );
+        assert!(output.contains("Found 6 errors."), "{output}");
+    }
+
+    let (_, plain) = check_in(dir.path(), &["."], &[]);
+    assert!(!plain.contains('\u{1b}'), "{plain}");
+    let (_, colored) = check_in(dir.path(), &[".", "--colors=force"], &[]);
+    assert_eq!(colored.matches("Invalid statement").count(), 6, "{colored}");
+    assert!(colored.contains("\u{1b}[31m"), "{colored}");
+}
+
+/// The summary says how many diagnostics `--max-diagnostics` kept from being printed.
+#[test]
+fn check_says_how_many_diagnostics_are_not_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.sql"), "selec 1;\n").unwrap();
+    std::fs::write(dir.path().join("b.sql"), "selec 2;\n").unwrap();
+    std::fs::write(dir.path().join("c.sql"), "selec 3;\n").unwrap();
+    let (success, output) = check_in(dir.path(), &[".", "--max-diagnostics", "1"], &[]);
+    assert!(!success, "{output}");
+    assert_eq!(output.matches("Invalid statement").count(), 1, "{output}");
+    assert!(output.contains("Found 3 errors."), "{output}");
+    assert!(output.contains("2 diagnostics not shown."), "{output}");
+
+    let (_, output) = check_in(dir.path(), &[".", "--max-diagnostics=none"], &[]);
+    assert_eq!(output.matches("Invalid statement").count(), 3, "{output}");
+    assert!(!output.contains("not shown"), "{output}");
+}
+
 /// Runs `check` in `cwd` without the connection settings of the environment but with `envs`.
 /// Returns whether it succeeded and its output.
 fn check_in(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> (bool, String) {
@@ -1143,7 +1234,7 @@ fn the_environment_does_not_replace_the_database_of_a_nested_configuration() {
     }
 }
 
-/// `--search_path` replaces the `typecheck.searchPath` of the configuration file instead of being
+/// `--search-path` replaces the `db.searchPath` of the configuration file instead of being
 /// appended to it, like the client overrides of the language server.
 #[cfg(target_os = "linux")]
 #[pgls_test_utils::db_test]
@@ -1160,7 +1251,7 @@ async fn the_search_path_argument_replaces_the_search_path_of_the_configuration_
     let root = write_tree(&[
         (
             "postgres-language-server.jsonc",
-            r#"{ "typecheck": { "searchPath": ["public"] } }"#,
+            r#"{ "db": { "searchPath": ["public"] } }"#,
         ),
         ("a.sql", "select b from items;\n"),
     ]);
@@ -1185,7 +1276,7 @@ async fn the_search_path_argument_replaces_the_search_path_of_the_configuration_
 
     let (_, output) = check_in(
         root.path(),
-        &[&connection[..], &["--search_path", "other", "a.sql"]].concat(),
+        &[&connection[..], &["--search-path", "other", "a.sql"]].concat(),
         &[],
     );
     assert!(!output.contains("database/connection"), "{output}");
@@ -1777,25 +1868,85 @@ fn check_fix_writes_safe_fixes() {
     );
 }
 
-/// The deprecated `migrations.sectionMarkers` still selects the migration tool, with a warning.
+/// A variable under its name from before 1.0 stops the run with an error that names the new
+/// name, instead of being ignored.
 #[test]
-fn deprecated_section_markers_still_select_the_migration_tool() {
+fn removed_env_variable_is_an_error() {
+    let root = tempfile::tempdir().unwrap();
+    let (success, output) = check_in(
+        root.path(),
+        &["--disable-db", "."],
+        &[("PGT_LOG_LEVEL", "info")],
+    );
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("PGT_LOG_LEVEL was removed in 1.0. Set PGLS_LOG_LEVEL instead."),
+        "{output}"
+    );
+}
+
+/// `safety` selected every rule before 1.0, so selecting only the group now would silently
+/// check less.
+#[test]
+fn only_safety_is_an_error() {
+    let root = tempfile::tempdir().unwrap();
+    let (success, output) = check_in(root.path(), &["--disable-db", "--only=safety", "."], &[]);
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("`safety` was removed in 1.0. Use `lint` instead."),
+        "{output}"
+    );
+}
+
+/// A setting that 1.0 removed fails the run, with an error that names its replacement.
+#[test]
+fn removed_section_markers_fail_with_their_replacement() {
     let content = "-- migrate:up transaction:false\nreindex index my_index;\n";
     let (fixed, output) = check_file(
-        "fix-section-markers",
+        "removed-section-markers",
         r#""migrations": {"sectionMarkers": "dbmate"}"#,
         &["--fix"],
         content,
     );
-    assert_eq!(
-        fixed, "-- migrate:up transaction:false\nreindex index concurrently my_index;\n",
+    assert_eq!(fixed, content, "{output}");
+    assert!(
+        output.contains("`migrations.sectionMarkers` was removed in 1.0. Use `migrations.tool`"),
         "{output}"
+    );
+}
+
+/// A flag that 1.0 removed fails the run, with an error that names its replacement.
+#[test]
+fn removed_section_markers_flag_fails_with_its_replacement() {
+    let content = "select 1;\n";
+    let (_, output) = check_file(
+        "removed-section-markers-flag",
+        "",
+        &["--section-markers", "dbmate"],
+        content,
     );
     assert!(
-        output
-            .contains("`migrations.sectionMarkers` is deprecated. Use `migrations.tool` instead."),
+        output.contains("`--section-markers` was removed in 1.0. Use `--migration-tool` instead."),
         "{output}"
     );
+}
+
+/// The snake_case flags that 1.0 renamed fail the run, with an error that names the new flag.
+#[test]
+fn renamed_snake_case_flags_fail_with_their_replacement() {
+    for (args, message) in [
+        (
+            ["--search_path", "app"],
+            "`--search_path` was removed in 1.0. Use `--search-path` instead.",
+        ),
+        (
+            ["--conn_timeout_secs", "1"],
+            "`--conn_timeout_secs` was removed in 1.0. Use `--conn-timeout-secs` instead.",
+        ),
+    ] {
+        let (_, output) = check_file("renamed-flags", "", &args, "select 1;\n");
+        assert!(output.contains(message), "{output}");
+    }
 }
 
 #[test]
@@ -1901,4 +2052,89 @@ fn check_skips_build_output_and_dependencies() {
     let (success, output) = check_in(root.path(), &["--reporter", "github"], &[]);
     assert!(success, "{output}");
     assert!(!output.contains("banDropColumn"), "{output}");
+}
+
+/// With `--disable-db`, `check` type-checks against the schema file of `--schema-file`, relative
+/// to the working directory, or of `db.schemaFile`, relative to the configuration file.
+#[cfg(target_os = "linux")]
+#[pgls_test_utils::db_test]
+async fn check_type_checks_against_a_schema_file_without_a_database(test_db: PgPool) {
+    sqlx::query("create table items (id int, name text)")
+        .execute(&test_db)
+        .await
+        .unwrap();
+    let root = write_tree(&[
+        ("sql/a.sql", "select nmae from items;\nselect length(1);\n"),
+        (
+            "sql/postgres-language-server.jsonc",
+            r#"{ "db": { "schemaFile": "../schema.json" } }"#,
+        ),
+    ]);
+    let output = cargo_bin_cmd!("postgres-language-server")
+        .args(["schema-export", "--connection-string"])
+        .arg(get_database_url(&test_db))
+        .arg("--output")
+        .arg(root.path().join("schema.json"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let checks: [(&Path, &[&str]); 2] = [
+        (
+            root.path(),
+            &["--disable-db", "--schema-file", "schema.json", "sql/a.sql"],
+        ),
+        (&root.path().join("sql"), &["--disable-db", "a.sql"]),
+    ];
+    for (cwd, args) in checks {
+        let (success, output) = check_in(cwd, args, &[]);
+        assert!(!success, "{output}");
+        assert!(output.contains("lint/unknownColumn"), "{output}");
+        assert!(output.contains("lint/functionArgumentMismatch"), "{output}");
+        assert!(!output.contains("database/connection"), "{output}");
+    }
+}
+
+/// A schema file that is missing or was exported before 0.27 fails `check` with an error that
+/// says why. `dblint` needs a database connection, which a schema file doesn't replace.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_schema_file_that_cannot_be_loaded_fails_check() {
+    let root = write_tree(&[
+        ("a.sql", "select 1;\n"),
+        ("old.json", r#"{ "schemas": [] }"#),
+        ("empty.json", r#"{ "typing_metadata": true }"#),
+    ]);
+    for (schema_file, reason) in [
+        ("missing.json", "os error 2"),
+        ("old.json", "exported by a version before 0.27"),
+    ] {
+        let (success, output) = check_in(
+            root.path(),
+            &["--disable-db", "--schema-file", schema_file, "a.sql"],
+            &[],
+        );
+        assert!(!success, "{output}");
+        assert!(output.contains("db.schemaFile"), "{output}");
+        assert!(output.contains(reason), "{output}");
+    }
+
+    let output = cargo_bin_cmd!("postgres-language-server")
+        .current_dir(root.path())
+        .args([
+            "dblint",
+            "--log-level",
+            "none",
+            "--disable-db",
+            "--schema-file",
+            "empty.json",
+        ])
+        .output()
+        .unwrap();
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.contains("needs a database connection"), "{output}");
 }

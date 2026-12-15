@@ -1,0 +1,127 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- Other utility statements return no rows either, so a cursor and RETURN QUERY can't run them.
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+create table items (id int);
+create function f() returns setof int language plpgsql as $$
+declare
+  r record;
+  c refcursor;
+begin
+  open c for execute 'create table other (id int)';
+  for r in execute 'vacuum items' loop
+    null;
+  end loop;
+  open c for execute 'move next from d';
+  open c for truncate items;
+  return query execute 'analyze items';
+  -- Each statement must return rows.
+  return query execute 'select 1; alter table items add column total int';
+  return query execute 'alter materialized view totals rename to sums';
+  return query execute 'create table copied as select * from items';
+  return query reset all;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This OPEN opens a cursor over a statement that returns no rows.
+  
+  i Postgres fails with "cannot open CREATE TABLE query as cursor" when it runs it.
+  
+  i Open the cursor over a query, and run the statement on its own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This FOR loop opens a cursor over a statement that returns no rows.
+  
+  i Postgres fails with "cannot open VACUUM query as cursor" when it runs it.
+  
+  i Open the cursor over a query, and run the statement on its own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This OPEN opens a cursor over a statement that returns no rows.
+  
+  i Postgres fails with "cannot open MOVE query as cursor" when it runs it.
+  
+  i Open the cursor over a query, and run the statement on its own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This OPEN opens a cursor over a statement that returns no rows.
+  
+  i Postgres fails with "cannot open TRUNCATE TABLE query as cursor" when it runs it.
+  
+  i Open the cursor over a query, and run the statement on its own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This RETURN QUERY runs a statement that returns no rows.
+  
+  i Postgres fails with "ANALYZE query does not return tuples" when it runs it.
+  
+  i Return the rows of a query, and run the statement on its own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This RETURN QUERY runs a statement that returns no rows.
+  
+  i Postgres fails with "ALTER TABLE query does not return tuples" when it runs it.
+  
+  i Return the rows of a query, and run the statement on its own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This RETURN QUERY runs a statement that returns no rows.
+  
+  i Postgres fails with "ALTER MATERIALIZED VIEW query does not return tuples" when it runs it.
+  
+  i Return the rows of a query, and run the statement on its own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This RETURN QUERY runs a statement that returns no rows.
+  
+  i Postgres fails with "CREATE TABLE AS query does not return tuples" when it runs it.
+  
+  i Return the rows of a query, and run the statement on its own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This RETURN QUERY runs a statement that returns no rows.
+  
+  i Postgres fails with "RESET query does not return tuples" when it runs it.
+  
+  i Return the rows of a query, and run the statement on its own.

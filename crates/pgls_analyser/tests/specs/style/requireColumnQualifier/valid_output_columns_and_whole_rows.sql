@@ -1,5 +1,4 @@
 -- Output columns, whole rows and parameters that no column hides.
--- catalog: builtin
 -- expect_no_diagnostics
 create table public.users (id integer, name text);
 select u.name::pg_catalog.text from public.users u order by name;

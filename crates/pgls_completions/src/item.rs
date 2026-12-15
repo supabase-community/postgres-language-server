@@ -3,7 +3,7 @@ use std::fmt::Display;
 use pgls_text_size::TextRange;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum CompletionItemKind {
@@ -11,10 +11,13 @@ pub enum CompletionItemKind {
     Function,
     Column,
     Parameter,
+    /// A variable of a PL/pgSQL function.
+    Variable,
     Schema,
     Policy,
     Role,
     Keyword,
+    Type,
 }
 
 impl Display for CompletionItemKind {
@@ -24,17 +27,19 @@ impl Display for CompletionItemKind {
             CompletionItemKind::Function => "Function",
             CompletionItemKind::Column => "Column",
             CompletionItemKind::Parameter => "Parameter",
+            CompletionItemKind::Variable => "Variable",
             CompletionItemKind::Schema => "Schema",
             CompletionItemKind::Policy => "Policy",
             CompletionItemKind::Role => "Role",
             CompletionItemKind::Keyword => "Keyword",
+            CompletionItemKind::Type => "Type",
         };
 
         write!(f, "{txt}")
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 /// The text that the editor should fill in.
 /// If `None`, the `label` should be used.

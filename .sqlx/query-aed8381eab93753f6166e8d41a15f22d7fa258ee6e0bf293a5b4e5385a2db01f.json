@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The size of the tables, indexes and materialized views of one schema, see `sizes.rs`. No row if\n-- the schema with this oid has another name or doesn't exist; null if it has more than $3 of them.\nselect\n  case\n    when (\n      select\n        count(*)\n      from\n        pg_class c\n      where\n        c.relnamespace = n.oid\n        and c.relkind in ('r', 'i', 'm')\n    ) <= $3 then coalesce(\n      (\n        select\n          pg_size_pretty(sum(pg_total_relation_size(c.oid)))\n        from\n          pg_class c\n        where\n          c.relnamespace = n.oid\n          and c.relkind in ('r', 'i', 'm')\n      ),\n      '0 bytes'\n    )\n  end as \"size\"\nfrom\n  pg_namespace n\nwhere\n  n.oid = $1 :: int8 :: oid\n  and n.nspname = $2\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "size",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Name",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "aed8381eab93753f6166e8d41a15f22d7fa258ee6e0bf293a5b4e5385a2db01f"
+}

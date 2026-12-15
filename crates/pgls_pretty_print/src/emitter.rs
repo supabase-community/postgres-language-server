@@ -1,4 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+use pgls_query::protobuf::{PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction};
+use pgls_query_ext::plpgsql_body::{CursorArgument, PlpgsqlBody};
+use pgls_statement_splitter::plpgsql::PlpgsqlDeclaration;
 
 pub(crate) use crate::codegen::token_kind::TokenKind;
 use crate::{Comment, FormatConfig};
@@ -40,9 +44,10 @@ pub(crate) enum LayoutEvent {
 /// Collects layout events for the renderer.
 ///
 /// The emitter holds the configuration because some options decide which tokens exist at all,
-/// such as where a comma sits in a list, and not merely how a token is rendered.
+/// such as where a comma sits in a list, and not merely how a token is rendered. `'b` is the
+/// lifetime of the PL/pgSQL body that is emitted, see [`Self::set_plpgsql_body`].
 #[derive(Debug)]
-pub(crate) struct EventEmitter {
+pub(crate) struct EventEmitter<'b> {
     pub events: Vec<LayoutEvent>,
     config: FormatConfig,
     /// Comments still waiting to be emitted before a node, by source location.
@@ -53,9 +58,9 @@ pub(crate) struct EventEmitter {
     trailing_comments: HashMap<i32, Vec<Comment>>,
     /// Comments waiting for the END of the CASE at this source location.
     comments_before_case_end: HashMap<i32, Vec<Comment>>,
-    /// Boolean operands need standalone line comments to start their own line, otherwise a
-    /// comment can join the preceding operand and drift on the next formatting pass.
-    leading_line_comments_require_break: bool,
+    /// Comments after the last token of a statement without a node with a location, waiting for
+    /// the terminator.
+    comments_ending_statement: Vec<Comment>,
     /// Line comments written after a list comma, waiting for the emitter to reach that comma.
     comments_after_separator: Vec<Comment>,
     /// `config.layout` as configured, while `with_layout` overrides it for part of a statement.
@@ -64,9 +69,26 @@ pub(crate) struct EventEmitter {
     truncated_identifiers: HashMap<String, String>,
     /// The locations comments are attached to, in source order.
     node_locations: Vec<i32>,
+    /// The `INTO` clause of a PL/pgSQL `SELECT`, which the next `SELECT` writes after its select
+    /// list, see [`Self::set_select_into`].
+    select_into: Option<Vec<LayoutEvent>>,
+    /// The body of the PL/pgSQL function that is emitted, with its split and the function that
+    /// libpg_query compiled of it.
+    plpgsql_body: Option<&'b PlpgsqlBody>,
+    /// The declaration of each variable as an index into the declarations of the split, by the
+    /// number of the variable, see [`PlpgsqlSplit::declarations_by_dno`].
+    ///
+    /// [`PlpgsqlSplit::declarations_by_dno`]: pgls_statement_splitter::plpgsql::PlpgsqlSplit::declarations_by_dno
+    plpgsql_declarations: Vec<Option<usize>>,
+    /// The variables that are arguments of a cursor, which the cursor's declaration declares.
+    plpgsql_cursor_arguments: HashSet<i32>,
+    /// The arguments that `OPEN` and `FOR` loops over a cursor pass, as written, by the address
+    /// of the query that PL/pgSQL builds of them, in ascending order, see
+    /// [`PlpgsqlBody::cursor_arguments`].
+    plpgsql_written_cursor_arguments: Vec<(usize, Vec<CursorArgument>)>,
 }
 
-impl EventEmitter {
+impl<'b> EventEmitter<'b> {
     /// An emitter without comments, for unit tests that look at the events.
     #[cfg(test)]
     pub(crate) fn new(config: FormatConfig) -> Self {
@@ -101,11 +123,107 @@ impl EventEmitter {
             leading_comments,
             trailing_comments,
             comments_before_case_end: HashMap::new(),
+            comments_ending_statement: Vec::new(),
             truncated_identifiers: HashMap::new(),
             node_locations: Vec::new(),
-            leading_line_comments_require_break: false,
             comments_after_separator: Vec::new(),
+            select_into: None,
+            plpgsql_body: None,
+            plpgsql_declarations: Vec::new(),
+            plpgsql_cursor_arguments: HashSet::new(),
+            plpgsql_written_cursor_arguments: Vec::new(),
         }
+    }
+
+    /// The PL/pgSQL body that is emitted, whose function its statements and declarations refer
+    /// to, with the declaration of each variable of the function, see
+    /// [`PlpgsqlSplit::declarations_by_dno`]. The emitter borrows the body and copies nothing of
+    /// it.
+    ///
+    /// [`PlpgsqlSplit::declarations_by_dno`]: pgls_statement_splitter::plpgsql::PlpgsqlSplit::declarations_by_dno
+    pub(crate) fn set_plpgsql_body(
+        &mut self,
+        body: &'b PlpgsqlBody,
+        declarations: Vec<Option<usize>>,
+    ) {
+        self.plpgsql_cursor_arguments = body
+            .function()
+            .map(PLpgSqlFunction::cursor_arguments)
+            .unwrap_or_default();
+        self.plpgsql_written_cursor_arguments = body
+            .function()
+            .map(|function| body.cursor_arguments(function))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(query, arguments)| (std::ptr::from_ref(query) as usize, arguments))
+            .collect();
+        self.plpgsql_written_cursor_arguments
+            .sort_unstable_by_key(|(address, _)| *address);
+        self.plpgsql_body = Some(body);
+        self.plpgsql_declarations = declarations;
+    }
+
+    /// The function of the PL/pgSQL body that is emitted, see [`Self::set_plpgsql_body`].
+    fn plpgsql_function(&self) -> Option<&'b PLpgSqlFunction> {
+        self.plpgsql_body?.function()
+    }
+
+    /// The variable `dno` of the PL/pgSQL function.
+    pub(crate) fn plpgsql_datum(&self, dno: i32) -> Option<&'b PLpgSqlDatum> {
+        self.plpgsql_function()?
+            .datums
+            .get(usize::try_from(dno).ok()?)
+    }
+
+    /// The declaration of the variable `dno` as written.
+    pub(crate) fn plpgsql_declaration(&self, dno: i32) -> Option<PlpgsqlDeclaration> {
+        let index = (*self.plpgsql_declarations.get(usize::try_from(dno).ok()?)?)?;
+        self.plpgsql_body?.split().declarations.get(index).copied()
+    }
+
+    /// The PL/pgSQL body that is emitted, whose value the ranges of its split and declarations
+    /// are in.
+    pub(crate) fn plpgsql_body(&self) -> Option<&'b PlpgsqlBody> {
+        self.plpgsql_body
+    }
+
+    /// The arguments that an `OPEN` or a `FOR` loop over a cursor of the PL/pgSQL function passes,
+    /// as written, of which PL/pgSQL builds `argquery`. `None` where they weren't found. Takes
+    /// O(log statements).
+    pub(crate) fn plpgsql_written_cursor_arguments(
+        &self,
+        argquery: &PLpgSqlExpr,
+    ) -> Option<Vec<CursorArgument>> {
+        let address = std::ptr::from_ref(argquery) as usize;
+        let index = self
+            .plpgsql_written_cursor_arguments
+            .binary_search_by_key(&address, |(address, _)| *address)
+            .ok()?;
+        Some(self.plpgsql_written_cursor_arguments.get(index)?.1.clone())
+    }
+
+    /// Whether the variable `dno` is an argument of a cursor, which isn't declared on its own.
+    pub(crate) fn is_plpgsql_cursor_argument(&self, dno: i32) -> bool {
+        self.plpgsql_cursor_arguments.contains(&dno)
+    }
+
+    /// The variable of the function's output parameters, `-1` without them.
+    pub(crate) fn plpgsql_out_param_varno(&self) -> i32 {
+        self.plpgsql_function()
+            .map_or(-1, |function| function.out_param_varno)
+    }
+
+    /// Hands the events of a PL/pgSQL `INTO target` to the `SELECT` emitted next, which writes
+    /// them after its select list, where PL/pgSQL code has them. The caller writes them at the end
+    /// of its statement if no `SELECT` took them: PL/pgSQL takes `INTO` from anywhere in the
+    /// statement.
+    pub(crate) fn set_select_into(&mut self, events: Option<Vec<LayoutEvent>>) {
+        self.select_into = events;
+    }
+
+    /// The events given to [`Self::set_select_into`], if no `SELECT` took them yet.
+    pub(crate) fn take_select_into(&mut self) -> Option<Vec<LayoutEvent>> {
+        self.select_into.take()
     }
 
     /// Comments anchored to a CASE's closing keyword rather than to a node inside its last branch.
@@ -118,6 +236,33 @@ impl EventEmitter {
             .comments_before_case_end
             .remove(&location)
             .unwrap_or_default();
+        self.emit_trailing_comments(comments);
+    }
+
+    /// Comments after the last token of a statement that has no node with a location.
+    pub(crate) fn set_comments_ending_statement(&mut self, comments: Vec<Comment>) {
+        self.comments_ending_statement = comments;
+    }
+
+    /// Emits and consumes the comments after the last token of the statement that no node took:
+    /// those of a statement without a node with a location, and those following its last node when
+    /// the printer writes that node without its comments, like the value of `set a = a -- why`.
+    /// Call it right after the statement, before its terminator.
+    pub(crate) fn take_comments_ending_statement(&mut self) {
+        let mut comments = std::mem::take(&mut self.comments_ending_statement);
+        if let Some(last) = self.node_locations.last()
+            && let Some(trailing) = self.trailing_comments.get_mut(last)
+        {
+            let (ending, rest): (Vec<_>, Vec<_>) = std::mem::take(trailing)
+                .into_iter()
+                .partition(|comment| comment.ends_statement);
+            if rest.is_empty() {
+                self.trailing_comments.remove(last);
+            } else {
+                *trailing = rest;
+            }
+            comments.extend(ending);
+        }
         self.emit_trailing_comments(comments);
     }
 
@@ -220,7 +365,9 @@ impl EventEmitter {
         for comment in comments {
             let line_comment = comment.line_comment;
             let multiline = comment.text.contains('\n');
-            if line_comment && comment.own_line && self.leading_line_comments_require_break {
+            // A line comment written on a line of its own stays on one. Printed after a token,
+            // it would follow that token on the next pass and attach to the node before it.
+            if line_comment && comment.own_line {
                 self.force_current_line_break();
             }
             self.comment(comment.text, line_comment);
@@ -271,6 +418,27 @@ impl EventEmitter {
             .partition(|comment| comment.before_keyword.as_deref() == Some(keyword));
         if rest.is_empty() {
             self.leading_comments.remove(&location);
+        } else {
+            *comments = rest;
+        }
+        self.emit_trailing_comments(before_keyword);
+    }
+
+    /// Emits and consumes the comments after `location` that were written before `keyword`, a
+    /// keyword of the node at `location` after its first token, as in `true on /* c */ error`.
+    pub(crate) fn take_trailing_comments_before_keyword_at(
+        &mut self,
+        location: i32,
+        keyword: &str,
+    ) {
+        let Some(comments) = self.trailing_comments.get_mut(&location) else {
+            return;
+        };
+        let (before_keyword, rest): (Vec<_>, Vec<_>) = std::mem::take(comments)
+            .into_iter()
+            .partition(|comment| comment.before_keyword.as_deref() == Some(keyword));
+        if rest.is_empty() {
+            self.trailing_comments.remove(&location);
         } else {
             *comments = rest;
         }
@@ -335,13 +503,8 @@ impl EventEmitter {
                 .values()
                 .map(Vec::len)
                 .sum::<usize>()
+            + self.comments_ending_statement.len()
             + self.comments_after_separator.len()
-    }
-
-    pub(crate) fn with_leading_comment_line_break(&mut self, body: impl FnOnce(&mut EventEmitter)) {
-        let previous = std::mem::replace(&mut self.leading_line_comments_require_break, true);
-        body(self);
-        self.leading_line_comments_require_break = previous;
     }
 
     fn force_current_line_break(&mut self) {

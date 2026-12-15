@@ -7,10 +7,11 @@ use pgls_analyse::{
     AnalysisFilter, GroupCategory, RegistryVisitor, RuleCategory, RuleFilter, RuleGroup, RuleMeta,
     RuleMetadata,
 };
-use pgls_analyser::{AnalysableStatement, Analyser, AnalyserConfig, LinterOptions};
+use pgls_analyser::{Analyser, AnalyserConfig, LinterOptions};
 use pgls_console::{markup, Console};
 use pgls_diagnostics::{Diagnostic, DiagnosticExt, PrintDiagnostic};
 use pgls_query_ext::diagnostics::SyntaxDiagnostic;
+use pgls_walk::AnalysableStatement;
 use pgls_workspace::settings::Settings;
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 
@@ -133,7 +134,11 @@ fn assert_lint(
         match pgls_query::parse(sql) {
             Ok(ast) => {
                 if let Some(root) = ast.into_root() {
+                    // The statements of a function body follow the function, like in the
+                    // workspace.
+                    let body = AnalysableStatement::function_body(&root, sql, *stmt_range);
                     stmts.push(AnalysableStatement::new(root, *stmt_range).with_sql(sql));
+                    stmts.extend(body);
                 }
             }
             Err(e) => {
@@ -145,13 +150,14 @@ fn assert_lint(
         };
     }
 
-    // Typecheck rules need a database. Examples run against one with empty `public` and
-    // `pg_catalog` schemas and create everything else themselves.
+    // Every rule gets the database, like in the workspace, and the typecheck rules only run with
+    // one. Examples run against one with empty `public` and `pg_catalog` schemas and create
+    // everything else themselves.
     let is_typecheck = group == pgls_analyser::TYPECHECK_GROUP;
     let diagnostics = analyser
         .analyse(pgls_analyser::AnalyserParams {
-            stmts,
-            catalog_base: is_typecheck
+            stmts: stmts.into(),
+            catalog_base: (!test.no_catalog)
                 .then(|| std::sync::Arc::new(pgls_catalog::CatalogBase::empty())),
             search_path: vec!["public".into()],
             typecheck: is_typecheck,
@@ -194,6 +200,8 @@ struct CodeBlockTest {
     tag: String,
     expect_diagnostic: bool,
     ignore: bool,
+    /// Whether the example runs without a database, like a spec with `-- catalog: none`.
+    no_catalog: bool,
 }
 
 impl FromStr for CodeBlockTest {
@@ -211,6 +219,7 @@ impl FromStr for CodeBlockTest {
             tag: String::new(),
             expect_diagnostic: false,
             ignore: false,
+            no_catalog: false,
         };
 
         for token in tokens {
@@ -218,6 +227,7 @@ impl FromStr for CodeBlockTest {
                 // Other attributes
                 "expect_diagnostic" => test.expect_diagnostic = true,
                 "ignore" => test.ignore = true,
+                "no_catalog" => test.no_catalog = true,
                 // Regard as language tags, last one wins
                 _ => test.tag = token.to_string(),
             }

@@ -924,23 +924,23 @@ insert into lprt_a values (1), (1);
 
 analyze lprt_a;
 
-create index ab_a2_b1_a_idx on ab_a2_b1 using btree (a);
+create index ab_a2_b1_a_idx on ab_a2_b1 (a);
 
-create index ab_a2_b2_a_idx on ab_a2_b2 using btree (a);
+create index ab_a2_b2_a_idx on ab_a2_b2 (a);
 
-create index ab_a2_b3_a_idx on ab_a2_b3 using btree (a);
+create index ab_a2_b3_a_idx on ab_a2_b3 (a);
 
-create index ab_a1_b1_a_idx on ab_a1_b1 using btree (a);
+create index ab_a1_b1_a_idx on ab_a1_b1 (a);
 
-create index ab_a1_b2_a_idx on ab_a1_b2 using btree (a);
+create index ab_a1_b2_a_idx on ab_a1_b2 (a);
 
-create index ab_a1_b3_a_idx on ab_a1_b3 using btree (a);
+create index ab_a1_b3_a_idx on ab_a1_b3 (a);
 
-create index ab_a3_b1_a_idx on ab_a3_b1 using btree (a);
+create index ab_a3_b1_a_idx on ab_a3_b1 (a);
 
-create index ab_a3_b2_a_idx on ab_a3_b2 using btree (a);
+create index ab_a3_b2_a_idx on ab_a3_b2 (a);
 
-create index ab_a3_b3_a_idx on ab_a3_b3 using btree (a);
+create index ab_a3_b3_a_idx on ab_a3_b3 (a);
 
 set enable_hashjoin = 0;
 
@@ -1085,17 +1085,17 @@ create table tprt_5 partition of tprt for values from (3001) to (4001);
 
 create table tprt_6 partition of tprt for values from (4001) to (5001);
 
-create index tprt1_idx on tprt_1 using btree (col1);
+create index tprt1_idx on tprt_1 (col1);
 
-create index tprt2_idx on tprt_2 using btree (col1);
+create index tprt2_idx on tprt_2 (col1);
 
-create index tprt3_idx on tprt_3 using btree (col1);
+create index tprt3_idx on tprt_3 (col1);
 
-create index tprt4_idx on tprt_4 using btree (col1);
+create index tprt4_idx on tprt_4 (col1);
 
-create index tprt5_idx on tprt_5 using btree (col1);
+create index tprt5_idx on tprt_5 (col1);
 
-create index tprt6_idx on tprt_6 using btree (col1);
+create index tprt6_idx on tprt_6 (col1);
 
 insert into tprt values (10), (20), (501), (502), (505), (1001), (4500);
 
@@ -1384,7 +1384,7 @@ create table ma_test_p3 partition of ma_test for values from (20) to (30);
 
 insert into ma_test select x, x from generate_series(0, 29) as t (x);
 
-create index on ma_test using btree (b);
+create index on ma_test (b);
 
 analyze ma_test;
 
@@ -1730,7 +1730,7 @@ create table rangep_0_to_100_3 partition of rangep_0_to_100 for values in (3);
 
 create table rangep_100_to_200 partition of rangep for values from (100) to (200);
 
-create index on rangep using btree (a);
+create index on rangep (a);
 
 select * from rangep where b in ((select 1), (select 2)) order by a;
 
@@ -1994,7 +1994,7 @@ select * from part_abc_log;
 
 rollback;
 
-create index on part_abc using btree (a);
+create index on part_abc (a);
 
 alter table part_abc
   add column d int;

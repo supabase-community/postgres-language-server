@@ -27,6 +27,9 @@ pub enum WorkspaceError {
     CantReadFile(CantReadFile),
     /// The file does not exist in the [crate::Workspace]
     NotFound(NotFound),
+    /// A request names a generation of the file's content that the [crate::Workspace] no longer
+    /// has: the file was changed or closed since
+    DocumentChanged(DocumentChanged),
     /// The project is not registered in the [crate::Workspace]
     NoProject(NoProject),
     /// Error emitted by the underlying transport layer for a remote Workspace
@@ -35,7 +38,7 @@ pub enum WorkspaceError {
     ProtectedFile(ProtectedFile),
     /// Raised when there's an issue around the VCS integration
     Vcs(VcsDiagnostic),
-    /// Error in the async runtime
+    /// An internal error, e.g. a task that panicked or a schema that doesn't parse
     RuntimeError(RuntimeError),
     /// Error during formatting
     FormatError(FormatError),
@@ -48,6 +51,10 @@ impl WorkspaceError {
 
     pub fn not_found() -> Self {
         Self::NotFound(NotFound)
+    }
+
+    pub fn document_changed() -> Self {
+        Self::DocumentChanged(DocumentChanged)
     }
 
     pub fn no_project() -> Self {
@@ -192,7 +199,10 @@ pub struct DisabledVcs {}
 #[diagnostic(
     category = "internalError/runtime",
     severity = Error,
-    message = "An error occurred in the async runtime."
+    message(
+        message({self.message}),
+        description = "{message}"
+    )
 )]
 pub struct RuntimeError {
     message: String,
@@ -209,6 +219,21 @@ pub struct RuntimeError {
 )]
 pub struct FormatError {
     pub message: String,
+}
+
+/// A PL/pgSQL body that the formatter leaves as written, and why. An information: the rest of the
+/// statement is formatted.
+#[derive(Debug, Serialize, Deserialize, Diagnostic)]
+#[diagnostic(
+    category = "format",
+    severity = Information,
+    message(
+        message("The PL/pgSQL body is left as written: "{self.reason}"."),
+        description = "The PL/pgSQL body is left as written: {reason}."
+    )
+)]
+pub struct PlpgsqlBodyLeftAsWritten {
+    pub reason: String,
 }
 
 #[cfg(feature = "db")]
@@ -314,6 +339,14 @@ pub struct NotFound;
 
 #[derive(Debug, Serialize, Deserialize, Diagnostic)]
 #[diagnostic(
+    category = "internalError/fs",
+    message = "The file changed since the content the request is for.",
+    tags(INTERNAL)
+)]
+pub struct DocumentChanged;
+
+#[derive(Debug, Serialize, Deserialize, Diagnostic)]
+#[diagnostic(
     category = "project",
     message = "The project is not registered in the workspace.",
     tags(INTERNAL)
@@ -399,5 +432,30 @@ Use the `files.maxSize` configuration to change the maximum size of files proces
 impl From<CantLoadExtendFile> for WorkspaceError {
     fn from(value: CantLoadExtendFile) -> Self {
         WorkspaceError::Configuration(ConfigurationDiagnostic::CantLoadExtendFile(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pgls_console::StdDisplay;
+    use pgls_diagnostics::PrintDiagnostic;
+
+    use super::WorkspaceError;
+
+    /// The CLI prints the message and the WASM build shows the description, so both carry the
+    /// cause the caller passed.
+    #[test]
+    fn a_runtime_error_shows_its_message() {
+        let error = WorkspaceError::runtime("Invalid schema JSON: expected value at line 1");
+
+        let printed = StdDisplay(PrintDiagnostic::simple(&error)).to_string();
+        assert!(
+            printed.contains("Invalid schema JSON: expected value at line 1"),
+            "{printed}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "Invalid schema JSON: expected value at line 1"
+        );
     }
 }

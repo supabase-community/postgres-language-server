@@ -1,3 +1,4 @@
+use pgls_query::NodeRef;
 use pgls_query::protobuf::AlterDomainStmt;
 
 use super::constraint::emit_domain_constraint;
@@ -7,6 +8,11 @@ pub(super) fn emit_alter_domain_stmt(e: &mut EventEmitter, n: &AlterDomainStmt) 
     e.group_start();
 
     e.token(TokenKind::ALTER_KW);
+    // The keywords have no node, so the comments written before them lead the first node of the
+    // statement, which only an operation with a value or a constraint has.
+    if let Some(location) = crate::comments::first_node_location(NodeRef::AlterDomainStmt(n)) {
+        e.take_comments_before_keyword_at(location, "domain");
+    }
     e.space();
     e.token(TokenKind::DOMAIN_KW);
     e.space();
@@ -24,6 +30,9 @@ pub(super) fn emit_alter_domain_stmt(e: &mut EventEmitter, n: &AlterDomainStmt) 
     // 'C' = ADD CONSTRAINT, 'X' = DROP CONSTRAINT, 'V' = VALIDATE CONSTRAINT
     // The operation is a continuation of the statement, indented like ALTER TABLE's commands.
     e.indent_start();
+    if let Some(ref def) = n.def {
+        emit_comments_before_keyword(e, if n.subtype == "C" { "add" } else { "set" }, def);
+    }
     e.line(LineType::SoftOrSpace);
     match n.subtype.as_str() {
         "T" => {

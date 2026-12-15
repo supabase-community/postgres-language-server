@@ -9,7 +9,7 @@ select * from MyTable where
 ```
 
 # Hover Results
-### `public.mytable` - 🔓 RLS disabled  
+**`public.mytable` - 🔓 RLS disabled**  
 ```plain  
 Columns:
 - folded_id: int4 - nullable

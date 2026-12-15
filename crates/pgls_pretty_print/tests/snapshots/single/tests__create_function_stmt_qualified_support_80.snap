@@ -1,0 +1,9 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/single/create_function_stmt_qualified_support.sql
+---
+create function f(int)
+returns int
+language sql
+support c.s.f_support
+as $$select 1$$;

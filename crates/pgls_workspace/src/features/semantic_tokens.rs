@@ -9,6 +9,11 @@ pub struct PullSemanticTokensParams {
     /// The tokens of the statements that overlap this range are returned. `None` for the whole
     /// file.
     pub range: Option<TextRange>,
+    /// The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has
+    /// another one, the request fails with `DocumentChanged`. `None` reads the content the file
+    /// has.
+    #[serde(default)]
+    pub generation: Option<u64>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, Default)]
@@ -42,11 +47,11 @@ pub enum SemanticTokenKind {
     Property,
     Function,
     Type,
-    /// A parameter of a SQL function, in its body.
+    /// A parameter of a function, in its body.
     Parameter,
     /// A string literal that is coerced to an enum type.
     EnumMember,
-    /// The alias of a FROM item, or a role.
+    /// The alias of a FROM item, a role, or a variable of a PL/pgSQL function.
     Variable,
 }
 

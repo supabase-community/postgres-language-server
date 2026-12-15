@@ -88,14 +88,12 @@ We would like to set the options in the `postgres-language-server.jsonc` configu
 {
   "linter": {
     "rules": {
-      "safety": {
-        "myRule": {
-          "level": "warn",
-          "options": {
-            "behavior": "A",
-            "threshold": 20,
-            "behaviorExceptions": ["one", "two"]
-          }
+      "myRule": {
+        "level": "warn",
+        "options": {
+          "behavior": "A",
+          "threshold": 20,
+          "behaviorExceptions": ["one", "two"]
         }
       }
     }
@@ -200,7 +198,7 @@ declare_lint_rule! {
 
 If a **lint** rule is inspired by an existing rule from other ecosystems (Squawk etc.), you can add a new metadata to the macro called `source`. Its value is `&'static [RuleSource]`, which is a reference to a slice of `RuleSource` elements, each representing a different source.
 
-If you're implementing a lint rule that matches the behaviour of the Squawk rule `ban-drop-column`, you'll use the variant `::Squawk` and pass the name of the rule:
+The sources are `Squawk`, `Eugene`, `Pgfence` and `PlpgsqlCheck`. If you're implementing a lint rule that matches the behaviour of the Squawk rule `ban-drop-column`, you'll use the variant `::Squawk` and pass the name of the rule:
 
 ```rust
 use pgls_analyse::{declare_lint_rule, RuleSource};
@@ -250,6 +248,74 @@ impl LinterRule for ExampleRule {
     }
 }
 ```
+
+#### Rules over whole PL/pgSQL functions
+
+A rule that needs a whole PL/pgSQL function, like unreachable code or unused variables, sets
+`const SCOPE: RuleScope = RuleScope::PlpgsqlFunction;`. It runs once per `CREATE FUNCTION` and
+`CREATE PROCEDURE` in `LANGUAGE plpgsql` and per PL/pgSQL `DO` block whose body libpg_query parses,
+in the same registry, configuration and walk as the other rules. `ctx.stmt()` is the `CREATE` or
+`DO` statement (parameters, `RETURNS`, volatility, `SET` options), `ctx.catalog()` and
+`ctx.session()` are as before it, and `ctx.plpgsql()` has the function:
+
+- `function()`: libpg_query's tree, `PLpgSqlFunction`. Statements are indexed in the order of
+  `PLpgSqlFunction::statements()`, variables by `dno`.
+- `locations()`: where its statements, expressions and variables are in the statement
+  (`PlpgsqlLocations`, same statement order). `body_range()`: the body.
+- `flow()`: `PlpgsqlFlow`, per statement whether control can reach it, whether it continues after
+  it, and the statement before it in its list, plus whether control falls off the end.
+- `expressions()`: the names in scope at each expression (`FunctionContext::plpgsql`), to resolve
+  it.
+- `usage()`: `PlpgsqlUsage`, per variable (`dno`) whether the body may read it and whether it
+  assigns it. Reads are a superset of Postgres': any name in an expression that may be the
+  variable, so "not read" is certain. `variable_range(dno)` and `parameter_range(index, tokens)`
+  are where to report a variable or parameter.
+- `resolved(expr, file_context)`: an expression parsed as its statement (`PLpgSqlExpr::statement`)
+  and resolved against the catalog with those names, with what its query returns. `scope(expr)`:
+  the names in scope at it, to resolve it again, like with references.
+  `datum_types(file_context)`: the types of the parameters and variables by `dno`, where certain.
+- `assignments()` and `row_targets()`: the values assigned to typed variables (`x := value`,
+  defaults, `INTO`, `FOR` over a query) or returned as a scalar result, and the statements that
+  assign a query's columns to a list of variables.
+- `result()` and `returns()`: the declared columns of the result (`pgls_resolve::ResultShape`),
+  and the values of its `RETURN`s and `RETURN NEXT`s.
+- `body_statements()`: the statements and expressions of the body as the analyser lints them,
+  already parsed. Read their trees instead of parsing the expressions again; one that is missing
+  (not found, or doesn't parse) makes the count differ from `function().expressions()`.
+
+A rule whose check of statements also covers PL/pgSQL functions, like `assignmentTypeMismatch`,
+sets `RuleScope::StatementAndPlpgsqlFunction`: it runs on every statement, and `ctx.plpgsql()` is
+set on those that create a function.
+
+The analyses are computed on first use and shared by the rules, nothing when no such rule is
+enabled. A shared analysis is a type in `pgls_query_ext` next to `plpgsql_flow.rs`, indexed by
+statement or `dno` in flat arrays and walked with an explicit stack and a `*_max` limit; add one
+there, and a lazily computed accessor to `PlpgsqlFunctionContext`, when two rules need it.
+
+Report at a located range: `locations().statements[i].range`, `variable_range(dno)`. Without one,
+report at `body_range()`, never at a guessed range. Skip the statements on line 0, which PL/pgSQL
+adds, and plpgsql_check's pragmas (`PLpgSqlStmt::is_plpgsql_check_pragma`).
+
+A rule ported from plpgsql_check has `sources: &[RuleSource::PlpgsqlCheck("<id>")]`, the id of
+its row in the port catalogue. A rule needn't cover every case of the check: report where it
+certainly matches, and skip the cases you can't decide, like ones it doesn't model.
+
+plpgsql_check's pragmas and in-comment options, like `disable:extra_warnings`, suppress the rules
+whose source has a check of that class (`PlpgsqlCheckScope` in the analyser, applied by
+`pgls_suppressions`). The class of each catalogue id is in `PlpgsqlCheckSwitch::of_check`
+(`crates/pgls_analyse`); a port needs no change there as long as it uses the catalogue's id.
+
+Put the rule in the group that matches its meaning, like `performance` for an implicit cast:
+every rule reads the catalog (`ctx.catalog()`) when a database snapshot exists, so needing the
+catalog is no reason to put a rule in `typecheck`, which is for errors Postgres raises.
+
+Write the messages, docs and specs yourself; if you copy text or tests from plpgsql_check, vendor
+its MIT notice like `crates/pgls_pglinter/vendor`. Add the rule to `PLPGSQL_FUNCTION_RULES` in
+`tests/postgres_regress.rs` and review its findings on Postgres' regression suite.
+
+Cost: `flow()` is O(statements) per function and `locations()` O(body), only when a rule reads
+them; 20,000 statements take 3 ms to follow in a release build. Without a function rule enabled the
+analyser parses nothing more.
 
 ### Document the rule
 
@@ -319,7 +385,7 @@ Each test file should:
 2. Include one `-- expect_lint/<ruleName>` line per expected diagnostic, or `-- expect_no_diagnostics`. Only the number of diagnostics per rule is checked.
 3. Contain valid SQL that should either trigger or not trigger your rule
 
-Rules outside the `typecheck` group run without a catalog. A `-- catalog: builtin` line gives them the built-in catalog of the test database (from `just db`), with the tables, functions and types that the file creates on top. A `-- server_version_num: 110000` line makes it the catalog of that server version.
+Every rule gets the built-in catalog of the test database (from `just db`), with the tables, functions and types that the file creates on top, like it gets the database snapshot in the workspace; `typecheck` only decides whether the `typecheck` rules run. A `-- server_version_num: 110000` line makes it the catalog of that server version. A `-- catalog: none` line runs the spec without a database, like the CLI without a connection: use it to test what a rule does when it doesn't know the server version or the objects. In the rule docs, the code block tag `no_catalog` does the same for an example, e.g. ```` ```sql,expect_diagnostic,no_catalog ````.
 
 **Example test structure for `addSerialColumn` rule:**
 

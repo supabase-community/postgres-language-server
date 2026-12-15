@@ -1,6 +1,8 @@
 //! Facts about a single type: its base type, category, and array element, and the
 //! conversion between type names and type identities.
 
+use std::sync::Arc;
+
 use crate::Catalog;
 use crate::typing::{Decision, Type, TypeId, TypedColumn};
 use crate::{Lookup, TypeInfo, TypeKind};
@@ -9,7 +11,7 @@ use pgls_query::protobuf;
 
 /// The type with this identity. Unknown if it is missing too, as an identity always comes from
 /// the catalog.
-pub(super) fn info(c: &Catalog, id: &TypeId) -> Decision<TypeInfo> {
+pub(super) fn info(c: &Catalog, id: &TypeId) -> Decision<Arc<TypeInfo>> {
     match c.type_by_id(id) {
         Lookup::Found(t) => Decision::Known(t),
         _ => Decision::Unknown,
@@ -21,10 +23,10 @@ pub(super) fn info(c: &Catalog, id: &TypeId) -> Decision<TypeInfo> {
 pub(super) fn lookup_builtin(c: &Catalog, name: &str) -> Decision<Option<TypeId>> {
     c.type_(Some("pg_catalog"), name, &[])
         .into_decision()
-        .map(|t| t.and_then(|t| t.id))
+        .map(|t| t.and_then(|t| t.id.clone()))
 }
 
-/// The most domains [`base_type`] follows. Postgres' catalog has no cycles, but a `SchemaCache`
+/// The most domains [`base_type`] follows. Postgres' catalog has no cycles, but a snapshot
 /// from JSON may.
 const BASE_TYPE_DOMAINS_MAX: usize = 64;
 
@@ -43,7 +45,7 @@ pub fn base_type(c: &Catalog, id: &TypeId) -> Decision<TypeId> {
             Some(_) => return Decision::Known(current),
             None => return Decision::Unknown,
         }
-        let Some(base) = meta.base else {
+        let Some(base) = meta.base.clone() else {
             return Decision::Unknown;
         };
         if base == current {
@@ -74,6 +76,50 @@ pub(crate) fn type_category(c: &Catalog, id: &TypeId) -> Decision<(char, bool)> 
     }
 }
 
+/// Port of [`lookup_rowtype_tupdesc_domain`] that doesn't fail: the type whose attributes the
+/// values of `info` have, the base type of a domain, through nested domains, or else the type
+/// itself, like PL/pgSQL's record variables and SQL functions' composite parameters see them.
+/// Its [`TypeInfo::attributes`] are known for a composite type. `None` if a domain's base type
+/// isn't known.
+///
+/// Cost: a lookup per domain, see [`base_type`].
+///
+/// [`lookup_rowtype_tupdesc_domain`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/cache/typcache.c#L1971
+pub fn lookup_rowtype_domain(c: &Catalog, info: Arc<TypeInfo>) -> Option<Arc<TypeInfo>> {
+    if info.kind != Some(TypeKind::Domain) {
+        return Some(info);
+    }
+    match base_type(c, info.id.as_ref()?) {
+        Decision::Known(base) => c.type_by_id(&base).found(),
+        Decision::Unknown => None,
+    }
+}
+
+/// Port of [`type_is_rowtype`]: whether the values of the type are rows: `record`, a composite
+/// type, or a domain over one. Unknown for unknown literals and other pseudo-types.
+///
+/// [`type_is_rowtype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/cache/lsyscache.c#L2957
+pub fn type_is_rowtype(c: &Catalog, ty: &Type) -> Decision<bool> {
+    let id = match ty {
+        Type::Record(_) => return Decision::Known(true),
+        Type::UnknownLiteral => return Decision::Unknown,
+        Type::Named(id) => id,
+    };
+    match lookup_builtin(c, "record") {
+        Decision::Known(Some(record)) if record == *id => return Decision::Known(true),
+        Decision::Known(_) => {}
+        Decision::Unknown => return Decision::Unknown,
+    }
+    match base_type(c, id).map(|base| info(c, &base)) {
+        Decision::Known(Decision::Known(t)) => match t.kind {
+            Some(TypeKind::Composite) => Decision::Known(true),
+            Some(TypeKind::Pseudo) | None => Decision::Unknown,
+            Some(_) => Decision::Known(false),
+        },
+        _ => Decision::Unknown,
+    }
+}
+
 /// Port of [`type_is_array`]: whether the type has an element type.
 ///
 /// [`type_is_array`]: https://github.com/postgres/postgres/blob/REL_18_6/src/include/utils/lsyscache.h#L218
@@ -99,7 +145,7 @@ pub(crate) fn is_array_domain(c: &Catalog, id: &TypeId) -> Decision<bool> {
 /// [`get_element_type`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/cache/lsyscache.c#L3061
 pub(crate) fn array_element(c: &Catalog, id: &TypeId) -> Decision<Option<TypeId>> {
     match info(c, id) {
-        Decision::Known(t) => Decision::Known(t.element),
+        Decision::Known(t) => Decision::Known(t.element.clone()),
         Decision::Unknown => Decision::Unknown,
     }
 }
@@ -172,7 +218,7 @@ pub fn normalize_type_name(
     let Lookup::Found(info) = catalog.type_(schema, type_name, search_path) else {
         return (None, name.setof);
     };
-    let mut id = info.id;
+    let mut id = info.id.clone();
     if !name.array_bounds.is_empty() {
         let Some(current) = id.as_ref() else {
             return (None, name.setof);
@@ -180,7 +226,7 @@ pub fn normalize_type_name(
         let Lookup::Found(info) = catalog.type_by_id(current) else {
             return (None, name.setof);
         };
-        id = info.array;
+        id = info.array.clone();
     }
     (id, name.setof)
 }
@@ -206,7 +252,7 @@ pub fn format_type_with_search_path(
 }
 
 /// The most array element types [`format_named`] follows. Postgres has no arrays of arrays,
-/// but a `SchemaCache` from JSON may have a cycle of element types.
+/// but a snapshot from JSON may have a cycle of element types.
 const FORMAT_ELEMENTS_MAX: usize = 16;
 
 /// Port of [`format_type_extended`] without typmods: SQL-standard names for built-in types,
@@ -220,7 +266,7 @@ fn format_named(c: &Catalog, id: &TypeId, search_path: &[String]) -> Option<Stri
         let Lookup::Found(info) = c.type_by_id(&id) else {
             return None;
         };
-        let Some(element) = info.element else {
+        let Some(element) = info.element.clone() else {
             break info;
         };
         if dimensions == FORMAT_ELEMENTS_MAX {

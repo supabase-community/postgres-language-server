@@ -1,0 +1,21 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noUnusedParameters
+create function full_name(first_name text, last_name text) returns text language plpgsql as $$
+begin
+  return first_name || ' ' || first_name;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noUnusedParameters ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The parameter last_name is never used.
+  
+  i Remove it, or leave it unnamed if callers must pass it.

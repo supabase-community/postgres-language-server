@@ -7,16 +7,21 @@ use super::prelude::*;
 pub(super) fn emit_json_table_column(e: &mut EventEmitter, col: &JsonTableColumn) {
     e.group_start();
 
+    // The table reaches its columns directly rather than through emit_node, so this is the only
+    // place that can emit the comments written next to a column's first token.
     if col.coltype() == JsonTableColumnType::JtcNested {
-        e.token(TokenKind::NESTED_KW);
-        e.space();
-        e.token(TokenKind::PATH_KW);
+        emit_with_comments_at(e, col.location, |e| {
+            e.token(TokenKind::NESTED_KW);
+            e.space();
+            e.token(TokenKind::PATH_KW);
+        });
         e.space();
         if let Some(pathspec) = col.pathspec.as_ref() {
             super::emit_json_table_path_spec(e, pathspec);
         }
 
-        if !col.columns.is_empty() {
+        if let Some(first) = col.columns.first() {
+            emit_comments_before_keyword(e, "columns", first);
             e.line(LineType::SoftOrSpace);
             e.token(TokenKind::COLUMNS_KW);
             e.space();
@@ -39,24 +44,31 @@ pub(super) fn emit_json_table_column(e: &mut EventEmitter, col: &JsonTableColumn
         return;
     }
 
-    if !col.name.is_empty() {
-        emit_identifier_maybe_quoted(e, &col.name);
-    }
+    let ordinality = col.coltype() == JsonTableColumnType::JtcForOrdinality;
+    emit_with_comments_at(e, col.location, |e| {
+        if !col.name.is_empty() {
+            emit_identifier_maybe_quoted(e, &col.name);
+        }
 
-    if col.coltype() == JsonTableColumnType::JtcForOrdinality {
-        e.space();
-        e.token(TokenKind::FOR_KW);
-        e.space();
-        e.token(TokenKind::ORDINALITY_KW);
+        if ordinality {
+            e.space();
+            e.token(TokenKind::FOR_KW);
+            e.space();
+            e.token(TokenKind::ORDINALITY_KW);
+        }
+    });
+    if ordinality {
         e.group_end();
         return;
     }
 
     if let Some(type_name) = col.type_name.as_ref() {
         e.space();
-        if !emit_inline_type_name(e, type_name) {
-            super::emit_type_name(e, type_name);
-        }
+        emit_with_comments_at(e, type_name.location, |e| {
+            if !emit_inline_type_name(e, type_name) {
+                super::emit_type_name(e, type_name);
+            }
+        });
     }
 
     if col.coltype() == JsonTableColumnType::JtcExists {

@@ -16,23 +16,24 @@ fn format_with_guard(ctx: &TraversalOptions, workspace_file: &mut WorkspaceFile)
 
     let guard = workspace_file.guard();
     let format_result = guard.pull_file_formatting(PullFileFormattingParams {
+        generation: None,
         project_key: guard.project_key(),
         path: pgls_path.clone(),
         range: None,
     });
 
-    let format_result = format_result.map_err(Message::from)?;
+    let mut format_result = format_result.map_err(Message::from)?;
 
     // `--skip-errors` leaves a file with syntax errors as it is.
     if ctx.config.skips(&format_result.diagnostics) {
         return Ok(ctx.skip_file(&path));
     }
 
-    let mut diagnostics: Vec<pgls_diagnostics::Error> = format_result
-        .diagnostics
-        .into_iter()
-        .map(pgls_diagnostics::Error::from)
-        .collect();
+    let mut diagnostics: Vec<pgls_diagnostics::Error> =
+        std::mem::take(&mut format_result.diagnostics)
+            .into_iter()
+            .map(pgls_diagnostics::Error::from)
+            .collect();
 
     if format_result.original == format_result.formatted && diagnostics.is_empty() {
         return Ok(FileStatus::Unchanged);
@@ -61,34 +62,11 @@ fn format_with_guard(ctx: &TraversalOptions, workspace_file: &mut WorkspaceFile)
         });
     }
 
-    let only_layout_between_statements = format_result.statements.is_empty();
-
-    for stmt in format_result.statements {
-        let diff = pgls_text_edit::TextEdit::from_unicode_words(&stmt.original, &stmt.formatted);
-        let start_byte: usize = stmt.range.start().into();
-        // Lines end at `\n`, `\r\n` and a lone `\r`, like in the diagnostics' line numbers.
-        let start_line =
-            pgls_line_index::Lines::new(&format_result.original[..start_byte]).count() as u32 - 1;
-        diagnostics.push(pgls_diagnostics::Error::from(FormatDiffDiagnostic {
-            file_name: path.display().to_string(),
-            diff,
-            start_line,
-            statement: true,
-        }));
-    }
-
-    // Only the blank lines between statements change: show the whole file.
-    if only_layout_between_statements && format_result.original != format_result.formatted {
-        diagnostics.push(pgls_diagnostics::Error::from(FormatDiffDiagnostic {
-            file_name: path.display().to_string(),
-            diff: pgls_text_edit::TextEdit::from_unicode_words(
-                &format_result.original,
-                &format_result.formatted,
-            ),
-            start_line: 0,
-            statement: false,
-        }));
-    }
+    diagnostics.extend(
+        FormatDiffDiagnostic::of_file(&path.display().to_string(), &format_result)
+            .into_iter()
+            .map(pgls_diagnostics::Error::from),
+    );
 
     if diagnostics.is_empty() {
         Ok(FileStatus::Unchanged)

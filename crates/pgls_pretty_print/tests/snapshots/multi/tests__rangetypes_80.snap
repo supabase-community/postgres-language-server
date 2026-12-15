@@ -86,7 +86,7 @@ select * from pg_input_error_info('[2000-01-01,5874897-12-31]', 'daterange');
 
 create table numrange_test (nr numrange);
 
-create index numrange_test_btree on numrange_test using btree (nr);
+create index numrange_test_btree on numrange_test (nr);
 
 insert into numrange_test values ('[,)');
 
@@ -274,7 +274,7 @@ drop table numrange_test2;
 
 create table textrange_test (tr textrange);
 
-create index textrange_test_btree on textrange_test using btree (tr);
+create index textrange_test_btree on textrange_test (tr);
 
 insert into textrange_test values ('[,)');
 
@@ -747,7 +747,7 @@ reset enable_bitmapscan;
 
 create table test_range_elem (i int4);
 
-create index test_range_elem_idx on test_range_elem using btree (i);
+create index test_range_elem_idx on test_range_elem (i);
 
 insert into test_range_elem select i from generate_series(1, 100) as i;
 

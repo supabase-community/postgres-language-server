@@ -9,7 +9,7 @@ select "auth".authenticate_user('test@example.com')
 ```
 
 # Hover Results
-### `auth.authenticate_user(user_email text) → boolean`  
+**`auth.authenticate_user(user_email text) → boolean`**  
 ```plain  
 Function - Security DEFINER  
 ```  

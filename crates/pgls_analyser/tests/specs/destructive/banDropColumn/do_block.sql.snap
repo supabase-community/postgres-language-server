@@ -1,0 +1,36 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- A DO block runs with the migration. A function body runs when the function is called.
+do $$
+begin
+  -- expect_lint/banDropColumn
+  alter table books drop column isbn;
+  -- expect_lint/banDropColumn
+  execute 'alter table authors drop column email';
+end $$;
+
+create function drop_isbn() returns void language plpgsql as $$
+begin
+  alter table books drop column isbn;
+end $$;
+
+```
+
+# Diagnostics
+lint/banDropColumn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Dropping a column may break existing clients.
+  
+  i You can leave the column as nullable or delete the column once queries no longer select or modify the column.
+  
+
+
+lint/banDropColumn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Dropping a column may break existing clients.
+  
+  i You can leave the column as nullable or delete the column once queries no longer select or modify the column.

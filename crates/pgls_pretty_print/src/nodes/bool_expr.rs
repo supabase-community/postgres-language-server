@@ -115,22 +115,20 @@ fn emit_not_expr(e: &mut EventEmitter, n: &BoolExpr) {
 }
 
 fn emit_bool_operand(e: &mut EventEmitter, node: &Node, parent_kind: BoolExprType) {
-    e.with_leading_comment_line_break(|e| {
-        if needs_parentheses(node, Position::BoolOperand(parent_kind)) {
-            // The parentheses get their own group so that `or (a and b)` stays on one line when it
-            // fits, even after the enclosing chain broke. Once it breaks, the operands go on their
-            // own lines, indented, and the closing parenthesis returns to the operand's indent.
-            e.group_start();
-            e.token(TokenKind::L_PAREN);
-            e.indent_start();
-            e.line(LineType::Soft);
-            emit_node(e, node);
-            e.indent_end();
-            e.line(LineType::Soft);
-            e.token(TokenKind::R_PAREN);
-            e.group_end();
-        } else {
-            emit_node(e, node);
-        }
-    });
+    if needs_parentheses(node, Position::BoolOperand(parent_kind)) {
+        // The parentheses get their own group so that `or (a and b)` stays on one line when it
+        // fits, even after the enclosing chain broke. Once it breaks, the operands go on their
+        // own lines, indented, and the closing parenthesis returns to the operand's indent.
+        e.group_start();
+        e.token(TokenKind::L_PAREN);
+        e.indent_start();
+        e.line(LineType::Soft);
+        emit_node(e, node);
+        e.indent_end();
+        e.line(LineType::Soft);
+        e.token(TokenKind::R_PAREN);
+        e.group_end();
+    } else {
+        emit_node(e, node);
+    }
 }

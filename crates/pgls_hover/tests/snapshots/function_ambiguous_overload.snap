@@ -10,7 +10,7 @@ select amb('1', '2')
 ```
 
 # Hover Results
-### `public.amb(a integer, b text) → integer`  
+**`public.amb(a integer, b text) → integer`**  
 ```plain  
 Function - Immutable - Security INVOKER  
 ```  
@@ -28,7 +28,7 @@ AS $function$select 1$function$
 
 ---
 
-### `public.amb(c text, d integer) → integer`  
+**`public.amb(c text, d integer) → integer`**  
 ```plain  
 Function - Immutable - Security INVOKER  
 ```  

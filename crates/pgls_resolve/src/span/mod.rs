@@ -143,6 +143,27 @@ impl<'a> Tokens<'a> {
         None
     }
 
+    /// The end of the first `parts` names of the (possibly qualified) name starting at `start`,
+    /// like `outer.r` of `outer.r.id`, or of all of them if it has fewer.
+    pub(crate) fn name_parts_end(&self, start: usize, parts: usize) -> Option<usize> {
+        let first = self.at(start)?;
+        let last = self.name_last(first)?;
+        let part = first.saturating_add(parts.checked_sub(1)?.saturating_mul(2));
+        self.end(part.min(last))
+    }
+
+    /// The start and end of the name at `part`, counted from 0, of the qualified name starting
+    /// at `start`, like `id` of `outer.r.id` for 2. `None` if it has fewer names.
+    pub(crate) fn name_part(&self, start: usize, part: usize) -> Option<(usize, usize)> {
+        let first = self.at(start)?;
+        let index = first.checked_add(part.checked_mul(2)?)?;
+        if index > self.name_last(first)? {
+            return None;
+        }
+        let token = self.tokens.get(index)?;
+        Some((token.start, token.end))
+    }
+
     /// The end of the (possibly qualified) name starting at `start`, like `public.users`.
     pub(crate) fn name_end(&self, start: usize) -> Option<usize> {
         self.end(self.name_last(self.at(start)?)?)

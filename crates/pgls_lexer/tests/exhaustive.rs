@@ -1,16 +1,19 @@
 //! The lexer on every short text of a few alphabets ([`Texts`]): its tokens tile the text, and
 //! they are the tokens of Postgres' scanner wherever [`Lexed::scanner_difference`] compares them.
-//! The pull requests check the shorter texts, the nightly run the longer ones.
+//! The pull requests check the shorter texts, the nightly run the longer ones. The texts it
+//! doesn't compare are counted by reason and printed.
 
-use pgls_lexer::{Lexed, SyntaxKind};
+use std::collections::BTreeMap;
+
+use pgls_lexer::{Lexed, SyntaxKind, Uncompared};
 use pgls_test_utils::exhaustive::Texts;
 use pgls_text_size::TextSize;
 
 /// The characters that start or end a token differently in the scanner: quotes, comments,
 /// parameters, string prefixes, numbers, line endings.
 const CHARACTERS: &[&str] = &[
-    "$", "'", "\"", "/", "*", "-", "\\", ":", "@", "e", "E", "U", "&", ";", ".", "0", "x", "\n",
-    "\r", " ", "a",
+    "$", "'", "\"", "/", "*", "-", "\\", ":", "@", "e", "E", "U", "&", "n", ";", ".", "0", "x",
+    "\n", "\r", " ", "a",
 ];
 
 /// Dollar quotes and their tags, which run longer.
@@ -35,8 +38,11 @@ fn every_text_lexes_like_the_scanner() {
 }
 
 fn check_every_text(alphabet: &[&str], len_max: usize) {
+    let mut texts = 0;
+    let mut uncompared: BTreeMap<Uncompared, usize> = BTreeMap::new();
     for text in Texts::new(alphabet, len_max) {
-        let lexed = pgls_lexer::lex(&text);
+        texts += 1;
+        let lexed = pgls_lexer::Lexer::file(&text).lex();
         let tokens = lexed.len() - 1;
         assert!(
             (0..tokens).all(|index| !lexed.range(index).is_empty())
@@ -44,8 +50,13 @@ fn check_every_text(alphabet: &[&str], len_max: usize) {
                 && lexed.range(tokens).start() == TextSize::of(text.as_str()),
             "the tokens don't tile {text:?}"
         );
-        if let Ok(Some(offset)) = Lexed::scanner_difference(&lexed) {
-            panic!("the lexer's tokens differ from the scanner's at {offset:?} in {text:?}");
+        match Lexed::scanner_difference(&lexed) {
+            Ok(None) => {}
+            Ok(Some(offset)) => {
+                panic!("the lexer's tokens differ from the scanner's at {offset:?} in {text:?}")
+            }
+            Err(reason) => *uncompared.entry(reason).or_default() += 1,
         }
     }
+    eprintln!("{len_max} pieces of {alphabet:?}: {texts} texts, uncompared: {uncompared:?}");
 }

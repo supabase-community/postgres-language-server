@@ -1,0 +1,13 @@
+---
+source: crates/pgls_configuration/tests/migration.rs
+expression: snapshot
+---
+{
+  "linter": {
+    "rules": {
+      "recommended": true,
+      "banDropColumn": "off"
+      // Revisit after the release.
+    }
+  }
+}

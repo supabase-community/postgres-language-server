@@ -61,7 +61,11 @@ impl LinterRule for RequireConcurrentReindex {
                     )
                     .detail(
                         None,
-                        "Use REINDEX CONCURRENTLY to rebuild the index without blocking reads and writes.",
+                        if ctx.in_do_block() {
+                            "REINDEX CONCURRENTLY can't run in a DO block. Rebuild the index outside of it to rebuild it concurrently."
+                        } else {
+                            "Use REINDEX CONCURRENTLY to rebuild the index without blocking reads and writes."
+                        },
                     )
                     .maybe_fix(add_concurrently(ctx, stmt)),
                 );

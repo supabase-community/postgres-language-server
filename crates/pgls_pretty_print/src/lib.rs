@@ -8,9 +8,11 @@ mod normalize;
 mod renderer;
 mod source;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use pgls_query::NodeEnum;
+use pgls_query_ext::plpgsql_body::PlpgsqlBody;
+use pgls_statement_splitter::plpgsql::PlpgsqlPieceKind;
 use thiserror::Error;
 
 pub(crate) use crate::codegen::token_kind::TokenKind;
@@ -34,11 +36,11 @@ pub enum FormatError {
     #[error("Failed to render: {message}")]
     RenderError { message: String },
 
-    /// Beta safety check failed - formatted output has different semantics
+    /// Safety check failed - formatted output has different semantics
     #[error(
-        "Formatter (beta): This statement type is not fully supported yet. \
-         Formatting may alter semantics. Please report: \
-         https://github.com/supabase/postgres-language-server/issues\n\
+        "Formatter: the formatted statement would not parse to the same tree, \
+         the statement was left as written. Please report: \
+         https://github.com/supabase-community/postgres-language-server/issues\n\
          Details: {message}"
     )]
     BetaUnsupported { message: String },
@@ -52,6 +54,11 @@ pub enum FormatError {
         "Formatter: comment layout did not stabilize after {passes} passes, the statement was left as written"
     )]
     NonIdempotentCommentLayout { passes: usize },
+
+    /// The output has fewer `''` than the statement. The AST has `""` for both `''` and a string
+    /// that isn't written, so the output can parse to the same AST and still mean something else.
+    #[error("Formatter: the AST doesn't keep an empty string, the statement was left as written")]
+    LostEmptyString,
 }
 
 /// Result of formatting a SQL statement.
@@ -115,7 +122,8 @@ impl FormatResult {
 impl FormatConfig {
     /// Why formatting `sql` fails the round trip, if it parses as one statement and does:
     /// [`format_statement`] refuses it because its output doesn't parse back to the same
-    /// statement, or its output doesn't format to itself, see [`FormatResult::formats_to_itself`].
+    /// statement, or its output doesn't format to itself, see [`FormatResult::formats_to_itself`],
+    /// or its PL/pgSQL body doesn't, see [`Self::plpgsql_round_trip_failure`].
     /// Any other refusal is returned as the error: the statement stays as written, so nothing is
     /// checked. The oracle of the corpus test, the fuzz target `formatter_roundtrip` and the sweep
     /// over the grammar positions of the regression statements.
@@ -131,7 +139,7 @@ impl FormatConfig {
                 "formatting isn't idempotent\n{sql}\n---\n{}",
                 result.formatted
             ))),
-            Ok(_) => Ok(None),
+            Ok(_) => Ok(self.plpgsql_round_trip_failure(&ast, sql).unwrap_or(None)),
             Err(e @ (FormatError::ParseError { .. } | FormatError::BetaUnsupported { .. })) => {
                 Ok(Some(format!("the output doesn't round-trip: {e}\n{sql}")))
             }
@@ -140,29 +148,81 @@ impl FormatConfig {
     }
 }
 
+#[cfg(feature = "testing")]
+impl FormatConfig {
+    /// Why formatting the PL/pgSQL body of `ast`, whose text is `sql`, fails the round trip: the
+    /// formatted body doesn't format to itself. [`format_plpgsql_body`] checks that it compiles
+    /// to the same function. The error is why the body stays as written.
+    pub fn plpgsql_round_trip_failure(
+        &self,
+        ast: &NodeEnum,
+        sql: &str,
+    ) -> Result<Option<String>, PlpgsqlRefusal> {
+        let written = PlpgsqlBody::of(ast, sql).ok_or(PlpgsqlRefusal::NotPlpgsql)?;
+        let body = format_plpgsql_body(ast, &written, self)?;
+        let mut formatted = ast.clone();
+        *formatted
+            .string_body_mut()
+            .ok_or(PlpgsqlRefusal::NotPlpgsql)? = format!("\n{body}\n");
+        let again = format_statement_unchecked(&formatted, self)
+            .map_err(|e| e.to_string())
+            .and_then(|output| {
+                let again = PlpgsqlBody::of(&formatted, &output)
+                    .ok_or_else(|| PlpgsqlRefusal::NotPlpgsql.to_string())?;
+                format_plpgsql_body(&formatted, &again, self).map_err(|e| e.to_string())
+            });
+        Ok(match again {
+            Ok(again) if again == body => None,
+            again => Some(format!(
+                "formatting the PL/pgSQL body isn't idempotent: {again:?}\n{sql}\n---\n{body}"
+            )),
+        })
+    }
+}
+
 /// The statements of a text as the round trip of the formatter compares them: normalized, see
-/// [`normalize_ast`], and with the body of a function that parses as SQL in its deparsed form,
-/// since the formatter reformats SQL function bodies. Two texts with the same statements are the
-/// same program to Postgres, which tests of a file's formatting check.
+/// [`normalize_ast`], with the body of a function that parses as SQL in its deparsed form, and a
+/// PL/pgSQL body that compiles ([`PlpgsqlBody::function`]) as its function, see
+/// [`normalize::NormalizedPlpgsqlFunction`], since the formatter reformats both. Two texts with
+/// the same statements are the same program to Postgres, which tests of a file's formatting check.
 #[cfg(feature = "testing")]
 #[derive(Debug, Clone, PartialEq)]
-pub struct NormalizedStatements(Vec<NodeEnum>);
+pub struct NormalizedStatements(Vec<(NodeEnum, Option<normalize::NormalizedPlpgsqlFunction>)>);
 
 #[cfg(feature = "testing")]
 impl NormalizedStatements {
     /// The statements of `sql`, if it parses.
     pub fn of(sql: &str) -> Option<Self> {
         let parsed = pgls_query::parse(sql).ok()?;
+        // The text of each statement, which PL/pgSQL compiles. `stmt_len` 0 is the rest of `sql`.
+        let texts = parsed.protobuf.stmts.iter().map(|raw| {
+            let start = usize::try_from(raw.stmt_location).ok()?;
+            match usize::try_from(raw.stmt_len).ok()? {
+                0 => sql.get(start..),
+                len => sql.get(start..start.checked_add(len)?),
+            }
+        });
         Some(Self(
             parsed
                 .stmts()
                 .into_iter()
-                .map(|statement| {
+                .zip(texts)
+                .map(|(statement, text)| {
                     let mut statement = statement.clone();
-                    // A body with named parameters, like `select $name` or `select :a`, parses
-                    // with them converted, like the formatter reads it.
-                    if let NodeEnum::CreateFunctionStmt(function) = &mut statement
+                    let plpgsql = text
+                        .and_then(|text| PlpgsqlBody::of(&statement, text))
+                        .and_then(|body| {
+                            Some(normalize::normalize_plpgsql_function(body.function()?))
+                        });
+                    if plpgsql.is_some() {
+                        // The body compiles: its function stands for its text.
+                        if let Some(body) = statement.string_body_mut() {
+                            body.clear();
+                        }
+                    } else if let NodeEnum::CreateFunctionStmt(function) = &mut statement
                         && let Some(body) = function.option_value_mut("as")
+                        // A body with named parameters, like `select $name` or `select :a`,
+                        // parses with them converted, like the formatter reads it.
                         && let Some(deparsed) = pgls_query::parse(body)
                             .or_else(|_| {
                                 pgls_query::parse(&pgls_lexer::convert_to_positional_params(body))
@@ -173,7 +233,7 @@ impl NormalizedStatements {
                         *body = deparsed;
                     }
                     normalize_ast(&mut statement);
-                    statement
+                    (statement, plpgsql)
                 })
                 .collect(),
         ))
@@ -185,14 +245,14 @@ impl NormalizedStatements {
 /// This function takes an already-parsed AST, formats it according to the
 /// configuration, and returns the formatted output.
 ///
-/// During beta, this function performs semantic verification by
-/// comparing normalized ASTs. If the formatted output would have
-/// different semantics, it returns a `BetaUnsupported` error.
+/// It performs semantic verification by comparing normalized ASTs. If the
+/// formatted output would have different semantics, it returns a
+/// `BetaUnsupported` error.
 ///
 /// # Returns
 ///
 /// * `Ok(FormatResult)` - The formatted SQL
-/// * `Err(FormatError)` - If formatting fails or beta safety check fails
+/// * `Err(FormatError)` - If formatting fails or the safety check fails
 pub fn format_statement(params: FormatStatementParams<'_>) -> Result<FormatResult, FormatError> {
     const MAX_COMMENT_FORMAT_PASSES: usize = 6;
 
@@ -208,6 +268,7 @@ pub fn format_statement(params: FormatStatementParams<'_>) -> Result<FormatResul
     let has_comments = !attached.leading_by_location.is_empty()
         || !attached.trailing_by_location.is_empty()
         || !attached.before_case_end_by_location.is_empty()
+        || !attached.ending_statement.is_empty()
         || !attached.unattached.is_empty();
 
     if !has_comments {
@@ -256,7 +317,7 @@ fn format_statement_once(
     config: &FormatConfig,
     attached: AttachedComments,
 ) -> Result<FormatResult, FormatError> {
-    // A comment that no node follows cannot be placed. Refusing here preserves the original text,
+    // A comment that no node can hold cannot be placed. Refusing here preserves the original text,
     // which is safer than emitting a statement that would silently drop it.
     if !attached.unattached.is_empty() {
         return Err(FormatError::UnplaceableComment {
@@ -272,7 +333,14 @@ fn format_statement_once(
         identifiers::truncated_identifiers(source),
     )?;
 
-    // BETA: Verify formatted output parses to semantically equivalent AST
+    // The AST has `""` for both `''` and a string that isn't written, like the file of `COPY t TO ''`
+    // and of `COPY t TO STDOUT`, so an output that lost an `''` can parse to the same AST.
+    let empty_strings = source.empty_string_count();
+    if empty_strings > 0 && Source::scan(&output).empty_string_count() < empty_strings {
+        return Err(FormatError::LostEmptyString);
+    }
+
+    // Verify formatted output parses to semantically equivalent AST
     let parsed_output = pgls_query::parse(&output).map_err(|e| FormatError::ParseError {
         message: format!("Formatted SQL failed to parse: {e}"),
     })?;
@@ -327,12 +395,10 @@ fn render(
         attached.trailing_by_location,
     );
     emitter.set_comments_before_case_end(attached.before_case_end_by_location);
+    emitter.set_comments_ending_statement(attached.ending_statement);
     emitter.set_node_locations(attached.node_locations);
     emitter.set_truncated_identifiers(truncated_identifiers);
-    match terminator {
-        Terminator::Semicolon => nodes::emit_statement(&mut emitter, ast),
-        Terminator::Omitted => nodes::emit_node_enum(&mut emitter, ast),
-    }
+    nodes::emit_top_level_statement(&mut emitter, ast, terminator);
     let pending = emitter.pending_comments();
     if pending > 0 {
         return Err(FormatError::UnplaceableComment { count: pending });
@@ -345,6 +411,143 @@ fn render(
             message: e.to_string(),
         })?;
     Ok(output)
+}
+
+/// The most statements a body may have to be formatted, a bound on the walks over its tree.
+const PLPGSQL_STATEMENTS_MAX: u32 = 100_000;
+
+/// Why [`format_plpgsql_body`] leaves a body as written. The message is the reason that the
+/// formatter reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Error)]
+pub enum PlpgsqlRefusal {
+    /// The statement has no PL/pgSQL body: another language, or no string body.
+    #[error("the statement has no PL/pgSQL body")]
+    NotPlpgsql,
+    /// libpg_query doesn't compile the body, also with variables of unknown type, and also when it
+    /// only fails for want of a catalog, see [`PlpgsqlBody::compiled`].
+    #[error("the formatter can't compile the body")]
+    Compile,
+    /// The body has more statements than [`PLPGSQL_STATEMENTS_MAX`].
+    #[error(
+        "the body has more than {PLPGSQL_STATEMENTS_MAX} statements, the most that the formatter \
+         formats"
+    )]
+    TooManyStatements,
+    /// A comment outside the SQL of the body, which the tree doesn't keep.
+    #[error("the body has a comment outside an expression, which the formatter can't place yet")]
+    Comment,
+    /// A compiler option like `#variable_conflict use_column`, whose setting the tree has, but not
+    /// whether it was written, which matters when the server's default differs.
+    #[error(
+        "the body sets a compiler option, like `#variable_conflict`, which the formatter can't \
+         print yet"
+    )]
+    CompilerOption,
+    /// A declaration the printer can't read, like an `ALIAS`, which declares no variable.
+    #[error("the body has a declaration that the formatter can't print yet, like an `ALIAS`")]
+    Declaration,
+    /// The formatted body doesn't compile to the same function.
+    #[error("the formatted body would compile to another function")]
+    RoundTrip,
+}
+
+/// Formats `body`, the PL/pgSQL body of `ast`, a `CREATE FUNCTION` or `DO` statement, split and
+/// compiled ([`PlpgsqlBody::of`]), like the linter reads it. Returns the formatted body, which
+/// formats to itself, or why it stays as written.
+///
+/// The formatted statement is compiled like `body` and the two functions are compared without
+/// their lines and with their SQL normalized like [`format_statement`] compares a statement. The
+/// type, the collation and the cursor arguments of a declaration are written as in the body's
+/// split. Its cost is linear in the size of the body: a scan of each of its expressions, the
+/// parses and the printing of its SQL, and the scan, split and compile of the formatted
+/// statement. `body` isn't split or compiled again.
+pub fn format_plpgsql_body(
+    ast: &NodeEnum,
+    body: &PlpgsqlBody,
+    config: &FormatConfig,
+) -> Result<String, PlpgsqlRefusal> {
+    debug_assert_eq!(
+        ast.string_body(),
+        Some(body.value()),
+        "the body is that of the statement"
+    );
+    let function = body.function().ok_or(PlpgsqlRefusal::Compile)?;
+    if function.action.is_none() {
+        return Err(PlpgsqlRefusal::NotPlpgsql);
+    }
+    if function.nstatements > PLPGSQL_STATEMENTS_MAX {
+        return Err(PlpgsqlRefusal::TooManyStatements);
+    }
+
+    let (split, text) = (body.split(), body.value());
+    // Compiler options come before the block.
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L381
+    if split
+        .pieces
+        .first()
+        .is_some_and(|piece| piece.kind == PlpgsqlPieceKind::Option)
+    {
+        return Err(PlpgsqlRefusal::CompilerOption);
+    }
+    // Every comment has to be in an expression, whose text the printer keeps.
+    let mut comments: HashMap<&str, isize> = HashMap::new();
+    for token in split.tokens.iter().filter(|token| token.is_comment()) {
+        *comments
+            .entry(
+                text.get(std::ops::Range::<usize>::from(token.range))
+                    .unwrap_or_default(),
+            )
+            .or_default() += 1;
+    }
+    if !comments.is_empty() {
+        for expr in function.expressions() {
+            let Ok(scan) = pgls_query::scan(&expr.query) else {
+                continue;
+            };
+            for token in scan.tokens.iter().filter(|token| token.is_comment()) {
+                if let Some(count) = token
+                    .text(&expr.query)
+                    .and_then(|text| comments.get_mut(text))
+                {
+                    *count -= 1;
+                }
+            }
+        }
+        if comments.values().any(|count| *count != 0) {
+            return Err(PlpgsqlRefusal::Comment);
+        }
+    }
+
+    let declarations = split
+        .declarations_by_dno(text, function)
+        .ok_or(PlpgsqlRefusal::Declaration)?;
+    let mut emitter =
+        emitter::EventEmitter::with_comments(config.clone(), HashMap::new(), HashMap::new());
+    emitter.set_plpgsql_body(body, declarations);
+    nodes::emit_plpgsql_function(&mut emitter, function);
+    let mut formatted = String::new();
+    // Rendering into a `String` doesn't fail.
+    renderer::Renderer::new(&mut formatted, renderer::RenderConfig::from(config))
+        .render(emitter.events)
+        .map_err(|_| PlpgsqlRefusal::RoundTrip)?;
+
+    let mut output_ast = ast.clone();
+    *output_ast
+        .string_body_mut()
+        .ok_or(PlpgsqlRefusal::NotPlpgsql)? = format!("\n{formatted}\n");
+    // libpg_query's deparser loses the quotes of a parameter name, so the printer writes the
+    // statement.
+    let output = crate::format_statement_unchecked(&output_ast, config)
+        .map_err(|_| PlpgsqlRefusal::RoundTrip)?;
+    let reformatted = PlpgsqlBody::of(&output_ast, &output).ok_or(PlpgsqlRefusal::RoundTrip)?;
+    let same = reformatted.function().is_some_and(|reformatted| {
+        normalize::normalize_plpgsql_function(function)
+            == normalize::normalize_plpgsql_function(reformatted)
+    });
+    if !same {
+        return Err(PlpgsqlRefusal::RoundTrip);
+    }
+    Ok(formatted)
 }
 
 #[cfg(test)]
@@ -381,6 +584,24 @@ mod tests {
         .unwrap();
 
         assert_eq!(result.formatted, "select a, b from t order by 1");
+    }
+
+    #[test]
+    fn a_comment_ending_a_statement_with_an_omitted_terminator_ends_the_output() {
+        for (sql, expected) in [
+            ("show a -- x", "show a -- x\n"),
+            ("set a = a -- x", "set a = a -- x\n"),
+        ] {
+            let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+
+            let result = format_statement(FormatStatementParams {
+                terminator: Terminator::Omitted,
+                ..FormatStatementParams::new(&ast, sql, &FormatConfig::default())
+            })
+            .unwrap();
+
+            assert_eq!(result.formatted, expected);
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::removed::RemovedSetting;
 use pgls_console::fmt::Display;
 use pgls_console::{MarkupBuf, markup};
 use pgls_diagnostics::adapters::ResolveError;
@@ -35,11 +36,22 @@ pub enum ConfigurationDiagnostic {
 }
 
 impl ConfigurationDiagnostic {
-    /// The `error` of parsing `source`, the text of the configuration file at `path`. The span
-    /// is where `error` says the parser stopped, so the diagnostic shows a code frame.
-    pub fn deserialization(path: Option<&Path>, source: &str, error: &serde_json::Error) -> Self {
+    /// The `error` of parsing `source`, the text of the configuration file at `path`, as `json`,
+    /// the text without its comments. The span is where `error` says the parser stopped, so the
+    /// diagnostic shows a code frame. An error about a removed setting names its replacement,
+    /// see [`RemovedSetting`].
+    pub fn deserialization(
+        path: Option<&Path>,
+        source: &str,
+        json: &str,
+        error: &serde_json::Error,
+    ) -> Self {
+        let message = match serde_json::from_str(json) {
+            Ok(configuration) => RemovedSetting::error_message(&configuration, error),
+            Err(_) => error.to_string(),
+        };
         Self::DeserializationError(DeserializationError {
-            message: error.to_string(),
+            message,
             path: path.map(|path| path.display().to_string()),
             span: DeserializationError::span(source, error),
             source_code: Some(source.to_string()),

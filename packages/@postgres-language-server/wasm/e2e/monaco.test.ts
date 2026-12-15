@@ -104,6 +104,7 @@ const TEST_SCHEMA = {
   extensions: [],
   triggers: [],
   roles: [],
+  typing_metadata: true,
 };
 
 /** Sets the content of the editor and waits for the language server to report `code`. */
@@ -498,7 +499,7 @@ test.describe("Monaco Editor with PGLS Language Server (Web Worker)", () => {
       await (window as any).pglsLspClient.sendMessage({
         jsonrpc: "2.0",
         method: "workspace/didChangeConfiguration",
-        params: { settings: { migrations: { sectionMarkers: "dbmate" } } },
+        params: { settings: { migrations: { tool: "dbmate" } } },
       });
     });
     await runFixAll();

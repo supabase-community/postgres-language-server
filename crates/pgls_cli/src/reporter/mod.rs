@@ -86,8 +86,13 @@ pub(crate) struct Report {
     pub duration: Duration,
     pub errors: u32,
     pub warnings: u32,
+    /// Information and hint diagnostics.
+    pub infos: u32,
     pub skipped_diagnostics: u32,
     pub traversal: Option<TraversalData>,
+    /// The diagnostics of the files that the traversal rendered for the terminal reporter as it
+    /// went, printed after `diagnostics`. Only the terminal reporter prints them.
+    pub rendered: Vec<u8>,
 }
 
 impl Report {
@@ -97,22 +102,25 @@ impl Report {
         skipped_diagnostics: u32,
         traversal: Option<TraversalData>,
     ) -> Self {
-        let (errors, warnings) = count_levels(&diagnostics);
+        let (errors, warnings, infos) = count_levels(&diagnostics);
         Self {
             diagnostics,
             duration,
             errors,
             warnings,
+            infos,
             skipped_diagnostics,
             traversal,
+            rendered: Vec::new(),
         }
     }
 
     /// Adds a diagnostic that does not belong to a single file, ahead of the file diagnostics.
     pub(crate) fn prepend_diagnostic(&mut self, diagnostic: Error) {
-        let (errors, warnings) = count_levels(std::slice::from_ref(&diagnostic));
+        let (errors, warnings, infos) = count_levels(std::slice::from_ref(&diagnostic));
         self.errors += errors;
         self.warnings += warnings;
+        self.infos += infos;
         self.diagnostics.insert(0, diagnostic);
     }
 }
@@ -158,17 +166,18 @@ impl Reporter {
     }
 }
 
-fn count_levels(diagnostics: &[Error]) -> (u32, u32) {
+fn count_levels(diagnostics: &[Error]) -> (u32, u32, u32) {
     let mut errors = 0u32;
     let mut warnings = 0u32;
+    let mut infos = 0u32;
     for diag in diagnostics {
         match diag.severity() {
             Severity::Error | Severity::Fatal => errors += 1,
             Severity::Warning => warnings += 1,
-            _ => {}
+            Severity::Information | Severity::Hint => infos += 1,
         }
     }
-    (errors, warnings)
+    (errors, warnings, infos)
 }
 
 #[cfg(test)]
@@ -240,5 +249,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The terminal reporter prints the diagnostics that the traversal rendered after the
+    /// others, which come from outside the traversal, like the errors of the configuration.
+    #[test]
+    fn terminal_reporter_prints_the_rendered_diagnostics_after_the_others() {
+        let mut report = Report::new(vec![diagnostic("config.sql")], Duration::ZERO, 0, None);
+        report.rendered = b"rendered.sql\n".to_vec();
+        let mut reporter = Reporter {
+            config: ReportConfig {
+                mode: ReportMode::Terminal,
+                verbose: false,
+                diagnostic_level: Severity::Hint,
+            },
+        };
+        let mut console = BufferConsole::default();
+        reporter.report(&mut console, "check", &report).unwrap();
+
+        let output: String = console
+            .out_buffer
+            .iter()
+            .map(|message| StdDisplay(&message.content).to_string())
+            .collect();
+        let config = output.find("config.sql").unwrap();
+        let rendered = output.find("rendered.sql").unwrap();
+        assert!(config < rendered, "{output}");
     }
 }

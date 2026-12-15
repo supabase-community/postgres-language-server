@@ -1,0 +1,10 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/single/create_table_of_type_partition_by.sql
+---
+create table measurement of measurement_type
+(
+  logdate with options
+  not null
+)
+partition by range(logdate);

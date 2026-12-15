@@ -16,7 +16,7 @@ select * from a inner join b using (x, y);
 
 update t set a = 1, b = 2 where c = 3;
 
-create index on t using btree (a, b);
+create index on t (a, b);
 
 select
   first_column_with_a_long_name

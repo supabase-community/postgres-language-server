@@ -1,0 +1,128 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- Each error that Postgres' format() raises.
+-- expect_lint/invalidFormatString
+select format('Hello %s %s', 'World');
+-- expect_lint/invalidFormatString
+select format('Hello %x', 20);
+-- expect_lint/invalidFormatString
+select format('100%');
+-- expect_lint/invalidFormatString
+select format('%1$s %4$s', 1, 2, 3);
+-- expect_lint/invalidFormatString
+select format('%0$s', 'Hello');
+-- expect_lint/invalidFormatString
+select format('%*0$s', 'Hello');
+-- expect_lint/invalidFormatString
+select format('%1$', 1);
+-- expect_lint/invalidFormatString
+select format('%*1s', 1, 2);
+-- expect_lint/invalidFormatString
+select format('%2147483648$s', 1);
+-- expect_lint/invalidFormatString
+select format('%*s', 10);
+
+```
+
+# Diagnostics
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Too few arguments for format(): specifier %s reads argument 2, but the call passes 1.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i Pass an argument for each specifier.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Unrecognized format() specifier %x.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i The specifiers are %s, %I and %L. For a single %, write %%.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Unterminated format() specifier %.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i The specifiers are %s, %I and %L. For a single %, write %%.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Too few arguments for format(): specifier %4$s reads argument 4, but the call passes 3.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i Pass an argument for each specifier.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × format() specifier %0$ names argument 0, but arguments are numbered from 1.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i Specifiers look like %s, %2$s, %-10s or %*s.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × format() specifier %*0$ names argument 0, but arguments are numbered from 1.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i Specifiers look like %s, %2$s, %-10s or %*s.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Unterminated format() specifier %1$.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i The specifiers are %s, %I and %L. For a single %, write %%.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The width argument position of format() specifier %*1s must end with $.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i Specifiers look like %s, %2$s, %-10s or %*s.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The number in format() specifier %2147483648 is out of range.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i Specifiers look like %s, %2$s, %-10s or %*s.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Too few arguments for format(): specifier %*s reads argument 2, but the call passes 1.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i Pass an argument for each specifier.

@@ -1,6 +1,6 @@
-# Linting Migrations
+# Checking Migrations
 
-Postgres Language Tools comes with a `check` command that can be integrated into your development workflow to catch problematic schema changes and encourage best practices.
+The Postgres Language Server comes with a `check` command that can be integrated into your development workflow to catch problematic schema changes and encourage best practices.
 
 To run it, simply point at your migrations directory.
 
@@ -39,7 +39,7 @@ Setting `migrationsDir` also limits where migration-only rules run, such as most
     - **Supabase**: datetime prefix, e.g. `20250301120000_create_users.sql` → use `20250301120000`
     - **Sequential**: numeric prefix, e.g. `000201_create_users.sql` → use `201` or `"000201"` (leading zeros are stripped)
 
-For pre-commit hooks and when working locally, use `--staged` to only lint files that have been staged. In CI environments, you most likely want to use `--changed` to only lint files that have been changed compared to your `vcs.default_branch` configuration. If `default_branch` is not set in your `postgres-language-server.jsonc`, use `--since=REF` to specify the base branch to compare against.
+For pre-commit hooks and when working locally, use `--staged` to only lint files that have been staged. In CI environments, you most likely want to use `--changed` to only lint files that have been changed compared to your `vcs.defaultBranch` configuration. If `defaultBranch` is not set in your `postgres-language-server.jsonc`, use `--since=REF` to specify the base branch to compare against.
 
 ## Up and down migrations in one file
 
@@ -65,7 +65,7 @@ The Supabase CLI runs every file as one migration, so `"supabase"` checks files 
 
 In a dbmate project, `postgres-language-server init` sets both: it detects dbmate by a first migration in `db/migrations`, dbmate's default folder, that starts with `-- migrate:up`. goose has no default folder or configuration file, so `init` doesn't detect it.
 
-`tool` was called `sectionMarkers` before. `sectionMarkers` still works, with a deprecation warning, and `tool` wins if both are set.
+`tool` was called `sectionMarkers` before 1.0. A configuration that still sets `sectionMarkers` fails with an error that names `tool`.
 
 With a migration tool:
 

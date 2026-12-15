@@ -1,5 +1,5 @@
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext};
-use pgls_analyse::declare_lint_rule;
+use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
 use pgls_resolve::LookupKind;
@@ -43,11 +43,14 @@ declare_lint_rule! {
         name: "requireTypeSchema",
         severity: Severity::Warning,
         recommended: false,
+        sources: &[RuleSource::PlpgsqlCheck("unqualified-type")],
     }
 }
 
 impl LinterRule for RequireTypeSchema {
     type Options = ();
+
+    const IN_PLPGSQL_BODIES: bool = true;
     const READS_LOOKUPS: bool = true;
 
     fn run(ctx: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic> {

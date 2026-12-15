@@ -23,13 +23,17 @@ pub(super) fn emit_do_stmt(e: &mut EventEmitter, n: &DoStmt) {
         match def_elem.defname.as_str() {
             "language" => {
                 e.line(LineType::SoftOrSpace);
-                emit_keyword(e, "LANGUAGE");
-                e.space();
-                emit_word_or_string(e, &value.sval);
+                emit_with_comments_at(e, def_elem.location, |e| {
+                    emit_keyword(e, "LANGUAGE");
+                    e.space();
+                    emit_word_or_string(e, &value.sval);
+                });
             }
             "as" => {
                 e.line(LineType::SoftOrSpace);
-                emit_body_literal(e, &value.sval);
+                emit_with_comments_at(e, def_elem.location, |e| {
+                    emit_body_literal(e, &value.sval);
+                });
             }
             other => {
                 debug_assert!(false, "Unexpected defname '{other}' in DoStmt args");

@@ -7,6 +7,56 @@ pub(super) fn emit_alter_table_cmd(e: &mut EventEmitter, cmd: &AlterTableCmd) {
     emit_alter_table_cmd_of(e, cmd, ObjectType::ObjectTable);
 }
 
+/// Emits the comments written before `cmd`, whose last node before it is at `previous`. They lead
+/// the node after `previous`, which the command writes after its first keyword. A comment before
+/// another keyword stays with that node.
+pub(super) fn emit_comments_before_alter_table_cmd(
+    e: &mut EventEmitter,
+    cmd: &AlterTableCmd,
+    previous: i32,
+) {
+    let keyword = match cmd.subtype() {
+        AlterTableType::AtAddColumn | AlterTableType::AtAddConstraint => "add",
+        AlterTableType::AtDropColumn | AlterTableType::AtDropConstraint => "drop",
+        AlterTableType::AtSetTableSpace
+        | AlterTableType::AtSetLogged
+        | AlterTableType::AtSetUnLogged
+        | AlterTableType::AtSetRelOptions
+        | AlterTableType::AtDropCluster
+        | AlterTableType::AtSetAccessMethod
+        | AlterTableType::AtDropOids => "set",
+        AlterTableType::AtResetRelOptions => "reset",
+        AlterTableType::AtValidateConstraint => "validate",
+        AlterTableType::AtChangeOwner => "owner",
+        AlterTableType::AtReplicaIdentity => "replica",
+        AlterTableType::AtClusterOn => "cluster",
+        AlterTableType::AtEnableTrig
+        | AlterTableType::AtEnableTrigAll
+        | AlterTableType::AtEnableTrigUser
+        | AlterTableType::AtEnableAlwaysTrig
+        | AlterTableType::AtEnableReplicaTrig
+        | AlterTableType::AtEnableRule
+        | AlterTableType::AtEnableAlwaysRule
+        | AlterTableType::AtEnableReplicaRule
+        | AlterTableType::AtEnableRowSecurity => "enable",
+        AlterTableType::AtDisableTrig
+        | AlterTableType::AtDisableTrigAll
+        | AlterTableType::AtDisableTrigUser
+        | AlterTableType::AtDisableRule
+        | AlterTableType::AtDisableRowSecurity => "disable",
+        AlterTableType::AtForceRowSecurity => "force",
+        AlterTableType::AtNoForceRowSecurity | AlterTableType::AtDropInherit => "no",
+        AlterTableType::AtAddInherit => "inherit",
+        AlterTableType::AtAddOf => "of",
+        AlterTableType::AtDropOf => "not",
+        AlterTableType::AtAttachPartition => "attach",
+        AlterTableType::AtDetachPartition | AlterTableType::AtDetachPartitionFinalize => "detach",
+        AlterTableType::AtGenericOptions => "options",
+        _ => "alter",
+    };
+    emit_comments_before_keyword_after(e, keyword, previous);
+}
+
 /// Emits a command of `ALTER <object_type>`. ALTER TYPE writes ATTRIBUTE where the other
 /// statements write COLUMN.
 pub(super) fn emit_alter_table_cmd_of(
@@ -67,12 +117,25 @@ pub(super) fn emit_alter_table_cmd_of(
             } else {
                 e.token(TokenKind::COLUMN_KW);
             }
+            // The ColumnDef is at the column name, which the command writes itself: this is the
+            // only place that can emit the comments written next to it. Those after the name are
+            // before `[SET DATA] TYPE` or after it, before the type.
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L2621
+            let location = match cmd.def.as_ref().and_then(|def| def.node.as_ref()) {
+                Some(NodeEnum::ColumnDef(column_def)) => column_def.location,
+                _ => -1,
+            };
             if !cmd.name.is_empty() {
                 e.space();
+                e.take_leading_comments_at(location);
                 emit_identifier_maybe_quoted(e, &cmd.name);
+            }
+            for keyword in ["set", "data", "type"] {
+                e.take_trailing_comments_before_keyword_at(location, keyword);
             }
             e.space();
             e.token(TokenKind::TYPE_KW);
+            e.take_trailing_comments_at(location);
             if let Some(ref def) = cmd.def {
                 // Extract ColumnDef from Node to emit only type-related attributes
                 let Some(NodeEnum::ColumnDef(column_def)) = def.node.as_ref() else {
@@ -653,29 +716,46 @@ pub(super) fn emit_alter_table_cmd_of(
                 for opt in &list.items {
                     if let Some(NodeEnum::DefElem(de)) = &opt.node {
                         e.line(LineType::SoftOrSpace);
-                        if de.defname != "restart" {
-                            e.token(TokenKind::SET_KW);
-                            e.space();
-                        }
-                        // Handle special "generated" option that specifies ALWAYS/BY DEFAULT
+                        // Handle special "generated" option that specifies ALWAYS/BY DEFAULT. It
+                        // is at its SET, and this is the only place that can emit its comments.
+                        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3129
                         if de.defname == "generated" {
-                            e.token(TokenKind::GENERATED_KW);
+                            e.take_leading_comments_at(de.location);
+                            e.token(TokenKind::SET_KW);
+                            e.take_trailing_comments_before_keyword_at(de.location, "generated");
                             e.space();
+                            e.token(TokenKind::GENERATED_KW);
                             // arg is an Integer - 97='a' for ALWAYS, 100='d' for BY DEFAULT
                             if let Some(ref arg) = de.arg
                                 && let Some(NodeEnum::Integer(i)) = &arg.node
                             {
                                 if i.ival == 97 {
                                     // 'a' = ALWAYS
+                                    e.take_trailing_comments_before_keyword_at(
+                                        de.location,
+                                        "always",
+                                    );
+                                    e.space();
                                     e.token(TokenKind::ALWAYS_KW);
                                 } else {
                                     // 'd' = BY DEFAULT
+                                    e.take_trailing_comments_before_keyword_at(de.location, "by");
+                                    e.space();
                                     e.token(TokenKind::BY_KW);
+                                    e.take_trailing_comments_before_keyword_at(
+                                        de.location,
+                                        "default",
+                                    );
                                     e.space();
                                     e.token(TokenKind::DEFAULT_KW);
                                 }
                             }
+                            e.take_trailing_comments_at(de.location);
                         } else {
+                            if de.defname != "restart" {
+                                e.token(TokenKind::SET_KW);
+                                e.space();
+                            }
                             // Emit other sequence options
                             emit_sequence_option(e, de);
                         }

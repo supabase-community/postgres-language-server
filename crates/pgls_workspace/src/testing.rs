@@ -97,7 +97,9 @@ impl TemplateFormat {
     /// `:name` of psql, the statements of the converted texts are compared, which checks that the
     /// formatter put the parameters back where they were, and so are the parameters that
     /// libpg_query reads as typed literals, like `at :x`. A text that renders to SQL that parses,
-    /// but isn't checked, returns why.
+    /// but isn't checked, returns why. A text that renders to SQL that doesn't parse is formatted
+    /// too, so that the formatter's panics on it count, e.g. on a function whose body an edit cut
+    /// with `$$` (#1735).
     pub fn changed_program(
         &self,
         sql: &str,
@@ -117,10 +119,13 @@ impl TemplateFormat {
             }
         };
         let Some(expected) = NormalizedStatements::of(&program(&rendered)) else {
+            // No program to keep, but the statements that parse are formatted, as in an editor
+            // while the user types.
+            self.format(sql, range);
             return Ok(None);
         };
         if converted {
-            let lexed = pgls_lexer::lex(&rendered);
+            let lexed = pgls_lexer::Lexer::file(&rendered).lex();
             let after_dollar = (0..lexed.len()).any(|index| {
                 lexed.kind(index) == pgls_lexer::SyntaxKind::NAMED_PARAM
                     && rendered
@@ -149,18 +154,28 @@ impl TemplateFormat {
         let actual = NormalizedStatements::of(&program(&rendered_formatted));
         // libpg_query reads a named parameter after a type name, like psql's `at :x`, as the
         // typed literal `at $1`, which has the tree of `cast(:x as at)`. To psql, it is the value
-        // of the variable after `at`, like an alias, so the formatter must keep it.
+        // of the variable after `at`, like an alias, so the formatter must keep it. The text is
+        // converted as a whole, so a parameter written in it, like the `$1` of `sysid $1`, may
+        // have the number of a named parameter of another statement: only the ones that the
+        // conversion wrote are placeholders.
         let literal_placeholders = |text: &str| {
             if !converted {
                 return 0;
             }
             let conversion = pgls_lexer::convert_to_positional_params_with_metadata(text);
+            let written = |param: &pgls_query::protobuf::ParamRef| {
+                let Ok(start) = usize::try_from(param.location) else {
+                    return false;
+                };
+                let end = start + format!("${}", param.number).len();
+                text.get(start..end) == conversion.sql.get(start..end)
+            };
             pgls_query::parse(&conversion.sql).map_or(0, |parsed| {
                 parsed
                     .stmts()
                     .iter()
                     .flat_map(|stmt| stmt.literal_parameters())
-                    .filter(|param| conversion.replaces_value(param.number))
+                    .filter(|param| conversion.replaces_value(param.number) && !written(param))
                     .count()
             })
         };
@@ -183,6 +198,7 @@ impl TemplateFormat {
             .expect("an open file");
         self.workspace
             .pull_file_formatting(PullFileFormattingParams {
+                generation: None,
                 project_key: self.project_key,
                 path,
                 range,
@@ -206,6 +222,26 @@ mod tests {
             Err(UncheckedProgram::ParameterAfterDollar)
         );
         assert_eq!(format.changed_program("select :b, $1", None), Ok(None));
+    }
+
+    /// The workspace formats PL/pgSQL bodies, so the program stays the same when the formatted body
+    /// compiles to the same function, though its text differs. Found by the `formatter_roundtrip`
+    /// fuzz target and the grammar positions sweep.
+    #[test]
+    fn a_formatted_plpgsql_body_is_the_same_program() {
+        let format = TemplateFormat::new(Template::None);
+        for sql in [
+            "DO $$\nBEGIN\n    RETURN;\nEND $$;",
+            "CREATE FUNCTION deptest_func$1() RETURNS void LANGUAGE plpgsql\n  AS $$ BEGIN END; $$;",
+        ] {
+            assert_ne!(format.format(sql, None), sql, "{sql}");
+            assert_eq!(format.changed_program(sql, None), Ok(None), "{sql}");
+        }
+        // A changed body is still a changed program.
+        assert_ne!(
+            NormalizedStatements::of("do $$ begin perform 1; end $$"),
+            NormalizedStatements::of("do $$ begin perform 2; end $$")
+        );
     }
 
     /// libpg_query reads `at $1` as the typed literal `at '...'`, but to the host `U%d` is the
@@ -241,5 +277,19 @@ mod tests {
             format.format("select at :'x' from t", None),
             "select cast(:'x' as at) from t;"
         );
+    }
+
+    /// A parameter written in the text after a type name, like the `$1` of `sysid $1`, is a typed
+    /// literal, also when a psql variable of another statement, like `:ame`, is converted to `$1`.
+    /// Found by the `formatter_roundtrip` fuzz target.
+    #[test]
+    fn a_written_parameter_after_a_type_name_is_a_typed_literal() {
+        let format = TemplateFormat::new(Template::None);
+        let sql = "select a =sysid $1;\nselect n:ame;";
+        assert_eq!(
+            format.format(sql, None),
+            "select a = cast($1 as sysid);\nselect n:ame;"
+        );
+        assert_eq!(format.changed_program(sql, None), Ok(None));
     }
 }

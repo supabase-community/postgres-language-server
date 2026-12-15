@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use crate::{
-    NodeEnum,
+    NodeEnum, QualifiedName,
     protobuf::{DefElem, Node, TypeName},
 };
 
@@ -65,6 +65,21 @@ impl DefElem {
         .find_map(|(word, enabled)| value.eq_ignore_ascii_case(word).then_some(enabled))
     }
 
+    /// The value of the option as a possibly qualified name, like [`defGetQualifiedName`]:
+    /// `public.f` in `CREATE OPERATOR ... (function = public.f)`. `None` without a value and for
+    /// values that aren't names, which Postgres rejects.
+    ///
+    /// [`defGetQualifiedName`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/define.c#L239
+    pub fn qualified_name(&self) -> Option<QualifiedName<'_>> {
+        let arg = self.arg.as_deref()?;
+        match arg.node.as_ref()? {
+            NodeEnum::TypeName(type_name) => QualifiedName::of_type_name(type_name),
+            NodeEnum::List(list) => QualifiedName::of(&list.items),
+            NodeEnum::String(_) => QualifiedName::of(std::slice::from_ref(arg)),
+            _ => None,
+        }
+    }
+
     /// The value of the option as a string, like [`defGetString`]. `None` without a value and for
     /// values that the grammar doesn't accept.
     ///
@@ -89,7 +104,7 @@ impl TypeName {
     /// parser doesn't produce.
     ///
     /// [`TypeNameToString`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_type.c#L439
-    fn to_name_string(&self) -> Option<String> {
+    pub(crate) fn to_name_string(&self) -> Option<String> {
         if self.names.is_empty() {
             return None;
         }

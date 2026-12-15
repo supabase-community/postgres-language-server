@@ -1,0 +1,27 @@
+---
+source: crates/pgls_semantic_tokens/tests/plpgsql_tests.rs
+expression: function.highlighted()
+---
+create function targets([n:parameter] int) returns int language plpgsql as $$
+<<["Blk":namespace]>>
+declare
+  [total:variable] int := 0;
+  [r:variable] record;
+  [t:variable] alias for [total:variable];
+  [c:variable] cursor for select 1;
+  [counted:variable] int;
+begin
+  [total:variable] := [n:parameter];
+  ["Blk":namespace].[total:variable] = [total:variable] + 1;
+  [t:variable] := 2;
+  [targets:namespace].[n:parameter] := [n:parameter] + 1;
+  select 1 into [total:variable];
+  execute 'select 1' into strict [total:variable];
+  for [r:variable] in select 1 as f loop
+    [r:variable].[f:property] := 1;
+  end loop;
+  open [c:variable];
+  fetch [c:variable] into [total:variable];
+  get diagnostics [counted:variable] = row_count;
+  return [total:variable];
+end $$

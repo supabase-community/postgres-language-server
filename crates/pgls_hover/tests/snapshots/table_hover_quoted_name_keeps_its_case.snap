@@ -9,7 +9,7 @@ select * from "MyTable" where
 ```
 
 # Hover Results
-### `public.MyTable` - 🔓 RLS disabled  
+**`public.MyTable` - 🔓 RLS disabled**  
 ```plain  
 Columns:
 - quoted_id: int4 - nullable

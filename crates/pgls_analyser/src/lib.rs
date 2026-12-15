@@ -5,8 +5,9 @@ use std::{
 };
 
 use pgls_analyse::{AnalysisFilter, AppliesTo, MetadataRegistry};
-use pgls_catalog::CatalogBase;
+use pgls_catalog::{CatalogBase, prevents_transaction_block};
 use pgls_diagnostics::DiagnosticTags;
+use pgls_query_ext::function_body::EmbeddedKind;
 use pgls_text_size::{TextRange, TextSize};
 pub use registry::visit_registry;
 
@@ -17,20 +18,27 @@ mod linter_options;
 mod linter_registry;
 mod linter_rule;
 pub mod options;
+mod plpgsql_check_scope;
 mod registry;
 mod transaction_block;
 
 // Re-export linter-specific types
-pub use linter_context::{FileKind, LinterRuleContext, StatementContext};
+pub use linter_context::{
+    FileKind, LinterRuleContext, PlpgsqlAssignment, PlpgsqlDynamicQuery, PlpgsqlFunctionContext,
+    PlpgsqlReturn, PlpgsqlReturnValue, PlpgsqlRowTarget, PlpgsqlTarget, ResolvedExpression,
+    StatementContext,
+};
 pub use linter_options::{LinterOptions, LinterRules, RuleOptions};
 pub use linter_registry::{
     LinterRegistryRuleParams, LinterRuleRegistry, LinterRuleRegistryBuilder,
 };
-pub use linter_rule::{LinterDiagnostic, LinterRule, RuleFix};
+pub use linter_rule::{LinterDiagnostic, LinterRule, RuleFix, RuleScope};
 pub use pgls_walk::{
-    AnalysableStatement, AnalysedFileContext, Direction, ResolveOptions, STOP_CHECK_INTERVAL, Unit,
-    UnparsableStatement, Walk, WalkParams, WalkState, is_plain_query, walk_statements,
+    AnalysableStatement, AnalysedFileContext, CollectReferences, Direction, Lookahead,
+    ResolveOptions, STOP_CHECK_INTERVAL, Unit, UnparsableStatement, Walk, WalkParams, WalkState,
+    is_plain_query, walk_statements,
 };
+pub use plpgsql_check_scope::PlpgsqlCheckScope;
 
 pub static METADATA: LazyLock<MetadataRegistry> = LazyLock::new(|| {
     let mut metadata = MetadataRegistry::default();
@@ -60,8 +68,8 @@ pub struct Analyser<'a> {
 /// snapshot is available.
 pub const TYPECHECK_GROUP: &str = "typecheck";
 
-/// Released rules that were merged into another rule, with the rule that replaces them. Configs,
-/// suppression comments, and rule selectors that name them keep working.
+/// Released rules that were merged into another rule, with the rule that replaces them. 1.0
+/// removed their names, see [`replacement_of_removed_id`].
 pub const REMOVED_RULES: &[(&str, &str)] = &[
     ("preferBigintOverInt", "preferBigInt"),
     ("preferBigintOverSmallint", "preferBigInt"),
@@ -71,17 +79,38 @@ pub const REMOVED_RULES: &[(&str, &str)] = &[
     ),
 ];
 
-/// The rule that replaces a removed rule, if `name` is one.
-pub fn replacement_of_removed_rule(name: &str) -> Option<&'static str> {
-    REMOVED_RULES
-        .iter()
-        .find(|(removed, _)| *removed == name)
-        .map(|(_, replacement)| *replacement)
+/// The ID to write instead of `id`, if `id` names linter rules in a form that 1.0 removed:
+/// - `lint/<group>/<rule>` and `<group>/<rule>`, from before rule IDs were flat: `<rule>`;
+/// - `lint/<group>`: `<group>`;
+/// - `lint/safety`, which stood for every rule since all rules used to be in `safety`: `lint`;
+/// - the name of a rule of [`REMOVED_RULES`], with or without `lint/`: the rule that replaces it.
+///
+/// Suppression comments and rule selectors that use one are errors that name the replacement,
+/// so that they don't silently select other rules than they used to.
+pub fn replacement_of_removed_id(id: &str) -> Option<String> {
+    let merged = |name: &str| {
+        REMOVED_RULES
+            .iter()
+            .find(|(removed, _)| *removed == name)
+            .map(|(_, replacement)| *replacement)
+    };
+    let is_group = |name: &str| name == "nursery" || METADATA.groups().contains(&name);
+    match id.split('/').collect::<Vec<_>>().as_slice() {
+        ["lint", "safety"] => Some("lint".into()),
+        ["lint", name] if is_group(name) => Some((*name).into()),
+        ["lint", name] | [name] => merged(name).map(Into::into),
+        ["lint", _group, name] | [_group, name] => merged(name)
+            .or_else(|| METADATA.group_of(name).map(|_| *name))
+            .map(Into::into),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
 pub struct AnalyserParams {
-    pub stmts: Vec<AnalysableStatement>,
+    /// The statements of the file, shared with the caller, like the workspace's cache of what the
+    /// walks over a document take of it.
+    pub stmts: Arc<[AnalysableStatement]>,
     /// The top-level statements that don't parse, in file order. Once one of them may have
     /// changed the catalog, nothing is known to be missing.
     pub unparsable: Vec<UnparsableStatement>,
@@ -95,32 +124,125 @@ pub struct AnalyserParams {
     pub sections: Vec<Unit>,
     /// Whether the rules of the typecheck group run.
     pub typecheck: bool,
+    /// Resumes an analysis at a checkpoint that an analysis of the same text before it recorded,
+    /// with the same parameters other than the statements. The statements are still all of
+    /// them, but only those from [`AnalysisCheckpoint::at`] on are analysed, see
+    /// [`AnalysisResult::resumed`].
+    pub from: Option<AnalysisCheckpoint>,
+    /// The starts of top-level statements where to record a checkpoint, in file order, see
+    /// [`AnalysisResult::checkpoints`].
+    pub checkpoints: Vec<TextSize>,
 }
 
-/// What the analyser learned about a single statement.
-#[derive(Debug, Clone)]
-pub struct StatementAnalysis {
-    pub range: TextRange,
-    /// `true` when typechecking is enabled and everything the statement references comes
-    /// unchanged from the database, so checking it against the database is still correct.
-    pub database_only: bool,
-    /// `true` when a rule that reports an error of the database reported the statement, see
-    /// [`LinterRule::REPORTS_DATABASE_ERROR`].
-    pub reported_database_error: bool,
-    /// The explicit search path of the session at this statement.
-    pub search_path: Vec<String>,
+/// The state of an analysis before a top-level statement, to resume it from, see
+/// [`AnalyserParams::from`]. Like a [`WalkState`], it only depends on the text before the
+/// statement and the parameters of the analysis other than the statements.
+#[derive(Clone)]
+pub struct AnalysisCheckpoint {
+    walk: WalkState,
+    /// Whether the typecheck rules still run, see [`Analyser::analyse_until`].
+    typecheck: bool,
+}
+
+impl std::fmt::Debug for AnalysisCheckpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnalysisCheckpoint")
+            .field("at", &self.at())
+            .field("typecheck", &self.typecheck)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AnalysisCheckpoint {
+    /// The start of the statement before which it was recorded.
+    pub fn at(&self) -> TextSize {
+        self.walk.at()
+    }
+
+    /// See [`WalkState::fits`].
+    pub fn fits(&self, sections: &[Unit]) -> bool {
+        self.walk.fits(sections)
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct AnalysisResult {
     pub diagnostics: Vec<LinterDiagnostic>,
-    pub statements: Vec<StatementAnalysis>,
     /// Set when [`Analyser::analyse_until`] stopped before the end, so the result covers only
     /// the statements before that.
     pub stopped: bool,
     /// How often each rule that ran was called and how long it took, in the order the rules
     /// ran. Empty unless the analyser was built [`Analyser::with_rule_timings`].
     pub rule_timings: Vec<RuleTiming>,
+    /// Where the pragmas and in-comment options of plpgsql_check in the PL/pgSQL functions of
+    /// the file turn checks off, in the order in which they start, see [`PlpgsqlCheckScope`]. The
+    /// suppressions of the file apply them.
+    pub plpgsql_check_scopes: Vec<PlpgsqlCheckScope>,
+    /// The start of the top-level statement of each diagnostic of [`Self::diagnostics`]: the
+    /// statement, or the function whose body it is in. In file order.
+    pub diagnostic_statements: Vec<TextSize>,
+    /// The top-level statements whose rules looked at the statements after them, in file
+    /// order. Their diagnostics may change with an edit after them, see [`Lookahead`].
+    pub lookahead: Vec<(TextSize, Lookahead)>,
+    /// The states at [`AnalyserParams::checkpoints`] that the analysis got to.
+    pub checkpoints: Vec<AnalysisCheckpoint>,
+}
+
+impl AnalysisResult {
+    /// The result of an analysis resumed at `at` ([`AnalyserParams::from`]), `self`, with what
+    /// `previous`, an analysis of the same text before `at`, found before it: the result of an
+    /// analysis of the whole file, if no statement before `at` looked at the statements after
+    /// it in a way that the text after `at` changes, see [`Self::lookahead`]. The caller checks
+    /// that.
+    ///
+    /// Cost: a copy of the diagnostics of `previous` before `at`.
+    pub fn resumed(mut self, previous: &AnalysisResult, at: TextSize) -> AnalysisResult {
+        debug_assert!(
+            self.diagnostic_statements.iter().all(|start| *start >= at),
+            "a resumed analysis has no diagnostics before where it resumed"
+        );
+        let diagnostics = previous
+            .diagnostic_statements
+            .partition_point(|start| *start < at);
+        self.diagnostics = previous
+            .diagnostics
+            .get(..diagnostics)
+            .unwrap_or_default()
+            .iter()
+            .cloned()
+            .chain(self.diagnostics)
+            .collect();
+        self.diagnostic_statements = previous
+            .diagnostic_statements
+            .get(..diagnostics)
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .chain(self.diagnostic_statements)
+            .collect();
+        // A scope lies inside its statement, and statements don't overlap.
+        let scopes = previous
+            .plpgsql_check_scopes
+            .partition_point(|scope| scope.range.start() < at);
+        self.plpgsql_check_scopes = previous
+            .plpgsql_check_scopes
+            .get(..scopes)
+            .unwrap_or_default()
+            .iter()
+            .cloned()
+            .chain(self.plpgsql_check_scopes)
+            .collect();
+        let lookahead = previous.lookahead.partition_point(|(start, _)| *start < at);
+        self.lookahead = previous
+            .lookahead
+            .get(..lookahead)
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .chain(self.lookahead)
+            .collect();
+        self
+    }
 }
 
 /// How often a rule was called in one analysis, and how long the calls took in all.
@@ -130,21 +252,6 @@ pub struct RuleTiming {
     pub rule: &'static str,
     pub calls: u32,
     pub duration: Duration,
-}
-
-impl AnalysisResult {
-    /// What the analyser learned about the statement at `range`, if it analysed it. The
-    /// statements are in the order of the file, each top-level statement followed by the
-    /// statements of its SQL function body, so their starts increase and a binary search finds
-    /// it.
-    pub fn statement(&self, range: TextRange) -> Option<&StatementAnalysis> {
-        let index = self
-            .statements
-            .partition_point(|statement| statement.range.start() < range.start());
-        self.statements
-            .get(index)
-            .filter(|statement| statement.range == range)
-    }
 }
 
 pub struct AnalyserConfig<'a> {
@@ -188,7 +295,16 @@ impl<'a> Analyser<'a> {
     ) -> AnalysisResult {
         let mut result = AnalysisResult::default();
 
-        let mut typecheck = params.typecheck && params.catalog_base.is_some();
+        let mut typecheck = match &params.from {
+            Some(from) => from.typecheck,
+            None => params.typecheck && params.catalog_base.is_some(),
+        };
+        let typecheck_before = typecheck;
+        // The start of the statement that turned the typecheck rules off.
+        let mut typecheck_off_at: Option<TextSize> = None;
+        // The start of the top-level statement of the current statement.
+        let mut top_start = TextSize::from(0);
+        let from_at = params.from.as_ref().map(AnalysisCheckpoint::at);
 
         let rules: Vec<_> = self
             .registry
@@ -202,6 +318,12 @@ impl<'a> Analyser<'a> {
             })
             .collect();
         let collect_lookups = rules.iter().any(|rule| rule.reads_lookups);
+        let collect_references = rules
+            .iter()
+            .map(|rule| rule.reads_references)
+            .max()
+            .unwrap_or_default();
+        let function_rules = rules.iter().any(|rule| rule.scope != RuleScope::Statement);
         if self.rule_timings {
             result.rule_timings = rules
                 .iter()
@@ -231,35 +353,108 @@ impl<'a> Analyser<'a> {
             sections: &params.sections,
             end: TextSize::from(u32::MAX),
             best_effort: false,
-            from: None,
-            checkpoints: &[],
+            from: params.from.map(|from| from.walk),
+            checkpoints: &params.checkpoints,
             resolve: ResolveOptions {
-                collect_references: false,
+                collect_references,
                 collect_lookups,
             },
             should_stop,
         };
         let walk = walk_statements(walk, |stmt, file_context| {
+            debug_assert!(
+                from_at.is_none_or(|at| stmt.range.start() >= at),
+                "a resumed walk only visits the statements from where it resumed"
+            );
             let root = &*stmt.root;
+            if stmt.function.is_none() {
+                top_start = stmt.range.start();
+            }
             // The catalog can't follow statements on placeholder names, like `drop table :name`,
             // so the rest of the file isn't typechecked.
             if stmt.has_identifier_parameters && !is_plain_query(root) {
+                if typecheck {
+                    typecheck_off_at = Some(stmt.range.start());
+                }
                 typecheck = false;
             }
             // Postgres doesn't validate the body of a SQL function created while
             // `check_function_bodies` is off, e.g. one whose statements use a table that an
-            // earlier statement of the body creates ([`fmgr_sql_validator`]).
+            // earlier statement of the body creates ([`fmgr_sql_validator`]). PL/pgSQL bodies are
+            // typechecked when it is on, too: their statements see the changes of those before
+            // them, see [`AnalysedFileContext::apply_body_statement`]. The body of a `DO` block
+            // is compiled and run whatever the setting ([`plpgsql_inline_handler`]).
             //
             // [`fmgr_sql_validator`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_proc.c#L890
-            let validated =
-                stmt.function.is_none() || file_context.session().check_function_bodies();
+            // [`plpgsql_inline_handler`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_handler.c#L316
+            let validated = stmt.function.is_none()
+                || file_context.in_do_block()
+                || file_context.session().check_function_bodies();
             let typecheck_statement = typecheck
                 && !stmt.has_identifier_parameters
                 && !stmt.has_unknown_values
                 && validated;
 
-            let statement = StatementContext::new(stmt, collect_lookups);
-            let mut reported_database_error = false;
+            // The rules over whole PL/pgSQL functions run once per function, on the statement
+            // that creates it.
+            let plpgsql_body = (function_rules && stmt.function.is_none())
+                .then(|| stmt.plpgsql_body())
+                .flatten();
+            let body = if plpgsql_body.is_some() {
+                stmt.body_statements(&params.stmts)
+            } else {
+                &[]
+            };
+            let statement = StatementContext::new(stmt, collect_lookups)
+                .with_plpgsql(plpgsql_body.as_deref(), body);
+            // Code written for plpgsql_check turns its checks off with pragmas and in-comment
+            // options, which suppress the rules that port them.
+            if let Some(sql) = stmt
+                .sql
+                .as_deref()
+                .filter(|sql| stmt.function.is_none() && PlpgsqlCheckScope::mentioned_in(sql))
+            {
+                // The body was only read for the rules over whole functions if one is on.
+                let unread = match plpgsql_body {
+                    Some(_) => None,
+                    None => stmt.plpgsql_body(),
+                };
+                let len = TextSize::of(sql);
+                let scopes = match statement.plpgsql() {
+                    Some(plpgsql) => Some(PlpgsqlCheckScope::of(plpgsql, len)),
+                    None => unread
+                        .as_deref()
+                        .and_then(|unread| PlpgsqlFunctionContext::new(stmt, unread, body))
+                        .map(|plpgsql| PlpgsqlCheckScope::of(&plpgsql, len)),
+                };
+                if let Some(scopes) = scopes {
+                    result
+                        .plpgsql_check_scopes
+                        .extend(scopes.into_iter().map(|mut scope| {
+                            scope.range = stmt.document_range(scope.range);
+                            scope
+                        }));
+                }
+            }
+            let plpgsql = stmt.is_plpgsql();
+            // A `DO` block runs with the migration, so the migration rules see the statements of
+            // its body. Not its expressions, and not the statements that Postgres can't run in a
+            // function, like `CREATE INDEX CONCURRENTLY` ([`PreventInTransactionBlock`]).
+            //
+            // [`PreventInTransactionBlock`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/xact.c#L3648
+            let runs_with_migration = plpgsql
+                && file_context.in_do_block()
+                && stmt.kind != Some(EmbeddedKind::PlpgsqlExpression)
+                && prevents_transaction_block(
+                    root,
+                    file_context.catalog(),
+                    file_context.session().search_path(),
+                )
+                .is_none();
+            // The pragmas of plpgsql_check in a PL/pgSQL body are calls of its function, like
+            // `PERFORM plpgsql_check_pragma('disable:check')`, which no rule reports.
+            let is_pragma = plpgsql
+                && matches!(root, pgls_query::NodeEnum::SelectStmt(select) if select.is_plpgsql_check_pragma(true));
 
             let rule_params = LinterRegistryRuleParams {
                 root,
@@ -268,7 +463,13 @@ impl<'a> Analyser<'a> {
                 statement: &statement,
             };
             for (index, rule) in rules.iter().enumerate() {
-                if rule.group == TYPECHECK_GROUP && !typecheck_statement {
+                if (rule.group == TYPECHECK_GROUP && !typecheck_statement)
+                    || (plpgsql
+                        && !rule.in_plpgsql_bodies
+                        && !(runs_with_migration && rule.applies_to == AppliesTo::Migration))
+                    || is_pragma
+                    || (rule.scope == RuleScope::PlpgsqlFunction && statement.plpgsql().is_none())
+                {
                     continue;
                 }
                 let started = self.rule_timings.then(Instant::now);
@@ -279,8 +480,10 @@ impl<'a> Analyser<'a> {
                     timing.calls = timing.calls.saturating_add(1);
                     timing.duration += started.elapsed();
                 }
-                reported_database_error |= rule.reports_database_error && !diagnostics.is_empty();
 
+                result
+                    .diagnostic_statements
+                    .extend(std::iter::repeat_n(top_start, diagnostics.len()));
                 result
                     .diagnostics
                     .extend(diagnostics.into_iter().map(|mut diagnostic| {
@@ -303,20 +506,27 @@ impl<'a> Analyser<'a> {
                         diagnostic
                     }));
             }
-
-            let database_only = typecheck_statement
-                && statement
-                    .resolution(file_context)
-                    .is_some_and(|resolution| resolution.database_only);
-
-            result.statements.push(StatementAnalysis {
-                range: stmt.range,
-                database_only,
-                reported_database_error,
-                search_path: file_context.session().search_path().to_vec(),
-            });
+            // What the rules and the resolution of the statement looked at.
+            let lookahead = file_context.take_lookahead();
+            if lookahead.any() {
+                match result.lookahead.last_mut() {
+                    Some((start, seen)) if *start == top_start => {
+                        seen.later_statements |= lookahead.later_statements;
+                        seen.statement_count |= lookahead.statement_count;
+                    }
+                    _ => result.lookahead.push((top_start, lookahead)),
+                }
+            }
         });
         result.stopped = walk.stopped;
+        result.checkpoints = walk
+            .checkpoints
+            .into_iter()
+            .map(|walk| AnalysisCheckpoint {
+                typecheck: typecheck_before && typecheck_off_at.is_none_or(|off| off >= walk.at()),
+                walk,
+            })
+            .collect();
 
         result
     }
@@ -360,6 +570,35 @@ fn debug_assert_in_statement(diagnostic: &LinterDiagnostic, stmt: &AnalysableSta
 
 #[cfg(test)]
 pub(crate) fn spanned_texts(group: &str, rule: &str, sql: &str) -> Vec<String> {
+    spanned_texts_of(group, rule, sql, false, None)
+}
+
+/// Like [`spanned_texts`], with the statements of function bodies after their function, like the
+/// workspace passes them.
+#[cfg(test)]
+pub(crate) fn spanned_texts_with_bodies(group: &str, rule: &str, sql: &str) -> Vec<String> {
+    spanned_texts_of(group, rule, sql, true, None)
+}
+
+/// Like [`spanned_texts`], with `catalog` as the database.
+#[cfg(test)]
+pub(crate) fn spanned_texts_with_catalog(
+    group: &str,
+    rule: &str,
+    sql: &str,
+    catalog: Arc<CatalogBase>,
+) -> Vec<String> {
+    spanned_texts_of(group, rule, sql, false, Some(catalog))
+}
+
+#[cfg(test)]
+fn spanned_texts_of(
+    group: &str,
+    rule: &str,
+    sql: &str,
+    bodies: bool,
+    catalog_base: Option<Arc<CatalogBase>>,
+) -> Vec<String> {
     let rule_filter = pgls_analyse::RuleFilter::Rule(group, rule);
     let options = LinterOptions::default();
     let analyser = Analyser::new(AnalyserConfig {
@@ -369,13 +608,14 @@ pub(crate) fn spanned_texts(group: &str, rule: &str, sql: &str) -> Vec<String> {
             ..Default::default()
         },
     });
-    // Each statement, so that later ones see the objects that earlier ones create.
+    // Each statement, so that later ones see the objects that earlier ones create, followed by
+    // the statements of its function body if `bodies`.
     let stmts = pgls_query::parse(sql)
         .unwrap()
         .protobuf
         .stmts
         .into_iter()
-        .map(|raw| {
+        .flat_map(|raw| {
             let start = usize::try_from(raw.stmt_location).unwrap();
             let end = match raw.stmt_len {
                 0 => sql.len(),
@@ -385,12 +625,18 @@ pub(crate) fn spanned_texts(group: &str, rule: &str, sql: &str) -> Vec<String> {
             let start = TextSize::from(u32::try_from(end - text.len()).unwrap());
             let range = TextRange::at(start, TextSize::of(text));
             let root = pgls_query::parse(text).unwrap().into_root().unwrap();
-            AnalysableStatement::new(root, range).with_sql(text)
+            let body = if bodies {
+                AnalysableStatement::function_body(&root, text, range)
+            } else {
+                Vec::new()
+            };
+            std::iter::once(AnalysableStatement::new(root, range).with_sql(text)).chain(body)
         })
         .collect();
     analyser
         .analyse(AnalyserParams {
             stmts,
+            catalog_base,
             search_path: vec!["public".into()],
             ..Default::default()
         })
@@ -417,6 +663,7 @@ mod tests {
         markup,
     };
     use pgls_diagnostics::PrintDiagnostic;
+    use pgls_test_utils::scaling::{CpuTime, LinearTime};
     use pgls_text_size::TextRange;
     use termcolor::NoColor;
 
@@ -551,11 +798,11 @@ mod tests {
         assert!(!valid(source.len() - 1, "\ncommit"));
     }
 
-    /// The workspace drops Postgres' error for the statements that `banDuplicateColumnAssignments`
-    /// reported, which has no position.
+    /// The pragmas of plpgsql_check in a PL/pgSQL body are calls of its function, which no rule
+    /// reports, even where the extension isn't installed or the call isn't schema-qualified.
     #[test]
-    fn statements_with_duplicate_assignments_are_marked() {
-        let rule_filter = RuleFilter::Rule("correctness", "banDuplicateColumnAssignments");
+    fn plpgsql_check_pragmas_are_not_reported() {
+        let rule_filter = RuleFilter::Rule("style", "requireFunctionSchema");
         let options = LinterOptions::default();
         let analyser = Analyser::new(crate::AnalyserConfig {
             options: &options,
@@ -564,21 +811,32 @@ mod tests {
                 ..Default::default()
             },
         });
-        let marked = |sql: &str| {
-            let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let create = "create function f() returns void language plpgsql as $$
+            begin perform plpgsql_check_pragma('disable:check'); end $$";
+        let sql = create;
+        let create = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let body = pgls_query_ext::plpgsql_body::PlpgsqlBody::of(&create, sql).unwrap();
+        let (_, scope) = pgls_resolve::FunctionContext::plpgsql(&create, &body, &[])
+            .unwrap()
+            .remove(0);
+        let reported = |function: Option<pgls_resolve::FunctionContext>| {
+            // The query that PL/pgSQL makes of the `PERFORM`.
+            let sql = "SELECT plpgsql_check_pragma('disable:check')";
+            let root = pgls_query::parse(sql).unwrap().into_root().unwrap();
             let range = TextRange::new(0.into(), u32::try_from(sql.len()).unwrap().into());
-            let result = analyser.analyse(crate::AnalyserParams {
-                stmts: vec![AnalysableStatement::new(ast, range)],
-                ..Default::default()
-            });
-            result.statements[0].reported_database_error
+            let stmt = AnalysableStatement::new(root, range)
+                .with_sql(sql)
+                .with_function(function);
+            analyser
+                .analyse(crate::AnalyserParams {
+                    stmts: vec![stmt].into(),
+                    ..Default::default()
+                })
+                .diagnostics
+                .len()
         };
-        assert!(marked(
-            "merge into users u using imports i on u.id = i.id \
-             when matched then update set name = i.name, name = 'again'"
-        ));
-        assert!(marked("update users set name = 'a', name = 'b'"));
-        assert!(!marked("update users set name = 'a', id = 1"));
+        assert_eq!(reported(None), 1);
+        assert_eq!(reported(Some(scope)), 0);
     }
 
     #[ignore]
@@ -613,7 +871,7 @@ mod tests {
 
         let results = analyser
             .analyse(crate::AnalyserParams {
-                stmts: vec![AnalysableStatement::new(ast.into_root().unwrap(), range)],
+                stmts: vec![AnalysableStatement::new(ast.into_root().unwrap(), range)].into(),
                 ..Default::default()
             })
             .diagnostics;
@@ -670,48 +928,315 @@ mod tests {
         assert_eq!(stopped.diagnostics.len(), 127);
     }
 
-    /// Top-level statements and the statements of a SQL function body between them are found by
-    /// their range.
+    /// Findings in PL/pgSQL bodies are at their text in the file, also in an expression, which
+    /// is analysed as a `SELECT` of its value, and in a body quoted with `'`.
     #[test]
-    fn finds_a_statement_by_its_range() {
-        let statement = |start: u32, end: u32| crate::StatementAnalysis {
-            range: TextRange::new(start.into(), end.into()),
-            database_only: false,
-            reported_database_error: false,
-            search_path: Vec::new(),
-        };
-        // `select 1;`, a SQL function with two statements in its body, `select 2;`.
-        let result = crate::AnalysisResult {
-            statements: vec![
-                statement(0, 9),
-                statement(10, 80),
-                statement(50, 58),
-                statement(60, 68),
-                statement(81, 90),
-            ],
+    fn findings_in_plpgsql_bodies_are_at_their_text() {
+        let sql = "create function f(n int) returns int language plpgsql as $$
+declare
+  total int;
+begin
+  select count(*) into total from pg_class where relpages = missing_a;
+  total := total + missing_b;
+  if missing_c > 0 then return total; end if;
+  return 0;
+end $$;
+create function g() returns void language plpgsql as 'begin perform ''x'' || missing_d; end';";
+        let mut stmts = Vec::new();
+        for range in pgls_statement_splitter::split(sql).ranges {
+            let text = &sql[range];
+            let root = pgls_query::parse(text).unwrap().into_root().unwrap();
+            let body = AnalysableStatement::function_body(&root, text, range);
+            stmts.push(AnalysableStatement::new(root, range).with_sql(text));
+            stmts.extend(body);
+        }
+        let rule_filter = RuleFilter::Rule("typecheck", "unknownColumn");
+        let options = LinterOptions::default();
+        let analyser = Analyser::new(crate::AnalyserConfig {
+            options: &options,
+            filter: AnalysisFilter {
+                enabled_rules: Some(slice::from_ref(&rule_filter)),
+                ..Default::default()
+            },
+        });
+        let result = analyser.analyse(crate::AnalyserParams {
+            stmts: stmts.into(),
+            catalog_base: Some(regress_catalog()),
+            search_path: vec!["public".into()],
+            typecheck: true,
+            ..Default::default()
+        });
+        let texts: Vec<_> = result
+            .diagnostics
+            .iter()
+            .map(|diagnostic| {
+                &sql[pgls_diagnostics::Diagnostic::location(diagnostic)
+                    .span
+                    .unwrap()]
+            })
+            .collect();
+        assert_eq!(texts, ["missing_a", "missing_b", "missing_c", "missing_d"]);
+    }
+
+    /// Every rule gets the catalog, and `typecheck` only switches the typecheck rules: here
+    /// `avoidAlterEnumAddValue` reads the server version from it either way.
+    #[test]
+    fn every_rule_gets_the_catalog() {
+        let sql = "alter type my_enum add value 'new_value';\nselect * from missing;";
+        let rules = [
+            RuleFilter::Rule("correctness", "avoidAlterEnumAddValue"),
+            RuleFilter::Rule("typecheck", "unknownRelation"),
+        ];
+        let options = LinterOptions::default();
+        let analyser = Analyser::new(crate::AnalyserConfig {
+            options: &options,
+            filter: AnalysisFilter::from_enabled_rules(&rules),
+        });
+        let postgres_11 = pgls_catalog::Snapshot {
+            version: pgls_catalog::Version {
+                version_num: Some(110_000),
+                major_version: Some(11),
+                ..Default::default()
+            },
             ..Default::default()
         };
+        let catalog_base = std::sync::Arc::new(pgls_catalog::CatalogBase::new(
+            std::sync::Arc::new(postgres_11),
+        ));
+        let rules_reported = |typecheck: bool| {
+            let stmts = pgls_statement_splitter::split(sql)
+                .ranges
+                .into_iter()
+                .map(|range| {
+                    let text = &sql[range];
+                    let root = pgls_query::parse(text).unwrap().into_root().unwrap();
+                    AnalysableStatement::new(root, range).with_sql(text)
+                })
+                .collect();
+            let mut rules: Vec<_> = analyser
+                .analyse(crate::AnalyserParams {
+                    stmts,
+                    catalog_base: Some(catalog_base.clone()),
+                    search_path: vec!["public".into()],
+                    typecheck,
+                    ..Default::default()
+                })
+                .diagnostics
+                .iter()
+                .map(LinterDiagnostic::get_category_name)
+                .collect();
+            rules.sort_unstable();
+            rules
+        };
+        assert_eq!(
+            rules_reported(true),
+            ["lint/avoidAlterEnumAddValue", "lint/unknownRelation"]
+        );
+        assert_eq!(rules_reported(false), ["lint/avoidAlterEnumAddValue"]);
+    }
 
-        for expected in &result.statements {
-            let found = result.statement(expected.range).map(|s| s.range);
-            assert_eq!(found, Some(expected.range));
+    /// The catalog of a fresh database of the newest Postgres of the regression fixtures.
+    fn regress_catalog() -> std::sync::Arc<pgls_catalog::CatalogBase> {
+        let version = pgls_postgres_regress::versions().pop().unwrap();
+        let snapshot: pgls_catalog::Snapshot =
+            serde_json::from_str(&version.catalog_json()).unwrap();
+        std::sync::Arc::new(pgls_catalog::CatalogBase::new(std::sync::Arc::new(
+            snapshot,
+        )))
+    }
+
+    /// Linting a PL/pgSQL function costs O(statements and expressions of its body): each is
+    /// resolved once with the names in scope at it, and its scope costs a copy of the function's
+    /// parameters. The rules over whole functions read the statements that the walk parsed, and
+    /// don't parse them again. Functions with four statements and expressions each, with every
+    /// rule and typechecking on. In a release build, 20,000 such functions (100,000 statements)
+    /// take 5.3 s.
+    #[test]
+    fn plpgsql_bodies_are_linted_in_linear_time() {
+        let catalog_base = regress_catalog();
+        // The analyser takes the statements, so each run parses them again.
+        LinearTime::new(
+            "linting PL/pgSQL functions",
+            |functions| functions,
+            |&functions| lint_plpgsql_functions(functions, &catalog_base),
+        )
+        .calibrated_to(std::time::Duration::from_millis(30))
+        .assert();
+    }
+
+    /// `noUnassignedRecord` follows each read of a field of a record that a statement assigns
+    /// back to the last assignment, in O(depth of the statement × log of the assignments), and
+    /// resolves the expressions of a statement only where it reports one.
+    #[test]
+    fn field_reads_before_an_assignment_are_checked_in_linear_time() {
+        use pgls_text_size::TextSize;
+
+        LinearTime::new(
+            "following the reads of a record",
+            |reads| {
+                let sql = format!(
+                    "create function f() returns int language plpgsql as $$
+declare
+  r record;
+begin
+{}  select 1 as id into r;
+  return r.id;
+end $$",
+                    "  raise notice '%', r.id;\n".repeat(reads)
+                );
+                (reads, sql)
+            },
+            |(reads, sql)| {
+                // The analyser takes the statements, so each run parses them again.
+                let range = TextRange::at(TextSize::from(0), TextSize::of(sql.as_str()));
+                let root = pgls_query::parse(sql).unwrap().into_root().unwrap();
+                let body = AnalysableStatement::function_body(&root, sql, range);
+                let mut stmts = vec![AnalysableStatement::new(root, range).with_sql(sql)];
+                stmts.extend(body);
+                let rule_filter = RuleFilter::Rule("correctness", "noUnassignedRecord");
+                let options = LinterOptions::default();
+                let analyser = Analyser::new(crate::AnalyserConfig {
+                    options: &options,
+                    filter: AnalysisFilter {
+                        enabled_rules: Some(slice::from_ref(&rule_filter)),
+                        ..Default::default()
+                    },
+                });
+                let started = CpuTime::now();
+                let result = analyser.analyse(crate::AnalyserParams {
+                    stmts: stmts.into(),
+                    search_path: vec!["public".into()],
+                    ..Default::default()
+                });
+                let elapsed = started.elapsed();
+                assert_eq!(result.diagnostics.len(), *reads);
+                elapsed
+            },
+        )
+        .assert();
+    }
+
+    /// `noUnassignedRecord` checks each default that reads a field of a record and each
+    /// `RETURN NEXT` of a record like a read of its field: a `NULL` assigned last is found by a
+    /// binary search.
+    #[test]
+    fn defaults_and_returned_records_are_checked_in_linear_time() {
+        use pgls_text_size::TextSize;
+
+        LinearTime::new(
+            "following the defaults and returns of a record",
+            |uses| {
+                let sql = format!(
+                    "create function f() returns setof record language plpgsql as $$
+declare
+  r record;
+{}begin
+  select 1 as id into r;
+{}end $$",
+                    (0..uses)
+                        .map(|i| format!("  x{i} int := r.id;\n"))
+                        .collect::<String>(),
+                    "  r := null;\n  return next r;\n".repeat(uses)
+                );
+                (uses, sql)
+            },
+            |(uses, sql)| {
+                // The analyser takes the statements, so each run parses them again.
+                let range = TextRange::at(TextSize::from(0), TextSize::of(sql.as_str()));
+                let root = pgls_query::parse(sql).unwrap().into_root().unwrap();
+                let body = AnalysableStatement::function_body(&root, sql, range);
+                let mut stmts = vec![AnalysableStatement::new(root, range).with_sql(sql)];
+                stmts.extend(body);
+                let rule_filter = RuleFilter::Rule("correctness", "noUnassignedRecord");
+                let options = LinterOptions::default();
+                let analyser = Analyser::new(crate::AnalyserConfig {
+                    options: &options,
+                    filter: AnalysisFilter {
+                        enabled_rules: Some(slice::from_ref(&rule_filter)),
+                        ..Default::default()
+                    },
+                });
+                let started = CpuTime::now();
+                let result = analyser.analyse(crate::AnalyserParams {
+                    stmts: stmts.into(),
+                    search_path: vec!["public".into()],
+                    ..Default::default()
+                });
+                let elapsed = started.elapsed();
+                assert_eq!(result.diagnostics.len(), 2 * *uses);
+                elapsed
+            },
+        )
+        .assert();
+    }
+
+    /// Lints `functions` PL/pgSQL functions, checks what is reported and returns how long the
+    /// analyser took by [`CpuTime`], without parsing them.
+    fn lint_plpgsql_functions(
+        functions: usize,
+        catalog_base: &std::sync::Arc<pgls_catalog::CatalogBase>,
+    ) -> std::time::Duration {
+        use pgls_text_size::TextSize;
+
+        let function = |i: usize| {
+            format!(
+                "create function f{i}(a int4) returns int4 language plpgsql as $$
+declare
+  b int4 := a + {i};
+begin
+  if b > 0 then
+    return (select count(*)::int4 from pg_class where relpages > b);
+  end if;
+  return a * 2;
+end $$;\n"
+            )
+        };
+        let sql: String = (0..functions).map(function).collect();
+        let mut stmts = Vec::new();
+        let mut start = 0;
+        for i in 0..functions {
+            let text = function(i);
+            let text = text.trim_end();
+            let range = TextRange::at(start.try_into().unwrap(), TextSize::of(text));
+            let root = pgls_query::parse(text).unwrap().into_root().unwrap();
+            let body = AnalysableStatement::function_body(&root, text, range);
+            assert_eq!(body.len(), 4, "{body:?}");
+            stmts.push(AnalysableStatement::new(root, range).with_sql(text));
+            stmts.extend(body);
+            start += text.len() + 1;
         }
-        // Not analysed, e.g. in a down section that isn't linted.
-        assert!(
-            result
-                .statement(TextRange::new(91.into(), 99.into()))
-                .is_none()
+        assert_eq!(start, sql.len());
+        let options = LinterOptions::default();
+        let analyser = Analyser::new(crate::AnalyserConfig {
+            options: &options,
+            filter: AnalysisFilter::default(),
+        });
+        let started = CpuTime::now();
+        let result = analyser.analyse(crate::AnalyserParams {
+            stmts: stmts.into(),
+            catalog_base: Some(catalog_base.clone()),
+            search_path: vec!["public".into()],
+            typecheck: true,
+            ..Default::default()
+        });
+        let elapsed = started.elapsed();
+        // Each function only reads, so it could be STABLE.
+        let could_be_stable = |diagnostic: &&LinterDiagnostic| {
+            diagnostic.get_category_name() == "lint/preferLowerVolatility"
+        };
+        assert_eq!(
+            result.diagnostics.iter().filter(could_be_stable).count(),
+            functions
         );
-        // The same start, but not the same statement.
-        assert!(
-            result
-                .statement(TextRange::new(10.into(), 20.into()))
-                .is_none()
-        );
-        assert!(
-            crate::AnalysisResult::default()
-                .statement(TextRange::new(0.into(), 9.into()))
-                .is_none()
-        );
+        let in_bodies = result
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                !diagnostic.get_category_name().starts_with("lint/require")
+                    && !could_be_stable(diagnostic)
+            })
+            .count();
+        assert_eq!(in_bodies, 0, "{:?}", result.diagnostics.first());
+        elapsed
     }
 }

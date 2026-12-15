@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use pgls_query::{NodeEnum, NodeRef, protobuf::BoolExprType, protobuf::Token};
+use pgls_query::{NodeEnum, NodeRef, Whitespace, protobuf::BoolExprType, protobuf::Token};
 
 use crate::codegen::node_location::node_location;
 use crate::source::Source;
@@ -30,6 +30,9 @@ pub(crate) struct Comment {
     /// so that they don't move past it. Comments before a CASE's END are attached to that CASE
     /// separately, because no branch follows END.
     pub before_keyword: Option<String>,
+    /// True for a comment after the last token of the statement, before its terminator, as in
+    /// `drop table a -- why`. When no node holds it, it is emitted before the terminator.
+    pub ends_statement: bool,
 }
 
 /// Comments of a statement, indexed by the node they surround.
@@ -42,9 +45,12 @@ pub(crate) struct AttachedComments {
     /// Comments emitted before a CASE's END, indexed by the CASE's source location. A branch's
     /// last node may be inside a function or another CASE, so it cannot hold these comments.
     pub before_case_end_by_location: HashMap<i32, Vec<Comment>>,
-    /// Comments that neither neighbour can hold, which today means a comment written after a
-    /// statement terminator. The caller must not reformat a statement that has any: emitting it
-    /// would drop them.
+    /// Comments after the last token of a statement that has no node with a location, like
+    /// `begin -- why`. They are emitted before the terminator.
+    pub ending_statement: Vec<Comment>,
+    /// Comments that neither neighbour can hold: a line comment written after a statement
+    /// terminator, or a comment within a statement that has no node with a location. The caller
+    /// must not reformat a statement that has any: emitting it would drop them.
     pub unattached: Vec<Comment>,
     /// The locations comments are attached to, in source order.
     pub node_locations: Vec<i32>,
@@ -82,8 +88,17 @@ pub(crate) fn attach_comments(source: &Source<'_>, ast: &NodeEnum) -> AttachedCo
             _ => None,
         })
         .collect();
+    let column_locations: HashSet<i32> = ast
+        .iter()
+        .filter_map(|node| match node {
+            NodeRef::ColumnRef(column) => Some(column.location),
+            _ => None,
+        })
+        .collect();
     let sql = source.sql;
     let keyword_after = keywords_after_comments(source, &locations, &case_locations);
+    let end = source.statement_end();
+    let bracket_starts = source.bracket_starts();
     let mut group_placements = HashMap::new();
 
     for mut source_comment in comments {
@@ -94,11 +109,18 @@ pub(crate) fn attach_comments(source: &Source<'_>, ast: &NodeEnum) -> AttachedCo
             .rfind(['\n', '\r'])
             .map_or(0, |offset| offset + 1);
         let line_prefix = &sql[line_start..source_comment.start];
-        source_comment.comment.own_line = line_prefix.trim().is_empty();
+        // Without Postgres' whitespace before the comment, not Unicode's: a non-ASCII character
+        // like `\u{a0}` is a name, which the comment trails.
+        let line_code = line_prefix.trim_end_matches(Whitespace::CHARS);
+        source_comment.comment.own_line = line_code.is_empty();
+        source_comment.comment.ends_statement =
+            end.is_some_and(|(last_token_end, terminator_start)| {
+                last_token_end <= source_comment.start && source_comment.end <= terminator_start
+            });
 
         // A line comment written after a terminator documents the next statement, not this one.
         // Attaching it here would move it across a statement boundary.
-        if source_comment.comment.line_comment && line_prefix.trim_end().ends_with(';') {
+        if source_comment.comment.line_comment && line_code.ends_with(';') {
             attached.unattached.push(source_comment.comment);
             continue;
         }
@@ -107,13 +129,38 @@ pub(crate) fn attach_comments(source: &Source<'_>, ast: &NodeEnum) -> AttachedCo
         // emitter holds it back until that comma is written.
         source_comment.comment.after_separator = source_comment.comment.line_comment
             && !source_comment.comment.own_line
-            && line_prefix.trim_end().ends_with(',');
+            && line_code.ends_with(',');
+
+        let next = locations
+            .iter()
+            .find(|location| **location as usize >= source_comment.end)
+            .copied();
+        let previous = locations
+            .iter()
+            .rev()
+            .find(|location| **location as usize <= source_comment.start)
+            .copied();
+        // Brackets that hold no node, like the bounds of `int[]` or an empty `array[]`, end the
+        // node before them. A comment after them belongs to that node, like after any other token
+        // of it, so that it doesn't move past what the parent prints before the next node.
+        let ends_empty_brackets = bracket_starts
+            .get(&(line_start + line_code.len()))
+            .is_some_and(|start| previous.is_none_or(|location| (location as usize) < *start));
+
+        // A column named like a clause keyword, as `set` in `(set -- x\n::int)`, isn't one.
+        let last_word_start = line_code
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
+            .map_or(0, |(offset, c)| offset + c.len_utf8());
+        let names_a_column = i32::try_from(line_start + last_word_start)
+            .is_ok_and(|start| column_locations.contains(&start));
 
         let leads = !source_comment.comment.after_separator
             && (!source_comment.comment.line_comment
-                || line_prefix.trim().is_empty()
-                || ends_with_clause_header(line_prefix)
-                || ends_with_structural_separator(line_prefix));
+                || line_code.is_empty()
+                || (ends_with_clause_header(line_prefix) && !names_a_column)
+                || (ends_with_structural_separator(line_prefix) && !ends_empty_brackets));
 
         let anchor = keyword_after.get(&source_comment.start);
         // A comma only anchors a comment within the line of the item before it.
@@ -131,15 +178,6 @@ pub(crate) fn attach_comments(source: &Source<'_>, ast: &NodeEnum) -> AttachedCo
             continue;
         }
 
-        let next = locations
-            .iter()
-            .find(|location| **location as usize >= source_comment.end)
-            .copied();
-        let previous = locations
-            .iter()
-            .rev()
-            .find(|location| **location as usize <= source_comment.start)
-            .copied();
         // The preferred side first, the other one as a fallback. A comment closing a list or a
         // statement has no node after it, and printing it after the node it already follows in the
         // source keeps it where its author wrote it, where refusing the statement keeps nothing.
@@ -171,6 +209,9 @@ pub(crate) fn attach_comments(source: &Source<'_>, ast: &NodeEnum) -> AttachedCo
                 .entry(location)
                 .or_default()
                 .push(source_comment.comment),
+            None if source_comment.comment.ends_statement => {
+                attached.ending_statement.push(source_comment.comment)
+            }
             None => attached.unattached.push(source_comment.comment),
         }
     }
@@ -213,14 +254,20 @@ fn ends_with_clause_header(line_prefix: &str) -> bool {
         "EXCEPT",
     ];
 
-    let normalized = line_prefix.trim_end().to_ascii_uppercase();
+    let normalized = line_prefix
+        .trim_end_matches(Whitespace::CHARS)
+        .to_ascii_uppercase();
 
     HEADERS.iter().any(|header| {
         let Some(prefix) = normalized.strip_suffix(header) else {
             return false;
         };
 
-        prefix.is_empty() || prefix.chars().last().is_some_and(char::is_whitespace)
+        prefix.is_empty()
+            || prefix
+                .chars()
+                .last()
+                .is_some_and(|c| Whitespace::CHARS.contains(&c))
     })
 }
 
@@ -234,7 +281,10 @@ fn ends_with_clause_header(line_prefix: &str) -> bool {
 /// expression rather than to the next node.
 fn ends_with_structural_separator(line_prefix: &str) -> bool {
     matches!(
-        line_prefix.trim_end().chars().last(),
+        line_prefix
+            .trim_end_matches(Whitespace::CHARS)
+            .chars()
+            .last(),
         Some(',' | '(' | ']' | '}')
     )
 }
@@ -346,7 +396,10 @@ fn collect_comments(source: &Source<'_>) -> Vec<SourceComment> {
 
             let range = token.range()?;
             let (start, end) = (usize::from(range.start()), usize::from(range.end()));
-            let text = token.text(source.sql)?.trim_end().to_string();
+            let text = token
+                .text(source.sql)?
+                .trim_end_matches(Whitespace::CHARS)
+                .to_string();
 
             Some(SourceComment {
                 start,
@@ -357,6 +410,7 @@ fn collect_comments(source: &Source<'_>) -> Vec<SourceComment> {
                     own_line: false,
                     after_separator: false,
                     before_keyword: None,
+                    ends_statement: false,
                 },
             })
         })
@@ -520,7 +574,35 @@ mod tests {
         let attached = attach_comments(&Source::scan(sql), &parse(sql));
 
         assert_eq!(attached.unattached.len(), 1);
+        assert!(!attached.unattached[0].ends_statement);
         assert_eq!(attached.unattached[0].text, "-- trailing");
+    }
+
+    #[test]
+    fn a_comment_after_the_last_token_ends_the_statement() {
+        let sql = "SELECT 1 /* inside */ FROM s.t /* a */ -- b\n;";
+        let attached = attach_comments(&Source::scan(sql), &parse(sql));
+
+        let comments: Vec<_> = attached
+            .trailing_by_location
+            .values()
+            .flatten()
+            .map(|comment| (comment.text.as_str(), comment.ends_statement))
+            .collect();
+        assert_eq!(comments, [("/* a */", true), ("-- b", true)]);
+        let leading: Vec<_> = attached.leading_by_location.values().flatten().collect();
+        assert!(!leading[0].ends_statement);
+    }
+
+    #[test]
+    fn a_comment_ending_a_statement_without_a_located_node_waits_for_the_terminator() {
+        let sql = "drop -- inside\ntable a -- end\n;";
+        let attached = attach_comments(&Source::scan(sql), &parse(sql));
+
+        assert_eq!(attached.unattached.len(), 1);
+        assert_eq!(attached.unattached[0].text, "-- inside");
+        assert_eq!(attached.ending_statement.len(), 1);
+        assert_eq!(attached.ending_statement[0].text, "-- end");
     }
 
     #[test]
@@ -576,6 +658,7 @@ mod tests {
         assert!(attached.leading_by_location.is_empty());
         assert!(attached.trailing_by_location.is_empty());
         assert!(attached.before_case_end_by_location.is_empty());
+        assert!(attached.ending_statement.is_empty());
         assert!(attached.unattached.is_empty());
     }
 }

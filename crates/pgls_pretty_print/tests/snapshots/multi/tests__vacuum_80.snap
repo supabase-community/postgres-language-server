@@ -97,7 +97,7 @@ language sql
 immutable
 as $$SELECT $1 FROM public.do_analyze()$$;
 
-create index on vaccluster using btree ((wrap_do_analyze(i)));
+create index on vaccluster ((wrap_do_analyze(i)));
 
 insert into vaccluster values (1), (2);
 
@@ -207,7 +207,7 @@ with (autovacuum_enabled = off);
 insert into pvactst
 select i, array[1, 2, 3], point(i, i + 1) from generate_series(1, 1000) as i;
 
-create index btree_pvactst on pvactst using btree (i);
+create index btree_pvactst on pvactst (i);
 
 create index hash_pvactst on pvactst using hash (i);
 
@@ -223,9 +223,9 @@ create table pvactst2 (i int) with (autovacuum_enabled = off);
 
 insert into pvactst2 select generate_series(1, 1000);
 
-create index on pvactst2 using btree (i);
+create index on pvactst2 (i);
 
-create index on pvactst2 using btree (i);
+create index on pvactst2 (i);
 
 set min_parallel_index_scan_size = 0;
 
@@ -259,7 +259,7 @@ reset maintenance_work_mem;
 
 create temporary table tmp (a int primary key);
 
-create index tmp_idx1 on tmp using btree (a);
+create index tmp_idx1 on tmp (a);
 
 vacuum (parallel 1, full 'false') tmp;
 
@@ -276,7 +276,7 @@ create table no_index_cleanup (
   t text
 );
 
-create index no_index_cleanup_idx on no_index_cleanup using btree (t);
+create index no_index_cleanup_idx on no_index_cleanup (t);
 
 alter table no_index_cleanup
   alter column t set storage external;

@@ -1,0 +1,9 @@
+---
+source: crates/pgls_pretty_print/tests/postgres_regress.rs
+expression: summary
+---
+ 1715 formatted
+  203 left as written: the body has a comment outside an expression, which the formatter can't place yet
+   16 left as written: the body has a declaration that the formatter can't print yet, like an `ALIAS`
+    8 left as written: the body sets a compiler option, like `#variable_conflict`, which the formatter can't print yet
+ 1296 not PL/pgSQL

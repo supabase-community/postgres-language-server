@@ -1,0 +1,91 @@
+/* Denser type than the theme's defaults: smaller body text, tighter line height and spacing. */
+
+/* The theme scales the root font up to 150% on wide screens, which only makes the text larger. */
+@media screen and (min-width: 100em) {
+  html {
+    font-size: 125%;
+  }
+}
+
+.md-typeset {
+  font-size: 0.7rem;
+  line-height: 1.6;
+}
+
+.md-typeset p,
+.md-typeset ul,
+.md-typeset ol,
+.md-typeset pre,
+.md-typeset blockquote,
+.md-typeset .admonition,
+.md-typeset details,
+.md-typeset .tabbed-set {
+  margin-top: 0.8em;
+  margin-bottom: 0.8em;
+}
+
+.md-typeset h1 {
+  margin-bottom: 0.8em;
+  font-size: 1.7em;
+}
+
+.md-typeset h2 {
+  margin: 1.6em 0 0.5em;
+  font-size: 1.3em;
+}
+
+.md-typeset h3 {
+  margin: 1.4em 0 0.4em;
+  font-size: 1.1em;
+}
+
+.md-typeset h4 {
+  margin: 1.2em 0 0.4em;
+}
+
+.md-typeset ul li,
+.md-typeset ol li {
+  margin-bottom: 0.25em;
+}
+
+.md-typeset li > p {
+  margin: 0.25em 0;
+}
+
+.md-typeset table:not([class]) th,
+.md-typeset table:not([class]) td {
+  padding: 0.5em 0.9em;
+}
+
+.md-typeset code {
+  padding: 0.1em 0.35em;
+}
+
+/* Calmer links: a muted green instead of the theme's indigo, with a faint underline. */
+:root,
+[data-md-color-scheme="default"] {
+  --md-primary-fg-color: #127a52;
+  --md-primary-fg-color--light: #1d9466;
+  --md-primary-fg-color--dark: #0c5c3d;
+  --md-accent-fg-color: #0c5c3d;
+  --md-accent-fg-color--transparent: #127a521a;
+  --md-typeset-a-color: #127a52;
+}
+
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #4ac78f;
+  --md-primary-fg-color--light: #6fd6a7;
+  --md-primary-fg-color--dark: #2fa872;
+  --md-accent-fg-color: #6fd6a7;
+  --md-accent-fg-color--transparent: #4ac78f1f;
+  --md-typeset-a-color: #4ac78f;
+}
+
+.md-typeset a {
+  text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+  text-underline-offset: 0.15em;
+}
+
+.md-typeset a:hover {
+  text-decoration-color: currentColor;
+}

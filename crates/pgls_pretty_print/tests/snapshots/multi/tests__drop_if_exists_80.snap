@@ -26,7 +26,7 @@ drop index test_index_exists;
 
 drop index if exists test_index_exists;
 
-create index test_index_exists on test_exists using btree (a);
+create index test_index_exists on test_exists (a);
 
 drop index if exists test_index_exists;
 

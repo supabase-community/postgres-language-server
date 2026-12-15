@@ -1,0 +1,116 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select\n  c.oid :: int8 as \"id!\",\n  nc.nspname as schema,\n  c.relname as name,\n  c.relkind as table_kind,\n  c.relrowsecurity as rls_enabled,\n  c.relforcerowsecurity as rls_forced,\n  case\n    when c.relreplident = 'd' then 'DEFAULT'\n    when c.relreplident = 'i' then 'INDEX'\n    when c.relreplident = 'f' then 'FULL'\n    else 'NOTHING'\n  end as \"replica_identity!\",\n  pg_stat_get_live_tuples(c.oid) as \"live_rows_estimate!\",\n  pg_stat_get_dead_tuples(c.oid) as \"dead_rows_estimate!\",\n  obj_description(c.oid) as comment,\n  exists (\n    select\n      1\n    from\n      pg_inherits i\n    where\n      i.inhrelid = c.oid\n  ) as \"is_inheritance_child!\"\nfrom\n  pg_namespace nc\n  join pg_class c on nc.oid = c.relnamespace\nwhere\n  c.relkind in ('r', 'p', 'v', 'm')\n  and not pg_is_other_temp_schema(nc.oid)\n  and (\n    pg_has_role(c.relowner, 'USAGE')\n    or has_table_privilege(\n      c.oid,\n      'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'\n    )\n    or has_any_column_privilege(c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')\n  )\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "schema",
+        "type_info": "Name",
+        "origin": {
+          "Table": {
+            "table": "pg_namespace",
+            "name": "nspname"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Name",
+        "origin": {
+          "Table": {
+            "table": "pg_class",
+            "name": "relname"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "table_kind",
+        "type_info": "Char",
+        "origin": {
+          "Table": {
+            "table": "pg_class",
+            "name": "relkind"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "rls_enabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "pg_class",
+            "name": "relrowsecurity"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "rls_forced",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "pg_class",
+            "name": "relforcerowsecurity"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "replica_identity!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "live_rows_estimate!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "dead_rows_estimate!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "comment",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "is_inheritance_child!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "c0011fbb827ce30546ca4004601c1f15860b94f9c18002a3e0e95c81a464cf3c"
+}

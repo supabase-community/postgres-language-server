@@ -9,7 +9,7 @@ select "email" from auth.users
 ```
 
 # Hover Results
-### `auth.users.email`  
+**`auth.users.email`**  
 ```plain  
 varchar(255) - not null
   

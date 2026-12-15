@@ -15,75 +15,97 @@ struct Layout {
     build_root: PathBuf, // base where vendor/protobuf live
 }
 
-fn system_layout(prefix: &Path) -> Result<Layout, String> {
-    let include = prefix.join("include");
-    let lib = prefix.join("lib");
-    let header = include.join(format!("{LIB_NAME}.h"));
-    if !header.exists() {
-        return Err(format!(
-            "LIBPG_QUERY_PATH set, but header not found: {}",
-            header.display()
-        ));
-    }
-    let sys_proto = prefix.join("protobuf").join(format!("{LIB_NAME}.proto"));
-    Ok(Layout {
-        include_dir: include,
-        lib_dir: Some(lib),
-        header,
-        proto: sys_proto.exists().then_some(sys_proto),
-        c_src_roots: vec![],
-        extra_includes: vec![],
-        build_root: prefix.to_path_buf(),
-    })
-}
-
-fn vendored_layout(vendor_root: &Path) -> Result<Layout, String> {
-    // Ensure submodule content exists
-    if !vendor_root.join("src").exists() {
-        return Err(
-            "libpg_query submodule not found. Run: git submodule update --init --recursive".into(),
-        );
-    }
-
-    // Compile straight from the submodule, so that no file of another libpg_query version (e.g.
-    // a copy in a cached `OUT_DIR`) ends up in the build. Rerun when its sources change, e.g.
-    // when the submodule moves to another commit.
-    for input in [
-        format!("{LIB_NAME}.h"),
-        "postgres_deparse.h".into(),
-        "pg_query_scan_tokens.h".into(),
-        "src".into(),
-        "protobuf".into(),
-        "vendor".into(),
-    ] {
-        println!(
-            "cargo:rerun-if-changed={}",
-            vendor_root.join(input).display()
-        );
+impl Layout {
+    /// libpg_query installed at `prefix` by `make install prefix=...`, e.g. by Homebrew. It is
+    /// linked as it is, without the patches of the vendored sources (`PL_SCANNER_PATCHES`), so
+    /// its line numbers of PL/pgSQL statements take time quadratic in the size of a body.
+    fn system(prefix: &Path, vendor_root: &Path) -> Result<Layout, String> {
+        let include = prefix.join("include");
+        let lib = prefix.join("lib");
+        let header = include.join(format!("{LIB_NAME}.h"));
+        if !header.exists() {
+            return Err(format!(
+                "LIBPG_QUERY_PATH set, but header not found: {}",
+                header.display()
+            ));
+        }
+        let sys_proto = include.join(LIB_NAME).join(format!("{LIB_NAME}.proto"));
+        println!("cargo:rerun-if-changed={}", sys_proto.display());
+        // The committed `protobuf.rs` and the nodes of `pgls_query_macros` follow the submodule's
+        // proto, so a library of another version would have its parse trees decoded wrongly.
+        let vendored_proto = vendor_root
+            .join("protobuf")
+            .join(format!("{LIB_NAME}.proto"));
+        if let (Ok(installed), Ok(vendored)) =
+            (std::fs::read(&sys_proto), std::fs::read(&vendored_proto))
+            && installed != vendored
+        {
+            return Err(format!(
+                "{} differs from {}: LIBPG_QUERY_PATH must point to the libpg_query version the submodule pins",
+                sys_proto.display(),
+                vendored_proto.display()
+            ));
+        }
+        Ok(Layout {
+            include_dir: include,
+            lib_dir: Some(lib),
+            header,
+            proto: sys_proto.exists().then_some(sys_proto),
+            c_src_roots: vec![],
+            extra_includes: vec![],
+            build_root: prefix.to_path_buf(),
+        })
     }
 
-    let root = vendor_root.to_path_buf();
-    let header = root.join(format!("{LIB_NAME}.h"));
-    let proto = root.join("protobuf").join(format!("{LIB_NAME}.proto"));
+    fn vendored(vendor_root: &Path) -> Result<Layout, String> {
+        // Ensure submodule content exists
+        if !vendor_root.join("src").exists() {
+            return Err(
+                "libpg_query submodule not found. Run: git submodule update --init --recursive"
+                    .into(),
+            );
+        }
 
-    let extra_includes = vec![
-        root.join("."),
-        root.join("vendor"),
-        root.join("vendor/upb"),
-        root.join("vendor/upb/third_party/utf8_range"),
-        root.join("src/postgres/include"),
-        root.join("src/include"),
-    ];
+        // Compile straight from the submodule, so that no file of another libpg_query version (e.g.
+        // a copy in a cached `OUT_DIR`) ends up in the build. Rerun when its sources change, e.g.
+        // when the submodule moves to another commit.
+        for input in [
+            format!("{LIB_NAME}.h"),
+            "postgres_deparse.h".into(),
+            "pg_query_scan_tokens.h".into(),
+            "src".into(),
+            "protobuf".into(),
+            "vendor".into(),
+        ] {
+            println!(
+                "cargo:rerun-if-changed={}",
+                vendor_root.join(input).display()
+            );
+        }
 
-    Ok(Layout {
-        include_dir: root.clone(),
-        lib_dir: None,
-        header,
-        proto: proto.exists().then_some(proto),
-        c_src_roots: vec![root.join("src"), root.join("src/postgres")],
-        extra_includes,
-        build_root: root,
-    })
+        let root = vendor_root.to_path_buf();
+        let header = root.join(format!("{LIB_NAME}.h"));
+        let proto = root.join("protobuf").join(format!("{LIB_NAME}.proto"));
+
+        let extra_includes = vec![
+            root.join("."),
+            root.join("vendor"),
+            root.join("vendor/upb"),
+            root.join("vendor/upb/third_party/utf8_range"),
+            root.join("src/postgres/include"),
+            root.join("src/include"),
+        ];
+
+        Ok(Layout {
+            include_dir: root.clone(),
+            lib_dir: None,
+            header,
+            proto: proto.exists().then_some(proto),
+            c_src_roots: vec![root.join("src"), root.join("src/postgres")],
+            extra_includes,
+            build_root: root,
+        })
+    }
 }
 
 fn run_bindgen(
@@ -106,14 +128,14 @@ fn run_bindgen(
         .allowlist_function("pg_query_fingerprint")
         .allowlist_function("pg_query_split_with_parser")
         .allowlist_function("pg_query_split_with_scanner")
-        .allowlist_function("pg_query_parse_plpgsql")
+        .allowlist_function("pg_query_parse_plpgsql_protobuf")
         .allowlist_function("pg_query_free_protobuf_parse_result")
         .allowlist_function("pg_query_free_scan_result")
         .allowlist_function("pg_query_free_deparse_result")
         .allowlist_function("pg_query_free_normalize_result")
         .allowlist_function("pg_query_free_fingerprint_result")
         .allowlist_function("pg_query_free_split_result")
-        .allowlist_function("pg_query_free_plpgsql_parse_result")
+        .allowlist_function("pg_query_free_plpgsql_protobuf_parse_result")
         // Allowlist the types used by these functions
         .allowlist_type("PgQueryProtobufParseResult")
         .allowlist_type("PgQueryScanResult")
@@ -124,7 +146,7 @@ fn run_bindgen(
         .allowlist_type("PgQueryFingerprintResult")
         .allowlist_type("PgQuerySplitResult")
         .allowlist_type("PgQuerySplitStmt")
-        .allowlist_type("PgQueryPlpgsqlParseResult")
+        .allowlist_type("PgQueryPlpgsqlProtobufParseResult")
         // Also generate bindings for size_t since it's used in PgQueryProtobuf
         .allowlist_type("size_t")
         .allowlist_var("PG_VERSION_NUM");
@@ -213,28 +235,132 @@ fn maybe_generate_prost(
     Ok(())
 }
 
+/// The file of libpg_query that [`patch_pl_scanner`] patches, compiled from `OUT_DIR` instead.
+const PL_SCANNER_FILE: &str = "src_pl_plpgsql_src_pl_scanner.c";
+
+/// The text of the file that [`patch_pl_scanner`] replaces, each with what replaces it.
+///
+/// `plpgsql_location_to_lineno` counts the lines of a body from its top again whenever a
+/// location goes backwards, which it does for every statement that PL/pgSQL reduces after the
+/// statements inside it (`IF`, `LOOP`, `CASE`, a block), so that a body costs
+/// O(statements × lines): about half of `check` on a body of 32k lines. The patch finds the line
+/// of a location before the current line by binary search in a table of the line starts that
+/// it builds the first time a location goes backwards, O(lines) once and O(log lines) per
+/// statement, and counts forward from the current line as before, so that the lines are the
+/// same.
+/// https://github.com/pganalyze/libpg_query/blob/c55d8c6b46520f360c8af3d134585428fb0a5434/src/postgres/src_pl_plpgsql_src_pl_scanner.c#L597-L618
+const PL_SCANNER_PATCHES: &[(&str, &str)] = &[
+    (
+        "\tconst char *cur_line_start;\n\tconst char *cur_line_end;\n\tint\t\t\tcur_line_num;\n};",
+        "\tconst char *cur_line_start;\n\tconst char *cur_line_end;\n\tint\t\t\tcur_line_num;\n\n\t/* pgls: the offsets of the line starts, built on the first backward location */\n\tint\t\t   *pgls_line_starts;\n\tint\t\t\tpgls_num_line_starts;\n};",
+    ),
+    (
+        "\t/* be correct, but not fast, if input location goes backwards */\n\tif (loc < yyextra->cur_line_start)\n\t\tlocation_lineno_init(yyscanner);\n",
+        r#"	/*
+	 * pgls: if the location goes backwards, find its line by binary search in
+	 * a table of the line starts instead of counting from the top again.
+	 */
+	if (loc < yyextra->cur_line_start)
+	{
+		const int  *starts;
+		int			lo;
+		int			hi;
+
+		if (yyextra->pgls_line_starts == NULL)
+		{
+			const char *p;
+			int			n = 1;
+			int			i = 0;
+
+			for (p = strchr(yyextra->scanorig, '\n'); p != NULL; p = strchr(p + 1, '\n'))
+				n++;
+			yyextra->pgls_line_starts = (int *) palloc(sizeof(int) * (Size) n);
+			yyextra->pgls_line_starts[i++] = 0;
+			for (p = strchr(yyextra->scanorig, '\n'); p != NULL; p = strchr(p + 1, '\n'))
+				yyextra->pgls_line_starts[i++] = (int) (p + 1 - yyextra->scanorig);
+			yyextra->pgls_num_line_starts = n;
+		}
+
+		/* the last line that starts at or before the location; line 1 starts at 0 */
+		starts = yyextra->pgls_line_starts;
+		lo = 0;
+		hi = yyextra->pgls_num_line_starts - 1;
+		while (lo < hi)
+		{
+			int			mid = lo + (hi - lo + 1) / 2;
+
+			if (starts[mid] <= location)
+				lo = mid;
+			else
+				hi = mid - 1;
+		}
+		yyextra->cur_line_start = yyextra->scanorig + starts[lo];
+		yyextra->cur_line_num = lo + 1;
+		yyextra->cur_line_end = strchr(yyextra->cur_line_start, '\n');
+	}
+"#,
+    ),
+];
+
+/// Writes libpg_query's `pl_scanner.c` with [`PL_SCANNER_PATCHES`] applied to `out_dir` and
+/// returns its path. Fails if the text to replace isn't in the file exactly once, e.g. after
+/// an upgrade of libpg_query changed it, so that the patch can't get lost silently: then port
+/// it to the new text, or drop it if Postgres fixed the function.
+fn patch_pl_scanner(original: &Path, out_dir: &Path) -> Result<PathBuf, String> {
+    // A checkout on Windows may have CRLF line endings, which the patches don't.
+    let mut text = std::fs::read_to_string(original)
+        .map_err(|error| format!("reading {}: {error}", original.display()))?
+        .replace("\r\n", "\n");
+    for (find, replace) in PL_SCANNER_PATCHES {
+        if text.matches(find).count() != 1 {
+            return Err(format!(
+                "{} doesn't contain this text exactly once, so the patch of `plpgsql_location_to_lineno` in crates/pgls_query/build.rs needs porting to it:\n{find}",
+                original.display()
+            ));
+        }
+        text = text.replacen(find, replace, 1);
+    }
+    let patched = out_dir.join(PL_SCANNER_FILE);
+    std::fs::write(&patched, text)
+        .map_err(|error| format!("writing {}: {error}", patched.display()))?;
+    Ok(patched)
+}
+
 fn compile_c_if_needed(
     layout: &Layout,
     is_emscripten: bool,
     target: &str,
+    out_dir: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if layout.lib_dir.is_some() {
         return Ok(());
-    } // System lib, nothing to compile.
+    } // System lib, nothing to compile, so nothing to patch either (see `PL_SCANNER_PATCHES`).
 
     let mut cc = cc::Build::new();
     if is_emscripten {
         cc.compiler("emcc").archiver("emar");
     }
 
+    let mut pl_scanner_patched = false;
     for root in &layout.c_src_roots {
         let pattern = root.join("*.c");
         let pattern = pattern
             .to_str()
             .ok_or_else(|| format!("source path {} is not UTF-8", pattern.display()))?;
         for p in glob(pattern)?.flatten() {
-            cc.file(p);
+            if p.file_name().and_then(|name| name.to_str()) == Some(PL_SCANNER_FILE) {
+                cc.file(patch_pl_scanner(&p, out_dir)?);
+                pl_scanner_patched = true;
+            } else {
+                cc.file(p);
+            }
         }
+    }
+    if !pl_scanner_patched {
+        return Err(format!(
+            "{PL_SCANNER_FILE} not found in libpg_query, so the patch of `plpgsql_location_to_lineno` in crates/pgls_query/build.rs needs porting"
+        )
+        .into());
     }
 
     // Add vendor files (see `UPB_SRC_FILES` in libpg_query's Makefile)
@@ -284,13 +410,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-env-changed=LIBPG_QUERY_PATH");
     println!("cargo:rustc-link-search=native={}", out_dir.display());
 
+    let vendor_root = manifest_dir.join("vendor").join("libpg_query");
     let layout = if let Ok(p) = env::var("LIBPG_QUERY_PATH") {
         println!("using system libpg_query at {p}");
-        system_layout(Path::new(&p))?
+        Layout::system(Path::new(&p), &vendor_root)?
     } else {
         println!("using vendored libpg_query (submodule)");
-        let vendor_root = manifest_dir.join("vendor").join("libpg_query");
-        vendored_layout(&vendor_root)?
+        Layout::vendored(&vendor_root)?
     };
 
     if let Some(lib_dir) = &layout.lib_dir {
@@ -298,7 +424,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("cargo:rustc-link-lib={LIB_NAME}");
     }
 
-    compile_c_if_needed(&layout, is_emscripten, &target)?;
+    compile_c_if_needed(&layout, is_emscripten, &target, &out_dir)?;
 
     let mut include_dirs = vec![layout.include_dir.clone()];
     include_dirs.extend(layout.extra_includes.clone());
@@ -312,7 +438,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             bindings_content.push_str("\nunsafe extern \"C\" {\n");
             bindings_content.push_str("    pub fn pg_query_scan(input: *const ::std::os::raw::c_char) -> PgQueryScanResult;\n");
             bindings_content.push_str("    pub fn pg_query_parse_protobuf(input: *const ::std::os::raw::c_char) -> PgQueryProtobufParseResult;\n");
-            bindings_content.push_str("    pub fn pg_query_parse_plpgsql(input: *const ::std::os::raw::c_char) -> PgQueryPlpgsqlParseResult;\n");
+            bindings_content.push_str("    pub fn pg_query_parse_plpgsql_protobuf(input: *const ::std::os::raw::c_char) -> PgQueryPlpgsqlProtobufParseResult;\n");
             bindings_content.push_str("    pub fn pg_query_deparse_protobuf(protobuf: PgQueryProtobuf) -> PgQueryDeparseResult;\n");
             bindings_content.push_str("    pub fn pg_query_normalize(input: *const ::std::os::raw::c_char) -> PgQueryNormalizeResult;\n");
             bindings_content.push_str("    pub fn pg_query_fingerprint(input: *const ::std::os::raw::c_char) -> PgQueryFingerprintResult;\n");
@@ -321,7 +447,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             bindings_content
                 .push_str("    pub fn pg_query_free_scan_result(result: PgQueryScanResult);\n");
             bindings_content.push_str("    pub fn pg_query_free_protobuf_parse_result(result: PgQueryProtobufParseResult);\n");
-            bindings_content.push_str("    pub fn pg_query_free_plpgsql_parse_result(result: PgQueryPlpgsqlParseResult);\n");
+            bindings_content.push_str("    pub fn pg_query_free_plpgsql_protobuf_parse_result(result: PgQueryPlpgsqlProtobufParseResult);\n");
             bindings_content.push_str(
                 "    pub fn pg_query_free_deparse_result(result: PgQueryDeparseResult);\n",
             );
@@ -342,6 +468,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let candidates = layout.proto.into_iter().collect::<Vec<_>>();
     maybe_generate_prost(&candidates, &src_dir, &out_dir)?;
 
+    write_builtin_types(&manifest_dir, &out_dir)?;
     if env::var_os("CARGO_FEATURE_TESTING").is_some() {
         write_grammar_tables(&manifest_dir, &out_dir)?;
     }
@@ -349,12 +476,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// The arrays of Bison's parse tables in `gram.c` that `LrParser` runs, and the type of their
-/// elements in Rust.
+/// Writes the names of the types that libpg_query knows without a catalog, those of
+/// `pg_catalog`, sorted, from the table of `pg_query_pg_type.c` in the libpg_query submodule. A
+/// row is `{ BOOLOID, "bool", 1, true, ... },`.
+fn write_builtin_types(
+    manifest_dir: &Path,
+    out_dir: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let path = manifest_dir
+        .join("vendor/libpg_query/src/include/pg_query_pg_type.c")
+        .canonicalize()
+        .map_err(|error| {
+            format!(
+                "pg_query_pg_type.c not found ({error}). Run: git submodule update --init --recursive"
+            )
+        })?;
+    println!("cargo:rerun-if-changed={}", path.display());
+    let mut names = std::fs::read_to_string(&path)?
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("{ "))
+        .map(|row| {
+            row.split('"')
+                .nth(1)
+                .map(str::to_owned)
+                .ok_or_else(|| format!("unexpected pg_query_pg_type.c row: {row}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if names.is_empty() {
+        return Err("no types in pg_query_pg_type.c".into());
+    }
+    names.sort();
+    std::fs::write(out_dir.join("builtin_types.rs"), format!("&{names:?}\n"))?;
+    Ok(())
+}
+
+/// The arrays of Bison's parse tables in `gram.c` that `LrParser` runs, and of the rules it
+/// derives sentences from, and the type of their elements in Rust.
 const GRAMMAR_ARRAYS: &[(&str, &str)] = &[
     ("yytranslate", "u16"),
     ("yyr1", "u16"),
     ("yyr2", "u8"),
+    ("yyprhs", "u16"),
+    ("yyrhs", "i16"),
     ("yydefact", "u16"),
     ("yydefgoto", "i16"),
     ("yypact", "i32"),
@@ -367,6 +530,7 @@ const GRAMMAR_ARRAYS: &[(&str, &str)] = &[
 const GRAMMAR_DEFINES: &[&str] = &[
     "YYFINAL",
     "YYNTOKENS",
+    "YYNRULES",
     "YYUNDEFTOK",
     "YYMAXUTOK",
     "YYPACT_NINF",
@@ -376,7 +540,8 @@ const GRAMMAR_DEFINES: &[&str] = &[
 
 /// Writes the parse tables of Postgres' grammar from the `gram.c` of the libpg_query submodule,
 /// for `LrParser` behind the `testing` feature. Bison 2.3 writes each array as `static const
-/// <type> <name>[] = { 1, 2, ... };` and each constant as `#define NAME value`.
+/// <type> <name>[] = { 1, 2, ... };`, each constant as `#define NAME value`, and the names of the
+/// symbols as `static const char *const yytname[] = { "$end", "','", ..., 0 };`.
 fn write_grammar_tables(
     manifest_dir: &Path,
     out_dir: &Path,
@@ -426,6 +591,26 @@ fn write_grammar_tables(
             values.join(",")
         ));
     }
+    let start = gram
+        .find(" yytname[] =\n")
+        .ok_or("no array yytname in gram.c")?;
+    let body = gram[start..]
+        .split_once('{')
+        .and_then(|(_, rest)| rest.split_once("};"))
+        .map(|(body, _)| body)
+        .ok_or("the array yytname in gram.c has no body")?;
+    // The names are C strings, some with a `,` in them, like `"','"`, and none with a `"`.
+    let names = body
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(|name| format!("{name:?}"))
+        .collect::<Vec<_>>();
+    out.push_str(&format!(
+        "pub(super) static YYTNAME: [&str; {}] = [{}];\n",
+        names.len(),
+        names.join(",")
+    ));
     std::fs::write(out_dir.join("grammar_tables.rs"), out)?;
     Ok(())
 }

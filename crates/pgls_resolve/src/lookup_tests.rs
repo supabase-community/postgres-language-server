@@ -29,6 +29,7 @@ fn lookups_in(
         catalog: &catalog,
         search_path: &search_path,
         function,
+        transition_tables: None,
         sql: Some(sql),
         collect_references: false,
         collect_lookups: true,
@@ -324,7 +325,10 @@ fn parameters_of_sql_functions_are_not_columns() {
             type_schema: None,
             type_name: "int8".into(),
             is_array: false,
+            mode: pgls_query::protobuf::FunctionParameterMode::FuncParamIn,
         }],
+        plpgsql: None,
+        volatility: None,
     };
     let sql = "select u.name from public.users u where u.id = id";
     assert!(

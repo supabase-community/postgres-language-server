@@ -27,7 +27,7 @@ pub struct CliOptions {
     #[bpaf(long("config-path"), argument("PATH"), optional)]
     pub config_path: Option<String>,
 
-    /// Cap the amount of diagnostics displayed. When `none` is provided, the limit is lifted.
+    /// Cap the amount of diagnostics displayed, including the diffs of `format`. When `none` is provided, the limit is lifted.
     #[bpaf(
         long("max-diagnostics"),
         argument("none|<NUMBER>"),
@@ -58,7 +58,6 @@ pub struct CliOptions {
 
     #[bpaf(
         env("PGLS_LOG_LEVEL"),
-        env("PGT_LOG_LEVEL"),
         long("log-level"),
         argument("none|trace|debug|info|warn|error"),
         fallback(LoggingLevel::default()),

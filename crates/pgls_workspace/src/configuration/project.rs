@@ -1,13 +1,13 @@
 use std::path::PathBuf;
 
 use pgls_configuration::{ConfigurationPathHint, PartialConfiguration};
-use pgls_fs::{ConfigName, FileSystem};
+use pgls_fs::FileSystem;
 use tracing::info;
 
 use crate::{
     DynRef, Workspace, WorkspaceError,
     configuration::{ConfigurationLayers, LoadedConfiguration, load_configuration},
-    settings::{FilesSettings, connection_string_error},
+    settings::{FilesSettings, SchemaFile, connection_string_error},
     workspace::{ProjectKey, RegisterProjectFolderParams, UpdateSettingsParams},
 };
 
@@ -39,8 +39,8 @@ pub struct ConfiguredProject {
     pub project_key: ProjectKey,
     /// The folder the project was registered with. Empty for a project without a folder.
     pub folder: PathBuf,
-    /// The files the settings come from: the configuration file and the files it extends. Set
-    /// even if the configuration could not be applied.
+    /// The files the settings come from: the configuration file, the files it extends and its
+    /// schema file. Set even if the configuration could not be applied.
     pub configuration_files: Vec<PathBuf>,
     /// What the user should know about the configuration.
     pub notices: Vec<ConfigurationNotice>,
@@ -63,8 +63,6 @@ pub struct AppliedConfiguration {
 /// their interface does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigurationNotice {
-    /// The configuration file has a deprecated name.
-    DeprecatedFileName(PathBuf),
     /// The user configuration applies to the folder, which has no configuration file.
     UserConfiguration {
         file_path: PathBuf,
@@ -135,6 +133,7 @@ pub fn configure_project(
             (directory, _) => directory.or_else(|| folder.clone()),
         };
         let configuration = layers.apply(loaded.configuration);
+        configuration_files.extend(SchemaFile::path_in(&configuration, directory.as_deref()));
         // An invalid connection string only disables the database features, so the user would
         // not notice it otherwise.
         if let Some(error) = configuration.db.as_ref().and_then(connection_string_error) {
@@ -154,12 +153,6 @@ pub fn configure_project(
 /// What the user should know about a configuration file.
 fn file_notices(loaded: &LoadedConfiguration) -> Vec<ConfigurationNotice> {
     let mut notices = Vec::new();
-    if let Some(file_path) = &loaded.file_path
-        && let Some(file_name) = file_path.file_name().and_then(|name| name.to_str())
-        && ConfigName::is_deprecated(file_name)
-    {
-        notices.push(ConfigurationNotice::DeprecatedFileName(file_path.clone()));
-    }
     if loaded.is_user_configuration
         && let (Some(file_path), Some(directory)) = (&loaded.file_path, &loaded.directory_path)
     {

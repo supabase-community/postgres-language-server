@@ -10,7 +10,9 @@ pub(super) fn emit_constraint(e: &mut EventEmitter, n: &Constraint) {
 
 /// A constraint of `ALTER DOMAIN ... ADD`.
 pub(super) fn emit_domain_constraint(e: &mut EventEmitter, n: &Constraint) {
-    emit_constraint_of(e, n, Owner::Domain);
+    // ALTER DOMAIN calls this helper directly rather than emit_node, so this is the only place
+    // that can emit the comments written next to its constraint.
+    emit_with_comments_at(e, n.location, |e| emit_constraint_of(e, n, Owner::Domain));
 }
 
 /// What a constraint belongs to. The parse tree can't tell a domain's `NOT NULL` from a table's
@@ -277,7 +279,9 @@ fn emit_constraint_of(e: &mut EventEmitter, n: &Constraint, owner: Owner) {
             // CONSTRAINT name EXCLUDE [USING method] (exclusion_list) [WHERE (predicate)]
             e.token(TokenKind::EXCLUDE_KW);
 
-            if !n.access_method.is_empty() {
+            // Without the clause the parser fills in `btree`, so that one is left out:
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8266
+            if !n.access_method.is_empty() && n.access_method != "btree" {
                 e.space();
                 e.token(TokenKind::USING_KW);
                 e.space();
@@ -561,16 +565,9 @@ fn emit_exclusion(e: &mut EventEmitter, exclusion: &pgls_query::Node) {
         e.token(TokenKind::WITH_KW);
         e.space();
 
+        // The parts of one operator's name, `OPERATOR(schema.&&)` when it is qualified
         match operators.node.as_ref() {
-            Some(pgls_query::NodeEnum::List(op_list)) => {
-                for (op_idx, op) in op_list.items.iter().enumerate() {
-                    if op_idx > 0 {
-                        e.token(TokenKind::COMMA);
-                        e.space();
-                    }
-                    emit_operator_part(e, op);
-                }
-            }
+            Some(pgls_query::NodeEnum::List(op_list)) => emit_operator(e, &op_list.items),
             _ => emit_operator_part(e, operators),
         }
     }

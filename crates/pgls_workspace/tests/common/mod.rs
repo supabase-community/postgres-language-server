@@ -10,7 +10,7 @@
 
 #![allow(dead_code, reason = "each test binary uses a different part of it")]
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout, System, handle_alloc_error};
 use std::ffi::c_void;
 use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -115,12 +115,12 @@ pub(crate) fn count_native_allocations() {
     // SAFETY: called before any tree-sitter allocation of the test, and the functions are a
     // complete malloc/calloc/realloc/free family.
     SET.call_once(|| unsafe {
-        tree_sitter::set_allocator(
-            Some(native_malloc),
-            Some(native_calloc),
-            Some(native_realloc),
-            Some(native_free),
-        );
+        tree_sitter::set_allocator(Some(tree_sitter::Allocator {
+            malloc: native_malloc,
+            calloc: native_calloc,
+            realloc: native_realloc,
+            free: native_free,
+        }));
     });
 }
 
@@ -128,14 +128,25 @@ pub(crate) fn count_native_allocations() {
 /// is aligned like `malloc`'s.
 const HEADER: usize = 16;
 
-fn native_layout(size: usize) -> Option<Layout> {
-    Layout::from_size_align(size.checked_add(HEADER)?, HEADER).ok()
+/// The layout of an allocation of `size` bytes and its header. tree-sitter's allocator must not
+/// return null for a nonzero size (`set_allocator`'s contract), so a size that no layout can hold
+/// aborts instead.
+fn native_layout(size: usize) -> Layout {
+    match size
+        .checked_add(HEADER)
+        .and_then(|total| Layout::from_size_align(total, HEADER).ok())
+    {
+        Some(layout) => layout,
+        None => std::process::abort(),
+    }
 }
 
-/// Writes the size into the header at `base`, and returns the memory after it.
-unsafe fn with_header(base: *mut u8, size: usize) -> *mut c_void {
+/// `base`, the allocation of `layout`, with the size written into its header: the memory after
+/// the header. A failed allocation goes to [`handle_alloc_error`], since tree-sitter's allocator
+/// must not return null.
+unsafe fn with_header(base: *mut u8, layout: Layout, size: usize) -> *mut c_void {
     if base.is_null() {
-        return std::ptr::null_mut();
+        handle_alloc_error(layout);
     }
     unsafe {
         base.cast::<usize>().write(size);
@@ -152,32 +163,29 @@ unsafe fn header(ptr: *mut c_void) -> (*mut u8, usize) {
 }
 
 unsafe extern "C" fn native_malloc(size: usize) -> *mut c_void {
-    let Some(layout) = native_layout(size) else {
-        return std::ptr::null_mut();
-    };
-    unsafe { with_header(std::alloc::alloc(layout), size) }
+    let layout = native_layout(size);
+    unsafe { with_header(std::alloc::alloc(layout), layout, size) }
 }
 
 unsafe extern "C" fn native_calloc(count: usize, size: usize) -> *mut c_void {
-    let Some(layout) = count.checked_mul(size).and_then(native_layout) else {
-        return std::ptr::null_mut();
+    let Some(size) = count.checked_mul(size) else {
+        std::process::abort();
     };
-    unsafe { with_header(std::alloc::alloc_zeroed(layout), layout.size() - HEADER) }
+    let layout = native_layout(size);
+    unsafe { with_header(std::alloc::alloc_zeroed(layout), layout, size) }
 }
 
 unsafe extern "C" fn native_realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
     if ptr.is_null() {
         return unsafe { native_malloc(size) };
     }
-    let (Some(new_layout), (base, old_size)) = (native_layout(size), unsafe { header(ptr) }) else {
-        return std::ptr::null_mut();
-    };
-    let Some(old_layout) = native_layout(old_size) else {
-        return std::ptr::null_mut();
-    };
+    let new_layout = native_layout(size);
+    let (base, old_size) = unsafe { header(ptr) };
+    let old_layout = native_layout(old_size);
     unsafe {
         with_header(
             std::alloc::realloc(base, old_layout, new_layout.size()),
+            new_layout,
             size,
         )
     }
@@ -189,8 +197,6 @@ unsafe extern "C" fn native_free(ptr: *mut c_void) {
     }
     unsafe {
         let (base, size) = header(ptr);
-        if let Some(layout) = native_layout(size) {
-            std::alloc::dealloc(base, layout);
-        }
+        std::alloc::dealloc(base, native_layout(size));
     }
 }

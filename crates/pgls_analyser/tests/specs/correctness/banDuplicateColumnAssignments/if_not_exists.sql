@@ -1,3 +1,4 @@
+-- catalog: none
 -- expect_no_diagnostics
 -- With IF NOT EXISTS, Postgres skips the statement without looking at its columns if the
 -- relation exists.

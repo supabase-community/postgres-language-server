@@ -169,7 +169,7 @@ where
 order by r1.f1,
   r2.f1;
 
-create index on interval_tbl_of using btree (f1);
+create index on interval_tbl_of (f1);
 
 set enable_seqscan = 'false';
 

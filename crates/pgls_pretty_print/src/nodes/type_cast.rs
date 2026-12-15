@@ -27,7 +27,7 @@ pub(super) fn emit_constant(e: &mut EventEmitter, node: &Node) {
         && let Some(ref type_name) = cast.type_name
     {
         e.group_start();
-        super::emit_typed_literal(e, type_name, &literal.sval);
+        super::emit_typed_literal(e, type_name, &literal.sval, a_const.location);
         e.group_end();
     } else {
         emit_node(e, node);

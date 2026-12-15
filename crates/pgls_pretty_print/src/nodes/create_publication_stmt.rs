@@ -22,62 +22,8 @@ pub(super) fn emit_create_publication_stmt(e: &mut EventEmitter, n: &CreatePubli
         e.line(LineType::SoftOrSpace);
         e.token(TokenKind::FOR_KW);
         e.space();
-        // Publication objects (PublicationObjSpec) contain tables and other objects
-        emit_comma_separated_list(e, &n.pubobjects, |e, node| {
-            if let Some(NodeEnum::PublicationObjSpec(obj)) = &node.node {
-                // PublicationObjSpec has pubobjtype:
-                // 0=Undefined, 1=TABLE, 2=TABLES_IN_SCHEMA, 3=TABLES_IN_CUR_SCHEMA
-                match obj.pubobjtype {
-                    1 => {
-                        // TABLE
-                        e.token(TokenKind::TABLE_KW);
-                        e.space();
-                        if let Some(ref relation) = obj.pubtable {
-                            if let Some(ref pubrel) = relation.relation {
-                                super::emit_range_var(e, pubrel);
-                            }
-                            // Handle column list
-                            if !relation.columns.is_empty() {
-                                e.space();
-                                emit_parenthesized_list(e, &relation.columns, emit_node);
-                            }
-                            // Handle WHERE clause
-                            if let Some(ref where_clause) = relation.where_clause {
-                                e.space();
-                                e.token(TokenKind::WHERE_KW);
-                                e.space();
-                                e.token(TokenKind::L_PAREN);
-                                emit_node(e, where_clause);
-                                e.token(TokenKind::R_PAREN);
-                            }
-                        }
-                    }
-                    2 => {
-                        // TABLES IN SCHEMA
-                        e.token(TokenKind::TABLES_KW);
-                        e.space();
-                        e.token(TokenKind::IN_KW);
-                        e.space();
-                        e.token(TokenKind::SCHEMA_KW);
-                        e.space();
-                        if !obj.name.is_empty() {
-                            emit_identifier_maybe_quoted(e, &obj.name);
-                        }
-                    }
-                    3 => {
-                        // TABLES IN SCHEMA CURRENT_SCHEMA
-                        e.token(TokenKind::TABLES_KW);
-                        e.space();
-                        e.token(TokenKind::IN_KW);
-                        e.space();
-                        e.token(TokenKind::SCHEMA_KW);
-                        e.space();
-                        e.token(TokenKind::IDENT("current_schema".to_string()));
-                    }
-                    _ => {}
-                }
-            }
-        });
+        // Through `emit_node`, like ALTER PUBLICATION, so that each object takes its comments.
+        emit_comma_separated_list(e, &n.pubobjects, emit_node);
     }
 
     if !n.options.is_empty() {

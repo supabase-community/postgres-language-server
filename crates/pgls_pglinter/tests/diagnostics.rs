@@ -97,12 +97,6 @@ struct TestSetup<'a> {
 
 impl TestSetup<'_> {
     async fn test(self) {
-        // Create required extensions (pglinter may depend on plpgsql_check)
-        sqlx::raw_sql("CREATE EXTENSION IF NOT EXISTS plpgsql_check")
-            .execute(self.test_db)
-            .await
-            .expect("plpgsql_check extension not available");
-
         sqlx::raw_sql("CREATE EXTENSION IF NOT EXISTS pglinter")
             .execute(self.test_db)
             .await
@@ -110,7 +104,7 @@ impl TestSetup<'_> {
 
         configure_pglinter_for_tests(self.test_db).await;
 
-        sqlx::raw_sql(self.setup)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(self.setup))
             .execute(self.test_db)
             .await
             .expect("Failed to setup test database");
@@ -201,12 +195,6 @@ impl TestSetup<'_> {
 /// Test that pglinter extension can be created
 #[pgls_test_utils::db_test]
 async fn extension_check(test_db: PgPool) {
-    // Create required extensions (pglinter may depend on plpgsql_check)
-    sqlx::raw_sql("CREATE EXTENSION IF NOT EXISTS plpgsql_check")
-        .execute(&test_db)
-        .await
-        .expect("plpgsql_check extension not available");
-
     sqlx::raw_sql("CREATE EXTENSION IF NOT EXISTS pglinter")
         .execute(&test_db)
         .await

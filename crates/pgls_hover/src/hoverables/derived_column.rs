@@ -6,12 +6,23 @@ use pgls_treesitter::TreesitterContext;
 
 use crate::{contextual_priority::ContextualPriority, to_markdown::ToHoverMarkdown};
 
-/// A column of a CTE or a subquery in FROM, which isn't in the snapshot.
+/// A column of a CTE or a subquery in FROM, or a field of a composite type, which isn't in the
+/// snapshot.
 #[derive(Debug)]
 pub(crate) struct DerivedColumn {
     pub source: ColumnSource,
     pub name: String,
     pub type_name: Option<String>,
+}
+
+impl DerivedColumn {
+    pub(crate) fn new(source: ColumnSource, column: &pgls_catalog::ColumnInfo) -> Self {
+        Self {
+            source,
+            name: column.name.clone(),
+            type_name: column.type_name.clone(),
+        }
+    }
 }
 
 impl ToHoverMarkdown for DerivedColumn {

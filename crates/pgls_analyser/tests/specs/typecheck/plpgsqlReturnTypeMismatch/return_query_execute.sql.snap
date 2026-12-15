@@ -1,0 +1,39 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- RETURN QUERY EXECUTE of a constant query whose rows don't match the declared result.
+create function typecheck_ret_execute() returns setof int language plpgsql as $$
+begin
+  -- expect_lint/plpgsqlReturnTypeMismatch
+  return query execute 'select 1, 2';
+  -- expect_lint/plpgsqlReturnTypeMismatch
+  return query execute 'select ''a''::text';
+  return query execute 'select 1';
+  -- Only constant dynamic SQL is checked.
+  return query execute 'select ' || '''a''::text';
+end
+$$;
+
+```
+
+# Diagnostics
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The query has 2 columns, but the function returns 1.
+  
+  i PL/pgSQL matches the columns by position, and each must be of exactly the declared type. It fails when the statement runs.
+  
+  i Return the declared columns, and cast those of another type.
+  
+
+
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Column 1 of the query is of type text, but the function returns integer.
+  
+  i PL/pgSQL matches the columns by position, and each must be of exactly the declared type. It fails when the statement runs.
+  
+  i Return the declared columns, and cast those of another type.

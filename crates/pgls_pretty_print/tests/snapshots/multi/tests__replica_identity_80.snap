@@ -1,7 +1,6 @@
 ---
 source: crates/pgls_pretty_print/tests/tests.rs
 input_file: crates/pgls_pretty_print/tests/data/multi/replica_identity.sql
-snapshot_kind: text
 ---
 create table test_replica_identity (
   id serial primary key,
@@ -18,30 +17,32 @@ create table test_replica_identity_t3 (
   id serial constraint pk primary key deferrable
 );
 
-create index test_replica_identity_keyab on test_replica_identity using btree (
+create index test_replica_identity_keyab on test_replica_identity (keya, keyb);
+
+create unique index test_replica_identity_keyab_key on test_replica_identity (
   keya,
   keyb
 );
 
-create unique index test_replica_identity_keyab_key
-  on test_replica_identity
-  using btree (keya, keyb);
-
-create unique index test_replica_identity_nonkey
-  on test_replica_identity
-  using btree (keya, nonkey);
+create unique index test_replica_identity_nonkey on test_replica_identity (
+  keya,
+  nonkey
+);
 
 create index test_replica_identity_hash on test_replica_identity using hash (
   nonkey
 );
 
-create unique index test_replica_identity_expr
-  on test_replica_identity
-  using btree (keya, keyb, (3));
+create unique index test_replica_identity_expr on test_replica_identity (
+  keya,
+  keyb,
+  (3)
+);
 
-create unique index test_replica_identity_partial
-  on test_replica_identity
-  using btree (keya, keyb)
+create unique index test_replica_identity_partial on test_replica_identity (
+  keya,
+  keyb
+)
 where keyb <> '3';
 
 select
@@ -166,9 +167,9 @@ alter table test_replica_identity2
 
 create table test_replica_identity3 (id int not null);
 
-create unique index test_replica_identity3_id_key
-  on test_replica_identity3
-  using btree (id);
+create unique index test_replica_identity3_id_key on test_replica_identity3 (
+  id
+);
 
 alter table test_replica_identity3
   replica identity using index test_replica_identity3_id_key;
@@ -214,9 +215,10 @@ create table test_replica_identity5 (
   primary key (b, c)
 );
 
-create unique index test_replica_identity5_a_b_key
-  on test_replica_identity5
-  using btree (a, b);
+create unique index test_replica_identity5_a_b_key on test_replica_identity5 (
+  a,
+  b
+);
 
 alter table test_replica_identity5
   replica identity using index test_replica_identity5_a_b_key;

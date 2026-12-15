@@ -9,7 +9,7 @@ select (compfoo).f1 from some_table s;
 ```
 
 # Hover Results
-### `public.compfoo` (Custom Type)  
+**`public.compfoo` (Custom Type)**  
 ```plain  
 Attributes:
 - f1: int4

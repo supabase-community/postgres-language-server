@@ -42,7 +42,7 @@ create table app.downloads (
   created_at timestamptz not null default now()
 );
 
-create index downloads_package_id_ip on app.downloads using btree (package_id);
+create index downloads_package_id_ip on app.downloads (package_id);
 
 create index downloads_created_at on app.downloads using brin (created_at);
 

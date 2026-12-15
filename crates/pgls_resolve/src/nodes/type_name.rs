@@ -3,34 +3,17 @@ use pgls_query::{NodeEnum, NodeRef, protobuf::TypeName};
 
 use super::Resolver;
 use crate::{FindingKind, Reference, lookups::record_type};
-use pgls_catalog::Lookup;
-
-/// Types whose input is the name of a catalog object, which we don't resolve.
-const OBJECT_NAME_TYPES: &[&str] = &[
-    "regclass",
-    "regcollation",
-    "regconfig",
-    "regdictionary",
-    "regnamespace",
-    "regoper",
-    "regoperator",
-    "regproc",
-    "regprocedure",
-    "regrole",
-    "regtype",
-];
+use pgls_catalog::{Lookup, TypeInfo};
 
 pub(super) fn resolve_type_name(r: &mut Resolver, n: &TypeName) {
     record_type(r, n);
     if n.pct_type {
-        r.depends_on_file();
         return;
     }
     if n.names.is_empty() {
         return;
     }
     let Some(QualifiedName { schema, name, .. }) = QualifiedName::of(&n.names) else {
-        r.depends_on_file();
         return;
     };
     if let Some(schema) = schema
@@ -41,15 +24,11 @@ pub(super) fn resolve_type_name(r: &mut Resolver, n: &TypeName) {
 
     match r.catalog.type_(schema, name, r.search_path) {
         Lookup::Found(type_info) => {
-            r.uses(type_info.origin);
-            if OBJECT_NAME_TYPES.contains(&name) {
-                r.depends_on_file();
-            }
             if r.collects_references() {
                 r.record(Reference::Type {
                     location: n.location,
                     span: r.type_name_span(n.location),
-                    type_info,
+                    type_info: TypeInfo::clone(&type_info),
                 });
             }
         }
@@ -60,7 +39,7 @@ pub(super) fn resolve_type_name(r: &mut Resolver, n: &TypeName) {
             },
             n.location,
         ),
-        Lookup::Unknown => r.depends_on_file(),
+        Lookup::Unknown => {}
     }
 }
 
@@ -86,7 +65,7 @@ pub(super) fn record_type_names(r: &mut Resolver, node: &NodeEnum) {
             r.record(Reference::Type {
                 location: n.location,
                 span: r.type_name_span(n.location),
-                type_info,
+                type_info: TypeInfo::clone(&type_info),
             });
         }
     }

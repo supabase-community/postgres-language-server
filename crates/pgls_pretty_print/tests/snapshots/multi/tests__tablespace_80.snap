@@ -73,9 +73,7 @@ select
 from
   generate_series(1, 10) as s (i);
 
-create index regress_tblspace_test_tbl_idx
-  on regress_tblspace_test_tbl
-  using btree (num1);
+create index regress_tblspace_test_tbl_idx on regress_tblspace_test_tbl (num1);
 
 reindex (tablespace pg_global) index regress_tblspace_test_tbl_idx;
 
@@ -218,37 +216,31 @@ partition of tbspace_reindex_part
 for values from (10) to (20)
 partition by list(c2);
 
-create index tbspace_reindex_part_index
-  on only tbspace_reindex_part
-  using btree (c1);
+create index tbspace_reindex_part_index on only tbspace_reindex_part (c1);
 
-create index tbspace_reindex_part_index_0
-  on only tbspace_reindex_part_0
-  using btree (c1);
+create index tbspace_reindex_part_index_0 on only tbspace_reindex_part_0 (c1);
 
 alter index tbspace_reindex_part_index
   attach partition
   tbspace_reindex_part_index_0;
 
-create index tbspace_reindex_part_index_10
-  on only tbspace_reindex_part_10
-  using btree (c1);
+create index tbspace_reindex_part_index_10 on only tbspace_reindex_part_10 (c1);
 
 alter index tbspace_reindex_part_index
   attach partition
   tbspace_reindex_part_index_10;
 
-create index tbspace_reindex_part_index_0_1
-  on only tbspace_reindex_part_0_1
-  using btree (c1);
+create index tbspace_reindex_part_index_0_1 on only tbspace_reindex_part_0_1 (
+  c1
+);
 
 alter index tbspace_reindex_part_index_0
   attach partition
   tbspace_reindex_part_index_0_1;
 
-create index tbspace_reindex_part_index_0_2
-  on only tbspace_reindex_part_0_2
-  using btree (c1);
+create index tbspace_reindex_part_index_0_2 on only tbspace_reindex_part_0_2 (
+  c1
+);
 
 alter index tbspace_reindex_part_index_0
   attach partition
@@ -339,8 +331,7 @@ from
 where
   c.reltablespace = t.oid and c.relname = 'asexecute';
 
-create index foo_idx on testschema.foo using btree (i)
-tablespace regress_tblspace;
+create index foo_idx on testschema.foo (i) tablespace regress_tblspace;
 
 select
   relname,
@@ -430,8 +421,7 @@ partition by list(a);
 
 create table testschema.part1 partition of testschema.part for values in (1);
 
-create index part_a_idx on testschema.part using btree (a)
-tablespace regress_tblspace;
+create index part_a_idx on testschema.part (a) tablespace regress_tblspace;
 
 create table testschema.part2 partition of testschema.part for values in (2);
 
@@ -483,9 +473,9 @@ tablespace regress_tblspace;
 
 insert into testschema.test_default_tab values (1);
 
-create index test_index1 on testschema.test_default_tab using btree (id);
+create index test_index1 on testschema.test_default_tab (id);
 
-create index test_index2 on testschema.test_default_tab using btree (id)
+create index test_index2 on testschema.test_default_tab (id)
 tablespace regress_tblspace;
 
 alter table testschema.test_default_tab
@@ -530,9 +520,9 @@ for values in (1);
 
 insert into testschema.test_default_tab_p values (1);
 
-create index test_index1 on testschema.test_default_tab_p using btree (val);
+create index test_index1 on testschema.test_default_tab_p (val);
 
-create index test_index2 on testschema.test_default_tab_p using btree (val)
+create index test_index2 on testschema.test_default_tab_p (val)
 tablespace regress_tblspace;
 
 alter table testschema.test_default_tab_p
@@ -593,11 +583,11 @@ set default_tablespace = regress_tblspace;
 alter table testschema.test_tab
   add constraint test_tab_unique unique (a);
 
-create index test_tab_a_idx on testschema.test_tab using btree (a);
+create index test_tab_a_idx on testschema.test_tab (a);
 
 set default_tablespace = '';
 
-create index test_tab_b_idx on testschema.test_tab using btree (b);
+create index test_tab_b_idx on testschema.test_tab (b);
 
 alter table testschema.test_tab
   alter column b type bigint,
@@ -607,7 +597,7 @@ drop table testschema.test_tab;
 
 create table testschema.atable as values (1), (2);
 
-create unique index anindex on testschema.atable using btree (column1);
+create unique index anindex on testschema.atable (column1);
 
 alter table testschema.atable
   set tablespace regress_tblspace;
@@ -666,8 +656,7 @@ alter tablespace regress_tblspace owner to regress_tablespace_user1;
 
 create table testschema.tablespace_acl (c int);
 
-create index k on testschema.tablespace_acl using btree (c)
-tablespace regress_tblspace;
+create index k on testschema.tablespace_acl (c) tablespace regress_tblspace;
 
 alter table testschema.tablespace_acl
   owner to regress_tablespace_user2;

@@ -1,0 +1,48 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noShadowedParameters
+-- expect_lint/noShadowedParameters
+-- expect_lint/noShadowedParameters
+-- The columns of RETURNS TABLE are parameters, and PL/pgSQL's FOUND shadows one named found.
+create function pairs() returns table (i int, j int, found boolean) language plpgsql as $$
+begin
+  for i in 1..10 loop
+    for j in 1..10 loop
+      return next;
+    end loop;
+  end loop;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noShadowedParameters ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The variable i shadows the parameter of the same name.
+  
+  i The parameter is declared here.
+  
+  i Where the variable is in scope, the parameter can only be read qualified with the function's name. Rename the variable.
+  
+
+
+lint/noShadowedParameters ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The variable j shadows the parameter of the same name.
+  
+  i The parameter is declared here.
+  
+  i Where the variable is in scope, the parameter can only be read qualified with the function's name. Rename the variable.
+  
+
+
+lint/noShadowedParameters ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The parameter found is shadowed by the variable FOUND of PL/pgSQL.
+  
+  i PL/pgSQL declares FOUND in every function, so the parameter can only be read qualified with the function's name. Rename the parameter.

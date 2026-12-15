@@ -23,9 +23,13 @@ impl From<SplinterQueryResult> for SplinterDiagnostic {
             pgls_diagnostics::category!("splinter")
         });
 
+        // Splinter's queries write the backticks around names as `\``, which Postgres keeps
+        // as written, so the message would show the backslashes.
+        let message = result.detail.replace("\\`", "`");
+
         SplinterDiagnostic {
             category,
-            message: result.detail.into(),
+            message: message.into(),
             severity,
             advices: SplinterAdvices {
                 description: result.description,

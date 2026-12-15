@@ -1,7 +1,7 @@
 //! Printing a statement with placeholders, and putting the text of the file back in place of
 //! them.
 
-use pgls_lexer::SyntaxKind;
+use pgls_lexer::{Lexer, SyntaxKind};
 use pgls_text_size::TextRange;
 
 use crate::Preprocessed;
@@ -54,7 +54,7 @@ impl Tagged {
     ///
     /// Cost: one lex of `printed`.
     pub fn restore(&self, printed: &str) -> Option<String> {
-        let lexed = pgls_lexer::lex(printed);
+        let lexed = Lexer::without_copy_data(printed).lex();
         let mut restored = String::with_capacity(printed.len());
         let mut next = 0;
         for (index, kind) in lexed.tokens().enumerate() {
@@ -162,7 +162,7 @@ impl Preprocessed {
             .map(|placeholder| placeholder.checked_sub(range.start()))
             .collect::<Option<Vec<_>>>()?;
 
-        let lexed = pgls_lexer::lex(analysed);
+        let lexed = Lexer::without_copy_data(analysed).lex();
         let mut tagged = Tagged {
             text: String::with_capacity(analysed.len() + placeholders.len() * Tagged::TAG.len()),
             named: Vec::new(),
@@ -374,6 +374,26 @@ mod tests {
             tagged.text,
             "create table $pgls_t0.events (id int, note text default 'pgls_k0');"
         );
+    }
+
+    /// A statement holds no COPY data, so its placeholders after a `COPY … FROM STDIN` are
+    /// tagged and put back. After a `select (` that isn't closed, the `;` after `select 1` ends
+    /// no statement for psql, so the COPY reads none, also before a `\.` line in a string.
+    #[test]
+    fn placeholders_after_a_copy_are_tagged() {
+        let statement = "create function f() returns void language sql begin atomic select 1; copy t from stdin;\nselect %d, '\n\\.\n'; end;";
+        let text = format!("select (\n\n{statement}");
+        let range = TextRange::new(TextSize::of("select (\n\n"), TextSize::of(text.as_str()));
+        let tagged = Template::GoPrintf
+            .read(&text)
+            .unwrap()
+            .tag(&text, range)
+            .unwrap();
+        assert_eq!(
+            tagged.text,
+            "create function f() returns void language sql begin atomic select 1; copy t from stdin;\nselect $pgls_t0, '\n\\.\n'; end;"
+        );
+        assert_eq!(tagged.restore(&tagged.text).as_deref(), Some(statement));
     }
 
     #[test]

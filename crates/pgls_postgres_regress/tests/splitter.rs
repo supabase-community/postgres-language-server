@@ -256,9 +256,12 @@ impl Prefixes {
             for after in STATEMENTS_AFTER_PREFIX {
                 let sql = format!("{prefix}\n{after}");
                 let split = pgls_statement_splitter::split(&sql);
-                if split.missed_cut(&sql).is_some() {
+                if matches!(split.missed_cut(&sql), Ok(Some(_))) {
                     missed.push(sql);
-                } else if split.parser_difference(&sql).is_some() && !split.has_bare_label_cut(&sql)
+                } else if matches!(
+                    split.parser_difference(&sql, pgls_pretty_print::normalize_ast),
+                    Ok(Some(_))
+                ) && !split.has_bare_label_cut(&sql)
                 {
                     cut_whole.push(sql);
                 }

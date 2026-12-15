@@ -3,6 +3,8 @@
 **Group** [`style`](../rules.md#style) · **Since** `Unreleased`  
 **Diagnostic** `lint/requireRelationSchema`
 
+**Sources**: inspired by [`plpgsql_check/unqualified-table`](https://github.com/okbob/plpgsql_check)
+
 ## Description
 Relations in queries should be schema-qualified.
 

@@ -59,7 +59,7 @@ impl<'a> Query<'a> for InsertColumnMatch<'a> {
         let mut to_return = vec![];
 
         matches.for_each(|m| {
-            if let [capture] = m.captures {
+            if let [capture] = m.captures() {
                 to_return.push(QueryResult::InsertClauseColumns(InsertColumnMatch {
                     column: capture.node,
                 }));
@@ -70,6 +70,11 @@ impl<'a> Query<'a> for InsertColumnMatch<'a> {
         to_return
     }
 }
+/// Compiles the queries of this module, see [`super::compile_queries`]. Whether they compiled.
+pub(super) fn compile() -> bool {
+    TS_QUERY.is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::InsertColumnMatch;

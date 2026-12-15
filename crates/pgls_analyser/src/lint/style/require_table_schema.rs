@@ -57,6 +57,8 @@ declare_lint_rule! {
 impl LinterRule for RequireTableSchema {
     type Options = ();
 
+    const IN_PLPGSQL_BODIES: bool = true;
+
     fn run(ctx: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic> {
         let tokens = ctx.tokens();
         let table = |relation: &RangeVar| Table::new(relation, tokens);

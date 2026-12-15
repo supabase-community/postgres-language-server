@@ -1,0 +1,26 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- A transaction command in a variable whose value is certainly a constant, where it is written.
+create procedure p() language plpgsql as $$
+declare
+  -- expect_lint/noTransactionControlInFunction
+  sql text := 'select 1; commit';
+begin
+  execute sql;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noTransactionControlInFunction ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × EXECUTE can't run a transaction command.
+  
+  i It fails when it runs, also in a procedure: PL/pgSQL doesn't run transaction commands as dynamic SQL.
+  
+  i Run COMMIT or ROLLBACK as statements of a procedure, or use a block with an EXCEPTION clause to roll back part of the work.

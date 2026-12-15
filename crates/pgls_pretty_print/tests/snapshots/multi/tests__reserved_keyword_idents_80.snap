@@ -19,9 +19,9 @@ create domain "primary" as int;
 
 create collation "primary" from "default";
 
-create index "primary" on t1 using btree (x);
+create index "primary" on t1 (x);
 
-create unique index i1 on t1 using btree (x, "primary")
+create unique index i1 on t1 (x, "primary")
 tablespace "primary"
 where "primary";
 

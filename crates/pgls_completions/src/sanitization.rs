@@ -395,6 +395,7 @@ mod tests {
             text: input.into(),
             tree: leaked_tree,
             function: None,
+            plpgsql_slot: None,
         }
     }
 

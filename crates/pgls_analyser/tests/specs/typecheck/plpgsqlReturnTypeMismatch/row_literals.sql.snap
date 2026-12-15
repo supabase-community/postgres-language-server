@@ -1,0 +1,25 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- A literal of unknown type in a ROW stays unknown, which matches no column type.
+-- expect_lint/plpgsqlReturnTypeMismatch
+create type compostype as (x int, y varchar);
+create function compos() returns compostype language plpgsql as $$
+begin
+  return (1, 'hello');
+end;
+$$;
+
+```
+
+# Diagnostics
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Column 2 of the row is of type unknown, but the function returns character varying.
+  
+  i PL/pgSQL matches the columns by position, and each must be of exactly the declared type. It fails when the statement runs.
+  
+  i Return the declared columns, and cast those of another type.

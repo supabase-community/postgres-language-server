@@ -1,0 +1,22 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noUnreadParameters
+create function next_id(step int) returns int language plpgsql as $$
+begin
+  step := 1;
+  return nextval('ids') + 1;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noUnreadParameters ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The parameter step is assigned but never read.
+  
+  i Read the value that the caller passes, or use a variable of the body instead.

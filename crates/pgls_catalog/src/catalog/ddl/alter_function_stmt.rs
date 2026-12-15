@@ -1,4 +1,4 @@
-use pgls_query::protobuf::{AlterFunctionStmt, DefElem, Node};
+use pgls_query::protobuf::AlterFunctionStmt;
 
 use crate::Behavior;
 use crate::catalog::Catalog;
@@ -13,27 +13,17 @@ pub(super) fn apply_alter_function_stmt(
     n: &AlterFunctionStmt,
     search_path: &[String],
 ) {
-    let Some(volatility) = volatility_option(&n.actions) else {
+    let Some(volatility) = Behavior::of_options(&n.actions) else {
         return;
     };
     let Some(object) = &n.func else {
         return;
     };
     // If the overload can't be identified, its function set becomes unknown.
-    if let Some(mut function) = c.take_function(object, search_path) {
+    if let Some(function) = c.take_function(object, search_path) {
+        let mut function = std::sync::Arc::unwrap_or_clone(function);
         function.volatility = Some(volatility);
         function.origin = Origin::File;
         c.add_function(function);
-    }
-}
-
-/// The volatility that the options of `CREATE FUNCTION` or `ALTER FUNCTION` set, if any.
-pub(super) fn volatility_option(options: &[Node]) -> Option<Behavior> {
-    let def = DefElem::find(options, "volatility")?;
-    match def.arg.as_deref().and_then(Node::string_value)? {
-        "immutable" => Some(Behavior::Immutable),
-        "stable" => Some(Behavior::Stable),
-        "volatile" => Some(Behavior::Volatile),
-        _ => None,
     }
 }

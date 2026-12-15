@@ -71,7 +71,7 @@ impl<'a> Query<'a> for ParameterMatch<'a> {
         let mut result = vec![];
 
         matches.for_each(|m| {
-            let captures = m.captures;
+            let captures = m.captures();
 
             // We expect exactly one capture for a parameter
             if let [capture] = captures {
@@ -83,4 +83,9 @@ impl<'a> Query<'a> for ParameterMatch<'a> {
 
         result
     }
+}
+
+/// Compiles the queries of this module, see [`super::compile_queries`]. Whether they compiled.
+pub(super) fn compile() -> bool {
+    TS_QUERY.is_some()
 }

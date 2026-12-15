@@ -40,3 +40,16 @@ impl Display for LspError {
         }
     }
 }
+
+impl LspError {
+    /// Whether the workspace refused a read because the document's text is no longer the one of
+    /// the generation the read named.
+    pub(crate) fn is_document_changed(&self) -> bool {
+        let error = match self {
+            LspError::WorkspaceError(error) => Some(error),
+            LspError::Anyhow(error) => error.downcast_ref::<WorkspaceError>(),
+            LspError::Error(_) => None,
+        };
+        matches!(error, Some(WorkspaceError::DocumentChanged(_)))
+    }
+}

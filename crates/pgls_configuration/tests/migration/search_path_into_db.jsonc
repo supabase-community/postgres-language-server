@@ -1,0 +1,14 @@
+{
+  "$schema": "https://pgtools.dev/latest/schema.json",
+  "db": {
+    "host": "127.0.0.1",
+    "port": 5432 // the local database
+  },
+  "typecheck": {
+    "enabled": true,
+    "searchPath": [
+      "app",
+      "public"
+    ]
+  }
+}

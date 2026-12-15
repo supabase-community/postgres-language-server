@@ -1,4 +1,5 @@
 use crate::commands::Targets;
+use crate::reporter::ReportConfig;
 use pgls_configuration::RuleSelector;
 use pgls_diagnostics::{Diagnostic, category};
 use pgls_workspace::features::code_actions::FixFileMode;
@@ -10,6 +11,9 @@ pub(crate) struct ExecutionConfig {
     vcs_targeted: bool,
     /// Skip files with syntax errors instead of reporting them (`--skip-errors`).
     pub(crate) skip_errors: bool,
+    /// How the diagnostics are reported, if the traversal may render them for the terminal
+    /// reporter as it goes.
+    report: Option<ReportConfig>,
 }
 
 impl ExecutionConfig {
@@ -19,12 +23,24 @@ impl ExecutionConfig {
             max_diagnostics,
             vcs_targeted: targets.is_vcs(),
             skip_errors: false,
+            report: None,
         }
     }
 
     pub(crate) fn with_skip_errors(mut self, skip_errors: bool) -> Self {
         self.skip_errors = skip_errors;
         self
+    }
+
+    /// Lets the traversal render the diagnostics as it goes if `report` prints them to the
+    /// terminal.
+    pub(crate) fn with_report_config(mut self, report: ReportConfig) -> Self {
+        self.report = Some(report);
+        self
+    }
+
+    pub(crate) fn report_config(&self) -> Option<&ReportConfig> {
+        self.report.as_ref()
     }
 
     /// Whether `--skip-errors` skips a file with `diagnostics`: they contain a syntax error.
@@ -45,7 +61,7 @@ impl ExecutionConfig {
     pub(crate) fn allows_writes(&self) -> bool {
         match &self.mode {
             ExecutionMode::Check { fix, .. } => fix.is_some(),
-            ExecutionMode::Format { write } => *write,
+            ExecutionMode::Format { write } | ExecutionMode::Migrate { write } => *write,
         }
     }
 
@@ -66,6 +82,10 @@ pub(crate) enum ExecutionMode {
         skip: Vec<RuleSelector>,
     },
     Format {
+        write: bool,
+    },
+    /// Rewrites the suppression comments in the forms that 1.0 removed.
+    Migrate {
         write: bool,
     },
 }

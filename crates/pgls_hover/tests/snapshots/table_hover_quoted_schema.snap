@@ -9,7 +9,7 @@ select * from "auth".users
 ```
 
 # Hover Results
-### `auth.users` - 🔓 RLS disabled  
+**`auth.users` - 🔓 RLS disabled**  
 ```plain  
 Columns:
 - id: int4 - not null

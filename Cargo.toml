@@ -10,7 +10,7 @@ homepage     = "https://supabase.com/"
 keywords     = ["linter", "typechecker", "postgres", "language-server"]
 license      = "MIT"
 repository   = "https://github.com/supabase-community/postgres-language-server"
-rust-version = "1.86.0"
+rust-version = "1.94.0"
 
 # Lints for every crate of the workspace. Each member opts in with `lints.workspace = true`.
 [workspace.lints.rust]
@@ -57,14 +57,14 @@ serde_json          = "1.0.114"
 similar             = "2.6.0"
 slotmap             = "1.0.7"
 strum               = { version = "0.27.1", features = ["derive"] }
-# this will use tokio if available, otherwise async-std
+# sqlx runs on tokio only
 camino                   = "1.1.9"
 convert_case             = "0.6.0"
 dir-test                 = "0.4.1"
 prost                    = "0.13.5"
 prost-reflect            = "0.15.3"
 protox                   = "0.8.0"
-sqlx                     = { version = "0.8.2", features = ["runtime-tokio-rustls", "runtime-async-std-rustls", "postgres", "json"] }
+sqlx                     = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls-ring", "postgres", "json"] }
 syn                      = { version = "2.0.106", features = ["full"] }
 termcolor                = "1.4.1"
 thiserror                = "1.0.31"
@@ -73,7 +73,8 @@ toml                     = "0.9"
 tracing                  = { version = "0.1.40", default-features = false, features = ["std"] }
 tracing-bunyan-formatter = { version = "0.3.10 " }
 tracing-subscriber       = "0.3.18"
-tree-sitter              = "0.25.9"
+tree-sitter              = "0.27.2"
+unicode-segmentation     = "1.12.0"
 unicode-width            = "0.1.12"
 
 # postgres specific crates
@@ -100,7 +101,6 @@ pgls_markup                 = { path = "./crates/pgls_markup", version = "0.0.0"
 pgls_matcher                = { path = "./crates/pgls_matcher", version = "0.0.0" }
 pgls_migrations             = { path = "./crates/pgls_migrations", version = "0.0.0" }
 pgls_pglinter               = { path = "./crates/pgls_pglinter", version = "0.0.0" }
-pgls_plpgsql_check          = { path = "./crates/pgls_plpgsql_check", version = "0.0.0" }
 pgls_postgres_regress       = { path = "./crates/pgls_postgres_regress", version = "0.0.0" }
 pgls_pretty_print           = { path = "./crates/pgls_pretty_print", version = "0.0.0" }
 pgls_pretty_print_codegen   = { path = "./crates/pgls_pretty_print_codegen", version = "0.0.0" }
@@ -118,7 +118,6 @@ pgls_text_size              = { path = "./crates/pgls_text_size", version = "0.0
 pgls_tokenizer              = { path = "./crates/pgls_tokenizer", version = "0.0.0" }
 pgls_treesitter             = { path = "./crates/pgls_treesitter", version = "0.0.0" }
 pgls_treesitter_grammar     = { path = "./crates/pgls_treesitter_grammar", version = "0.0.0" }
-pgls_typecheck              = { path = "./crates/pgls_typecheck", version = "0.0.0" }
 pgls_walk                   = { path = "./crates/pgls_walk", version = "0.0.0" }
 pgls_workspace              = { path = "./crates/pgls_workspace", version = "0.0.0" }
 pgls_workspace_macros       = { path = "./crates/pgls_workspace_macros", version = "0.0.0" }

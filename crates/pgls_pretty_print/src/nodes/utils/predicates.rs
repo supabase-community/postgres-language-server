@@ -1,6 +1,8 @@
 //! Questions about the shape of a node that decide how it is printed.
 
-use pgls_query::protobuf::{AExpr, AExprKind, BoolExprType, SubLink, SubLinkType, a_const::Val};
+use pgls_query::protobuf::{
+    AExpr, AExprKind, BoolExprType, SubLink, SubLinkType, XmlExprOp, a_const::Val,
+};
 use pgls_query::{Node, NodeEnum};
 
 use crate::emitter::EventEmitter;
@@ -274,6 +276,7 @@ pub(crate) fn node_operator_info(node: &Node) -> Option<OperatorInfo> {
         NodeEnum::NullTest(_) | NodeEnum::BooleanTest(_) | NodeEnum::JsonIsPredicate(_) => {
             Some(OperatorInfo::IS)
         }
+        NodeEnum::XmlExpr(xml) if xml.op() == XmlExprOp::IsDocument => Some(OperatorInfo::IS),
         NodeEnum::SubLink(sub_link) => OperatorInfo::of_sub_link(sub_link),
         // Boolean expressions (AND/OR) need parens when nested in comparison
         // Use a low precedence so they get wrapped

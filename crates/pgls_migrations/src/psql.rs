@@ -2,7 +2,7 @@
 //! `:name`. Postgres receives it as written and rejects it.
 
 use pgls_diagnostics::{Diagnostic, MessageAndDescription};
-use pgls_lexer::SyntaxKind;
+use pgls_lexer::{NamedParameterConversion, SyntaxKind};
 use pgls_text_size::TextRange;
 
 /// psql syntax in a migration of a tool that runs it without psql.
@@ -20,7 +20,7 @@ impl PsqlSyntaxDiagnostic {
     /// The psql meta-commands and variables in `text`, a migration that `tool` runs without psql,
     /// in text order.
     pub(crate) fn all_in(text: &str, tool: &str) -> Vec<Self> {
-        let lexed = pgls_lexer::lex(text);
+        let lexed = pgls_lexer::Lexer::file(text).lex();
         // An unquoted `\` is never server SQL: it starts a psql meta-command, or is psql's `\;` or
         // `\:`.
         let meta_commands = (0..lexed.len())
@@ -36,7 +36,8 @@ impl PsqlSyntaxDiagnostic {
                     "{tool} runs migrations without psql, so Postgres receives this psql meta-command and rejects it."
                 )),
             });
-        let variables = pgls_lexer::convert_to_positional_params_with_metadata(text)
+        // The text is the whole file, whose COPY data holds no variables.
+        let variables = NamedParameterConversion::of(&lexed)
             .psql_variables
             .into_iter()
             .map(|span| Self {

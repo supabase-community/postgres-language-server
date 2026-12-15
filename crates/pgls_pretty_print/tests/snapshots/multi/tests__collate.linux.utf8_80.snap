@@ -497,19 +497,19 @@ select a, dup(b) from collate_test2 order by 2;
 
 select a, dup(b) from collate_test3 order by 2;
 
-create index collate_test1_idx1 on collate_test1 using btree (b);
+create index collate_test1_idx1 on collate_test1 (b);
 
-create index collate_test1_idx2 on collate_test1 using btree (b collate "C");
+create index collate_test1_idx2 on collate_test1 (b collate "C");
 
-create index collate_test1_idx3 on collate_test1 using btree ((b collate "C"));
+create index collate_test1_idx3 on collate_test1 ((b collate "C"));
 
-create index collate_test1_idx4 on collate_test1 using btree (
+create index collate_test1_idx4 on collate_test1 (
   ((b || 'foo') collate "POSIX")
 );
 
-create index collate_test1_idx5 on collate_test1 using btree (a collate "C");
+create index collate_test1_idx5 on collate_test1 (a collate "C");
 
-create index collate_test1_idx6 on collate_test1 using btree ((a collate "C"));
+create index collate_test1_idx6 on collate_test1 ((a collate "C"));
 
 select
   relname,
@@ -615,9 +615,7 @@ create table collate_dep_test4t (
   b text
 );
 
-create index collate_dep_test4i on collate_dep_test4t using btree (
-  b collate test0
-);
+create index collate_dep_test4i on collate_dep_test4t (b collate test0);
 
 drop collation test0;
 

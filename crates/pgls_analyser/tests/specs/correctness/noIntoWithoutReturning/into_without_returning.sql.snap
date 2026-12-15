@@ -1,0 +1,75 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+create function f(a int) returns int language plpgsql as $$
+declare
+  x int;
+begin
+  insert into t values (a) into x;
+  if a > 0 then
+    update t set id = a into x;
+  end if;
+  begin
+    delete from t into x where id = a;
+  exception when others then
+    null;
+  end;
+  return x;
+end
+$$;
+
+do $$
+declare
+  x int;
+begin
+  update t set id = 1 into x;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This INSERT has INTO but no RETURNING.
+  
+  i Without RETURNING it returns no rows, so PL/pgSQL fails when it runs it.
+  
+  i Add RETURNING with the values to store, or use GET DIAGNOSTICS for the number of rows.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This UPDATE has INTO but no RETURNING.
+  
+  i Without RETURNING it returns no rows, so PL/pgSQL fails when it runs it.
+  
+  i Add RETURNING with the values to store, or use GET DIAGNOSTICS for the number of rows.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This DELETE has INTO but no RETURNING.
+  
+  i Without RETURNING it returns no rows, so PL/pgSQL fails when it runs it.
+  
+  i Add RETURNING with the values to store, or use GET DIAGNOSTICS for the number of rows.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This UPDATE has INTO but no RETURNING.
+  
+  i Without RETURNING it returns no rows, so PL/pgSQL fails when it runs it.
+  
+  i Add RETURNING with the values to store, or use GET DIAGNOSTICS for the number of rows.

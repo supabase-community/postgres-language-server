@@ -2,7 +2,7 @@ use pgls_analyse::{AnalysisFilter, Applicability, AppliesTo, GroupCategory, Rule
 
 use crate::linter_context::{LinterRuleContext, StatementContext};
 use crate::linter_options::LinterOptions;
-use crate::linter_rule::{LinterDiagnostic, LinterRule};
+use crate::linter_rule::{LinterDiagnostic, LinterRule, RuleScope};
 use pgls_walk::AnalysedFileContext;
 
 pub struct LinterRuleRegistryBuilder<'a> {
@@ -63,8 +63,12 @@ pub struct RegistryLinterRule {
     pub name: &'static str,
     /// Whether the rule reads the names looked up through the search path.
     pub reads_lookups: bool,
-    /// See [`LinterRule::REPORTS_DATABASE_ERROR`].
-    pub reports_database_error: bool,
+    /// Of which statements the rule reads the names that resolve to exactly one object.
+    pub reads_references: crate::CollectReferences,
+    /// See [`LinterRule::SCOPE`].
+    pub scope: RuleScope,
+    /// See [`LinterRule::IN_PLPGSQL_BODIES`].
+    pub in_plpgsql_bodies: bool,
 }
 
 impl LinterRuleRegistry {
@@ -100,7 +104,7 @@ impl RegistryLinterRule {
 
             let ctx = LinterRuleContext::new(
                 params.root,
-                &options,
+                options,
                 params.analysed_file_context,
                 params.statement,
             );
@@ -127,7 +131,9 @@ impl RegistryLinterRule {
             group: <R::Group as RuleGroup>::NAME,
             name: R::METADATA.name,
             reads_lookups: R::READS_LOOKUPS,
-            reports_database_error: R::REPORTS_DATABASE_ERROR,
+            reads_references: R::READS_REFERENCES,
+            scope: R::SCOPE,
+            in_plpgsql_bodies: R::IN_PLPGSQL_BODIES,
         }
     }
 }

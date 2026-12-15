@@ -1,0 +1,22 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- A || operator of another schema on the search path may be called instead of Postgres' one.
+create operator public.|| (leftarg = text, rightarg = text, function = pg_catalog.textcat);
+select format('%' || 'd', 1);
+-- expect_lint/invalidFormatString
+select format('%d', 1);
+
+```
+
+# Diagnostics
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Unrecognized format() specifier %d.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i The specifiers are %s, %I and %L. For a single %, write %%.

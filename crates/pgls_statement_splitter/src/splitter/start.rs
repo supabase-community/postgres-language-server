@@ -32,6 +32,11 @@ const EMBEDDED_QUERY: &[SyntaxKind] = &[
     SyntaxKind::INSTEAD_KW,
 ];
 
+/// The most parts of a qualified name, `catalog.schema.table`; Postgres rejects more.
+///
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L19372
+const QUALIFIED_NAME_PARTS_MAX: usize = 3;
+
 /// A privilege of `GRANT` or `REVOKE`, e.g. `GRANT INSERT, UPDATE`.
 const PRIVILEGE: &[SyntaxKind] = &[
     SyntaxKind::GRANT_KW,
@@ -133,7 +138,11 @@ static STATEMENT_STARTS: &[StatementStart] = &[
     StatementStart {
         kind: SyntaxKind::INSERT_KW,
         query: true,
-        after: &[EMBEDDED_QUERY, PRIVILEGE, DML_EVENT],
+        // No privilege: as a privilege or a role, `insert` is followed by `ON`, `TO`, `FROM`, `,`
+        // or `(`, never by the `INTO` that makes it a statement start. After a `,`, it's a column,
+        // e.g. in `select a, insert into t`.
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L7762
+        after: &[EMBEDDED_QUERY, DML_EVENT],
         within: &[],
     },
     StatementStart {
@@ -152,10 +161,9 @@ static STATEMENT_STARTS: &[StatementStart] = &[
         kind: SyntaxKind::CREATE_KW,
         query: false,
         after: &[PRIVILEGE],
-        // The elements of `CREATE SCHEMA s CREATE TABLE t (...) CREATE VIEW ...`, which psql
-        // sends as one statement, up to the `;`.
-        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L1517
-        within: &[SyntaxKind::SCHEMA_KW],
+        // In a `CREATE SCHEMA`, it starts a statement unless it creates an element of the
+        // schema, see [`Splitter::at_schema_element`].
+        within: &[],
     },
     StatementStart {
         kind: SyntaxKind::ALTER_KW,
@@ -175,6 +183,70 @@ static STATEMENT_STARTS: &[StatementStart] = &[
         within: &[],
     },
 ];
+
+impl Splitter<'_> {
+    /// The keywords any statement can start with: those Postgres' grammar reads first, the first
+    /// keywords of `toplevel_stmt`. Most of them are names too, e.g. a column `comment`, so unlike
+    /// those of [`STATEMENT_STARTS`] they don't start a statement where a `;` is missing, only
+    /// after a blank line in a parenthesis that's never closed, see [`Splitter::parenthesis`].
+    ///
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L986
+    pub(crate) const FIRST_KEYWORDS: &[SyntaxKind] = &[
+        SyntaxKind::ABORT_KW,
+        SyntaxKind::ALTER_KW,
+        SyntaxKind::ANALYSE_KW,
+        SyntaxKind::ANALYZE_KW,
+        SyntaxKind::BEGIN_KW,
+        SyntaxKind::CALL_KW,
+        SyntaxKind::CHECKPOINT_KW,
+        SyntaxKind::CLOSE_KW,
+        SyntaxKind::CLUSTER_KW,
+        SyntaxKind::COMMENT_KW,
+        SyntaxKind::COMMIT_KW,
+        SyntaxKind::COPY_KW,
+        SyntaxKind::CREATE_KW,
+        SyntaxKind::DEALLOCATE_KW,
+        SyntaxKind::DECLARE_KW,
+        SyntaxKind::DELETE_KW,
+        SyntaxKind::DISCARD_KW,
+        SyntaxKind::DO_KW,
+        SyntaxKind::DROP_KW,
+        SyntaxKind::END_KW,
+        SyntaxKind::EXECUTE_KW,
+        SyntaxKind::EXPLAIN_KW,
+        SyntaxKind::FETCH_KW,
+        SyntaxKind::GRANT_KW,
+        SyntaxKind::IMPORT_KW,
+        SyntaxKind::INSERT_KW,
+        SyntaxKind::LISTEN_KW,
+        SyntaxKind::LOAD_KW,
+        SyntaxKind::LOCK_KW,
+        SyntaxKind::MERGE_KW,
+        SyntaxKind::MOVE_KW,
+        SyntaxKind::NOTIFY_KW,
+        SyntaxKind::PREPARE_KW,
+        SyntaxKind::REASSIGN_KW,
+        SyntaxKind::REFRESH_KW,
+        SyntaxKind::REINDEX_KW,
+        SyntaxKind::RELEASE_KW,
+        SyntaxKind::RESET_KW,
+        SyntaxKind::REVOKE_KW,
+        SyntaxKind::ROLLBACK_KW,
+        SyntaxKind::SAVEPOINT_KW,
+        SyntaxKind::SECURITY_KW,
+        SyntaxKind::SELECT_KW,
+        SyntaxKind::SET_KW,
+        SyntaxKind::SHOW_KW,
+        SyntaxKind::START_KW,
+        SyntaxKind::TABLE_KW,
+        SyntaxKind::TRUNCATE_KW,
+        SyntaxKind::UNLISTEN_KW,
+        SyntaxKind::UPDATE_KW,
+        SyntaxKind::VACUUM_KW,
+        SyntaxKind::VALUES_KW,
+        SyntaxKind::WITH_KW,
+    ];
+}
 
 #[cfg(feature = "testing")]
 impl crate::SplitResult {
@@ -219,6 +291,17 @@ impl Splitter<'_> {
             || match (kind, self.look_ahead()) {
                 // A keyword before a `.` qualifies a name, e.g. the schema in `alter.c`.
                 (_, SyntaxKind::DOT) => true,
+                // Only the `AS` of `PREPARE p AS` comes before an INSERT, UPDATE or DELETE, and
+                // `within` holds `PREPARE` up to it, see [`Splitter::unknown`]. After any other
+                // `AS`, the keyword is a column label, e.g. in `SELECT 1 AS insert INTO t`, a
+                // SELECT INTO, whose `INTO` doesn't make the `SELECT` after it a query of the
+                // statement.
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12107
+                (SyntaxKind::INSERT_KW | SyntaxKind::UPDATE_KW | SyntaxKind::DELETE_KW, _)
+                    if self.look_back() == Some(SyntaxKind::AS_KW) =>
+                {
+                    !within.contains(&SyntaxKind::PREPARE_KW)
+                }
                 // The unreserved statement keywords are names too, e.g. the type in `CREATE TYPE
                 // insert AS ...`, a table alias, hstore's delete() function, or in `ON COMMIT
                 // DELETE ROWS`. They start a statement only before the token that has to follow
@@ -233,6 +316,9 @@ impl Splitter<'_> {
                 (SyntaxKind::UPDATE_KW, SyntaxKind::SET_KW) => self.at_set_clause(),
                 (SyntaxKind::UPDATE_KW, next) => next != SyntaxKind::ONLY_KW && !is_col_id(next),
                 (SyntaxKind::ALTER_KW, next) => !ALTER_OBJECTS.contains(&next),
+                (SyntaxKind::CREATE_KW, _) => {
+                    within.contains(&SyntaxKind::SCHEMA_KW) && self.at_schema_element()
+                }
                 // Part of a clause, e.g. `WITH ORDINALITY`, `WITH CHECK` or `WITH TIME ZONE`.
                 (SyntaxKind::WITH_KW, _) => !self.at_cte(!within.contains(&SyntaxKind::ALTER_KW)),
                 _ => false,
@@ -256,6 +342,87 @@ impl Splitter<'_> {
                 SyntaxKind::EQ | SyntaxKind::L_BRACK | SyntaxKind::DOT
             ),
             _ => false,
+        }
+    }
+
+    /// Whether the `CREATE` at the current token creates an element of the `CREATE SCHEMA` it's
+    /// in, e.g. `CREATE SCHEMA s CREATE TABLE t (...) CREATE VIEW ...`, which psql sends as one
+    /// statement, up to the `;`. The elements are tables, indexes, sequences, triggers and views,
+    /// so any other `CREATE` starts a statement, e.g. the second one of `CREATE SCHEMA a CREATE
+    /// SCHEMA b`, and so does a `CREATE TABLE ... AS`, see [`Splitter::at_create_table_as`]. The
+    /// end of the text counts as an element, so a half-written one stays in the schema. Looks at
+    /// most 16 tokens ahead.
+    ///
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L1587
+    fn at_schema_element(&self) -> bool {
+        // `CREATE OR REPLACE` comes before a view or a trigger.
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11300
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L6015
+        let mut n = 1;
+        if self.nth(1) == SyntaxKind::OR_KW && self.nth(2) == SyntaxKind::REPLACE_KW {
+            n = 3;
+        }
+        // `OptTemp`, before a table, sequence or view.
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3749
+        if matches!(self.nth(n), SyntaxKind::LOCAL_KW | SyntaxKind::GLOBAL_KW) {
+            n += 1;
+        }
+        if matches!(
+            self.nth(n),
+            SyntaxKind::TEMPORARY_KW | SyntaxKind::TEMP_KW | SyntaxKind::UNLOGGED_KW
+        ) {
+            n += 1;
+        }
+        match self.nth(n) {
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3612
+            SyntaxKind::TABLE_KW => !self.at_create_table_as(n + 1),
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8195
+            SyntaxKind::UNIQUE_KW
+            | SyntaxKind::INDEX_KW
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L4946
+            | SyntaxKind::SEQUENCE_KW
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L6014
+            | SyntaxKind::CONSTRAINT_KW
+            | SyntaxKind::TRIGGER_KW
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11286
+            | SyntaxKind::RECURSIVE_KW
+            | SyntaxKind::VIEW_KW
+            | SyntaxKind::EOF => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the `CREATE ... TABLE` whose name is the `n`th token ahead creates a table from a
+    /// query, `CREATE TABLE [IF NOT EXISTS] t [(a, b)] [USING ...] [WITH ...] ... AS ...`, rather
+    /// than `CREATE TABLE [IF NOT EXISTS] t (...)`, `t OF type` or `t PARTITION OF parent`. Of
+    /// the parentheses after the name, only the column list of a `CREATE TABLE ... AS` has a
+    /// `,` or `)` after its first name; a column definition has a type there. The end of the
+    /// text counts as no query. Looks at most up to the `n + 10`th token.
+    ///
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L4806
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L4837
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L4416
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3814
+    fn at_create_table_as(&self, mut n: usize) -> bool {
+        if self.nth(n) == SyntaxKind::IF_KW && self.nth(n + 1) == SyntaxKind::NOT_KW {
+            n += 3;
+        }
+        // The `qualified_name`, of at most `catalog.schema.table`.
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17309
+        n += 1;
+        for _ in 1..QUALIFIED_NAME_PARTS_MAX {
+            if self.nth(n) != SyntaxKind::DOT {
+                break;
+            }
+            n += 2;
+        }
+        match self.nth(n) {
+            SyntaxKind::L_PAREN => {
+                is_col_id(self.nth(n + 1))
+                    && matches!(self.nth(n + 2), SyntaxKind::COMMA | SyntaxKind::R_PAREN)
+            }
+            SyntaxKind::OF_KW | SyntaxKind::PARTITION_KW | SyntaxKind::EOF => false,
+            _ => true,
         }
     }
 

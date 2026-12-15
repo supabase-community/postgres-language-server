@@ -1,0 +1,29 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- A variable declared `x%TYPE` of a row variable has its row type.
+create type pair as (x int, y text);
+create function pair_copy() returns int language plpgsql as $$
+declare
+  v pair;
+  c v%type;
+begin
+  c := v;
+  -- expect_lint/assignmentTypeMismatch
+  return c;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The function returns integer but the value is of type public.pair.
+  
+  i There is no assignment cast from public.pair to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable or of the result.

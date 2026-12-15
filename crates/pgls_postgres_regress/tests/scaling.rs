@@ -81,7 +81,7 @@ fn formatter_takes_linear_time() {
 /// What a workload runs.
 #[derive(Clone, Copy, Debug)]
 enum Component {
-    /// `pgls_lexer::lex` on the input.
+    /// `Lexer::file(..).lex()` on the input.
     Lexer,
     /// `pgls_statement_splitter::split` on the input.
     Splitter,
@@ -93,7 +93,7 @@ impl Component {
     fn run(self, sql: &str) {
         match self {
             Self::Lexer => {
-                std::hint::black_box(pgls_lexer::lex(sql));
+                std::hint::black_box(pgls_lexer::Lexer::file(sql).lex());
             }
             Self::Splitter => {
                 std::hint::black_box(pgls_statement_splitter::split(sql));
@@ -168,12 +168,15 @@ impl Workload {
 
     /// Asserts that `component` takes time linear in the repeats.
     fn assert_linear(&self, component: Component) {
-        LinearTime::new(format!("{component:?} on {}", self.name), |repeats| {
-            let sql = (self.input)(repeats);
-            let start = CpuTime::now();
-            component.run(&sql);
-            start.elapsed()
-        })
+        LinearTime::new(
+            format!("{component:?} on {}", self.name),
+            &self.input,
+            |sql| {
+                let start = CpuTime::now();
+                component.run(sql);
+                start.elapsed()
+            },
+        )
         .assert();
     }
 }

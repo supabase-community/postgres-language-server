@@ -3,10 +3,6 @@ import type { Transport } from "./transport";
 export interface PullFileDiagnosticsParams {
   categories: RuleCategories;
   /**
-   * Whether to check the statements against the database. Defaults to [`DatabaseChecks::Run`].
-   */
-  database_checks?: DatabaseChecks;
-  /**
    * At most this many diagnostics are returned, the most severe first.
    */
   max_diagnostics: number;
@@ -16,10 +12,6 @@ export interface PullFileDiagnosticsParams {
   skip: RuleCode[];
 }
 export type RuleCategories = RuleCategory[];
-/**
- * Whether a diagnostics pull checks the statements against the database: EXPLAIN for the statements whose references all come unchanged from the database, and plpgsql_check for PL/pgSQL functions. The checks take a round trip per statement, seconds on long files, so the language server runs them when a file is opened or saved, and reuses their results while the user types.
- */
-export type DatabaseChecks = "run" | "reuse";
 export type RuleCode = string;
 /**
  * A path of a file of the workspace.
@@ -53,6 +45,10 @@ export interface PullDiagnosticsResult {
    * The client's version of the document whose text the diagnostics are for. `None` if they don't depend on it: the path is ignored or no settings apply, or they are the database's.
    */
   version?: number;
+  /**
+   * Whether the settings use a database that the pull couldn't use, e.g. because it can't be reached: the diagnostics lack those that need its catalog.
+   */
+  without_database: boolean;
 }
 /**
  * Serializable representation for a [Diagnostic](super::Diagnostic).
@@ -140,17 +136,54 @@ export type Category =
   | "lint/generatedColumnAssignment"
   | "lint/identifierTooLong"
   | "lint/insertColumnMismatch"
+  | "lint/intoTargetMismatch"
+  | "lint/invalidCallArgument"
   | "lint/invalidCast"
   | "lint/invalidDropTypeSignature"
+  | "lint/invalidFormatString"
   | "lint/invalidMerge"
   | "lint/invalidSelectInto"
+  | "lint/invalidSequenceReference"
   | "lint/lockTimeoutWarning"
   | "lint/missingFromClauseEntry"
   | "lint/multipleAlterTable"
+  | "lint/noAutomaticVariableAssignment"
+  | "lint/noCompositeOutParameter"
+  | "lint/noConstantAssignment"
+  | "lint/noConstantExecute"
+  | "lint/noCopyClientInFunction"
+  | "lint/noImplicitAssignmentCast"
+  | "lint/noIntoWithoutReturning"
+  | "lint/noLabeledExpression"
+  | "lint/noMultiColumnExpression"
+  | "lint/noQueryInExpression"
+  | "lint/noRefcursorName"
+  | "lint/noReraiseOutsideHandler"
+  | "lint/noReservedKeywordNames"
+  | "lint/noShadowedParameters"
+  | "lint/noShadowedVariables"
+  | "lint/noStackedDiagnosticsOutsideHandler"
+  | "lint/noTransactionControlInFunction"
+  | "lint/noUnassignedOutParameters"
+  | "lint/noUnassignedRecord"
+  | "lint/noUndefinedExecuteParameters"
+  | "lint/noUnreachableCode"
+  | "lint/noUnreadParameters"
+  | "lint/noUnreadVariables"
+  | "lint/noUnsafeDynamicSql"
+  | "lint/noUnusedExecuteParameters"
+  | "lint/noUnusedFormatArguments"
+  | "lint/noUnusedParameters"
+  | "lint/noUnusedVariables"
+  | "lint/noWriteInStableFunction"
   | "lint/operatorTypeMismatch"
+  | "lint/plpgsqlReturnTypeMismatch"
+  | "lint/plpgsqlTypeMismatch"
+  | "lint/preferAssignment"
   | "lint/preferBigInt"
   | "lint/preferIdentity"
   | "lint/preferJsonb"
+  | "lint/preferLowerVolatility"
   | "lint/preferRobustStmts"
   | "lint/preferTextField"
   | "lint/preferTimestamptz"
@@ -165,9 +198,12 @@ export type Category =
   | "lint/requireConcurrentReindex"
   | "lint/requireEnumValueOrdering"
   | "lint/requireFunctionSchema"
+  | "lint/requireFunctionSearchPath"
   | "lint/requireIdleInTransactionTimeout"
   | "lint/requireOperatorSchema"
   | "lint/requireRelationSchema"
+  | "lint/requireReturn"
+  | "lint/requireSelectInto"
   | "lint/requireSeparateConstraintValidation"
   | "lint/requireStatementTimeout"
   | "lint/requireTableSchema"
@@ -179,6 +215,7 @@ export type Category =
   | "lint/unknownRelation"
   | "lint/unknownSchema"
   | "lint/unknownType"
+  | "lint/volatilityMismatch"
   | "pglinter/extensionNotInstalled"
   | "pglinter/ruleDisabledInExtension"
   | "pglinter/base/compositePrimaryKeyTooManyColumns"
@@ -228,6 +265,7 @@ export type Category =
   | "check"
   | "dblint"
   | "format"
+  | "migrate"
   | "configuration"
   | "database/connection"
   | "internalError/io"
@@ -235,8 +273,6 @@ export type Category =
   | "internalError/fs"
   | "flags/invalid"
   | "project"
-  | "typecheck"
-  | "plpgsql_check"
   | "internalError/panic"
   | "syntax"
   | "migrations/psqlSyntax"
@@ -341,6 +377,10 @@ export interface BacktraceSymbol {
   name?: string;
 }
 export interface PullFileFormattingParams {
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   path: PgLSPath;
   project_key: ProjectKey;
   /**
@@ -380,9 +420,17 @@ export interface CheckDatabaseConnectionResult {
    * Why the configured databases cannot be used, one message per database that can't.
    */
   errors: string[];
+  /**
+   * In how many milliseconds the first of the databases that can't be used is tried again, if they are backed off. A check before then finds them unusable without connecting.
+   */
+  retry_after_ms?: number;
 }
 export interface CodeActionsParams {
   cursor_position: TextSize;
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   only: RuleCode[];
   path: PgLSPath;
   project_key: ProjectKey;
@@ -438,7 +486,7 @@ export interface RangeEdit {
   new_text: string;
   range: TextRange;
 }
-export type CommandActionCategory = "InvalidateSchemaCache" | { ExecuteStatement: StatementId };
+export type CommandActionCategory = "InvalidateSnapshot" | { ExecuteStatement: StatementId };
 /**
  * The sub-category of a refactor code action.
 
@@ -463,6 +511,10 @@ export type StatementId =
   | { Child: { content: string; parent_content: string } };
 export interface FixFileParams {
   fix_file_mode: FixFileMode;
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   only: RuleCode[];
   path: PgLSPath;
   project_key: ProjectKey;
@@ -487,6 +539,10 @@ export interface FixFileResult {
   skipped_suggested_fixes: number;
 }
 export interface GetCompletionsParams {
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   /**
    * The File for which a completion is requested.
    */
@@ -533,8 +589,14 @@ export type CompletionItemKind =
   | "schema"
   | "policy"
   | "role"
-  | "keyword";
+  | "keyword"
+  | "type"
+  | "variable";
 export interface OnHoverParams {
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   path: PgLSPath;
   position: TextSize;
   project_key: ProjectKey;
@@ -545,7 +607,45 @@ export interface OnHoverResult {
    */
   markdown_blocks: string[];
 }
+export interface GoToDefinitionParams {
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
+  path: PgLSPath;
+  position: TextSize;
+  project_key: ProjectKey;
+}
+export interface GoToDefinitionResult {
+  /**
+   * Where the name at the position is declared, in the same file. Empty if it isn't a variable or parameter of a PL/pgSQL function, or its declaration wasn't found.
+   */
+  ranges: TextRange[];
+}
+export interface FindReferencesParams {
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
+  /**
+   * Whether the declaration is one of the references.
+   */
+  include_declaration: boolean;
+  path: PgLSPath;
+  position: TextSize;
+  project_key: ProjectKey;
+}
+export interface FindReferencesResult {
+  /**
+   * The uses of the name at the position in the same file, in order. Empty if it isn't a variable or parameter of a PL/pgSQL function.
+   */
+  ranges: TextRange[];
+}
 export interface PullInlayHintsParams {
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   path: PgLSPath;
   project_key: ProjectKey;
   /**
@@ -566,6 +666,10 @@ export interface InlayHint {
 }
 export type InlayHintKind = "parameter";
 export interface PullSemanticTokensParams {
+  /**
+   * The content to read, see [`crate::workspace::OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   path: PgLSPath;
   project_key: ProjectKey;
   /**
@@ -677,10 +781,6 @@ export interface PartialConfiguration {
    */
   pglinter?: PartialPglinterConfiguration;
   /**
-   * The configuration for plpgsql_check
-   */
-  plpgsqlCheck?: PartialPlPgSqlCheckConfiguration;
-  /**
    * The configuration for semantic highlighting in editors
    */
   semanticTokens?: PartialSemanticTokensConfiguration;
@@ -733,6 +833,14 @@ export interface PartialDatabaseConfiguration {
    * The port of the database. Can also be set via the `PGPORT` environment variable.
    */
   port?: number;
+  /**
+   * A schema file that `postgres-language-server schema-export` wrote, relative to the configuration file, or to the working directory as an argument. Type checks, completions and hover use it when no database is connected, or when the connection fails. A connected database takes precedence.
+   */
+  schemaFile?: string;
+  /**
+   * The schemas that unqualified names are looked up in, like the `search_path` of Postgres. Schema names or glob patterns like `["public", "app_*"]`. Default: `["public"]`.
+   */
+  searchPath?: StringSet;
   /**
    * How long a statement executed from the editor may run, in seconds, before Postgres cancels it. `0` keeps the `statement_timeout` of the database. Default: `60`.
    */
@@ -825,7 +933,7 @@ export interface PartialFormatConfiguration {
    */
   logicalOperatorPlacement?: LogicalOperatorPlacement;
   /**
-   * If `true`, skip formatting of SQL function bodies (keep them verbatim). Default: `false`.
+   * If `true`, skip formatting of SQL and PL/pgSQL function and `DO` bodies (keep them verbatim). Default: `false`.
    */
   skipFnBodies?: boolean;
   /**
@@ -889,10 +997,6 @@ export interface PartialMigrationsConfiguration {
    */
   migrationsDir?: string;
   /**
-   * Deprecated: use `tool`, which wins if both are set.
-   */
-  sectionMarkers?: MigrationTool;
-  /**
    * The migration tool that runs the migration files: "supabase", "dbmate", "goose" or "none". The marker comments of the tool split a migration file into up and down sections, which are analysed as migrations of their own: `-- migrate:up` and `-- migrate:down` of dbmate, `-- +goose Up` and `-- +goose Down` of goose. The Supabase CLI runs every file as one migration. Default: "none", every file is one migration.
    */
   tool?: MigrationTool;
@@ -906,59 +1010,6 @@ export interface PartialPglinterConfiguration {
    * List of rules
    */
   rules?: PglinterRules;
-}
-/**
- * The configuration for plpgsql_check.
- */
-export interface PartialPlPgSqlCheckConfiguration {
-  /**
-   * Enable all warnings, overriding individual warning parameters. `false` by default.
-   */
-  allWarnings?: boolean;
-  /**
-   * Detect deprecated patterns like explicit cursor name assignments in refcursor variables. `false` by default.
-   */
-  compatibilityWarnings?: boolean;
-  /**
-   * Permit variables holding constant values to be used like constants. `true` by default.
-   */
-  constantTracing?: boolean;
-  /**
-   * if `false`, it disables the feature and plpgsql_check won't be executed. `true` by default
-   */
-  enabled?: boolean;
-  /**
-   * Show warnings regarding missing RETURN statements, shadowed variables, dead code, and unused parameters. `true` by default.
-   */
-  extraWarnings?: boolean;
-  /**
-   * Stop processing at the first error. `true` by default.
-   */
-  fatalErrors?: boolean;
-  /**
-   * Raise warnings when in-comment options are utilized. `false` by default.
-   */
-  incommentOptionsUsageWarning?: boolean;
-  /**
-   * Show warnings about attribute count mismatches, variable overlaps, unused variables, and unwanted casting. `true` by default.
-   */
-  otherWarnings?: boolean;
-  /**
-   * Flag performance issues like declared types with modifiers and implicit casts that may prevent index usage. `false` by default.
-   */
-  performanceWarnings?: boolean;
-  /**
-   * Identify potential SQL injection vulnerabilities in dynamic statements. `false` by default.
-   */
-  securityWarnings?: boolean;
-  /**
-   * Activate in-comment options embedded in function source code. `true` by default.
-   */
-  useIncommentOptions?: boolean;
-  /**
-   * Disable all warnings, overriding individual warning parameters. `false` by default.
-   */
-  withoutWarnings?: boolean;
 }
 /**
  * The configuration for semantic highlighting.
@@ -1008,10 +1059,6 @@ export interface PartialTypecheckConfiguration {
    * if `false`, it disables the feature and the typechecker won't be executed. `true` by default
    */
   enabled?: boolean;
-  /**
-   * Default search path schemas for type checking. Can be a list of schema names or glob patterns like ["public", "app_*"]. If not specified, defaults to ["public"].
-   */
-  searchPath?: StringSet;
 }
 /**
  * Set of properties to integrate with a VCS software.
@@ -1089,9 +1136,17 @@ export interface LinterGroups {
    */
   nursery?: RulePlainConfiguration;
   /**
+   * Valid code that is slower than it needs to be. Not enabled by the recommended preset.
+   */
+  performance?: RulePlainConfiguration;
+  /**
    * Valid code that may be dangerous against a live database: locks, rewrites, or blocking.
    */
   safety?: RulePlainConfiguration;
+  /**
+   * Code that can be exploited or that depends on an attacker-controlled search path. Not enabled by the recommended preset.
+   */
+  security?: RulePlainConfiguration;
   /**
    * Schema design preferences. Not enabled by the recommended preset.
    */
@@ -1135,7 +1190,7 @@ export interface LinterRules {
    */
   ambiguousColumn?: RuleConfiguration_for_Null;
   /**
-   * An expression assigned to a column cannot be coerced to that column's type.
+   * An expression assigned to a column or a PL/pgSQL variable cannot be coerced to its type.
    */
   assignmentTypeMismatch?: RuleConfiguration_for_Null;
   /**
@@ -1367,6 +1422,14 @@ export interface LinterRules {
    */
   insertColumnMismatch?: RuleConfiguration_for_Null;
   /**
+   * A query of a PL/pgSQL function or DO block returns more or fewer columns than the variables it is assigned to.
+   */
+  intoTargetMismatch?: RuleConfiguration_for_Null;
+  /**
+   * A CALL in a PL/pgSQL function or DO block passes something other than a variable to an output parameter of the procedure.
+   */
+  invalidCallArgument?: RuleConfiguration_for_Null;
+  /**
    * An explicit cast is not permitted between the source and target types.
    */
   invalidCast?: RuleConfiguration_for_Null;
@@ -1375,6 +1438,10 @@ export interface LinterRules {
    */
   invalidDropTypeSignature?: RuleConfiguration_for_Null;
   /**
+   * A format() call whose format string Postgres rejects.
+   */
+  invalidFormatString?: RuleConfiguration_for_Null;
+  /**
    * A MERGE, or merge_action(), that Postgres rejects.
    */
   invalidMerge?: RuleConfiguration_for_Null;
@@ -1382,6 +1449,10 @@ export interface LinterRules {
    * A SELECT ... INTO that Postgres rejects.
    */
   invalidSelectInto?: RuleConfiguration_for_Null;
+  /**
+   * nextval, currval or setval of a relation that isn't a sequence.
+   */
+  invalidSequenceReference?: RuleConfiguration_for_Null;
   /**
    * Taking a dangerous lock without setting a lock timeout can cause indefinite blocking.
    */
@@ -1395,9 +1466,137 @@ export interface LinterRules {
    */
   multipleAlterTable?: RuleConfiguration_for_Null;
   /**
+   * Assignments to the variables that PL/pgSQL sets itself: the variable of an integer FOR loop, FOUND and the TG_ variables.
+   */
+  noAutomaticVariableAssignment?: RuleConfiguration_for_Null;
+  /**
+   * Composite OUT parameters of a PL/pgSQL function or procedure with other OUT parameters.
+   */
+  noCompositeOutParameter?: RuleConfiguration_for_Null;
+  /**
+   * A CONSTANT variable passed to an output parameter of a procedure, or opened as a cursor without a name.
+   */
+  noConstantAssignment?: RuleConfiguration_for_Null;
+  /**
+   * A PL/pgSQL EXECUTE of a string constant without parameters, which can be a plain SQL statement.
+   */
+  noConstantExecute?: RuleConfiguration_for_Null;
+  /**
+   * COPY FROM STDIN or COPY TO STDOUT in PL/pgSQL.
+   */
+  noCopyClientInFunction?: RuleConfiguration_for_Null;
+  /**
+   * A value of a PL/pgSQL function or DO block that is converted to the type of the variable it is assigned to each time it runs.
+   */
+  noImplicitAssignmentCast?: RuleConfiguration_for_Null;
+  /**
+   * INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING, RETURN QUERY or a cursor over a statement that returns no rows, or EXECUTE of a SELECT INTO.
+   */
+  noIntoWithoutReturning?: RuleConfiguration_for_Null;
+  /**
+   * An expression of a PL/pgSQL function or DO block that ends in a word Postgres reads as a label.
+   */
+  noLabeledExpression?: RuleConfiguration_for_Null;
+  /**
+   * An expression of a PL/pgSQL function or DO block that returns several columns, like x := 1, 2.
+   */
+  noMultiColumnExpression?: RuleConfiguration_for_Null;
+  /**
+   * An expression of a PL/pgSQL function or DO block that is a query, like x := a from t.
+   */
+  noQueryInExpression?: RuleConfiguration_for_Null;
+  /**
+   * A cursor name given as a string in a PL/pgSQL function or DO block, like curs := 'mycursor'.
+   */
+  noRefcursorName?: RuleConfiguration_for_Null;
+  /**
+   * RAISE without parameters outside an exception handler.
+   */
+  noReraiseOutsideHandler?: RuleConfiguration_for_Null;
+  /**
+   * A parameter, variable, alias or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL.
+   */
+  noReservedKeywordNames?: RuleConfiguration_for_Null;
+  /**
+   * A variable of a PL/pgSQL function that has the name of a parameter of the function.
+   */
+  noShadowedParameters?: RuleConfiguration_for_Null;
+  /**
+   * A variable of a PL/pgSQL function or DO block that has the name of a variable of an enclosing block.
+   */
+  noShadowedVariables?: RuleConfiguration_for_Null;
+  /**
+   * GET STACKED DIAGNOSTICS outside an exception handler.
+   */
+  noStackedDiagnosticsOutsideHandler?: RuleConfiguration_for_Null;
+  /**
+   * Transaction control that PL/pgSQL rejects when it runs.
+   */
+  noTransactionControlInFunction?: RuleConfiguration_for_Null;
+  /**
+   * OUT parameters of a PL/pgSQL function or procedure that its body never assigns.
+   */
+  noUnassignedOutParameters?: RuleConfiguration_for_Null;
+  /**
+   * A record variable of a PL/pgSQL function or DO block whose fields are used before it is assigned.
+   */
+  noUnassignedRecord?: RuleConfiguration_for_Null;
+  /**
+   * A $n in the SQL of a PL/pgSQL EXECUTE that its USING clause passes no value for.
+   */
+  noUndefinedExecuteParameters?: RuleConfiguration_for_Null;
+  /**
+   * Statements that control can never reach in a PL/pgSQL function or DO block.
+   */
+  noUnreachableCode?: RuleConfiguration_for_Null;
+  /**
+   * Parameters of a PL/pgSQL function or procedure that its body assigns but never reads.
+   */
+  noUnreadParameters?: RuleConfiguration_for_Null;
+  /**
+   * Variables of a PL/pgSQL function or DO block that are assigned but never read.
+   */
+  noUnreadVariables?: RuleConfiguration_for_Null;
+  /**
+   * A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it.
+   */
+  noUnsafeDynamicSql?: RuleConfiguration_for_Null;
+  /**
+   * A value of the USING clause of a PL/pgSQL EXECUTE that its SQL never reads.
+   */
+  noUnusedExecuteParameters?: RuleConfiguration_for_Null;
+  /**
+   * A format() call passes an argument that its format string never reads.
+   */
+  noUnusedFormatArguments?: RuleConfiguration_for_Null;
+  /**
+   * Parameters of a PL/pgSQL function or procedure that its body never uses.
+   */
+  noUnusedParameters?: RuleConfiguration_for_Null;
+  /**
+   * Variables that a PL/pgSQL function or DO block declares but never uses.
+   */
+  noUnusedVariables?: RuleConfiguration_for_Null;
+  /**
+   * A statement that writes in a STABLE or IMMUTABLE PL/pgSQL function.
+   */
+  noWriteInStableFunction?: RuleConfiguration_for_Null;
+  /**
    * An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates.
    */
   operatorTypeMismatch?: RuleConfiguration_for_Null;
+  /**
+   * A PL/pgSQL function returns a row that doesn't match its declared result.
+   */
+  plpgsqlReturnTypeMismatch?: RuleConfiguration_for_Null;
+  /**
+   * A FOREACH loop of a PL/pgSQL function or DO block over a value that isn't an array, or with a loop variable that doesn't match its SLICE.
+   */
+  plpgsqlTypeMismatch?: RuleConfiguration_for_Null;
+  /**
+   * SELECT expr INTO variable without a FROM in a PL/pgSQL function or DO block, where an assignment variable := expr does the same.
+   */
+  preferAssignment?: RuleConfiguration_for_Null;
   /**
    * Prefer BIGINT over smaller integer types.
    */
@@ -1410,6 +1609,10 @@ export interface LinterRules {
    * Prefer JSONB over JSON types.
    */
   preferJsonb?: RuleConfiguration_for_Null;
+  /**
+   * A PL/pgSQL function that could be declared STABLE or IMMUTABLE.
+   */
+  preferLowerVolatility?: RuleConfiguration_for_Null;
   /**
    * Prefer statements with guards for robustness in migrations.
    */
@@ -1471,6 +1674,10 @@ export interface LinterRules {
    */
   requireFunctionSchema?: RuleConfiguration_for_Null;
   /**
+   * A SQL or PL/pgSQL function or procedure without a safe search_path of its own.
+   */
+  requireFunctionSearchPath?: RuleConfiguration_for_Null;
+  /**
    * Dangerous lock statements should be preceded by SET idle_in_transaction_session_timeout.
    */
   requireIdleInTransactionTimeout?: RuleConfiguration_for_Null;
@@ -1482,6 +1689,14 @@ export interface LinterRules {
    * Relations in queries should be schema-qualified.
    */
   requireRelationSchema?: RuleConfiguration_for_Null;
+  /**
+   * PL/pgSQL functions whose control reaches the end of the body without a RETURN.
+   */
+  requireReturn?: RuleConfiguration_for_RequireReturnOptions;
+  /**
+   * A query in PL/pgSQL whose rows go nowhere.
+   */
+  requireSelectInto?: RuleConfiguration_for_Null;
   /**
    * Validating a constraint in the same transaction it was added as NOT VALID defeats the purpose.
    */
@@ -1502,10 +1717,6 @@ export interface LinterRules {
    * Running additional statements while holding an ACCESS EXCLUSIVE lock blocks all table access.
    */
   runningStatementWhileHoldingAccessExclusive?: RuleConfiguration_for_Null;
-  /**
-   * Deprecated: configure rules directly in `linter.rules`, and groups in `linter.groups`.
-   */
-  safety?: Safety;
   /**
    * Detects problematic transaction nesting that could lead to unexpected behavior.
    */
@@ -1530,6 +1741,10 @@ export interface LinterRules {
    * A type does not exist.
    */
   unknownType?: RuleConfiguration_for_Null;
+  /**
+   * A query in an IMMUTABLE or STABLE function that is more volatile than the function.
+   */
+  volatilityMismatch?: RuleConfiguration_for_Null;
 }
 /**
  * The version of a migration, as the configuration writes it: a number, or a string that the migration tool reads in its own format.
@@ -1574,65 +1789,9 @@ export type RuleConfiguration_for_Null = RulePlainConfiguration | RuleWithOption
 export type RuleConfiguration_for_PreferBigIntOptions =
   | RulePlainConfiguration
   | RuleWithOptions_for_PreferBigIntOptions;
-/**
- * The former `linter.rules.safety` group, which contained all rules at the time.
- */
-export interface Safety {
-  addSerialColumn?: RuleConfiguration_for_Null;
-  addingFieldWithDefault?: RuleConfiguration_for_Null;
-  addingForeignKeyConstraint?: RuleConfiguration_for_Null;
-  addingNotNullField?: RuleConfiguration_for_Null;
-  addingPrimaryKeyConstraint?: RuleConfiguration_for_Null;
-  addingRequiredField?: RuleConfiguration_for_Null;
-  all?: boolean;
-  avoidAddingExclusionConstraint?: RuleConfiguration_for_Null;
-  avoidAlterEnumAddValue?: RuleConfiguration_for_Null;
-  avoidAttachingPartition?: RuleConfiguration_for_Null;
-  avoidCreateTrigger?: RuleConfiguration_for_Null;
-  avoidEnableDisableTrigger?: RuleConfiguration_for_Null;
-  avoidWideLockWindow?: RuleConfiguration_for_Null;
-  banCharField?: RuleConfiguration_for_Null;
-  banConcurrentIndexCreationInTransaction?: RuleConfiguration_for_Null;
-  banDeleteWithoutWhere?: RuleConfiguration_for_Null;
-  banDropColumn?: RuleConfiguration_for_Null;
-  banDropDatabase?: RuleConfiguration_for_Null;
-  banDropNotNull?: RuleConfiguration_for_Null;
-  banDropSchema?: RuleConfiguration_for_Null;
-  banDropTable?: RuleConfiguration_for_Null;
-  banDropTrigger?: RuleConfiguration_for_Null;
-  banTruncate?: RuleConfiguration_for_Null;
-  banTruncateCascade?: RuleConfiguration_for_Null;
-  banUpdateWithoutWhere?: RuleConfiguration_for_Null;
-  banVacuumFull?: RuleConfiguration_for_Null;
-  changingColumnType?: RuleConfiguration_for_Null;
-  concurrentRefreshMatviewLock?: RuleConfiguration_for_Null;
-  constraintMissingNotValid?: RuleConfiguration_for_Null;
-  creatingEnum?: RuleConfiguration_for_Null;
-  disallowUniqueConstraint?: RuleConfiguration_for_Null;
-  lockTimeoutWarning?: RuleConfiguration_for_Null;
-  multipleAlterTable?: RuleConfiguration_for_Null;
-  preferBigInt?: RuleConfiguration_for_PreferBigIntOptions;
-  preferBigintOverInt?: RuleConfiguration_for_Null;
-  preferBigintOverSmallint?: RuleConfiguration_for_Null;
-  preferIdentity?: RuleConfiguration_for_Null;
-  preferJsonb?: RuleConfiguration_for_Null;
-  preferRobustStmts?: RuleConfiguration_for_Null;
-  preferTextField?: RuleConfiguration_for_Null;
-  preferTimestamptz?: RuleConfiguration_for_Null;
-  recommended?: boolean;
-  renamingColumn?: RuleConfiguration_for_Null;
-  renamingTable?: RuleConfiguration_for_Null;
-  requireConcurrentDetachPartition?: RuleConfiguration_for_Null;
-  requireConcurrentIndexCreation?: RuleConfiguration_for_Null;
-  requireConcurrentIndexDeletion?: RuleConfiguration_for_Null;
-  requireConcurrentRefreshMatview?: RuleConfiguration_for_Null;
-  requireConcurrentReindex?: RuleConfiguration_for_Null;
-  requireIdleInTransactionTimeout?: RuleConfiguration_for_Null;
-  requireSeparateConstraintValidation?: RuleConfiguration_for_Null;
-  requireStatementTimeout?: RuleConfiguration_for_Null;
-  runningStatementWhileHoldingAccessExclusive?: RuleConfiguration_for_Null;
-  transactionNesting?: RuleConfiguration_for_Null;
-}
+export type RuleConfiguration_for_RequireReturnOptions =
+  | RulePlainConfiguration
+  | RuleWithOptions_for_RequireReturnOptions;
 /**
  * A list of rules that belong to this group
  */
@@ -1890,12 +2049,28 @@ export interface RuleWithOptions_for_PreferBigIntOptions {
    */
   options: PreferBigIntOptions;
 }
+export interface RuleWithOptions_for_RequireReturnOptions {
+  /**
+   * The severity of the emitted diagnostics by the rule
+   */
+  level: RulePlainConfiguration;
+  /**
+   * Rule's options
+   */
+  options: RequireReturnOptions;
+}
 export type RuleConfiguration_for_SplinterRuleOptions =
   | RulePlainConfiguration
   | RuleWithOptions_for_SplinterRuleOptions;
 export interface PreferBigIntOptions {
   checkInt?: boolean;
   checkSmallint?: boolean;
+}
+export interface RequireReturnOptions {
+  /**
+   * Which functions to report: `"certain"`, those in which no `RETURN` of the body can be reached, or `"possible"`, also those in which some path reaches the end (the default).
+   */
+  report?: RequireReturnReport;
 }
 export interface RuleWithOptions_for_SplinterRuleOptions {
   /**
@@ -1907,6 +2082,10 @@ export interface RuleWithOptions_for_SplinterRuleOptions {
    */
   options: SplinterRuleOptions;
 }
+/**
+ * Which functions `requireReturn` reports.
+ */
+export type RequireReturnReport = "certain" | "possible";
 /**
  * Shared options for all splinter rules.
 
@@ -1961,6 +2140,15 @@ export interface OpenFileParams {
   project_key: ProjectKey;
   version: number;
 }
+/**
+ * What `open_file` did.
+ */
+export interface OpenFileResult {
+  /**
+   * The generation of the file's content, `None` if the workspace ignores the file. It is unique across all files and contents, and a change of the settings keeps it. The reads that take a `generation` then work on exactly this content.
+   */
+  generation?: number;
+}
 export interface CloseFileParams {
   path: PgLSPath;
   project_key: ProjectKey;
@@ -1971,7 +2159,20 @@ export interface ChangeFileParams {
   project_key: ProjectKey;
   version: number;
 }
+/**
+ * What `change_file` did.
+ */
+export interface ChangeFileResult {
+  /**
+   * The generation of the new content, see [`OpenFileResult::generation`].
+   */
+  generation?: number;
+}
 export interface GetFileContentParams {
+  /**
+   * The content to read, see [`OpenFileResult::generation`]. If the file has another one, the request fails with `DocumentChanged`. `None` reads the content the file has.
+   */
+  generation?: number;
   path: PgLSPath;
   project_key: ProjectKey;
 }
@@ -2042,13 +2243,13 @@ export interface ExecuteStatementError {
    */
   position?: TextSize;
 }
-export interface InvalidateSchemaCacheParams {
-  scope: SchemaCacheScope;
+export interface InvalidateSnapshotParams {
+  scope: SnapshotScope;
 }
 /**
- * The schemas that `invalidate_schema_cache` clears.
+ * The schemas that `invalidate_snapshot` clears.
  */
-export type SchemaCacheScope = "connections" | "all";
+export type SnapshotScope = "connections" | "all";
 export type Configuration = PartialConfiguration;
 export interface Workspace {
   pullFileDiagnostics(params: PullFileDiagnosticsParams): Promise<PullDiagnosticsResult>;
@@ -2061,6 +2262,8 @@ export interface Workspace {
   fixFile(params: FixFileParams): Promise<FixFileResult>;
   getCompletions(params: GetCompletionsParams): Promise<CompletionsResult>;
   onHover(params: OnHoverParams): Promise<OnHoverResult>;
+  goToDefinition(params: GoToDefinitionParams): Promise<GoToDefinitionResult>;
+  findReferences(params: FindReferencesParams): Promise<FindReferencesResult>;
   pullInlayHints(params: PullInlayHintsParams): Promise<PullInlayHintsResult>;
   pullSemanticTokens(params: PullSemanticTokensParams): Promise<PullSemanticTokensResult>;
   registerProjectFolder(params: RegisterProjectFolderParams): Promise<ProjectKey>;
@@ -2068,14 +2271,14 @@ export interface Workspace {
   unregisterProjectFolder(params: UnregisterProjectFolderParams): Promise<void>;
   updateSettings(params: UpdateSettingsParams): Promise<void>;
   updateNestedSettings(params: UpdateNestedSettingsParams): Promise<UpdateNestedSettingsResult>;
-  openFile(params: OpenFileParams): Promise<void>;
+  openFile(params: OpenFileParams): Promise<OpenFileResult>;
   closeFile(params: CloseFileParams): Promise<void>;
-  changeFile(params: ChangeFileParams): Promise<void>;
+  changeFile(params: ChangeFileParams): Promise<ChangeFileResult>;
   getFileContent(params: GetFileContentParams): Promise<string>;
   isPathIgnored(params: IsPathIgnoredParams): Promise<boolean>;
   executeStatement(params: ExecuteStatementParams): Promise<ExecuteStatementResult>;
   cancelStatementExecution(params: ExecuteStatementParams): Promise<void>;
-  invalidateSchemaCache(params: InvalidateSchemaCacheParams): Promise<void>;
+  invalidateSnapshot(params: InvalidateSnapshotParams): Promise<void>;
   destroy(): void;
 }
 export function createWorkspace(transport: Transport): Workspace {
@@ -2103,6 +2306,12 @@ export function createWorkspace(transport: Transport): Workspace {
     },
     onHover(params) {
       return transport.request("pgls/on_hover", params);
+    },
+    goToDefinition(params) {
+      return transport.request("pgls/go_to_definition", params);
+    },
+    findReferences(params) {
+      return transport.request("pgls/find_references", params);
     },
     pullInlayHints(params) {
       return transport.request("pgls/pull_inlay_hints", params);
@@ -2146,8 +2355,8 @@ export function createWorkspace(transport: Transport): Workspace {
     cancelStatementExecution(params) {
       return transport.request("pgls/cancel_statement_execution", params);
     },
-    invalidateSchemaCache(params) {
-      return transport.request("pgls/invalidate_schema_cache", params);
+    invalidateSnapshot(params) {
+      return transport.request("pgls/invalidate_snapshot", params);
     },
     destroy() {
       transport.destroy();

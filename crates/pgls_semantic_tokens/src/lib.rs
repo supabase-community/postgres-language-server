@@ -11,7 +11,9 @@ use pgls_catalog::{Catalog, Schema};
 use pgls_line_index::{LineBreak, Lines};
 use pgls_query::protobuf::{KeywordKind, ScanToken, Token};
 use pgls_query::{Identifier, NodeEnum};
-use pgls_resolve::{ColumnSource, FunctionContext, Reference, ResolveParams, resolve};
+use pgls_resolve::{
+    ColumnSource, FunctionContext, PlpgsqlNames, Reference, ResolveParams, resolve,
+};
 use pgls_text_size::{TextRange, TextSize};
 
 pub struct SemanticTokensParams<'a> {
@@ -33,16 +35,16 @@ pub enum SemanticTokenKind {
     Namespace,
     /// A table, view, or other relation, or a common table expression.
     Class,
-    /// A column.
+    /// A column, or a field of a record.
     Property,
     Function,
     Type,
-    /// A parameter of the SQL function whose body the statement is.
+    /// A parameter of the function whose body the statement is in.
     Parameter,
     /// A string literal that is coerced to an enum type.
     EnumMember,
     /// The alias of a FROM item, like `u` in `from users u` and in `u.name`, `old` and `new` in
-    /// RETURNING, or a role.
+    /// RETURNING, a role, or a variable of a PL/pgSQL function.
     Variable,
 }
 
@@ -63,6 +65,7 @@ pub fn semantic_tokens(params: SemanticTokensParams<'_>) -> Vec<SemanticToken> {
         catalog: params.catalog,
         search_path: params.search_path,
         function: params.function,
+        transition_tables: None,
         sql: Some(params.sql),
         collect_references: true,
         collect_lookups: false,
@@ -79,6 +82,7 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
         return Vec::new();
     };
 
+    let labels = labelled_names(references);
     let mut tokens = Vec::new();
     for reference in references {
         if let Reference::EnumLiteral {
@@ -94,9 +98,14 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
             }
             continue;
         }
-        let Some((parts, next)) = name_parts(&scanned, reference.location()) else {
+        let Some((mut parts, next)) = name_parts(&scanned, reference.location()) else {
             continue;
         };
+        // Only the names of the reference, like `r` but not the field `f` of `r.f`, which has a
+        // reference of its own.
+        if let Some(span) = reference.span() {
+            parts.retain(|part| span.contains_range(*part));
+        }
         let mut push = |range: Option<&TextRange>, kind, schema: Option<&str>| {
             if let Some(range) = range {
                 tokens.push(SemanticToken {
@@ -183,20 +192,31 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
                 }
                 push(parts.last(), SemanticTokenKind::Property, schema);
             }
-            Reference::Parameter { .. } => {
-                // `function_name.parameter`
-                if parts.len() == 2 {
+            Reference::Parameter { location, .. } => {
+                // `function_name.parameter`, unless the label has a reference of its own.
+                if parts.len() == 2 && !labels.contains(location) {
                     push(parts.first(), SemanticTokenKind::Function, None);
                 }
                 push(parts.last(), SemanticTokenKind::Parameter, None);
             }
+            Reference::Variable { location, .. } => {
+                // `label.variable`, unless the label has a reference of its own.
+                if parts.len() == 2 && !labels.contains(location) {
+                    push(parts.first(), SemanticTokenKind::Namespace, None);
+                }
+                push(parts.last(), SemanticTokenKind::Variable, None);
+            }
+            Reference::Field { .. } => push(parts.last(), SemanticTokenKind::Property, None),
+            // The label of `label.variable`, the first of its names.
+            Reference::Label { .. } => push(parts.first(), SemanticTokenKind::Namespace, None),
             Reference::Cte { .. } => push(parts.last(), SemanticTokenKind::Class, None),
             Reference::Alias { .. } => push(parts.last(), SemanticTokenKind::Variable, None),
             Reference::Schema { name, .. } => {
                 push(parts.last(), SemanticTokenKind::Namespace, Some(name))
             }
             Reference::Role { .. } => push(parts.last(), SemanticTokenKind::Variable, None),
-            Reference::EnumLiteral { .. } => {}
+            // An operator is not a name.
+            Reference::EnumLiteral { .. } | Reference::Operator { .. } => {}
             // A `*` is not a name, and its qualifier is a table or alias that has a reference of
             // its own where it is defined.
             Reference::Star { .. } => {}
@@ -215,6 +235,111 @@ pub fn semantic_tokens_of_references(references: &[Reference], sql: &str) -> Vec
     tokens
         .into_iter()
         .flat_map(|token| split_lines(sql, token))
+        .collect()
+}
+
+/// The semantic tokens of the names that the PL/pgSQL function `names` declares, in the
+/// statement that creates it, see [`PlpgsqlNames::declarations`]: its parameters in the
+/// signature, the variables of its blocks and of its `FOR` loops, and the labels of its blocks and
+/// loops, like the label of `label.variable`. Ordered by their start.
+///
+/// Cost: O(parameters + variables + labels).
+pub fn semantic_tokens_of_declarations(names: &PlpgsqlNames) -> Vec<SemanticToken> {
+    let mut tokens: Vec<SemanticToken> = names
+        .declarations()
+        .filter_map(|reference| {
+            let kind = match reference {
+                Reference::Label { .. } => SemanticTokenKind::Namespace,
+                Reference::Parameter { .. } => SemanticTokenKind::Parameter,
+                _ => SemanticTokenKind::Variable,
+            };
+            Some(SemanticToken {
+                range: reference.span()?,
+                kind,
+                default_library: false,
+            })
+        })
+        .collect();
+    tokens.sort_by_key(|token| token.range.start());
+    tokens
+}
+
+/// The semantic tokens of the names that the statements of the PL/pgSQL function `names` name
+/// without an expression for them, in the statement `sql` that creates it, see
+/// [`PlpgsqlNames::targets`]: `x` of `x := ...`, `blk` and `x` of `INTO blk.x`, `r` and `f` of
+/// `r.f := ...`, and `blk` of `EXIT blk`. The scan of the statement sees the body as one string
+/// constant, so the parts of a name are read from its text. Ordered by their start.
+///
+/// Cost: O(length of the names).
+pub fn semantic_tokens_of_targets(names: &PlpgsqlNames, sql: &str) -> Vec<SemanticToken> {
+    let labels = labelled_names(names.targets());
+    let mut tokens = Vec::new();
+    for reference in names.targets() {
+        let Some(span) = reference.span() else {
+            continue;
+        };
+        let Some(text) = sql.get(std::ops::Range::<usize>::from(span)) else {
+            continue;
+        };
+        // The parts of the name, split at the dots outside of quoted identifiers.
+        let mut parts = Vec::new();
+        let (mut start, mut quoted) = (0, false);
+        for (offset, byte) in text.bytes().enumerate() {
+            match byte {
+                b'"' => quoted = !quoted,
+                b'.' if !quoted => {
+                    parts.push(start..offset);
+                    start = offset + 1;
+                }
+                _ => {}
+            }
+        }
+        parts.push(start..text.len());
+        // Without the whitespace around a part.
+        let range = |part: &std::ops::Range<usize>| {
+            let part_text = text.get(part.clone())?;
+            let trimmed = part_text.trim_start();
+            let start = part.start + part_text.len() - trimmed.len();
+            Some(TextRange::at(
+                span.start() + TextSize::try_from(start).ok()?,
+                TextSize::of(trimmed.trim_end()),
+            ))
+        };
+        // `label.variable` and `function_name.parameter`, as in an expression.
+        let (qualifier, kind) = match reference {
+            Reference::Parameter { .. } => {
+                (SemanticTokenKind::Function, SemanticTokenKind::Parameter)
+            }
+            Reference::Label { .. } => (SemanticTokenKind::Namespace, SemanticTokenKind::Namespace),
+            Reference::Field { .. } => (SemanticTokenKind::Namespace, SemanticTokenKind::Property),
+            _ => (SemanticTokenKind::Namespace, SemanticTokenKind::Variable),
+        };
+        let mut push = |part: Option<&std::ops::Range<usize>>, kind| {
+            if let Some(range) = part.and_then(range) {
+                tokens.push(SemanticToken {
+                    range,
+                    kind,
+                    default_library: false,
+                });
+            }
+        };
+        // A label with a reference of its own has its token from it.
+        if parts.len() == 2 && !labels.contains(&reference.location()) {
+            push(parts.first(), qualifier);
+        }
+        push(parts.last(), kind);
+    }
+    tokens
+}
+
+/// The locations of the qualified names among `references` whose label has a reference of its
+/// own, [`Reference::Label`], at the location of the name: its token, rather than the qualifier
+/// of the variable's, is the label's, so that the two don't overlap.
+fn labelled_names(references: &[Reference]) -> Vec<i32> {
+    references
+        .iter()
+        .filter(|reference| matches!(reference, Reference::Label { .. }))
+        .map(Reference::location)
         .collect()
 }
 

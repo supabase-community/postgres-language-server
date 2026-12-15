@@ -39,12 +39,45 @@ async fn catalog(test_db: &PgPool) -> (Catalog, Vec<String>) {
     (catalog, search_path)
 }
 
-/// The references of `sql`, each as the referencing text and what it resolves to.
+/// The references of `sql`, each as the referencing text and what it resolves to. Operators are
+/// left out, see [`operator_references`].
 fn references(catalog: &Catalog, search_path: &[String], sql: &str) -> Vec<String> {
     function_references_in(catalog, search_path, sql, None)
 }
 
-/// The references of `sql` as the body of `function`.
+/// The references of the operators of `sql`.
+fn operator_references(catalog: &Catalog, search_path: &[String], sql: &str) -> Vec<String> {
+    let stmt = pgls_query::parse(sql)
+        .expect("valid sql")
+        .into_root()
+        .expect("a single statement");
+    let resolution = resolve(ResolveParams {
+        stmt: &stmt,
+        catalog,
+        search_path,
+        function: None,
+        transition_tables: None,
+        sql: Some(sql),
+        collect_references: true,
+        collect_lookups: false,
+    });
+    resolution
+        .references
+        .iter()
+        .filter_map(|reference| match reference {
+            Reference::Operator { span, operator, .. } => Some(format!(
+                "{} => operator {}.{} {:?}",
+                &sql[span.expect("a span")],
+                operator.schema,
+                operator.name,
+                operator.volatility
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The references of `sql` as the body of `function`, without operators.
 fn function_references_in(
     catalog: &Catalog,
     search_path: &[String],
@@ -60,6 +93,7 @@ fn function_references_in(
         catalog,
         search_path,
         function,
+        transition_tables: None,
         sql: Some(sql),
         collect_references: true,
         collect_lookups: false,
@@ -67,6 +101,7 @@ fn function_references_in(
     resolution
         .references
         .iter()
+        .filter(|reference| !matches!(reference, Reference::Operator { .. }))
         .map(|reference| {
             let text = &sql[reference.span().expect("a span")];
             assert_eq!(
@@ -132,10 +167,14 @@ fn function_references_in(
                 Reference::Relation { relation, .. } => {
                     format!("relation {}.{}", relation.schema, relation.name)
                 }
+                Reference::Field { record, name, .. } => format!("field {name} of datum {record}"),
+                Reference::Operator { .. } => unreachable!("operators are filtered out"),
                 Reference::Type { type_info, .. } => {
                     format!("type {}.{}", type_info.schema, type_info.name)
                 }
                 Reference::Parameter { index, .. } => format!("parameter {index}"),
+                Reference::Variable { index, .. } => format!("variable {index}"),
+                Reference::Label { index, .. } => format!("label {index}"),
                 Reference::EnumLiteral { type_info, .. } => {
                     format!("enum literal {}.{}", type_info.schema, type_info.name)
                 }
@@ -473,6 +512,25 @@ async fn cte_and_subquery_columns(test_db: PgPool) {
         [
             "posts => relation public.posts",
             "s.total => column subquery s.total: bigint (int8)",
+        ]
+    );
+}
+
+#[pgls_test_utils::db_test]
+async fn operator_references_with_their_volatility(test_db: PgPool) {
+    let (catalog, search_path) = catalog(&test_db).await;
+    assert_eq!(
+        operator_references(
+            &catalog,
+            &search_path,
+            "select id + 1, now() + interval '1 day' from users where name in ('a', 'b') and -id < 0"
+        ),
+        [
+            "in => operator pg_catalog.= Some(Immutable)",
+            "- => operator pg_catalog.- Some(Immutable)",
+            "< => operator pg_catalog.< Some(Immutable)",
+            "+ => operator pg_catalog.+ Some(Immutable)",
+            "+ => operator pg_catalog.+ Some(Stable)",
         ]
     );
 }
@@ -915,10 +973,13 @@ async fn parameter_references(test_db: PgPool) {
         type_schema: None,
         type_name: "int8".to_owned(),
         is_array: false,
+        mode: pgls_query::protobuf::FunctionParameterMode::FuncParamIn,
     };
     let function = FunctionContext {
         function_name: "lookup".to_owned(),
         params: vec![param("user_id"), param("name")],
+        plpgsql: None,
+        volatility: None,
     };
     assert_eq!(
         function_references_in(
@@ -950,6 +1011,7 @@ async fn references_are_only_collected_on_request(test_db: PgPool) {
         catalog: &catalog,
         search_path: &search_path,
         function: None,
+        transition_tables: None,
         sql: Some(sql),
         collect_references,
         collect_lookups: false,
@@ -959,7 +1021,6 @@ async fn references_are_only_collected_on_request(test_db: PgPool) {
     assert!(without.references.is_empty());
     assert_eq!(with.references.len(), 3);
     assert_eq!(with.findings, without.findings);
-    assert_eq!(with.database_only, without.database_only);
 
     // `CALL` only gives references, never findings.
     let sql = "call do_it(nope(1), 1 + 'x')";
@@ -969,6 +1030,7 @@ async fn references_are_only_collected_on_request(test_db: PgPool) {
         catalog: &catalog,
         search_path: &search_path,
         function: None,
+        transition_tables: None,
         sql: Some(sql),
         collect_references,
         collect_lookups: false,
@@ -977,5 +1039,4 @@ async fn references_are_only_collected_on_request(test_db: PgPool) {
     let with = resolve(params(true));
     assert!(with.findings.is_empty());
     assert_eq!(with.findings, without.findings);
-    assert_eq!(with.database_only, without.database_only);
 }

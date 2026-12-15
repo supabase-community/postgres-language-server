@@ -9,7 +9,7 @@ with c(label) as (select name from hover_users) select label from c
 ```
 
 # Hover Results
-### `c.label`  
+**`c.label`**  
 ```plain  
 text - CTE column
   

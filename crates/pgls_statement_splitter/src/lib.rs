@@ -3,15 +3,20 @@
 //! This crate provides a function to split a SQL source string into individual statements.
 mod change;
 pub mod diagnostics;
+pub mod plpgsql;
 mod splitter;
 #[cfg(feature = "testing")]
 mod testing;
 
 pub use change::TextChange;
 use diagnostics::SplitDiagnostic;
-use pgls_lexer::{Lexed, Lexer, SyntaxKind, convert_to_positional_params};
+use pgls_lexer::{
+    Lexed, Lexer, NamedParameterConversion, SyntaxKind, convert_to_positional_params,
+};
 use pgls_text_size::{TextRange, TextSize};
-use splitter::{SplitResult as PassResult, Splitter, TRIVIA_TOKENS, source};
+use splitter::{HoldBack, SplitResult as PassResult, Splitter, TRIVIA_TOKENS, source};
+#[cfg(feature = "testing")]
+pub use testing::{ParseCost, Uncompared};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SplitResult {
@@ -26,6 +31,49 @@ pub struct SplitResult {
     /// pass, at a blank line or a statement keyword, ordered. Whether and where the recovery cuts
     /// depends on the whole range, so [`split_edited`] doesn't split a part of it on its own.
     recovered_starts: Vec<TextSize>,
+    /// Per statement of `ranges`, its parentheses that don't match in it. Whether a `(` is closed
+    /// depends on all the text after it, see [`Splitter::parenthesis`], so [`split_edited`]
+    /// checks with them that the region matches parentheses with the text around it as before.
+    paren_signatures: Vec<ParenSignature>,
+    /// Per statement of `ranges`, whether psql input, a meta-command or COPY data, comes between
+    /// it and the statement before it. The lexer counts parentheses up to it to tell COPY data,
+    /// like psql, see [`SplitResult::lexer_parens`].
+    after_psql_input: Vec<bool>,
+}
+
+/// The parentheses of a text that don't match in it: `close` times `)`, then `open` times `(`.
+/// The signature of two texts one after the other is that of the first [`ParenSignature::then`]
+/// that of the second.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ParenSignature {
+    close: u32,
+    open: u32,
+}
+
+impl ParenSignature {
+    /// What psql input does to the parentheses that the lexer counts: it closes all of them, see
+    /// [`SplitResult::lexer_parens`].
+    const PSQL_INPUT: Self = Self {
+        close: u32::MAX,
+        open: 0,
+    };
+
+    /// The signature of this text followed by `next`: the `)` of `next` close the `(` of this
+    /// one, the innermost first.
+    fn then(self, next: Self) -> Self {
+        let matched = self.open.min(next.close);
+        Self {
+            close: self.close.saturating_add(next.close - matched),
+            open: (self.open - matched) + next.open,
+        }
+    }
+
+    /// The signature of the texts of `signatures`, one after the other.
+    fn fold(signatures: &[Self]) -> Self {
+        signatures
+            .iter()
+            .fold(Self::default(), |folded, &next| folded.then(next))
+    }
 }
 
 /// Splits `sql` into the ranges of the statements it contains.
@@ -36,13 +84,16 @@ pub struct SplitResult {
 /// as a whole, or it does but splitting it yields several statements that are
 /// each valid on their own — which is what a missing `;` looks like. The
 /// elements of a `CREATE SCHEMA` are such statements too, so a schema that has
-/// elements before the blank line is kept whole.
+/// elements before the blank line is kept whole. Nor is it one where the fragment
+/// is statements that each parse once it's cut at the statement keywords it holds
+/// back, e.g. `SELECT` and `DELETE FROM t RETURNING x` with a blank line before
+/// `RETURNING`.
 ///
 /// That keeps error recovery working while typing, without cutting valid SQL in
 /// two just because it is formatted across a blank line.
 pub fn split(sql: &str) -> SplitResult {
-    let lexed = Lexer::new(sql).lex();
-    let coarse = split_pass(&lexed, false, true);
+    let lexed = Lexer::file(sql).lex();
+    let coarse = split_pass(&lexed, false, HoldBack::All, None);
 
     // Resolved to text ranges up front so each one can be attributed to the
     // fragment that contains it. There is normally none at all.
@@ -67,6 +118,8 @@ pub fn split(sql: &str) -> SplitResult {
         errors,
         copy_data: lexed.copy_data().collect(),
         recovered_starts: Vec::new(),
+        paren_signatures: Vec::new(),
+        after_psql_input: Vec::new(),
     };
     let coarse_starts: Vec<TextSize> = coarse.ranges.iter().map(|range| range.start()).collect();
 
@@ -88,8 +141,22 @@ pub fn split(sql: &str) -> SplitResult {
         // fragment without one would come back from the recovery pass
         // byte-identical, errors included. Nothing to ask PostgreSQL about.
         if !contains_blank_line {
-            if holds_back && result.push_split_at_operand_keywords(sql, range, false) {
-                continue;
+            if holds_back {
+                // The recovery of the range asks the parser about the same pieces of it again and
+                // again.
+                let lexed = Lexer::without_copy_data(&sql[range]).lex();
+                let mut verdicts = ParseVerdicts::new(range, &lexed);
+                if !verdicts.parses(range, &sql[range])
+                    && result.push_split_at_operand_keywords(
+                        sql,
+                        range,
+                        &lexed,
+                        false,
+                        &mut verdicts,
+                    )
+                {
+                    continue;
+                }
             }
             result.ranges.push(range);
             result.errors.extend(
@@ -105,17 +172,51 @@ pub fn split(sql: &str) -> SplitResult {
         // blank lines as statement boundaries. Its lexing errors are ignored;
         // the whole-source lex above already reported them.
         let offset = range.start();
-        let fragment = Lexer::new(&sql[range]).lex();
-        let recovered = split_pass(&fragment, true, true);
+        let fragment = Lexer::without_copy_data(&sql[range]).lex();
+        let mut verdicts = ParseVerdicts::new(range, &fragment);
+        let recovered = split_pass(
+            &fragment,
+            true,
+            HoldBack::All,
+            Some((&mut verdicts, offset)),
+        );
 
-        if parses(&sql[range])
+        let whole_parses = verdicts.parses(range, &sql[range]);
+        if whole_parses
             && (continues_schema_elements(&fragment, &recovered.ranges)
-                || !splits_into_valid_statements(&sql[range], &recovered.ranges))
+                || !splits_into_valid_statements(
+                    &sql[range],
+                    &recovered.ranges,
+                    &mut verdicts,
+                    offset,
+                ))
         {
             // PostgreSQL is happy with the fragment as a whole, so any splitter
             // complaint about it was a false positive. Drop it with the blank line.
             result.ranges.push(range);
             continue;
+        }
+
+        // Cut at the statement keywords it holds back, the fragment may be statements that each
+        // parse, with the blank line in one of them, e.g. `SELECT` and `DELETE FROM t`, a blank
+        // line and `RETURNING x`. Then Postgres reads it so, whatever the pieces between the
+        // blank lines are. Cost: a split at the keywords as below, and a parse of each statement.
+        let (ranges_len, errors_len) = (result.ranges.len(), result.errors.len());
+        if !whole_parses
+            && holds_back
+            && result.push_split_at_operand_keywords(sql, range, &fragment, false, &mut verdicts)
+        {
+            if result
+                .ranges
+                .get(ranges_len..)
+                .unwrap_or_default()
+                .iter()
+                .all(|statement| verdicts.parses(*statement, &sql[*statement]))
+            {
+                continue;
+            }
+            result.ranges.truncate(ranges_len);
+            result.errors.truncate(errors_len);
         }
 
         // A piece that holds back a statement start may be split again at it,
@@ -124,7 +225,14 @@ pub fn split(sql: &str) -> SplitResult {
         for piece in recovered.ranges {
             if (recovered.operand_keywords.any_in(piece)
                 || recovered.unfinished_keywords.any_in(piece))
-                && result.push_split_at_operand_keywords(sql, piece + offset, true)
+                && !verdicts.parses(piece + offset, &sql[piece + offset])
+                && result.push_split_at_operand_keywords(
+                    sql,
+                    piece + offset,
+                    &Lexer::without_copy_data(&sql[piece + offset]).lex(),
+                    true,
+                    &mut verdicts,
+                )
             {
                 split_again.push(piece);
             } else {
@@ -153,6 +261,7 @@ pub fn split(sql: &str) -> SplitResult {
             coarse_starts.peek() != Some(&start)
         })
         .collect();
+    result.count_parentheses(&lexed);
     result
 }
 
@@ -163,6 +272,75 @@ impl SplitResult {
         self.recovered_starts.binary_search(&start).is_ok()
     }
 
+    /// Sets [`SplitResult::paren_signatures`] and [`SplitResult::after_psql_input`] from the
+    /// tokens of `lexed`, the text of the statements. Every parenthesis is in a statement, so the
+    /// signatures of the statements fold into that of the text, and psql input is in none. Cost:
+    /// one walk over the tokens.
+    fn count_parentheses(&mut self, lexed: &Lexed) {
+        self.paren_signatures = vec![ParenSignature::default(); self.ranges.len()];
+        self.after_psql_input = vec![false; self.ranges.len()];
+        let mut at = 0;
+        for idx in 0..lexed.len() {
+            // `None` for psql input.
+            let paren = match lexed.kind(idx) {
+                SyntaxKind::L_PAREN => Some(ParenSignature { close: 0, open: 1 }),
+                SyntaxKind::R_PAREN => Some(ParenSignature { close: 1, open: 0 }),
+                SyntaxKind::META_COMMAND | SyntaxKind::COPY_DATA => None,
+                _ => continue,
+            };
+            let start = lexed.range(idx).start();
+            while self
+                .ranges
+                .get(at)
+                .is_some_and(|range| range.end() <= start)
+            {
+                at += 1;
+            }
+            let Some(paren) = paren else {
+                debug_assert!(
+                    self.ranges
+                        .get(at)
+                        .is_none_or(|range| range.start() > start),
+                    "psql input in a statement at {start:?}"
+                );
+                if let Some(after_psql_input) = self.after_psql_input.get_mut(at) {
+                    *after_psql_input = true;
+                }
+                continue;
+            };
+            debug_assert!(
+                self.ranges
+                    .get(at)
+                    .is_some_and(|range| range.contains(start)),
+                "a parenthesis outside the statements at {start:?}"
+            );
+            if let Some(signature) = self.paren_signatures.get_mut(at) {
+                *signature = signature.then(paren);
+            }
+        }
+    }
+
+    /// The parentheses that the lexer counts from the end of the statement before
+    /// `statements.start` to the end of `statements.end - 1`. Like psql, it reads COPY data only
+    /// after a COPY outside parentheses, and counts them to the end of the text, but psql input
+    /// closes all of them. So `open` of those from the first statement is how many are open at
+    /// the end of the last one. `None` if `statements` is out of bounds.
+    fn lexer_parens(&self, statements: std::ops::Range<usize>) -> Option<ParenSignature> {
+        let signatures = self.paren_signatures.get(statements.clone())?;
+        let after_psql_input = self.after_psql_input.get(statements)?;
+        Some(signatures.iter().zip(after_psql_input).fold(
+            ParenSignature::default(),
+            |folded, (&signature, &after_psql_input)| {
+                let folded = if after_psql_input {
+                    folded.then(ParenSignature::PSQL_INPUT)
+                } else {
+                    folded
+                };
+                folded.then(signature)
+            },
+        ))
+    }
+
     /// Splits `range` of `sql` at the statement keywords it holds back, e.g. the `update` after
     /// `where`, if PostgreSQL can't parse the range as a whole but a statement that starts at
     /// one of them: that is what a `;` missing before it looks like, as when a statement is
@@ -170,42 +348,241 @@ impl SplitResult {
     /// `insert` after `randomness`, starts a statement if the range doesn't parse, whether the
     /// statement after it does or not. Pushes the statements and their errors, and returns
     /// whether it did. A range that stays whole is one statement, finished or not, like `where
-    /// update = ` while typing.
+    /// update = ` while typing. The caller has found out that the range doesn't parse.
+    ///
+    /// The keywords after a token that needs an operand are tried as operands first: if each
+    /// statement that holds one back parses once the range is cut at the other keywords, they
+    /// are, e.g. the `insert` of `select e%insert into t` in `c select e%insert into t select`.
+    /// Otherwise the range is cut at them too, but only between the statement starts that both
+    /// ways share, where such a statement is: in `- insert into t select SELECT-insert into t
+    /// select`, the first `insert` starts a statement, and the second is a column of a `SELECT
+    /// INTO`. Where a keyword after an operand starts a statement, the rest of the range is split
+    /// again from it, since a later one can be an operand of a statement after it: in `.with x
+    /// as (select 1) cycle (1; select s%insert into t select`, the `with` starts a statement, and
+    /// the `insert` is a column.
+    ///
+    /// `lexed` is the tokens of the range, lexed without COPY data. The rest of the range from a
+    /// split on is its tokens from there on, see [`Lexed::suffix`], so the range is lexed once.
+    ///
+    /// Cost: per split of the rest, at most [`OPERAND_KEYWORD_SPLITS_MAX`], a copy of its tokens,
+    /// two split passes over it and a parse of each statement in it with a keyword after an
+    /// operand. Each piece of the range is parsed once, see [`ParseVerdicts`]: the statements of
+    /// the rest are the same at each split up to the next keyword after an operand, and the two
+    /// passes ask about the same statements up to the first keyword they treat differently. Those
+    /// parses are at most [`OPERAND_KEYWORD_PARSES_MAX`] per range, each of at most
+    /// [`OPERAND_KEYWORD_STATEMENT_LEN_MAX`] bytes, see [`OperandKeywordParses`]: 256 KiB per
+    /// range, whatever its length. A 20k-statement file with 100 garbage statements of 3 KB splits
+    /// in about 0.14 s in a release build, a 200 KB range of such garbage in about 20 ms.
     fn push_split_at_operand_keywords(
         &mut self,
         sql: &str,
         range: TextRange,
+        lexed: &Lexed,
         blank_line_is_boundary: bool,
+        verdicts: &mut ParseVerdicts,
     ) -> bool {
-        if parses(&sql[range]) {
-            return false;
+        let mut ranges = Vec::new();
+        let mut errors: Vec<(TextRange, String)> = Vec::new();
+        let mut starts_statement = false;
+        let mut from = range.start();
+        let mut parses = OperandKeywordParses::default();
+        for splits in 1..=OPERAND_KEYWORD_SPLITS_MAX {
+            let rest = TextRange::new(from, range.end());
+            let offset = rest.start();
+            let suffix;
+            let fragment = if from == range.start() {
+                lexed
+            } else {
+                let sliced = lexed.suffix(from - range.start());
+                debug_assert!(sliced.is_some(), "no token of the range starts at {from:?}");
+                suffix = sliced.unwrap_or_else(|| Lexer::without_copy_data(&sql[rest]).lex());
+                debug_assert!(
+                    suffix.same_tokens(&Lexer::without_copy_data(&sql[rest]).lex()),
+                    "the tokens of the range from {from:?} on differ from a lex of the rest"
+                );
+                &suffix
+            };
+            let held = split_pass(
+                fragment,
+                blank_line_is_boundary,
+                HoldBack::Operands,
+                Some((&mut *verdicts, offset)),
+            );
+            let held_parses: Vec<bool> = held
+                .ranges
+                .iter()
+                .map(|piece| {
+                    !held.operand_keywords.any_in(*piece)
+                        || parses.parses(verdicts, *piece + offset, &sql[*piece + offset])
+                            == Some(true)
+                })
+                .collect();
+            if from == range.start()
+                && held.ranges.len() > 1
+                && held_parses.iter().all(|&parses| parses)
+            {
+                self.ranges
+                    .extend(held.ranges.into_iter().map(|r| r + offset));
+                self.errors.extend(
+                    held.errors.into_iter().map(|err| {
+                        SplitDiagnostic::new(err.msg, fragment.range(err.token) + offset)
+                    }),
+                );
+                return true;
+            }
+            let cut = split_pass(
+                fragment,
+                blank_line_is_boundary,
+                HoldBack::Nothing,
+                Some((&mut *verdicts, offset)),
+            );
+            // Both passes start a statement at the first token, and from a statement start they
+            // share they go on alike up to the next keyword after an operand. Between two such
+            // starts, the statements of the first pass are taken if each that holds back a
+            // keyword parses. Every step of the inner loop moves one of `held_end` and `cut_end`
+            // by one.
+            let mut cut_stretches: Vec<TextRange> = Vec::new();
+            // The start of the statement at a keyword after an operand to split the rest from.
+            let mut split_again = None;
+            // More than one statement means a cut at a keyword after a statement that doesn't
+            // parse.
+            starts_statement = starts_statement || held.ranges.len() > 1;
+            let (mut held_start, mut cut_start) = (0, 0);
+            while held_start < held.ranges.len() && cut_start < cut.ranges.len() {
+                let (mut held_end, mut cut_end) = (held_start + 1, cut_start + 1);
+                loop {
+                    match (held.ranges.get(held_end), cut.ranges.get(cut_end)) {
+                        (Some(next_held), Some(next_cut))
+                            if next_held.start() == next_cut.start() =>
+                        {
+                            break;
+                        }
+                        (Some(next_held), Some(next_cut))
+                            if next_held.start() < next_cut.start() =>
+                        {
+                            held_end += 1
+                        }
+                        (Some(_), Some(_)) => cut_end += 1,
+                        _ => {
+                            (held_end, cut_end) = (held.ranges.len(), cut.ranges.len());
+                            break;
+                        }
+                    }
+                }
+                if held_parses
+                    .get(held_start..held_end)
+                    .is_some_and(|stretch| stretch.iter().all(|&parses| parses))
+                {
+                    let held_stretch = held.ranges.get(held_start..held_end).unwrap_or_default();
+                    ranges.extend(held_stretch.iter().map(|&r| r + offset));
+                } else {
+                    let mut cut_stretch = cut.ranges.get(cut_start..cut_end).unwrap_or_default();
+                    // Each statement keyword the pass didn't hold back starts a statement.
+                    starts_statement = starts_statement
+                        || cut_stretch.iter().any(|piece| {
+                            cut.unfinished_keywords.start(*piece)
+                                || (cut.operand_keywords.start(*piece)
+                                    && parses.parses(
+                                        verdicts,
+                                        *piece + offset,
+                                        &sql[*piece + offset],
+                                    ) != Some(false))
+                        });
+                    let mut end = cut
+                        .ranges
+                        .get(cut_end)
+                        .map_or(TextSize::of(&sql[rest]), |next| next.start());
+                    if let Some(at) = cut_stretch
+                        .iter()
+                        .skip(1)
+                        .position(|piece| cut.operand_keywords.start(*piece))
+                    {
+                        if splits < OPERAND_KEYWORD_SPLITS_MAX && !parses.beyond_limits {
+                            cut_stretch = cut_stretch.get(..=at).unwrap_or_default();
+                            split_again = cut.ranges.get(cut_start + at + 1);
+                            end = split_again.map_or(end, |next| next.start());
+                        } else if !parses.beyond_limits {
+                            tracing::debug!(
+                                "push_split_at_operand_keywords: cutting the rest at every \
+                                 keyword after an operand after {OPERAND_KEYWORD_SPLITS_MAX} \
+                                 splits"
+                            );
+                        }
+                    }
+                    ranges.extend(cut_stretch.iter().map(|&r| r + offset));
+                    if let Some(first) = cut_stretch.first() {
+                        cut_stretches.push(TextRange::new(first.start(), end));
+                    }
+                    if split_again.is_some() {
+                        break;
+                    }
+                }
+                (held_start, cut_start) = (held_end, cut_end);
+            }
+            // The errors of the statements before the start the rest is split from.
+            let taken_end = split_again.map_or(TextSize::of(&sql[rest]), |next| next.start());
+            let in_cut_stretch =
+                |span: &TextRange| cut_stretches.iter().any(|s| s.contains_range(*span));
+            errors.extend(
+                held.errors
+                    .into_iter()
+                    .map(|err| (fragment.range(err.token), err.msg))
+                    .filter(|(span, _)| span.end() <= taken_end && !in_cut_stretch(span))
+                    .chain(
+                        cut.errors
+                            .into_iter()
+                            .map(|err| (fragment.range(err.token), err.msg))
+                            .filter(|(span, _)| in_cut_stretch(span)),
+                    )
+                    .map(|(span, msg)| (span + offset, msg)),
+            );
+            match split_again {
+                Some(next) => from = next.start() + offset,
+                None => break,
+            }
         }
-        let offset = range.start();
-        let fragment = Lexer::new(&sql[range]).lex();
-        let pass = split_pass(&fragment, blank_line_is_boundary, false);
-        // Each statement keyword the pass didn't hold back starts a statement.
-        let starts_statement = pass.ranges.iter().any(|piece| {
-            pass.unfinished_keywords.start(*piece)
-                || (pass.operand_keywords.start(*piece) && parses(&sql[*piece + offset]))
-        });
         if !starts_statement {
             return false;
         }
-        self.ranges
-            .extend(pass.ranges.into_iter().map(|r| r + offset));
+        errors.sort_by_key(|(span, _)| span.start());
+        self.ranges.extend(ranges);
         self.errors.extend(
-            pass.errors
+            errors
                 .into_iter()
-                .map(|err| SplitDiagnostic::new(err.msg, fragment.range(err.token) + offset)),
+                .map(|(span, msg)| SplitDiagnostic::new(msg, span)),
         );
         true
     }
 }
 
+/// How often [`SplitResult::push_split_at_operand_keywords`] splits a range: once, and again from
+/// each keyword after an operand that starts a statement. Past it, the rest of the range is cut at
+/// every such keyword.
+const OPERAND_KEYWORD_SPLITS_MAX: usize = 16;
+
+/// The most statements with a keyword after an operand that
+/// [`SplitResult::push_split_at_operand_keywords`] parses in one range. Postgres' regression SQL
+/// needs one; the fuzz corpus of `splitter_vs_parser`, garbage of at most 3,000 bytes, up to 65.
+/// Past it, the rest of the range is cut at every keyword after an operand, as past
+/// [`OPERAND_KEYWORD_SPLITS_MAX`].
+const OPERAND_KEYWORD_PARSES_MAX: usize = 32;
+
+/// The longest statement with a keyword after an operand that
+/// [`SplitResult::push_split_at_operand_keywords`] parses, in bytes, like
+/// `UNFINISHED_STATEMENT_LEN_MAX`. Beyond it, the rest of the range is cut at every keyword after
+/// an operand, as past [`OPERAND_KEYWORD_SPLITS_MAX`].
+const OPERAND_KEYWORD_STATEMENT_LEN_MAX: usize = 8 * 1024;
+
 /// The statements around a change that are split again by [`split_edited`], on each side of it.
 /// The ones farthest from the change have to come out as before, which shows that the split
 /// around the change doesn't depend on the text outside of it.
 const EDIT_CONTEXT_STATEMENTS: usize = 2;
+
+/// How many times [`split_edited`] adds a statement after the change to the region when the
+/// statements after it don't line up with those of `old`, before it splits all of the text. A
+/// statement typed above another one changes whether the first pass cuts that one out of a longer
+/// range at almost every keystroke, and the statement after it lines up.
+const EDIT_CONTEXT_GROWTHS_MAX: usize = 2;
 
 /// Bytes that can open or close a string, a quoted identifier, a comment or a psql command. A
 /// change that touches one can change how everything after it is lexed.
@@ -214,11 +591,11 @@ const LEXER_STATE_BYTES: &[u8] = b"$'\"/*-\\";
 /// Splits `new` like [`split`], reusing `previous`, the split of `old`.
 ///
 /// Only the statements around the part of the text that changed are split again: from
-/// [`EDIT_CONTEXT_STATEMENTS`] statements before it to as many after it. The rest is taken from
-/// `previous`, shifted by the change in length. The result is the same as `split(new)`. It
-/// falls back to splitting all of `new` when the change can affect statements far from it:
-/// when it touches a quote, a comment or a psql command, when the region holds COPY data, or
-/// when the statements at the edges of the region don't come out as before.
+/// [`EDIT_CONTEXT_STATEMENTS`] statements before it to as many after it, or a few more. The rest
+/// is taken from `previous`, shifted by the change in length. The result is the same as
+/// `split(new)`. It falls back to splitting all of `new` when the change can affect statements
+/// far from it: when it touches a quote, a comment or a psql command, when the region holds COPY
+/// data, or when the statements at the edges of the region don't come out as before.
 pub fn split_edited(old: &str, previous: &SplitResult, new: &str) -> SplitResult {
     split_region(old, previous, new).unwrap_or_else(|| split(new))
 }
@@ -232,8 +609,12 @@ pub fn split_edited(old: &str, previous: &SplitResult, new: &str) -> SplitResult
 /// 2. Pick the region: the statements of `previous` that the change touches, plus
 ///    [`EDIT_CONTEXT_STATEMENTS`] on each side and the rest of the ranges of the first pass they
 ///    were cut out of, and split that part of `new` alone.
-/// 3. Check that the context statements come out of the region as before. If they don't, the
-///    change reaches beyond the region, or the region's start isn't a statement start.
+/// 3. Check that the context statements before the change come out of the region as before, and
+///    the statements at the end of the region as before from one that starts a range of the
+///    first pass after the change. If they don't, the change reaches beyond the region, the
+///    region's start isn't a statement start, or the first pass looks past the region's end.
+///    If the statements after the change don't line up, try again with one more of them, at
+///    most [`EDIT_CONTEXT_GROWTHS_MAX`] times.
 /// 4. Put the result together: `previous` before the region, the region, and `previous` after
 ///    the region, shifted by the change in length. The errors are combined the same way.
 fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitResult> {
@@ -270,20 +651,60 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
         return None;
     }
 
+    for growths in 0..=EDIT_CONTEXT_GROWTHS_MAX {
+        if let Some(result) = split_around(
+            old,
+            previous,
+            new,
+            change,
+            EDIT_CONTEXT_STATEMENTS + growths,
+        )? {
+            return Some(result);
+        }
+    }
+    tracing::debug!(
+        "split_edited: splitting all of the text, the statements after the change don't line up \
+         after {EDIT_CONTEXT_GROWTHS_MAX} more"
+    );
+    None
+}
+
+/// Steps 2 to 4 of [`split_region`], with `after_context` statements after the change. `None`
+/// means that the region can't be split on its own, and `Some(None)` that the statements after
+/// the change don't line up with those of `old`, which they may with more of them.
+fn split_around(
+    old: &str,
+    previous: &SplitResult,
+    new: &str,
+    change: TextChange,
+    after_context: usize,
+) -> Option<Option<SplitResult>> {
+    let TextChange {
+        start: prefix,
+        old_end,
+        new_end,
+    } = change;
+
     // Step 2: pick the region. All indices are into the statements of `previous`, so into `old`.
     let ranges = &previous.ranges;
     let to_size = |offset: usize| TextSize::try_from(offset).ok();
-    let (prefix_size, old_end_size) = (to_size(prefix)?, to_size(old_end)?);
+    let old_end_size = to_size(old_end)?;
     // The statements from `touched` to `after` (exclusive) are the ones that the change touches:
     // `touched` is the first one that doesn't end before the change, `after` the first one that
-    // starts at or after its end. A statement that ends right where the change starts counts as
-    // touched, because typing at its end can extend it. The statements from `first` to `last`
-    // (exclusive) are split again: the touched ones, and `EDIT_CONTEXT_STATEMENTS` on each side,
-    // fewer at the start or the end of the file.
-    let touched = ranges.partition_point(|range| range.end() < prefix_size);
+    // starts at or after its end. A statement that ends right where the change starts, or only
+    // whitespace before it, counts as touched, because typing at its end can extend it: typing
+    // after `select ` extends `select`. The statements from `first` to `last` (exclusive) are
+    // split again: the touched ones, `EDIT_CONTEXT_STATEMENTS` before them and `after_context`
+    // after them, fewer at the start or the end of the file.
+    let touched_from = to_size(
+        old.get(..prefix)?
+            .trim_end_matches(|c: char| c.is_ascii_whitespace())
+            .len(),
+    )?;
+    let touched = ranges.partition_point(|range| range.end() < touched_from);
     let after = ranges.partition_point(|range| range.start() < old_end_size);
     let mut first = touched.saturating_sub(EDIT_CONTEXT_STATEMENTS);
-    let mut last = (after + EDIT_CONTEXT_STATEMENTS).min(ranges.len());
+    let mut last = (after + after_context).min(ranges.len());
     // The region starts and ends between ranges of the first pass in `old`: the recovery cuts a
     // range by all of its text, so the statements cut out of one, and their errors, depend on
     // the text on both sides of an edge of the region inside it. `select select- a comment with
@@ -325,7 +746,7 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
     let old_region_end = (new_region_end + old.len()).checked_sub(new.len())?;
     let has_copy = |text: &str, end: usize| {
         text.get(start..end)
-            .is_none_or(|region| Lexer::new(region).lex().has_copy())
+            .is_none_or(|region| Lexer::without_copy_data(region).lex().has_copy())
     };
     if previous
         .copy_data
@@ -348,7 +769,8 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
     let region = split(&new[start..new_region_end]);
     // The same in `new`: if the recovery cut the last statement of the region out of a longer
     // range, the range can run on after the region, unless it starts after the change where a
-    // range started in `old`, since the text from there on is the same.
+    // range started in `old`, since the text from there on is the same. A larger region can end
+    // after it.
     if last < ranges.len()
         && region
             .ranges
@@ -375,32 +797,98 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
         if !last_range_start
             .is_some_and(|range_start| range_start >= new_end && starts_range_in_old(range_start))
         {
-            return None;
+            return Some(None);
         }
     }
     let region_ranges: Vec<TextRange> = region.ranges.iter().map(|range| *range + offset).collect();
 
+    // Whether a `(` is closed depends on all the text after it, see [`Splitter::parenthesis`].
+    // The parentheses before the region have to be closed as before: those that the `)` of the
+    // region and the `)` after it that the region's `(` don't take close, innermost first, so
+    // their number. And as the region is split without the text after it, none of the region's
+    // `(` may be closed after it. The parentheses after the region are closed as before, as the
+    // text after them is the same. Cost: a fold of the signatures of all the statements.
+    debug_assert_eq!(previous.paren_signatures.len(), ranges.len());
+    let before_region = ParenSignature::fold(previous.paren_signatures.get(..first)?);
+    let after_region = ParenSignature::fold(previous.paren_signatures.get(last..)?);
+    let closed_before = |region: ParenSignature| {
+        before_region
+            .open
+            .min(region.close + after_region.close.saturating_sub(region.open))
+    };
+    let new_signature = ParenSignature::fold(&region.paren_signatures);
+    if closed_before(ParenSignature::fold(
+        previous.paren_signatures.get(first..last)?,
+    )) != closed_before(new_signature)
+        || (new_signature.open > 0 && after_region.close > 0)
+    {
+        return None;
+    }
+    // Like psql, the lexer reads COPY data only after a `COPY ... FROM STDIN` outside
+    // parentheses, and counts them to the end of the text, through the blank lines where the
+    // splitter ends the statement of a `(` that's never closed. So the text after the region is
+    // lexed as before only if the lexer leaves the region as deep in parentheses as before.
+    // Otherwise COPY data after the region can come or go, unless no line after the region starts
+    // with `\.`, without which there is none. The region's first statement and the text before
+    // it are the same as before, see step 3. Cost: a fold of the region's signatures, and if they
+    // changed, of those before the region and a search of the text after it.
+    if last < ranges.len() {
+        let old_parens = previous.lexer_parens(first..last)?;
+        let new_parens = if first > 0 {
+            previous
+                .lexer_parens(first..first + 1)?
+                .then(region.lexer_parens(1..region.ranges.len())?)
+        } else {
+            region.lexer_parens(0..region.ranges.len())?
+        };
+        if old_parens != new_parens {
+            let before = previous.lexer_parens(0..first)?;
+            if before.then(old_parens).open != before.then(new_parens).open
+                && old
+                    .get(old_region_end..)
+                    .is_none_or(|after| after.starts_with("\\.") || after.contains("\n\\."))
+            {
+                return None;
+            }
+        }
+    }
+
     // Step 3: the statements before and after the change come out as before, so the region
     // doesn't depend on the text around it. The context statements before the change must be
-    // exactly the old ones, the context statements after it the old ones shifted. If the change
-    // reaches one of them, e.g. it merges a touched statement into it, the ranges differ here
-    // and the whole file is split instead.
+    // exactly the old ones, the statements at the end of the region the old ones shifted. If the
+    // change reaches one of them, e.g. it merges a touched statement into it, the ranges differ
+    // here and the whole file is split instead.
     let before = touched - first;
     if first > 0 && region_ranges.get(..before) != ranges.get(first..touched) {
         return None;
     }
     if last < ranges.len() {
-        let after_count = last - after;
-        if region_ranges.len() < after_count {
-            return None;
-        }
-        let expected = ranges
-            .get(after..last)?
-            .iter()
-            .map(|range| shift(*range))
-            .collect::<Option<Vec<_>>>()?;
-        if region_ranges.get(region_ranges.len() - after_count..) != Some(expected.as_slice()) {
-            return None;
+        // They have to be cut out of a longer range of the first pass as before, too: the first
+        // pass looks a few tokens past the end of the region, where `with` at the end of the
+        // text starts a CTE but `with alter` doesn't, so it can cut a range at the last `with`
+        // of the region that the whole text keeps whole. `lined_up` is the first statement of
+        // `old` from which they all do. Cost: a comparison per statement of the region.
+        let lined_up = last
+            - region_ranges
+                .iter()
+                .zip(&region.ranges)
+                .rev()
+                .zip(ranges.get(..last)?.iter().rev())
+                .take_while(|&((&new_range, region_range), &old_range)| {
+                    shift(old_range) == Some(new_range)
+                        && region.is_recovered(region_range.start())
+                            == previous.is_recovered(old_range.start())
+                })
+                .count();
+        // Either all the context statements after the change line up, or they do from a
+        // statement `sync` after the change, with one after it, that starts a range of the first
+        // pass in `old` and so in the region. The first pass starts afresh at a range's start, and
+        // reads only a few tokens before it, which are the same in `old` and `new` after the
+        // change. So the first passes of `old` and `new` agree from `sync` on, shifted, and the
+        // region's agrees with them to its end. The statements between the change and `sync`
+        // are the region's, like the touched ones.
+        if lined_up > after && !(lined_up..last - 1).any(|sync| !recovered(sync)) {
+            return Some(None);
         }
     }
 
@@ -432,13 +920,34 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
         ranges.len()
     };
 
+    let in_region = |range: &TextRange| range.start() >= low && range.start() < new_high;
+    let mut paren_signatures = Vec::with_capacity(ranges.len() + region_ranges.len());
+    paren_signatures.extend_from_slice(previous.paren_signatures.get(..kept_before)?);
+    paren_signatures.extend(
+        region_ranges
+            .iter()
+            .zip(&region.paren_signatures)
+            .filter(|&(range, _)| in_region(range))
+            .map(|(_, signature)| *signature),
+    );
+    paren_signatures.extend_from_slice(previous.paren_signatures.get(kept_after..)?);
+    // The same for the psql input before each statement. That before the region's first and
+    // last statements, which come from `previous`, is outside the change, as there are
+    // `EDIT_CONTEXT_STATEMENTS` statements between them and the change.
+    let mut after_psql_input = Vec::with_capacity(ranges.len() + region_ranges.len());
+    after_psql_input.extend_from_slice(previous.after_psql_input.get(..kept_before)?);
+    after_psql_input.extend(
+        region_ranges
+            .iter()
+            .zip(&region.after_psql_input)
+            .filter(|&(range, _)| in_region(range))
+            .map(|(_, after_psql_input)| *after_psql_input),
+    );
+    after_psql_input.extend_from_slice(previous.after_psql_input.get(kept_after..)?);
+
     let mut result_ranges = Vec::with_capacity(ranges.len() + region_ranges.len());
     result_ranges.extend_from_slice(ranges.get(..kept_before)?);
-    result_ranges.extend(
-        region_ranges
-            .into_iter()
-            .filter(|range| range.start() >= low && range.start() < new_high),
-    );
+    result_ranges.extend(region_ranges.into_iter().filter(|range| in_region(range)));
     for range in ranges.get(kept_after..)? {
         result_ranges.push(shift(*range)?);
     }
@@ -509,21 +1018,26 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
         })
         .collect::<Option<_>>()?;
 
-    Some(SplitResult {
+    Some(Some(SplitResult {
         ranges: result_ranges,
         errors,
         lex_errors,
         copy_data,
         recovered_starts,
-    })
+        paren_signatures,
+        after_psql_input,
+    }))
 }
 
+/// Splits `lexed`, see [`Splitter::new`]. With `verdicts`, the pass parses statements through
+/// them, with `lexed` at the offset in the text they are for.
 fn split_pass(
     lexed: &Lexed,
     blank_line_is_boundary: bool,
-    hold_back_statement_starts: bool,
+    hold_back: HoldBack,
+    verdicts: Option<(&mut ParseVerdicts, TextSize)>,
 ) -> PassResult {
-    let mut splitter = Splitter::new(lexed, blank_line_is_boundary, hold_back_statement_starts);
+    let mut splitter = Splitter::new(lexed, blank_line_is_boundary, hold_back, verdicts);
 
     let _ = source(&mut splitter);
 
@@ -541,8 +1055,17 @@ fn split_pass(
 /// `split_with_parser` runs the raw parser without deserializing the protobuf
 /// AST, which is all that is needed to answer this question.
 fn parses(fragment: &str) -> bool {
-    let normalized = convert_to_positional_params(fragment);
-    pgls_query::split_with_parser(&normalized).is_ok()
+    #[cfg(feature = "testing")]
+    testing::ParseCost::count_normalized(fragment);
+    parses_normalized(fragment, &convert_to_positional_params(fragment))
+}
+
+/// Whether PostgreSQL can parse `fragment`, given `normalized`, the fragment with its named
+/// parameters made positional, see [`parses`].
+fn parses_normalized(fragment: &str, normalized: &str) -> bool {
+    #[cfg(feature = "testing")]
+    testing::ParseCost::count(fragment);
+    pgls_query::split_with_parser(normalized).is_ok()
         || (normalized != fragment && pgls_query::split_with_parser(fragment).is_ok())
 }
 
@@ -572,14 +1095,155 @@ fn continues_schema_elements(fragment: &Lexed, pieces: &[TextRange]) -> bool {
         && tokens.any(|kind| matches!(kind, SyntaxKind::CREATE_KW | SyntaxKind::GRANT_KW))
 }
 
+/// The verdicts of [`parses`] on the pieces of one range of the text that [`split`] recovers,
+/// ordered by range. The recovery splits the range again and again, and asks about the same
+/// pieces each time; with them, each piece is parsed once. They are dropped with the range.
+///
+/// The range is normalized once, and a piece is parsed as its slice of it: normalizing a piece on
+/// its own would lex it again, which costs more than Postgres' parse, which stops at the first
+/// error. A named parameter is normalized by the range around it, then, not by the piece: the
+/// parameters are numbered through the range, so in a piece after nine others `$a` stands for an
+/// identifier, as `$10` doesn't fit. The range is normalized as [`parses`] would on its own, not as
+/// a part of the text, so its verdicts don't depend on the text around it, which [`split_edited`]
+/// relies on: an unclosed `[` statements before it would leave its `:id` as written.
+///
+/// Cost: a walk over the tokens of the range to normalize it, a binary search per question, and
+/// per piece parsed an insertion into the verdicts, one per piece parsed so far in the range.
+#[derive(Debug)]
+pub(crate) struct ParseVerdicts {
+    /// Where the range starts in the text.
+    start: TextSize,
+    /// The text of the range with its named parameters made positional, `None` if that's the
+    /// text itself.
+    normalized: Option<String>,
+    verdicts: Vec<(TextRange, bool)>,
+}
+
+impl ParseVerdicts {
+    /// The verdicts on the pieces of `range`, which `lexed` is the tokens of.
+    pub(crate) fn new(range: TextRange, lexed: &Lexed) -> Self {
+        let normalized = NamedParameterConversion::of(lexed).sql;
+        debug_assert_eq!(TextSize::of(&normalized), range.len());
+        #[cfg(feature = "testing")]
+        testing::ParseCost::count_normalized(&normalized);
+        let changed = normalized != lexed.text_between(0, lexed.len());
+        Self {
+            start: range.start(),
+            normalized: changed.then_some(normalized),
+            verdicts: Vec::new(),
+        }
+    }
+
+    /// Whether PostgreSQL can parse `text`, the text at `range`, see [`parses`].
+    pub(crate) fn parses(&mut self, range: TextRange, text: &str) -> bool {
+        debug_assert_eq!(range.len(), TextSize::of(text));
+        let key = (range.start(), range.end());
+        match self
+            .verdicts
+            .binary_search_by_key(&key, |(range, _)| (range.start(), range.end()))
+        {
+            Ok(at) => self.verdicts.get(at).is_some_and(|&(_, verdict)| verdict),
+            Err(at) => {
+                let verdict = match &self.normalized {
+                    None => parses_normalized(text, text),
+                    Some(normalized) => {
+                        let piece = range.checked_sub(self.start).and_then(|piece| {
+                            normalized.get(std::ops::Range::<usize>::from(piece))
+                        });
+                        debug_assert!(piece.is_some(), "{range:?} outside of its range");
+                        match piece {
+                            Some(normalized) => parses_normalized(text, normalized),
+                            None => parses(text),
+                        }
+                    }
+                };
+                self.verdicts.insert(at, (range, verdict));
+                verdict
+            }
+        }
+    }
+
+    /// The verdict on `range`, if [`ParseVerdicts::parses`] parsed it.
+    fn verdict(&self, range: TextRange) -> Option<bool> {
+        let key = (range.start(), range.end());
+        let at = self
+            .verdicts
+            .binary_search_by_key(&key, |(range, _)| (range.start(), range.end()))
+            .ok()?;
+        self.verdicts.get(at).map(|&(_, verdict)| verdict)
+    }
+}
+
+/// The parses of the statements with a keyword after an operand in one range of
+/// [`SplitResult::push_split_at_operand_keywords`]: at most [`OPERAND_KEYWORD_PARSES_MAX`], each
+/// of at most [`OPERAND_KEYWORD_STATEMENT_LEN_MAX`] bytes, so at most their product in bytes per
+/// range, whatever its length.
+#[derive(Debug, Default)]
+struct OperandKeywordParses {
+    parses: usize,
+    /// Whether a statement was beyond the limits. Then the rest of the range is cut at every
+    /// keyword after an operand.
+    beyond_limits: bool,
+}
+
+impl OperandKeywordParses {
+    /// Whether PostgreSQL can parse `text`, the text at `range`, through `verdicts`, or `None`
+    /// beyond the limits. A verdict that `verdicts` already has costs no parse, and counts for
+    /// neither limit. Without a verdict, a statement held back at a keyword after an operand is
+    /// taken not to parse, and one cut at it to start a statement.
+    fn parses(
+        &mut self,
+        verdicts: &mut ParseVerdicts,
+        range: TextRange,
+        text: &str,
+    ) -> Option<bool> {
+        if let Some(verdict) = verdicts.verdict(range) {
+            return Some(verdict);
+        }
+        if text.len() > OPERAND_KEYWORD_STATEMENT_LEN_MAX
+            || self.parses == OPERAND_KEYWORD_PARSES_MAX
+        {
+            if !self.beyond_limits {
+                tracing::debug!(
+                    "push_split_at_operand_keywords: cutting the rest at every keyword after an \
+                     operand at a statement of {} bytes, beyond {OPERAND_KEYWORD_PARSES_MAX} \
+                     parses or {OPERAND_KEYWORD_STATEMENT_LEN_MAX} bytes",
+                    text.len()
+                );
+            }
+            self.beyond_limits = true;
+            return None;
+        }
+        self.parses += 1;
+        Some(verdicts.parses(range, text))
+    }
+}
+
 /// Whether splitting `fragment` on its blank lines yields more than one piece,
-/// each a valid statement on its own.
+/// each a valid statement on its own. The `pieces` are parsed through `verdicts`, with `fragment`
+/// at `offset` of the text.
 ///
 /// This is what a missing `;` between two statements looks like. Without the
 /// check, `SELECT ... FROM t` followed by a blank line and `BEGIN;` would be
 /// kept whole, because PostgreSQL happily reads `BEGIN` as a table alias.
-fn splits_into_valid_statements(fragment: &str, pieces: &[TextRange]) -> bool {
-    pieces.len() > 1 && pieces.iter().all(|piece| parses(&fragment[*piece]))
+///
+/// A piece after the first that starts with `(` continues the one before it, though: in a
+/// fragment that parses, Postgres reads it as the subquery of `EXISTS` or the arguments of a
+/// call, e.g. `WHERE exists` and `(SELECT 1)` each parse, `exists` being a column.
+fn splits_into_valid_statements(
+    fragment: &str,
+    pieces: &[TextRange],
+    verdicts: &mut ParseVerdicts,
+    offset: TextSize,
+) -> bool {
+    pieces.len() > 1
+        && !pieces
+            .iter()
+            .skip(1)
+            .any(|piece| fragment[*piece].starts_with('('))
+        && pieces
+            .iter()
+            .all(|piece| verdicts.parses(*piece + offset, &fragment[*piece]))
 }
 
 #[cfg(test)]
@@ -597,14 +1261,45 @@ mod tests {
 
     impl From<&str> for Tester {
         fn from(input: &str) -> Self {
+            let result = split(input);
+            assert_eq!(result.lexer_difference(input), None, "{input:?}");
             Tester {
-                result: split(input),
+                result,
                 input: input.to_string(),
             }
         }
     }
 
+    /// The debug logs written while [`Tester::with_logs`] splits.
+    #[derive(Clone, Default)]
+    struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     impl Tester {
+        /// Splits `input` like [`Tester::from`], and returns the debug logs of the split too.
+        fn with_logs(input: &str) -> (Self, String) {
+            let logs = Logs::default();
+            let writer = logs.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let tester = tracing::subscriber::with_default(subscriber, || Tester::from(input));
+            let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            (tester, logs)
+        }
+
         fn assert_single_statement(&self) -> &Self {
             assert_eq!(
                 self.result.ranges.len(),
@@ -707,6 +1402,22 @@ mod tests {
         // explain is an unreserved keyword and remains usable as an identifier
         Tester::from("SELECT explain FROM contact;")
             .expect_statements(vec!["SELECT explain FROM contact;"]);
+
+        // A query in parentheses rather than the options, so the `select` after it starts a
+        // statement.
+        Tester::from("explain(SELECT)select").expect_statements(vec!["explain(SELECT)", "select"]);
+        Tester::from("explain ((select 1)) select 2")
+            .expect_statements(vec!["explain ((select 1))", "select 2"]);
+        Tester::from("explain (values (1)) select 2")
+            .expect_statements(vec!["explain (values (1))", "select 2"]);
+        Tester::from("explain (select 1) union select 2")
+            .expect_statements(vec!["explain (select 1) union select 2"]);
+        // `TABLE` is reserved, so `(TABLE off)` is a query rather than an option `table` set to
+        // `off`. Found by the `splitter_vs_parser` fuzz target.
+        Tester::from("EXPLAIN (TABLE OFF)\nSELECT 1;")
+            .expect_statements(vec!["EXPLAIN (TABLE OFF)", "SELECT 1;"]);
+        Tester::from("explain (table t) select 2")
+            .expect_statements(vec!["explain (table t)", "select 2"]);
     }
 
     #[test]
@@ -822,6 +1533,110 @@ END;";
                 .assert_no_errors()
                 .expect_statements(vec![function, "SELECT 1;"]);
         }
+    }
+
+    /// A statement of a `BEGIN ATOMIC` body can be a function with a `BEGIN ATOMIC` body of its
+    /// own, whose `END` closed the outer one. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn begin_atomic_nested() {
+        for function in [
+            "CREATE FUNCTION _()BEGIN ATOMIC\nCREATE FUNCTION f()BEGIN ATOMIC END;END",
+            "CREATE FUNCTION f() BEGIN ATOMIC SELECT 1; CREATE FUNCTION g() BEGIN ATOMIC SELECT 2; END; SELECT 3; END;",
+        ] {
+            Tester::from(format!("{function}\nSELECT 1;").as_str())
+                .assert_no_errors()
+                .expect_statements(vec![function, "SELECT 1;"]);
+        }
+    }
+
+    /// `case` is a column label without `AS` after an expression, and opens no `CASE ... END`
+    /// block there, which took every statement up to the next `end`.
+    #[test]
+    fn case_as_a_bare_label() {
+        for (first, next) in [
+            ("select x case", "select a from t"),
+            ("select x case;", "select a from t;"),
+            ("select f(x) case", "update t set a = 1"),
+            ("select 'a' case", "select case when a then 1 end from t"),
+            (
+                "CREATE FUNCTION e() BEGIN ATOMIC SELECT x case; END;",
+                "SELECT 1;",
+            ),
+        ] {
+            Tester::from(format!("{first}\n{next}").as_str()).expect_statements(vec![first, next]);
+        }
+    }
+
+    /// A keyword that is an expression on its own, like `null` or `current_user`, is an operand
+    /// too, so a `case` after it is a column label. It took the statements after it up to the
+    /// next `end`, across `;`. Found by the grammar's rule-pair sentences.
+    #[test]
+    fn case_as_a_bare_label_after_a_keyword_operand() {
+        for (first, next) in [
+            ("select null case", "select 1"),
+            ("select null case;", "select a from t;"),
+            ("select true case", "update t set a = 1"),
+            ("select false case;", "select 1;"),
+            ("select current_date case", "select 1"),
+            ("select current_user case;", "select 1;"),
+            ("select localtimestamp case", "select 1"),
+        ] {
+            Tester::from(format!("{first}\n{next}").as_str()).expect_statements(vec![first, next]);
+        }
+    }
+
+    /// A `;` outside `BEGIN ATOMIC` ends the statement even in a `CASE`, as no expression holds a
+    /// `;`. A `case` after a keyword that is a name, e.g. `before`, or after `default` opened a
+    /// block that took the statements after it up to the next `end`, and so did a `CASE` still
+    /// being written.
+    #[test]
+    fn semicolon_ends_an_open_case() {
+        for (first, next) in [
+            ("select before case;", "select 1;"),
+            ("select default case;", "update t set a = 1;"),
+            ("select case when a\nselect 1;", "select 2;"),
+        ] {
+            Tester::from(format!("{first}\n{next}").as_str()).expect_statements(vec![first, next]);
+        }
+    }
+
+    /// A statement keyword after a finished statement ends an open `CASE` outside `BEGIN
+    /// ATOMIC`, as a statement that ends in an open `CASE` doesn't parse. A `case` after a keyword
+    /// that is a name, e.g. the column `int` in `select#int case`, opened a block that took the
+    /// statement after it up to the next `;`. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn statement_keyword_ends_an_open_case() {
+        for (first, next) in [
+            ("select#int case", "SELECT ''"),
+            ("select before case from t", "select 1;"),
+            ("select before case", "create table t ();"),
+            ("select class case", "INSERT INTO t SELECT 1;"),
+            ("select before case from t", "update t set a = 1"),
+            ("select before case", "delete from t;"),
+            ("select before case", "alter table t add c int;"),
+            (
+                "select before case",
+                "with x as (select 1) select * from x;",
+            ),
+            (
+                "select case when a then b end case",
+                "insert into t select 1;",
+            ),
+        ] {
+            Tester::from(format!("{first}\n{next}").as_str()).expect_statements(vec![first, next]);
+        }
+        for sql in [
+            "select case when insert then 1 end from t;",
+            "select case when update between 1 and 2 then 1 end from t;",
+            "select case when a\ninsert into t select 1;",
+        ] {
+            Tester::from(sql).assert_single_statement();
+        }
+        Tester::from("select case when a in (select 1) then (select 2) end from t\nselect 1")
+            .expect_statements(vec![
+                "select case when a in (select 1) then (select 2) end from t",
+                "select 1",
+            ]);
     }
 
     #[test]
@@ -972,6 +1787,55 @@ SELECT 1",
     fn insert_with_select() {
         Tester::from("\ninsert into tbl (id) select 1\n\nselect 3")
             .expect_statements(vec!["insert into tbl (id) select 1", "select 3"]);
+    }
+
+    /// `TABLE u` is a query, so it's the query of an `INSERT INTO`, and a `SELECT` after it starts
+    /// a statement. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn insert_with_table() {
+        for insert in [
+            "insert into t table u",
+            "insert into t (a) table u",
+            "insert into t table only u",
+            "insert into t table u *",
+            "insert into t overriding system value table s.u",
+            "with c as (select 1) insert into t table u",
+            "insert into t (table u)",
+            "with c as (select 1) (table u)",
+            "create table t as table u",
+        ] {
+            Tester::from(format!("{insert}\nselect a").as_str())
+                .expect_statements(vec![insert, "select a"]);
+        }
+        Tester::from("insert into s.table select 1")
+            .expect_statements(vec!["insert into s.table select 1"]);
+    }
+
+    /// `TABLE u` or `VALUES (...)` after CTEs is the query of a statement that takes one, so a
+    /// `SELECT` after it starts a statement. Found by `LrParser::rule_chain_sentences`.
+    #[test]
+    fn embedded_cte_query_without_query_keyword() {
+        for query in ["table u", "values (1)", "values (1) order by 1"] {
+            for statement in [
+                "create view v as",
+                "create table t as",
+                "create materialized view v as",
+                "prepare p as",
+                "declare c cursor for",
+                "create rule r as on insert to t do also",
+                "insert into t",
+                "insert into t (a)",
+                "insert into t overriding user value",
+            ] {
+                let statement = format!("{statement} with c as (select 1) {query}");
+                Tester::from(format!("{statement}\nselect a").as_str())
+                    .expect_statements(vec![statement.as_str(), "select a"]);
+            }
+        }
+        // A column `values` of `SEARCH` is no query.
+        let search = "create view v as with recursive c (values) as (select 1) \
+                      search depth first by values set s select 1";
+        Tester::from(search).expect_statements(vec![search]);
     }
 
     #[test]
@@ -1691,6 +2555,22 @@ VALUES
         Tester::from("\\copy t from stdin\n1\n\\.\nselect 1;").expect_statements(vec!["select 1;"]);
     }
 
+    /// psql reads the rest of a COPY's line after its data, so the `x` starts its next statement,
+    /// and the second COPY, which the splitter starts at the data, is no `COPY … FROM STDIN` for
+    /// psql: no data follows its `;`. The `;` is in `BEGIN ATOMIC`, so the statement goes on to
+    /// the blank line and the string with a `\.` line in it, where the recovery cuts it. Lexed on
+    /// their own, its pieces mustn't read COPY data after the `;` either (fuzz round 112).
+    #[test]
+    fn no_copy_data_after_a_copy_that_is_no_statement_start_for_psql() {
+        Tester::from("copy t from stdin; x\n\\.\ncopy t from stdin\n\nbegin atomic;\n) '\n\\.\n'")
+            .expect_statements(vec![
+                "copy t from stdin;",
+                "x",
+                "copy t from stdin",
+                "begin atomic;\n) '\n\\.\n'",
+            ]);
+    }
+
     // --- Blank lines inside a statement (issue #784) --------------------------
 
     /// A blank line inside a FROM clause is not a statement boundary.
@@ -1775,6 +2655,95 @@ VALUES
     fn blank_line_splits_when_both_halves_are_valid_statements() {
         Tester::from("SELECT a FROM t\n\nBEGIN;")
             .expect_statements(vec!["SELECT a FROM t", "BEGIN;"]);
+    }
+
+    /// `SELECT delete FROM t` parses, but `RETURNING x` after the blank line doesn't start a
+    /// statement: the only reading of the text is `SELECT` and a `DELETE` across the blank line.
+    #[test]
+    fn blank_line_in_a_statement_at_a_held_keyword() {
+        Tester::from("SELECT DELETE FROM t\n\nRETURNING x")
+            .expect_statements(vec!["SELECT", "DELETE FROM t\n\nRETURNING x"]);
+        Tester::from("SELECT INSERT INTO t VALUES (1)\n\n-- c\nRETURNING x;").expect_statements(
+            vec!["SELECT", "INSERT INTO t VALUES (1)\n\n-- c\nRETURNING x;"],
+        );
+    }
+
+    /// A `(` that's never closed ends its statement at a blank line before a statement keyword,
+    /// and the text after it is split as on its own, a blank line in a statement included.
+    #[test]
+    fn unclosed_parenthesis_ends_at_a_blank_line_before_a_statement_keyword() {
+        Tester::from(
+            "insert into t (id, name) values (1,\n\ncreate table u (id int);\n\nselect 1;",
+        )
+        .expect_statements(vec![
+            "insert into t (id, name) values (1,",
+            "create table u (id int);",
+            "select 1;",
+        ]);
+        Tester::from("insert into t values (1,\n\ngrant select on t to r;")
+            .expect_statements(vec!["insert into t values (1,", "grant select on t to r;"]);
+        Tester::from("select * from t where id in (1, 2\n\nselect b\n\nfrom u;").expect_statements(
+            vec!["select * from t where id in (1, 2", "select b\n\nfrom u;"],
+        );
+        Tester::from("with x as (\nselect 1\n\nselect * from x;")
+            .expect_statements(vec!["with x as (\nselect 1", "select * from x;"]);
+    }
+
+    /// A blank line in a parenthesis that's closed, or not before a statement keyword, keeps the
+    /// statement whole, and so does a statement keyword after a single line break.
+    #[test]
+    fn parenthesis_stays_whole_without_a_blank_line_before_a_statement_keyword() {
+        Tester::from("select * from t where id in (\n\nselect id from u\n);")
+            .assert_single_statement()
+            .assert_no_errors();
+        Tester::from("select f(1,\n\nselect 2) frm t;").assert_single_statement();
+        Tester::from("create table t (\nid int,\n\nname text").assert_single_statement();
+        Tester::from("insert into t values (1,\n\nx, select 2").assert_single_statement();
+        Tester::from("insert into t values (1,\ncreate table u (id int);\nselect 1;")
+            .assert_single_statement();
+    }
+
+    /// Only the innermost open `(` counts: a blank line in a parenthesis that's closed keeps it
+    /// whole, even in one that isn't.
+    #[test]
+    fn unclosed_nested_parentheses() {
+        Tester::from("select f(g(1,\n\nselect 2;")
+            .expect_statements(vec!["select f(g(1,", "select 2;"]);
+        Tester::from("select f((1,\n\nselect 2), 3,\n\nselect 4;")
+            .expect_statements(vec!["select f((1,\n\nselect 2), 3,", "select 4;"]);
+    }
+
+    /// The keywords a statement can start with are those that Postgres' grammar reads first.
+    #[test]
+    fn first_keywords_are_those_the_grammar_reads_first() {
+        let first: Vec<SyntaxKind> = pgls_tokenizer::Keyword::ALL
+            .iter()
+            .filter(|keyword| {
+                pgls_query::LrParser::tokens(keyword.name).is_some_and(|tokens| {
+                    matches!(tokens[..], [(token, _)] if pgls_query::LrParser::new().can_shift(token))
+                })
+            })
+            .map(|keyword| Lexer::without_copy_data(keyword.name).lex().kind(0))
+            .collect();
+        assert_eq!(first, Splitter::FIRST_KEYWORDS);
+    }
+
+    /// `where exists` and `where f` parse, the name being a column, and so does `(select 1);`,
+    /// but Postgres reads a `(` after a blank line as the subquery of `EXISTS` or the arguments
+    /// of a call. A line comment before the blank line changes nothing.
+    #[test]
+    fn blank_line_before_a_parenthesis() {
+        for sql in [
+            "select * from p where exists\n\n  (select 1);",
+            "select * from p t1 where exists-- x\n\n  (select 1 from p t2 where t1.a = t2.a);",
+            "select * from p where not exists -- x\n-- y\n\n  (select 1);",
+            "select * from p where f\n\n  ((select true));",
+            "select greatest\n\n  ((select 1));",
+        ] {
+            Tester::from(sql)
+                .assert_single_statement()
+                .assert_no_errors();
+        }
     }
 
     /// `alter`, `insert`, `update` and `delete` are unreserved, so they can name a column or a
@@ -1876,6 +2845,157 @@ VALUES
         Tester::from("select *\nalter table t add c int;")
             .expect_statements(vec!["select *", "alter table t add c int;"])
             .assert_no_errors();
+    }
+
+    /// An `insert` after an operator or a `,` is a column, not an `INSERT INTO` whose query the
+    /// `select` after it would be: the `select` starts a statement. Found by the
+    /// `splitter_vs_parser` fuzz target.
+    #[test]
+    fn select_after_an_insert_that_is_an_operand() {
+        for (first, next) in [
+            ("SELECT-insert into x", "select"),
+            ("SeLECT g%insert into t", "select"),
+            ("select a,insert into f", "select"),
+            ("INSERT INTO tbl SELECT 1, 2, \nINSERT INTO tbl", "SELECT 1"),
+        ] {
+            Tester::from(format!("{first}\n{next}").as_str())
+                .expect_statements(vec![first, next])
+                .assert_no_errors();
+        }
+        // Also after a statement that doesn't parse, where the `select`s start statements, even
+        // one whose `insert` after an operator starts a statement, which cut every statement
+        // there at its `insert`.
+        for (before, first, next) in [
+            ("c", "select e%insert into t", "select"),
+            ("c\nselect", "select e%insert into t", "select"),
+            ("c\nselect", "select e+insert into t", "select 1"),
+            ("-\ninsert into t select", "SELECT-insert into t", "select"),
+            (
+                "select -\ninsert into t values (1)",
+                "select x - insert into u",
+                "select 2",
+            ),
+        ] {
+            Tester::from(format!("{before}\n{first}\n{next}").as_str())
+                .expect_statements(before.lines().chain([first, next]).collect());
+        }
+    }
+
+    /// An `insert` after `AS` is a column label, which makes the statement a SELECT INTO, so the
+    /// `select` after it starts a statement, also in a view or a prepared statement. Only the
+    /// `AS` of `PREPARE p AS` comes before an INSERT. Found by the `splitter_vs_parser` fuzz
+    /// target.
+    #[test]
+    fn select_after_an_insert_that_is_a_column_label() {
+        for (first, next) in [
+            (
+                "SELECT unistr('wrong: \\db99\\0061')as\nINSERT INTO combocidtest",
+                "SELECT 1 LIMIT 0;",
+            ),
+            ("select 1 as insert into t", "with x as (select 1) select 2"),
+            ("create view v as select 1 as insert into t", "select"),
+            ("prepare p as select 1 as insert into t", "select"),
+            (
+                "prepare p as with x as (select 1) select 1 as insert into t",
+                "select",
+            ),
+            (
+                "prepare p as insert into t select 1 as insert into u",
+                "select",
+            ),
+            ("select t.as insert into u", "select"),
+        ] {
+            Tester::from(format!("{first}\n{next}").as_str())
+                .expect_statements(vec![first, next])
+                .assert_no_errors();
+        }
+        for sql in [
+            "prepare p as insert into t\nselect 1",
+            "prepare p (int) as\n  insert into t select $1",
+        ] {
+            Tester::from(sql)
+                .expect_statements(vec![sql])
+                .assert_no_errors();
+        }
+    }
+
+    /// Once a keyword after an operand starts a statement, a later one can be an operand of a
+    /// statement after it: the `with` after `.` starts a statement, but the `insert` after `%`
+    /// is a column of the `SELECT INTO`. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn operand_keyword_after_a_statement_cut_at_one() {
+        for between in ["\n", ";\n"] {
+            let select = format!("select{between}");
+            Tester::from(
+                format!(".with x as (select 1) cycle (1;\n{select}select s%insert into t\nselect")
+                    .as_str(),
+            )
+            .expect_statements(vec![
+                ".",
+                "with x as (select 1) cycle (1;",
+                select.trim_end(),
+                "select s%insert into t",
+                "select",
+            ]);
+        }
+    }
+
+    /// Past [`OPERAND_KEYWORD_PARSES_MAX`] parses in a range, the rest is cut at every keyword
+    /// after an operand: each `delete` after `+` would be a column of the `UPDATE`, but takes a
+    /// parse to find out.
+    #[test]
+    fn operand_keywords_beyond_the_parses_of_a_range() {
+        let statement = |deletes: usize| {
+            format!(
+                "update t set a = {}",
+                "b + delete from t where a = ".repeat(deletes)
+            )
+        };
+        let within = statement(OPERAND_KEYWORD_PARSES_MAX / 2);
+        let (tester, logs) = Tester::with_logs(&within);
+        tester.assert_single_statement();
+        assert!(!logs.contains("operand at a statement of"), "{logs}");
+
+        let beyond = statement(OPERAND_KEYWORD_PARSES_MAX + 1);
+        let (tester, logs) = Tester::with_logs(&beyond);
+        tester.expect_statements(
+            std::iter::once("update t set a = b +")
+                .chain(std::iter::repeat_n(
+                    "delete from t where a = b +",
+                    OPERAND_KEYWORD_PARSES_MAX,
+                ))
+                .chain(["delete from t where a ="])
+                .collect(),
+        );
+        assert!(
+            logs.contains(&format!("beyond {OPERAND_KEYWORD_PARSES_MAX} parses")),
+            "{logs}"
+        );
+    }
+
+    /// A statement longer than [`OPERAND_KEYWORD_STATEMENT_LEN_MAX`] isn't parsed: it's cut at
+    /// its keywords after an operand, like the `insert` after `%`, a column of the `SELECT INTO`.
+    #[test]
+    fn operand_keywords_in_a_statement_beyond_the_length() {
+        let statement = |columns: usize| format!("select {}e%insert into t", "e, ".repeat(columns));
+        let within = statement(100);
+        let (tester, logs) = Tester::with_logs(&format!("c\n{within}\nselect"));
+        tester.expect_statements(vec!["c", &within, "select"]);
+        assert!(!logs.contains("operand at a statement of"), "{logs}");
+
+        let beyond = statement(OPERAND_KEYWORD_STATEMENT_LEN_MAX / 3);
+        assert!(beyond.len() > OPERAND_KEYWORD_STATEMENT_LEN_MAX);
+        let (tester, logs) = Tester::with_logs(&format!("c\n{beyond}\nselect"));
+        let (select, insert) = beyond.split_at(beyond.len() - "insert into t".len());
+        tester.expect_statements(vec!["c", select, insert, "select"]);
+        assert!(
+            logs.contains(&format!(
+                "at a statement of {} bytes, beyond {OPERAND_KEYWORD_PARSES_MAX} parses or \
+                 {OPERAND_KEYWORD_STATEMENT_LEN_MAX} bytes",
+                beyond.len()
+            )),
+            "{logs}"
+        );
     }
 
     /// Next to a `.` a keyword is a name, even a reserved one: a column label after it, a
@@ -1990,6 +3110,30 @@ VALUES
             .assert_no_errors();
     }
 
+    /// A keyword that needs an operand elsewhere can be a column label that ends a finished
+    /// statement, like `when` in `select d when`, so a statement keyword after it starts a
+    /// statement, also before a blank line. The `SELECT` after it is the query of the `INSERT`, as
+    /// in `insert into e`, a blank line and `SELECT` on their own. Where the keyword is an
+    /// operand, like the column `insert` of the `SELECT INTO` after `and`, it stays one. Found by
+    /// the fuzz target `splitter_vs_parser`.
+    #[test]
+    fn statement_keyword_after_a_label_that_ends_a_statement() {
+        for label in [
+            "when", "else", "not", "in", "is", "between", "distinct", "using", "join", "set", "by",
+            "table",
+        ] {
+            Tester::from(format!("SELECT D {label} insert into e\n\nSELECT").as_str())
+                .expect_statements(vec![
+                    &format!("SELECT D {label}"),
+                    "insert into e\n\nSELECT",
+                ]);
+        }
+        Tester::from("insert into e\n\nSELECT").assert_single_statement();
+        Tester::from("select d and insert into e;")
+            .expect_statements(vec!["select d and insert into e;"])
+            .assert_no_errors();
+    }
+
     #[test]
     fn cte_after_terminated_create_stays_attached_to_insert() {
         Tester::from(
@@ -2038,6 +3182,50 @@ VALUES
             .expect_statements(vec!["CREATE SCHEMA s", "CREATE TABLE t (a int);"]);
     }
 
+    /// Only a table, index, sequence, trigger or view is an element of a schema; any other
+    /// `CREATE` after a `CREATE SCHEMA` starts a statement.
+    #[test]
+    fn create_schema_before_create_that_is_no_element() {
+        Tester::from("CREATE SCHEMA A\nCREATE SCHEMA A")
+            .expect_statements(vec!["CREATE SCHEMA A", "CREATE SCHEMA A"]);
+        Tester::from("CREATE SCHEMA s CREATE OR REPLACE FUNCTION f() RETURNS int RETURN 1;")
+            .expect_statements(vec![
+                "CREATE SCHEMA s",
+                "CREATE OR REPLACE FUNCTION f() RETURNS int RETURN 1;",
+            ]);
+        assert_splits_like_psql(&[
+            "CREATE SCHEMA s CREATE LOCAL TEMP TABLE t (a int) CREATE UNLOGGED SEQUENCE q;",
+            "CREATE SCHEMA s CREATE OR REPLACE RECURSIVE VIEW v (a) AS SELECT 1 CREATE CONSTRAINT TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();",
+        ]);
+    }
+
+    /// `CREATE TABLE ... AS` is no element of a schema, unlike `CREATE TABLE t (...)`, `OF` and
+    /// `PARTITION OF`.
+    #[test]
+    fn create_schema_before_create_table_as() {
+        Tester::from("CREATE SCHEMA I CREATE TABLE c AS select")
+            .expect_statements(vec!["CREATE SCHEMA I", "CREATE TABLE c AS select"]);
+        for (schema, table) in [
+            (
+                "CREATE SCHEMA AUTHORIZATION r",
+                "CREATE TABLE schema_not_existing.view AS SELECT 1;",
+            ),
+            ("CREATE SCHEMA s", "CREATE UNLOGGED TABLE t AS SELECT 1;"),
+            (
+                "CREATE SCHEMA s",
+                "CREATE TEMP TABLE IF NOT EXISTS c.s.t (a, b) WITH (fillfactor = 70) AS SELECT 1, 2;",
+            ),
+        ] {
+            Tester::from(format!("{schema}\n  {table}").as_str())
+                .expect_statements(vec![schema, table]);
+        }
+        assert_splits_like_psql(&[
+            "CREATE SCHEMA s CREATE TABLE t (a int);",
+            "CREATE SCHEMA s CREATE TABLE IF NOT EXISTS s.t () CREATE TABLE u OF typ;",
+            "CREATE SCHEMA s CREATE TABLE t PARTITION OF p DEFAULT;",
+        ]);
+    }
+
     #[test]
     fn with_that_starts_no_cte() {
         assert_splits_like_psql(&[
@@ -2075,6 +3263,42 @@ VALUES
             &format!("EXPLAIN (COSTS OFF) {cte} SEARCH DEPTH FIRST BY n SET seq\nSELECT * FROM t;"),
             &format!("CREATE VIEW v AS {cte} SEARCH DEPTH FIRST BY n SET seq\nSELECT * FROM t;"),
         ]);
+    }
+
+    /// The query after CTEs can be in parentheses, so a statement keyword after its `)` starts a
+    /// statement, also where the CTEs are in a statement that takes a query, e.g. a view, which
+    /// took the statement after it. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn statement_after_a_cte_query_in_parentheses() {
+        let cte = "with recursive t(n) as (select 1 union all select n + 1 from t)";
+        for first in [
+            "create view v as with c as (select 1) (select 1)".to_string(),
+            format!("create view v as {cte} search depth first by n set s (select * from t)"),
+            format!("create view v as {cte} cycle n set c using p (select * from t)"),
+            format!(
+                "create view v as {cte} search depth first by n set s cycle n set c using p \
+                 (select * from t)"
+            ),
+            format!("prepare p as {cte} (select * from t)"),
+            format!("insert into x {cte} (select * from t)"),
+            format!("{cte} search depth first by n set s (select * from t)"),
+            format!("{cte} cycle n set c using p (select * from t)"),
+            format!("explain {cte} (select * from t)"),
+        ] {
+            Tester::from(format!("{first}\nselect 1;").as_str())
+                .expect_statements(vec![first.as_str(), "select 1;"])
+                .assert_no_errors();
+        }
+        // The query of a CTE is in parentheses after `AS [[NOT] MATERIALIZED]`.
+        for sql in [
+            "create view v as with c as (select 1) select * from c;",
+            "prepare p as with c as materialized (select 1) select * from c;",
+            "create view v as with c as not materialized ((select 1))\nselect * from c;",
+        ] {
+            Tester::from(sql)
+                .expect_statements(vec![sql])
+                .assert_no_errors();
+        }
     }
 
     #[test]
@@ -2179,6 +3403,13 @@ VALUES
                 "insert into t values (1)",
             ),
             ("select x.grant", "create table t (a int)"),
+            ("select 1 as on", "select a from t"),
+            ("set search_path = a, on", "update t set a = 1"),
+            ("alter database d x on", "select a from t"),
+            (
+                "create database d with owner r x on",
+                "insert into t values (1)",
+            ),
             (
                 "alter text search configuration c add mapping for word with recursive",
                 "select a from t",
@@ -2199,6 +3430,23 @@ VALUES
         ]);
     }
 
+    /// A statement keyword after the `ALL` or `DISTINCT` of a set operation continues the
+    /// statement without a parse, so the statement's parses are left for the keyword after a
+    /// finished one. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn statement_keyword_after_set_operations() {
+        for first in [
+            "SELECT UNION SELECT UNION SELECT UNION SELECT UNION SELECT ALL",
+            "SELECT UNION ALL SELECT UNION ALL SELECT UNION ALL SELECT UNION ALL SELECT ALL",
+            "SELECT 1 INTERSECT DISTINCT SELECT 2 EXCEPT ALL SELECT 3 UNION DISTINCT SELECT 4 \
+             UNION ALL SELECT x.union all",
+        ] {
+            Tester::from(format!("{first} SELECT").as_str())
+                .expect_statements(vec![first, "SELECT"])
+                .assert_no_errors();
+        }
+    }
+
     /// `BEGIN` before a statement keyword is a transaction that misses its `;`.
     #[test]
     fn begin_without_semicolon() {
@@ -2207,6 +3455,15 @@ VALUES
                 .expect_statements(vec!["BEGIN", next])
                 .assert_no_errors();
         }
+    }
+
+    /// Outside `BEGIN ATOMIC`, `begin` is a name, so it opens no block up to an `END`.
+    #[test]
+    fn begin_as_a_name() {
+        Tester::from("SELECT begin i SELECT").expect_statements(vec!["SELECT begin i", "SELECT"]);
+        Tester::from("SELECT begin FROM t;\nSELECT 1;")
+            .expect_statements(vec!["SELECT begin FROM t;", "SELECT 1;"])
+            .assert_no_errors();
     }
 
     #[test]
@@ -2342,10 +3599,19 @@ VALUES
         "case when true then 1 end",
     ];
 
-    fn document(rng: &mut Rng, statements: usize) -> String {
+    /// `statements` random statements of [`STATEMENTS`]. Without `meta_commands`, none is a psql
+    /// meta-command, which ends the statement before it for the lexer too, parentheses and all:
+    /// then a `(` typed above a COPY can hide its data.
+    fn document(rng: &mut Rng, statements: usize, meta_commands: bool) -> String {
         let mut sql = String::new();
-        for _ in 0..statements {
-            sql.push_str(STATEMENTS[rng.below(STATEMENTS.len())]);
+        let mut added = 0;
+        while added < statements {
+            let statement = STATEMENTS[rng.below(STATEMENTS.len())];
+            if !meta_commands && statement.contains('\\') && !statement.starts_with("copy") {
+                continue;
+            }
+            added += 1;
+            sql.push_str(statement);
             sql.push_str(["\n", "\n\n", " "][rng.below(3)]);
         }
         sql
@@ -2463,6 +3729,255 @@ VALUES
         }
     }
 
+    /// The first pass of the region looks past its end: `with` at the end of the text starts a
+    /// CTE, so it cuts `with` off `select-select with`, which the whole text keeps in one range
+    /// before `alter table`. `with` is cut out of that range by the recovery.
+    #[test]
+    fn split_edited_keeps_the_ranges_of_the_first_pass_at_the_end_of_the_region() {
+        let old = "-select\nwith s()select-select with\nalter table";
+        let new = "-select\nwith\rs()select-select with\nalter table";
+        let previous = split(old);
+        assert_eq!(split_edited(old, &previous, new), split(new));
+    }
+
+    /// Whether a `(` is closed depends on all the text after it, so a `)` that closes the
+    /// unclosed `(` of the INSERT from a statement after the region splits the whole file. Other
+    /// changes around it split only the region, a `)` in the INSERT itself included.
+    #[test]
+    fn split_edited_around_an_unclosed_parenthesis() {
+        let old = "select 1;\n\nselect 2;\n\nselect 3;\n\ninsert into t (id, name) values (1,\n\n\
+                   select 4;\n\nselect 5;\n\nselect 6;\n\nselect 7 from t;\n\nselect 8;\n";
+        let previous = split(old);
+        for (new, incremental) in [
+            (old.replace("from t", "from tx"), true),
+            (old.replace("from t", "from t()"), true),
+            (old.replace("values (1,", "values (1, 2"), true),
+            (old.replace("select 1;", "select (1;"), true),
+            (old.replace("select 2;", "select 2 values (;"), true),
+            (old.replace("values (1,", "values (1)"), true),
+            (old.replace("from t", "from t)"), false),
+        ] {
+            assert_eq!(split_edited(old, &previous, &new), split(&new), "{new}");
+            assert_eq!(
+                split_region(old, &previous, &new).is_some(),
+                incremental,
+                "{new:?}"
+            );
+        }
+    }
+
+    /// Like psql, the lexer reads no COPY data after a `(` that's never closed, even where the
+    /// splitter ends the statement of the `(` at a blank line, see [`Splitter::parenthesis`]. So
+    /// typing one above COPY data turns it into statements, and `split_edited` splits all of the
+    /// text, though the statements before the COPY don't change.
+    #[test]
+    fn no_copy_data_after_an_unclosed_parenthesis() {
+        let old = "select é, 😀 from t\rwhere x = 1;\rselect 1;\nupdate t set x = 1\n\nselect 2;\n\
+                   update t set x = 1\n\nselect 2;\nselect 1;\ncopy t from stdin;\n1\n\\.\n";
+        let new = old.replacen("update", "(pdate", 1);
+        Tester::from(new.as_str()).expect_statements(vec![
+            "select é, 😀 from t\rwhere x = 1;",
+            "select 1;",
+            "(pdate t set x = 1",
+            "select 2;",
+            "update t set x = 1",
+            "select 2;",
+            "select 1;",
+            "copy t from stdin;",
+            "1",
+        ]);
+        let previous = split(old);
+        assert_eq!(previous.copy_data.len(), 1);
+        assert_eq!(split_edited(old, &previous, &new), split(&new));
+
+        // The same with the `(` of the first statement, whose `)` an edit deletes. The `${...}`
+        // of a migration tool's placeholders, as written, hold no parenthesis.
+        let old = "insert into t values (${A}, ${B:-x});\nselect 1;\nselect x from t where y = 'é😀';\r\n\
+                   select 1;\nselect 1;\ncreate function f() returns int language sql as $$ select 1; select 2 $$;\n\
+                   copy t from stdin;\n1\n\\.\n";
+        let new = old.replacen("});", "update t set x = 1\n\nselect 2;\n;", 1);
+        let previous = split(old);
+        assert_eq!(previous.copy_data.len(), 1);
+        let expected = split(&new);
+        assert!(expected.copy_data.is_empty());
+        assert_eq!(
+            expected.paren_signatures.first(),
+            Some(&ParenSignature { close: 0, open: 1 })
+        );
+        assert_eq!(split_edited(old, &previous, &new), expected);
+
+        // The same with a `(` and a blank line typed at the start of the text. Found by the
+        // `split_edited` search of the Nightly of 2026-12-13, before #1775.
+        let old = "create;a;copy from stdin;\n\\.";
+        let new = format!("(\n\n{old}");
+        let previous = split(old);
+        assert_eq!(split_edited(old, &previous, &new), split(&new));
+    }
+
+    /// The parentheses typed above COPY data that keep it data: a `)` that closes no `(`, and a
+    /// `(` that a meta-command after it closes for the lexer. [`split_edited`] splits only the
+    /// statements around them.
+    #[test]
+    fn split_edited_above_copy_data_that_stays_data() {
+        let old = "select 1;\n\nselect 2;\n\nupdate t set x = 1 where y = 2;\n\nselect 3;\n\\set x 1\n\
+                   select 4;\n\nselect 5;\ncopy t from stdin;\n1\n\\.\nselect 6;\n";
+        let previous = split(old);
+        assert_eq!(previous.copy_data.len(), 1);
+        for new in [
+            old.replacen("where", ")where", 1),
+            old.replacen("where", "(where", 1),
+        ] {
+            let expected = split(&new);
+            assert_eq!(expected.copy_data.len(), 1, "{new}");
+            assert_eq!(
+                split_region(old, &previous, &new).as_ref(),
+                Some(&expected),
+                "{new}"
+            );
+        }
+    }
+
+    /// Parentheses typed above COPY data, which the lexer reads only after a COPY outside
+    /// parentheses. [`split_edited_is_split`] rarely gets there: its meta-commands end a
+    /// statement for the lexer, parentheses and all, and its other edits pile up parentheses
+    /// that close a typed `(` or hide the COPY data before it's typed. Here a meta-command closes
+    /// the parentheses before it for the lexer.
+    #[test]
+    fn split_edited_above_copy_data_is_split() {
+        const PARTS: &[&str] = &[
+            "select 1;",
+            "update t set x = 1",
+            "insert into t (id) values (1);",
+            "select f(1,\n\n2);",
+            "copy t from stdin;\n1\tx\n\\.\n",
+            "\\set x 1\n",
+            // psql reads on after the data, so the second COPY is none, and the `\.` is in a string.
+            "copy t from stdin; select 1\n1\tx\n\\.\ncopy t from stdin begin atomic;\n\nselect f('\n\\.\n'); end;",
+        ];
+        const TYPED: &[&str] = &["(", ")", "\n\n", "select 2;", ";", "x", ""];
+        let seed =
+            std::env::var("SPLIT_SEED").map_or(0x2545_f491_4f6c_dd1d, |seed| seed.parse().unwrap());
+        let mut rng = Rng(seed);
+        let mut incremental_edits = 0;
+        for document_index in 0..20 {
+            let mut sql = String::new();
+            for _ in 0..30 {
+                sql.push_str(PARTS[rng.below(PARTS.len())]);
+                sql.push_str(["\n", "\n\n"][rng.below(2)]);
+            }
+            let mut previous = split(&sql);
+            for _ in 0..50 {
+                let at = char_boundary(&sql, rng.below(sql.len() + 1));
+                let end = char_boundary(&sql, (at + rng.below(2)).min(sql.len()));
+                let new = format!(
+                    "{}{}{}",
+                    &sql[..at],
+                    TYPED[rng.below(TYPED.len())],
+                    &sql[end..]
+                );
+                let expected = split(&new);
+                let edited = split_edited(&sql, &previous, &new);
+                assert_eq!(
+                    edited, expected,
+                    "document {document_index}, from\n{sql:?}\nto\n{new:?}"
+                );
+                incremental_edits += usize::from(split_region(&sql, &previous, &new).is_some());
+                sql = new;
+                previous = edited;
+            }
+        }
+        println!("{incremental_edits} of 1000 edits split incrementally");
+    }
+
+    /// Typing a statement above another one: while the typed one doesn't parse, the first pass
+    /// holds back the `create` after it, and the recovery cuts `create table` out of their range
+    /// again. So whether `create table` starts a range of the first pass flips at almost every
+    /// keystroke, and the region lines up only from the statement after it.
+    #[test]
+    fn split_edited_typing_above_a_statement() {
+        let typed = "select a.id from t where a.id = 1;";
+        let (before, after) = (
+            "select 1;\n\nselect 2;\n\nselect 3;\n\n",
+            "\ncreate table t (id int);\n\nselect 4;\n\nselect 5;\n\nselect 6;\n",
+        );
+        let mut old = format!("{before}{after}");
+        let mut previous = split(&old);
+        for end in 1..=typed.len() {
+            let new = format!("{before}{}{after}", &typed[..end]);
+            let expected = split(&new);
+            assert_eq!(
+                split_region(&old, &previous, &new).as_ref(),
+                Some(&expected),
+                "{new:?}"
+            );
+            (old, previous) = (new, expected);
+        }
+    }
+
+    /// The first letter of a word typed after `select ` extends the statement `select`, which
+    /// ends before the space, as typing right after `select` does.
+    #[test]
+    fn split_edited_new_word() {
+        let old = "select 1;\n\nselect 2;\n\nselect \n\nselect 3;\n\nselect 4;\n";
+        let previous = split(old);
+        let new = old.replace("select \n", "select a\n");
+        let expected = split(&new);
+        assert_eq!(
+            split_region(old, &previous, &new).as_ref(),
+            Some(&expected),
+            "{new:?}"
+        );
+    }
+
+    /// Typing each of [`STATEMENTS`] character by character into a document splits only the
+    /// statements around it, but for the keystrokes that touch a quote, a comment or psql input,
+    /// and those of a COPY, whose region holds one. [`split_edited_is_split`]'s random edits fall
+    /// back for those, and for unmatched parentheses, so they don't show how often typing does.
+    #[test]
+    fn split_edited_typing_statements() {
+        let document: Vec<&str> = STATEMENTS
+            .iter()
+            .filter(|statement| !statement.contains('\\'))
+            .take(10)
+            .copied()
+            .collect();
+        let (before, after) = document.split_at(5);
+        let mut keystrokes = 0;
+        let mut incremental = 0;
+        for typed in STATEMENTS {
+            for separator in ["\n\n", "\n"] {
+                let before = format!("{}\n\n", before.join("\n\n"));
+                let after = format!("{separator}{}\n", after.join("\n\n"));
+                let mut old = format!("{before}{after}");
+                let mut previous = split(&old);
+                for (at, typed_char) in typed.char_indices() {
+                    let end = at + typed_char.len_utf8();
+                    let new = format!("{before}{}{after}", &typed[..end]);
+                    let region = split_region(&old, &previous, &new);
+                    let expected = split(&new);
+                    if let Some(region) = &region {
+                        assert_eq!(region, &expected, "{new:?}");
+                    }
+                    let touches_lexer_state = typed[..end]
+                        .bytes()
+                        .rev()
+                        .take(2)
+                        .any(|byte| LEXER_STATE_BYTES.contains(&byte));
+                    if !touches_lexer_state && !typed.starts_with("copy") {
+                        keystrokes += 1;
+                        incremental += usize::from(region.is_some());
+                    }
+                    (old, previous) = (new, expected);
+                }
+            }
+        }
+        println!("{incremental} of {keystrokes} keystrokes split incrementally");
+        assert!(
+            incremental * 100 >= keystrokes * 95,
+            "{incremental} of {keystrokes}"
+        );
+    }
+
     #[test]
     fn split_edited_is_split() {
         let seed =
@@ -2472,7 +3987,7 @@ VALUES
         let mut rng = Rng(seed);
         let mut incremental_edits = 0;
         for document_index in 0..10 {
-            let mut sql = document(&mut rng, 60);
+            let mut sql = document(&mut rng, 60, document_index % 2 == 0);
             let mut previous = split(&sql);
             for _ in 0..edits / 10 {
                 // Sometimes two edits at once, which the region has to cover together.
@@ -2491,10 +4006,13 @@ VALUES
                 previous = edited;
             }
         }
-        // Most edits are split incrementally; the others fall back to a full split.
+        // Most edits are split incrementally; the others fall back to a full split. 30% rather
+        // than a third: the random `(` and `)` pile up unmatched parentheses over the edits of a
+        // document, which a real file doesn't, and a change that closes a `(` before the region
+        // or opens one that a `)` after it closes is split in full.
         println!("{incremental_edits} of {edits} edits split incrementally");
         assert!(
-            incremental_edits > edits / 3,
+            incremental_edits * 10 > edits * 3,
             "{incremental_edits} of {edits}"
         );
     }

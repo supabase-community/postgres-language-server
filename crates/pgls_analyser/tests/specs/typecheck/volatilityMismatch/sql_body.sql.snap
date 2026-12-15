@@ -1,0 +1,95 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+create table settings (name text, value text);
+
+-- expect_lint/volatilityMismatch
+create function setting(setting_name text) returns text immutable language sql
+  as $$ select value from settings where name = setting_name $$;
+
+-- expect_lint/volatilityMismatch
+create function today_utc() returns timestamptz immutable language sql
+  as $$ select now() $$;
+
+-- An operator of the function: `timestamptz + interval` depends on the time zone.
+-- expect_lint/volatilityMismatch
+create function next_day(t timestamptz) returns timestamptz immutable language sql
+  as $$ select t + interval '1 day' $$;
+
+-- expect_lint/volatilityMismatch
+create function pick() returns float8 stable language sql
+  return random();
+
+-- One finding per statement, at the most volatile call.
+-- expect_lint/volatilityMismatch
+create function noisy() returns float8 immutable begin atomic
+  select random() + extract(epoch from now()) from settings;
+end;
+
+-- Allowed: a STABLE function may read tables and call STABLE functions.
+create function setting_now(setting_name text) returns text stable language sql
+  as $$ select value || now()::text from settings where name = setting_name $$;
+
+create function add_one(n int) returns int immutable language sql
+  as $$ select n + 1 $$;
+
+create function anything() returns float8 language sql
+  as $$ select random() $$;
+
+-- A statement that writes isn't reported here.
+create function bump() returns void stable language sql
+  as $$ insert into settings values ('a', random()::text) $$;
+
+```
+
+# Diagnostics
+lint/volatilityMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × setting is declared IMMUTABLE, but reads a table, which is STABLE.
+  
+  i Postgres may compute a call of an IMMUTABLE function once, while planning, and index expressions keep its results, so they can be outdated.
+  
+  i Declare the function STABLE, and check the functions that call it too.
+  
+
+
+lint/volatilityMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × today_utc is declared IMMUTABLE, but calls now, which is STABLE.
+  
+  i Postgres may compute a call of an IMMUTABLE function once, while planning, and index expressions keep its results, so they can be outdated.
+  
+  i Declare the function STABLE, and check the functions that call it too.
+  
+
+
+lint/volatilityMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × next_day is declared IMMUTABLE, but its operator + is STABLE.
+  
+  i Postgres may compute a call of an IMMUTABLE function once, while planning, and index expressions keep its results, so they can be outdated.
+  
+  i Declare the function STABLE, and check the functions that call it too.
+  
+
+
+lint/volatilityMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × pick is declared STABLE, but calls random, which is VOLATILE.
+  
+  i Postgres may call a STABLE function once for many rows, so the VOLATILE call runs less often than written.
+  
+  i Declare the function VOLATILE, and check the functions that call it too.
+  
+
+
+lint/volatilityMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × noisy is declared IMMUTABLE, but calls random, which is VOLATILE.
+  
+  i Postgres may compute a call of an IMMUTABLE function once, while planning, and index expressions keep its results, so they can be outdated.
+  
+  i Declare the function VOLATILE, and check the functions that call it too.

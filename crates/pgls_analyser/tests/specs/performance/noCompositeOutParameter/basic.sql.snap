@@ -1,0 +1,24 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noCompositeOutParameter
+create type point2 as (x int, y int);
+
+create function bounds(out lower point2, out count int) language plpgsql as $$
+begin
+  lower := row(0, 0);
+  count := 0;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noCompositeOutParameter ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The composite parameter lower is one of several OUT parameters.
+  
+  i Callers can't assign the result with a simple expression, which makes calling the function slow. Make it the only OUT parameter, or return its fields as parameters.

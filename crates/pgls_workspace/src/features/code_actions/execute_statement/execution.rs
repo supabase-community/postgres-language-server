@@ -4,7 +4,7 @@ use futures::{FutureExt, TryStreamExt, channel::oneshot, future};
 use pgls_line_index::offset_of_char_position;
 use pgls_query::NodeEnum;
 use sqlx::{
-    Column, Either, Executor, PgConnection, Row, Statement, ValueRef,
+    Column, Either, Executor, PgConnection, Row, SqlSafeStr, Statement, ValueRef,
     postgres::{PgColumn, PgDatabaseError, PgErrorPosition, PgRow},
 };
 use tracing::instrument::WithSubscriber;
@@ -196,7 +196,9 @@ async fn prepare_session(
         ),
         None => "select pg_backend_pid()".to_string(),
     };
-    conn.fetch_one(sqlx::raw_sql(&query)).await?.try_get(0)
+    conn.fetch_one(sqlx::raw_sql(sqlx::AssertSqlSafe(query)))
+        .await?
+        .try_get(0)
 }
 
 /// Rolls back the transaction that a statement left open and resets the session, like
@@ -266,7 +268,7 @@ async fn collect_result(
 
     // Read the whole result even when it is truncated, so that the statement runs to completion
     // before the session is reset. A query in a cursor stops early instead.
-    let mut results = sqlx::raw_sql(query).fetch_many(&mut *conn);
+    let mut results = sqlx::raw_sql(sqlx::AssertSqlSafe(query)).fetch_many(&mut *conn);
     while let Some(result) = results.try_next().await? {
         match result {
             Either::Left(result) => rows_affected += result.rows_affected(),
@@ -294,7 +296,7 @@ async fn collect_result(
     // Describing the statement tells them apart, unless it affected rows and is thus a command.
     if columns.is_none() && rows_affected == 0 {
         columns = conn
-            .prepare(sql)
+            .prepare(sqlx::AssertSqlSafe(sql).into_sql_str())
             .await
             .ok()
             .map(|statement| column_names(statement.columns()))

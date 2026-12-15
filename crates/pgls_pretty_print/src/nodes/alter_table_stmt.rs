@@ -1,3 +1,4 @@
+use pgls_query::NodeRef;
 use pgls_query::protobuf::{AlterTableStmt, ObjectType};
 
 use super::prelude::*;
@@ -32,6 +33,7 @@ pub(super) fn emit_alter_table_stmt(e: &mut EventEmitter, n: &AlterTableStmt) {
         e.indent_start();
         e.line(LineType::Hard);
 
+        let mut previous = n.relation.as_ref().map(|relation| relation.location);
         for (i, cmd_node) in n.cmds.iter().enumerate() {
             if i > 0 {
                 emit_list_comma(e, Some(cmd_node), ListSeparatorSpacing::Hard);
@@ -42,7 +44,12 @@ pub(super) fn emit_alter_table_stmt(e: &mut EventEmitter, n: &AlterTableStmt) {
                 emit_node(e, cmd_node);
                 continue;
             };
+            if let Some(previous) = previous {
+                super::emit_comments_before_alter_table_cmd(e, cmd, previous);
+            }
             super::emit_alter_table_cmd_of(e, cmd, n.objtype());
+            previous =
+                crate::comments::last_node_location(NodeRef::AlterTableCmd(cmd)).or(previous);
         }
 
         e.indent_end();

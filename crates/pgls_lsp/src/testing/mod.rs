@@ -34,16 +34,19 @@ use tower_lsp_server::jsonrpc::{self, Request, Response};
 use tower_lsp_server::ls_types::{
     ClientCapabilities, CompletionParams, CompletionResponse, DidChangeConfigurationParams,
     DidChangeTextDocumentParams, DidChangeWatchedFilesParams, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, DidSaveTextDocumentParams, FileChangeType, FileEvent,
-    InitializeParams, InitializeResult, InitializedParams, PublishDiagnosticsParams,
-    ShowMessageParams, TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
-    Uri, VersionedTextDocumentIdentifier, WorkspaceFolder,
+    DidOpenTextDocumentParams, FileChangeType, FileEvent, InitializeParams, InitializeResult,
+    InitializedParams, PublishDiagnosticsParams, ShowMessageParams, TextDocumentContentChangeEvent,
+    TextDocumentIdentifier, TextDocumentItem, Uri, VersionedTextDocumentIdentifier,
+    WorkspaceFolder,
 };
 
 use crate::LSPServer;
 use crate::activity::{Activity, Progress};
 
+mod scheduler;
 pub mod simulation;
+
+pub use scheduler::faults::Walk;
 
 /// The client's side of a connection: it sends requests and notifications to the server.
 pub struct Server {
@@ -391,20 +394,6 @@ impl Server {
     ) -> Result<()> {
         self.change_named_document(Self::uri("document.sql"), version, content_changes)
             .await
-    }
-
-    /// Saves `document.sql`, which checks it against the database.
-    pub async fn save_document(&mut self) -> Result<()> {
-        self.notify(
-            "textDocument/didSave",
-            DidSaveTextDocumentParams {
-                text_document: TextDocumentIdentifier {
-                    uri: Self::uri("document.sql"),
-                },
-                text: None,
-            },
-        )
-        .await
     }
 
     pub async fn close_document(&mut self) -> Result<()> {

@@ -9,7 +9,7 @@ update hover_users set name = 'x' returning old.name
 ```
 
 # Hover Results
-### `public.hover_users.name`  
+**`public.hover_users.name`**  
 ```plain  
 text - not null
   

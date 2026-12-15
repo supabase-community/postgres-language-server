@@ -90,14 +90,16 @@ pub struct ExecuteStatementError {
 /// the text as written nor the analysed text with placeholders is what the migration tool runs.
 pub(crate) const PLACEHOLDER_EXECUTION_DISABLED: &str = "The migration tool replaces parts of this statement before it runs it, like goose's `ENVSUB` expansions, so it can't be executed here.";
 
-/// The actions that execute the statements at `cursor`. `disabled_reason` says why statement
-/// execution isn't allowed, if it isn't.
+/// The actions that execute the statements at `cursor`, except those of PL/pgSQL bodies, which
+/// refer to the function's variables. `disabled_reason` says why statement execution isn't
+/// allowed, if it isn't.
 pub(crate) fn execute_statement_actions(
     doc: &Document,
     cursor: TextSize,
     disabled_reason: Option<String>,
 ) -> Vec<CodeAction> {
     doc.statements_at(cursor)
+        .filter(|stmt| !stmt.is_plpgsql())
         .map(|stmt| {
             let title = format!(
                 "Execute Statement: {}...",

@@ -178,7 +178,7 @@ pr.email - private.users.email (Column)
 pr.id - private.users.id (Column)
 pr.name - private.users.name (Column)
 pr.quoted_column - private.users.quoted_column (Column)
-name - public.names.name (Column)
+names - public.names (Table)
 
 --------------
 
@@ -189,7 +189,6 @@ pr"."email" - private.users.email (Column)
 pr"."id" - private.users.id (Column)
 pr"."name" - private.users.name (Column)
 pr"."quoted_column" - private.users.quoted_column (Column)
-name" - public.names.name (Column)
 
 --------------
 
@@ -200,7 +199,6 @@ pr"."email - private.users.email (Column)
 pr"."id - private.users.id (Column)
 pr"."name - private.users.name (Column)
 pr"."quoted_column - private.users.quoted_column (Column)
-name - public.names.name (Column)
 
 --------------
 
@@ -210,8 +208,6 @@ Results:
 pr"."email - private.users.email (Column)
 pr"."name - private.users.name (Column)
 pr"."quoted_column - private.users.quoted_column (Column)
-name - public.names.name (Column)
-execution_time - public._sqlx_migrations.execution_time (Column)
 
 --------------
 
@@ -236,7 +232,7 @@ pr.email - private.users.email (Column)
 pr.id - private.users.id (Column)
 pr.name - private.users.name (Column)
 pr.quoted_column - private.users.quoted_column (Column)
-name - public.names.name (Column)
+names - public.names (Table)
 
 --------------
 
@@ -247,7 +243,7 @@ pr.email - private.users.email (Column)
 pr.id - private.users.id (Column)
 pr.name - private.users.name (Column)
 pr.quoted_column - private.users.quoted_column (Column)
-description - public._sqlx_migrations.description (Column)
+private - private (Schema)
 
 --------------
 
@@ -311,7 +307,7 @@ pr.email - private.users.email (Column)
 pr.id - private.users.id (Column)
 pr.name - private.users.name (Column)
 pr.quoted_column - private.users.quoted_column (Column)
-name - public.names.name (Column)
+names - public.names (Table)
 
 --------------
 
@@ -322,7 +318,6 @@ pr"."email" - private.users.email (Column)
 pr"."id" - private.users.id (Column)
 pr"."name" - private.users.name (Column)
 pr"."quoted_column" - private.users.quoted_column (Column)
-name" - public.names.name (Column)
 
 --------------
 
@@ -333,7 +328,6 @@ pr"."email - private.users.email (Column)
 pr"."id - private.users.id (Column)
 pr"."name - private.users.name (Column)
 pr"."quoted_column - private.users.quoted_column (Column)
-name - public.names.name (Column)
 
 --------------
 
@@ -344,7 +338,6 @@ pr"."email - private.users.email (Column)
 pr"."id - private.users.id (Column)
 pr"."name - private.users.name (Column)
 pr"."quoted_column - private.users.quoted_column (Column)
-description - public._sqlx_migrations.description (Column)
 
 --------------
 
@@ -408,7 +401,7 @@ pr.email - private.users.email (Column)
 pr.id - private.users.id (Column)
 pr.name - private.users.name (Column)
 pr.quoted_column - private.users.quoted_column (Column)
-name - public.names.name (Column)
+names - public.names (Table)
 
 --------------
 
@@ -419,7 +412,7 @@ pr.email - private.users.email (Column)
 pr.id - private.users.id (Column)
 pr.name - private.users.name (Column)
 pr.quoted_column - private.users.quoted_column (Column)
-description - public._sqlx_migrations.description (Column)
+private - private (Schema)
 
 --------------
 
@@ -497,7 +490,6 @@ pr"."email - private.users.email (Column)
 pr"."id - private.users.id (Column)
 pr"."name - private.users.name (Column)
 pr"."quoted_column - private.users.quoted_column (Column)
-description - public._sqlx_migrations.description (Column)
 
 --------------
 

@@ -23,10 +23,7 @@ use pgls_configuration::{
 use pgls_fs::PgLSPath;
 use pgls_workspace::{
     Workspace,
-    features::{
-        diagnostics::{DatabaseChecks, PullFileDiagnosticsParams},
-        format::PullFileFormattingParams,
-    },
+    features::{diagnostics::PullFileDiagnosticsParams, format::PullFileFormattingParams},
     workspace::{
         ChangeFileParams, OpenFileParams, RegisterProjectFolderParams, UpdateSettingsParams,
         server::WorkspaceServer,
@@ -96,7 +93,6 @@ fn costs(statements: usize) -> [(usize, usize); 4] {
                 max_diagnostics: u32::MAX,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Run,
             })
             .unwrap();
     };
@@ -125,12 +121,15 @@ fn costs(statements: usize) -> [(usize, usize); 4] {
     let format = measure(|| {
         let result = workspace
             .pull_file_formatting(PullFileFormattingParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 range: None,
             })
             .unwrap();
-        assert_eq!(result.statements.len(), statements);
+        // Only the statements the formatter changes come back: the index of each group is
+        // already formatted.
+        assert_eq!(result.statements.len(), statements / 4 * 3);
     });
     [open, cold_pull, keystroke, format]
 }

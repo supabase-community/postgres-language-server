@@ -24,6 +24,8 @@ pub(crate) fn process(
             fix, only, skip, ..
         } => check(session, config, payload, *fix, only.clone(), skip.clone()),
         ExecutionMode::Format { .. } => format(session, config, payload),
+        // `migrate` has no `--stdin-file-path`.
+        ExecutionMode::Migrate { .. } => Ok(Vec::new()),
     }?;
     Ok(Report::new(diagnostics, start.elapsed(), 0, None))
 }
@@ -75,6 +77,7 @@ fn check(
             let mut content = payload.content.clone();
             if let Some(fix_file_mode) = fix {
                 let fixed = workspace.fix_file(FixFileParams {
+                    generation: None,
                     project_key,
                     path: pgls_path.clone(),
                     fix_file_mode,
@@ -130,6 +133,7 @@ fn format(
             },
         )?;
         guard.pull_file_formatting(PullFileFormattingParams {
+            generation: None,
             project_key,
             path: pgls_path,
             range: None,

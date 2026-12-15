@@ -1,0 +1,19 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noShadowedParameters
+create function greet(name text) returns text language plpgsql as 'declare name text := ''x''; begin return name; end';
+
+```
+
+# Diagnostics
+lint/noShadowedParameters ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The variable name shadows the parameter of the same name.
+  
+  i The parameter is declared here.
+  
+  i Where the variable is in scope, the parameter can only be read qualified with the function's name. Rename the variable.

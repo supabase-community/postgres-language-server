@@ -8,9 +8,9 @@ check:
   lint/avoidCreateTrigger: 19
   lint/avoidWideLockWindow: 4
   lint/banAlterExtension: 1
-  lint/banAlterFunctionOptions: 4
+  lint/banAlterFunctionOptions: 12
   lint/banAlterGeneratedExpression: 3
-  lint/banAlterRoleOptions: 31
+  lint/banAlterRoleOptions: 32
   lint/banAlterRowLevelSecurity: 2
   lint/banAlterViewOptions: 1
   lint/banCharField: 2
@@ -25,34 +25,43 @@ check:
   lint/banDropTrigger: 15
   lint/banDropType: 5
   lint/banDropView: 10
-  lint/banReplaceViewFunction: 52
+  lint/banReplaceViewFunction: 53
   lint/banReplicaIdentity: 1
+  lint/banSetSchema: 1
   lint/banUpdateWithoutWhere: 1
   lint/creatingEnum: 4
   lint/lockTimeoutWarning: 6
   lint/multipleAlterTable: 18
+  lint/noConstantExecute: 1
+  lint/noUnusedParameters: 23
+  lint/preferAssignment: 5
   lint/preferBigInt: 163
   lint/preferIdentity: 80
   lint/preferJsonb: 5
+  lint/preferLowerVolatility: 6
   lint/preferRobustStmts: 265
   lint/preferTextField: 45
   lint/preferTimestamptz: 8
   lint/renamingTable: 1
-  lint/requireColumnQualifier: 636
+  lint/requireColumnQualifier: 766
   lint/requireConcurrentRefreshMatview: 1
   lint/requireEnumValueOrdering: 3
-  lint/requireFunctionSchema: 489
+  lint/requireFunctionSchema: 640
+  lint/requireFunctionSearchPath: 95
   lint/requireIdleInTransactionTimeout: 130
-  lint/requireOperatorSchema: 719
-  lint/requireRelationSchema: 618
+  lint/requireOperatorSchema: 977
+  lint/requireRelationSchema: 731
+  lint/requireSelectInto: 3
   lint/requireStatementTimeout: 130
   lint/requireTableSchema: 352
-  lint/requireTypeSchema: 727
+  lint/requireTypeSchema: 1078
   lint/runningStatementWhileHoldingAccessExclusive: 25
   lint/transactionNesting: 116
 format:
-  format: 1451
-reformatted files: 213
+  plpgsql body left as written: 31
+  would reformat: 1481
+format errors: 0
+reformatted files: 219
   migrations/db/init-scripts/00000000000000-initial-schema.sql
   migrations/db/init-scripts/00000000000001-auth-schema.sql
   migrations/db/init-scripts/00000000000002-storage-schema.sql
@@ -73,8 +82,10 @@ reformatted files: 213
   migrations/db/migrations/20220613123923_pg_graphql-pg-dump-perms.sql
   migrations/db/migrations/20220713082019_pg_cron-pg_net-temp-perms-fix.sql
   migrations/db/migrations/20221028101028_set_authenticator_timeout.sql
-  and 193 more
+  and 199 more
 crashes: 0
 format round-trip: 0
 splitter vs parser: 0
 lexer vs scanner: 0
+plpgsql: 138 parsed, 0 failed without a catalog
+plpgsql failed: 0

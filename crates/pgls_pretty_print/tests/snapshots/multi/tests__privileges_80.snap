@@ -569,9 +569,9 @@ create table atest12
 as
   select x as a, 10001 - x as b from generate_series(1, 10000) as x;
 
-create index on atest12 using btree (a);
+create index on atest12 (a);
 
-create index on atest12 using btree ((abs(a)));
+create index on atest12 ((abs(a)));
 
 alter table atest12
   set (autovacuum_enabled = off);
@@ -1915,14 +1915,12 @@ alter table sro_tab
 
 insert into sro_tab values (1), (2), (3);
 
-create index sro_idx on sro_tab using btree ((sro_ifun(a) + sro_ifun(0)))
+create index sro_idx on sro_tab ((sro_ifun(a) + sro_ifun(0)))
 where sro_ifun(a + 10) > sro_ifun(10);
 
 drop index sro_idx;
 
-create index concurrently sro_idx on sro_tab using btree (
-  (sro_ifun(a) + sro_ifun(0))
-)
+create index concurrently sro_idx on sro_tab ((sro_ifun(a) + sro_ifun(0)))
 where sro_ifun(a + 10) > sro_ifun(10);
 
 reindex table sro_tab;
@@ -1933,9 +1931,7 @@ reindex (concurrently) table sro_tab;
 
 drop index sro_idx;
 
-create index sro_cluster_idx on sro_tab using btree (
-  (sro_ifun(a) + sro_ifun(0))
-);
+create index sro_cluster_idx on sro_tab ((sro_ifun(a) + sro_ifun(0)));
 
 cluster sro_tab using sro_cluster_idx;
 
@@ -1962,7 +1958,7 @@ alter table sro_part
 
 insert into sro_ptab values (1), (2), (3);
 
-create index sro_pidx on sro_ptab using btree ((sro_ifun(a) + sro_ifun(0)))
+create index sro_pidx on sro_ptab ((sro_ifun(a) + sro_ifun(0)))
 where sro_ifun(a + 10) > sro_ifun(10);
 
 reindex table sro_ptab;
@@ -2038,8 +2034,7 @@ END$$;
 
 create materialized view sro_index_mv as select 1 as c;
 
-create unique index on sro_index_mv using btree (c)
-where unwanted_grant_nofail(1) > 0;
+create unique index on sro_index_mv (c) where unwanted_grant_nofail(1) > 0;
 
 refresh materialized view concurrently sro_index_mv;
 
@@ -3303,7 +3298,7 @@ create role regress_maintain_all in role pg_maintain;
 
 create table maintain_test (a int);
 
-create index on maintain_test using btree (a);
+create index on maintain_test (a);
 
 grant maintain on table maintain_test to regress_maintain;
 

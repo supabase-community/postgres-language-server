@@ -1,9 +1,10 @@
+use pgls_statement_splitter::plpgsql::{PlpgsqlKeyword, PlpgsqlStatementKind};
 use pgls_treesitter::TreesitterContext;
 
 use crate::{
-    CompletionItemKind, CompletionText,
-    builder::{CompletionBuilder, PossibleCompletionItem},
-    providers::helper::get_keyword_range_to_replace,
+    CompletionItemKind,
+    builder::{CompletionBuilder, Description, PossibleCompletionItem},
+    providers::ItemText,
     relevance::{CompletionRelevanceData, filtering::CompletionFilter, scoring::CompletionScore},
 };
 
@@ -405,33 +406,66 @@ pub(crate) fn complete_keywords<'a>(
     }
 
     let keywords_to_try = ALL_KEYWORDS.iter().filter(|kw| {
-        ctx.tree.root_node().has_error() || ctx.possible_keywords_at_position.contains(&kw.name)
+        ctx.tree.root_node().has_error()
+            || ctx
+                .possible_keywords_at_position
+                .iter()
+                .any(|possible| possible == kw.name)
     });
 
     for kw in keywords_to_try {
         let relevance = CompletionRelevanceData::Keyword(kw);
 
         let label = if use_upper_case {
-            kw.name.to_ascii_uppercase()
+            kw.name.to_ascii_uppercase().into()
         } else {
-            kw.name.to_string()
+            kw.name.into()
         };
 
         let item = PossibleCompletionItem {
-            label: label.clone(),
+            label,
             score: CompletionScore::from(relevance.clone()),
             filter: CompletionFilter::from(relevance),
-            description: "".into(),
+            description: Description::new(""),
             kind: CompletionItemKind::Keyword,
-            completion_text: Some(CompletionText {
-                text: label,
-                range: get_keyword_range_to_replace(ctx),
-                is_snippet: false,
-            }),
+            completion_text: ItemText::Keyword,
             detail: None,
         };
 
         builder.add_item(item);
+    }
+}
+
+/// The keywords that start the statements of PL/pgSQL, see
+/// [`PlpgsqlStatementKind::starting_with`], at the start of a statement of a PL/pgSQL body.
+///
+/// Cost: O(PL/pgSQL keywords).
+pub(crate) fn complete_plpgsql_keywords<'a>(
+    builder: &mut CompletionBuilder<'a>,
+    use_upper_case: bool,
+) {
+    let keywords = PlpgsqlKeyword::ALL
+        .iter()
+        .filter(|(_, keyword)| PlpgsqlStatementKind::starting_with(*keyword).is_some());
+
+    for &(name, _) in keywords {
+        let relevance = CompletionRelevanceData::PlpgsqlKeyword(name);
+
+        let label = if use_upper_case {
+            name.to_ascii_uppercase().into()
+        } else {
+            name.into()
+        };
+
+        builder.add_item(PossibleCompletionItem {
+            label,
+            score: CompletionScore::from(relevance.clone()),
+            filter: CompletionFilter::from(relevance),
+            description: Description::new(""),
+            kind: CompletionItemKind::Keyword,
+            completion_text: ItemText::Keyword,
+            detail: None,
+        });
     }
 }
 

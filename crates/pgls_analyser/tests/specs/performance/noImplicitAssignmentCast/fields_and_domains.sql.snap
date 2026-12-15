@@ -1,0 +1,63 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- The field of a record of a composite type, and a variable of a domain.
+-- expect_lint/noImplicitAssignmentCast
+-- expect_lint/noImplicitAssignmentCast
+-- expect_lint/noImplicitAssignmentCast
+create type avg_state as (total bigint, count bigint);
+create function avg_transfn(state avg_state, n int) returns avg_state language plpgsql as $$
+declare
+  new_state avg_state;
+begin
+  new_state.total := n;
+  new_state.count := 1;
+  return new_state;
+end
+$$;
+
+create domain pos_int as int4 check (value > 0);
+create function doubledecrement(p1 pos_int) returns pos_int language plpgsql as $$
+declare
+  v pos_int := 1;
+  t text;
+begin
+  t := p1 - 1;
+  v := t;
+  return v;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noImplicitAssignmentCast ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable new_state.total is of type bigint but the value is of type integer.
+  
+  i PL/pgSQL casts the value from integer to bigint each time.
+  
+  i Give the variable the type of the value, or compute the value in the type of the variable.
+  
+
+
+lint/noImplicitAssignmentCast ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable t is of type text but the value is of type integer.
+  
+  i There is no assignment cast from integer to text, so PL/pgSQL converts the value through its text each time.
+  
+  i Give the variable the type of the value, or compute the value in the type of the variable.
+  
+
+
+lint/noImplicitAssignmentCast ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable v is of type public.pos_int but the value is of type text.
+  
+  i There is no assignment cast from text to public.pos_int, so PL/pgSQL converts the value through its text each time.
+  
+  i Give the variable the type of the value, or compute the value in the type of the variable.

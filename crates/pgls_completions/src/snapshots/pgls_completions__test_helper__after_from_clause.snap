@@ -36,9 +36,9 @@ select email from users where |
 Results:
 email - public.users.email (Column)
 id - public.users.id (Column)
-checksum - public._sqlx_migrations.checksum (Column)
-description - public._sqlx_migrations.description (Column)
-execution_time - public._sqlx_migrations.execution_time (Column)
+users - public.users (Table)
+_sqlx_migrations - public._sqlx_migrations (Table)
+information_schema - information_schema (Schema)
 
 --------------
 
@@ -48,8 +48,8 @@ Results:
 id - public.users.id (Column)
 email - public.users.email (Column)
 interval - interval (Keyword)
-installed_on - public._sqlx_migrations.installed_on (Column)
-description - public._sqlx_migrations.description (Column)
+information_schema - information_schema (Schema)
+public - public (Schema)
 
 --------------
 
@@ -69,9 +69,9 @@ select email from users where id = |
 Results:
 email - public.users.email (Column)
 id - public.users.id (Column)
-checksum - public._sqlx_migrations.checksum (Column)
-description - public._sqlx_migrations.description (Column)
-execution_time - public._sqlx_migrations.execution_time (Column)
+users - public.users (Table)
+_sqlx_migrations - public._sqlx_migrations (Table)
+information_schema - information_schema (Schema)
 
 --------------
 

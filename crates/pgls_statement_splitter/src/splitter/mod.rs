@@ -1,13 +1,18 @@
 mod common;
 mod ddl;
 mod dml;
+mod plpgsql;
 mod start;
 
 pub(crate) use common::source;
+pub(crate) use plpgsql::PlpgsqlSplitter;
+
+use std::cell::OnceCell;
 
 use pgls_lexer::{KeywordCategory, Lexed, SyntaxKind};
 use pgls_text_size::{TextRange, TextSize};
 
+use crate::ParseVerdicts;
 use crate::splitter::common::{ReachedEOFException, SplitterResult};
 
 pub(crate) struct SplitResult {
@@ -16,7 +21,8 @@ pub(crate) struct SplitResult {
     /// The statement keywords after a token that needs an operand, see [`Splitter::at_operand`].
     pub operand_keywords: OperandKeywords,
     /// The statement keywords after a statement that doesn't parse, see
-    /// [`Splitter::after_unfinished_statement`].
+    /// [`Splitter::after_unfinished_statement`], or after a name that ends one that does, see
+    /// [`Splitter::after_name_keyword`].
     pub unfinished_keywords: OperandKeywords,
 }
 
@@ -141,6 +147,31 @@ const UNFINISHED_STATEMENT_LEN_MAX: usize = 8 * 1024;
 /// a long run of them without a `;`, after which a keyword starts a statement.
 const UNFINISHED_STATEMENT_PARSES_MAX: usize = 4;
 
+/// The statement keywords that [`Splitter::unknown`] holds back: it notes them, and
+/// [`crate::split`] decides with Postgres' parser whether they start a statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoldBack {
+    /// Those after a token that needs an operand, see [`Splitter::at_operand`], and those after a
+    /// statement that doesn't parse, see [`Splitter::after_unfinished_statement`].
+    All,
+    /// Only those after a token that needs an operand.
+    Operands,
+    /// None: each starts a statement.
+    Nothing,
+}
+
+impl HoldBack {
+    /// Whether a statement keyword after a token that needs an operand, if `operand`, or after a
+    /// statement that doesn't parse, is held back.
+    pub(crate) fn holds(self, operand: bool) -> bool {
+        match self {
+            HoldBack::All => true,
+            HoldBack::Operands => operand,
+            HoldBack::Nothing => false,
+        }
+    }
+}
+
 /// Internal error type used during splitting
 #[derive(Debug, Clone)]
 pub struct SplitError {
@@ -157,28 +188,34 @@ pub(crate) struct Splitter<'a> {
     current_stmt_start: Option<usize>,
     /// Whether a blank line terminates the current statement.
     blank_line_is_boundary: bool,
-    /// Whether a statement keyword that is an operand continues the statement, see
-    /// [`Splitter::at_operand`].
-    hold_back_statement_starts: bool,
+    /// The statement keywords that continue the statement, see [`HoldBack`].
+    hold_back: HoldBack,
     /// The tokens of the statement keywords after a token that needs an operand.
     operand_keywords: Vec<usize>,
-    /// The tokens of the statement keywords after a statement that doesn't parse.
+    /// The tokens of the statement keywords after a statement that doesn't parse, or after a
+    /// name that ends one that does.
     unfinished_keywords: Vec<usize>,
     /// How often [`Splitter::statement_parses`] parsed the start of the current
     /// statement.
     unfinished_statement_parses: usize,
+    /// The verdicts [`Splitter::statement_parses`] parses through, and the offset of `lexed` in
+    /// the text they are for.
+    verdicts: Option<(&'a mut ParseVerdicts, TextSize)>,
+    /// The `(` tokens that no `)` closes, see [`Splitter::unclosed_parens`].
+    unclosed_parens: OnceCell<Vec<usize>>,
 }
 
 impl<'a> Splitter<'a> {
     /// Splits on `;` and on structural statement starts. If `blank_line_is_boundary`, a blank
     /// line is a statement boundary too: a recovery pass on fragments PostgreSQL cannot parse,
-    /// where there is no better signal to resynchronize on. If `hold_back_statement_starts`, a
-    /// statement keyword after a token that needs an operand doesn't start a statement, see
-    /// [`Splitter::at_operand`].
+    /// where there is no better signal to resynchronize on. The statement keywords of `hold_back`
+    /// don't start a statement, see [`HoldBack`]. With `verdicts`, statements are parsed through
+    /// them, with `lexed` at the given offset of the text they are for.
     pub(crate) fn new(
         lexed: &'a Lexed<'a>,
         blank_line_is_boundary: bool,
-        hold_back_statement_starts: bool,
+        hold_back: HoldBack,
+        verdicts: Option<(&'a mut ParseVerdicts, TextSize)>,
     ) -> Self {
         Self {
             lexed,
@@ -187,10 +224,12 @@ impl<'a> Splitter<'a> {
             errors: Vec::new(),
             current_stmt_start: None,
             blank_line_is_boundary,
-            hold_back_statement_starts,
+            hold_back,
             operand_keywords: Vec::new(),
             unfinished_keywords: Vec::new(),
             unfinished_statement_parses: 0,
+            verdicts,
+            unclosed_parens: OnceCell::new(),
         }
     }
 
@@ -254,10 +293,60 @@ impl<'a> Splitter<'a> {
         self.statement_parses() == Some(true)
     }
 
+    /// Whether the token before the current one is a keyword that can end a statement as a name
+    /// or a value, e.g. the cursor `also` in `MOVE also`. A reserved keyword that's no column
+    /// label without `AS`, like the `AS`, `ON`, `GRANT`, `FOR` and `UNION` before a statement
+    /// keyword, is a name only after `AS` or a `.`, e.g. `x.on`. Elsewhere, only `ON` ends a
+    /// statement, as the value of a setting, e.g. `SET geqo = on` or `SET x TO a, on`, or of an
+    /// option of `CREATE DATABASE` or `ALTER DATABASE`, also without `=`, e.g. `ALTER DATABASE d
+    /// x on`. Its other places as a value are in parentheses. `ALL` and `DISTINCT` are column
+    /// labels, but not after `UNION`, `INTERSECT` or `EXCEPT`, where a query has to follow, e.g.
+    /// `UNION ALL SELECT`, unless that keyword is a name itself, e.g. `x.union all`.
+    ///
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L1828
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11410
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12935
+    pub(crate) fn after_name_keyword(&self) -> bool {
+        let Some(prev) = self.prev_non_trivia(self.current_pos) else {
+            return false;
+        };
+        let kind = self.kind(prev);
+        let before = self.prev_non_trivia(prev);
+        if matches!(kind, SyntaxKind::ALL_KW | SyntaxKind::DISTINCT_KW)
+            && let Some(set_operation) = before
+            && matches!(
+                self.kind(set_operation),
+                SyntaxKind::UNION_KW | SyntaxKind::INTERSECT_KW | SyntaxKind::EXCEPT_KW
+            )
+        {
+            return self.prev_non_trivia(set_operation).is_some_and(|before| {
+                matches!(self.kind(before), SyntaxKind::AS_KW | SyntaxKind::DOT)
+            });
+        }
+        if kind.keyword_category() != Some(KeywordCategory::Reserved) || kind.is_bare_label() {
+            return kind.is_keyword();
+        }
+        match before.map(|before| self.kind(before)) {
+            Some(SyntaxKind::AS_KW | SyntaxKind::DOT) => true,
+            Some(SyntaxKind::EQ | SyntaxKind::TO_KW | SyntaxKind::COMMA) => {
+                kind == SyntaxKind::ON_KW
+            }
+            _ => kind == SyntaxKind::ON_KW && self.in_database_statement(),
+        }
+    }
+
+    /// Whether the current statement is `CREATE DATABASE` or `ALTER DATABASE`: its second token
+    /// is `DATABASE`.
+    fn in_database_statement(&self) -> bool {
+        self.current_stmt_start
+            .and_then(|start| (start + 1..self.current_pos).find(|&idx| !self.is_trivia(idx)))
+            .is_some_and(|idx| self.kind(idx) == SyntaxKind::DATABASE_KW)
+    }
+
     /// Whether the statement up to the current token parses, or `None` beyond the limits.
     ///
-    /// Cost: a parse of the statement up to the current token, at most
-    /// [`UNFINISHED_STATEMENT_PARSES_MAX`] times per statement and only if it's at most
+    /// Cost: a parse of the statement up to the current token, unless the verdicts have it, at
+    /// most [`UNFINISHED_STATEMENT_PARSES_MAX`] times per statement and only if it's at most
     /// [`UNFINISHED_STATEMENT_LEN_MAX`] bytes long.
     fn statement_parses(&mut self) -> Option<bool> {
         let start = self.current_stmt_start?;
@@ -274,7 +363,16 @@ impl<'a> Splitter<'a> {
             return None;
         }
         self.unfinished_statement_parses += 1;
-        Some(crate::parses(statement))
+        Some(match &mut self.verdicts {
+            Some((verdicts, offset)) => {
+                let range = TextRange::new(
+                    self.lexed.range(start).start(),
+                    self.lexed.range(self.current_pos).start(),
+                );
+                verdicts.parses(range + *offset, statement)
+            }
+            None => crate::parses(statement),
+        })
     }
 
     /// Whether the token at `idx` needs an operand after it, see [`NEEDS_OPERAND`] and
@@ -285,29 +383,55 @@ impl<'a> Splitter<'a> {
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L14988
     fn needs_operand(&self, idx: usize) -> bool {
         match self.kind(idx) {
-            SyntaxKind::STAR => self.prev_non_trivia(idx).is_some_and(|before| {
-                matches!(
-                    self.kind(before),
-                    SyntaxKind::INT_NUMBER
-                        | SyntaxKind::FLOAT_NUMBER
-                        | SyntaxKind::IDENT
-                        | SyntaxKind::STRING
-                        | SyntaxKind::ESC_STRING
-                        | SyntaxKind::BIT_STRING
-                        | SyntaxKind::BYTE_STRING
-                        | SyntaxKind::DOLLAR_QUOTED_STRING
-                        | SyntaxKind::POSITIONAL_PARAM
-                        | SyntaxKind::NAMED_PARAM
-                        | SyntaxKind::R_PAREN
-                        | SyntaxKind::R_BRACK
-                )
-            }),
+            SyntaxKind::STAR => self
+                .prev_non_trivia(idx)
+                .is_some_and(|before| self.ends_operand(before)),
             kind => {
                 NEEDS_OPERAND.contains(&kind)
                     || OPERATOR_CHARS.contains(&kind)
                     || start::ALTER_OBJECTS.contains(&kind)
             }
         }
+    }
+
+    /// Whether the token at `idx` ends an operand: a name, a constant, a parameter, a `)` or a
+    /// `]`, or a keyword that is an expression on its own, like `null` or `current_user`
+    /// ([`AexprConst`] and [`SQLValueFunction`]). Other keywords are left out, as many of them
+    /// need an operand after them.
+    ///
+    /// [`AexprConst`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17354
+    /// [`SQLValueFunction`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L15820
+    fn ends_operand(&self, idx: usize) -> bool {
+        matches!(
+            self.kind(idx),
+            SyntaxKind::NULL_KW
+                | SyntaxKind::TRUE_KW
+                | SyntaxKind::FALSE_KW
+                | SyntaxKind::CURRENT_DATE_KW
+                | SyntaxKind::CURRENT_TIME_KW
+                | SyntaxKind::CURRENT_TIMESTAMP_KW
+                | SyntaxKind::LOCALTIME_KW
+                | SyntaxKind::LOCALTIMESTAMP_KW
+                | SyntaxKind::CURRENT_ROLE_KW
+                | SyntaxKind::CURRENT_USER_KW
+                | SyntaxKind::SESSION_USER_KW
+                | SyntaxKind::SYSTEM_USER_KW
+                | SyntaxKind::USER_KW
+                | SyntaxKind::CURRENT_CATALOG_KW
+                | SyntaxKind::CURRENT_SCHEMA_KW
+                | SyntaxKind::INT_NUMBER
+                | SyntaxKind::FLOAT_NUMBER
+                | SyntaxKind::IDENT
+                | SyntaxKind::STRING
+                | SyntaxKind::ESC_STRING
+                | SyntaxKind::BIT_STRING
+                | SyntaxKind::BYTE_STRING
+                | SyntaxKind::DOLLAR_QUOTED_STRING
+                | SyntaxKind::POSITIONAL_PARAM
+                | SyntaxKind::NAMED_PARAM
+                | SyntaxKind::R_PAREN
+                | SyntaxKind::R_BRACK
+        )
     }
 
     pub(crate) fn start_stmt(&mut self) {

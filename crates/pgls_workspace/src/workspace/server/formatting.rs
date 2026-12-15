@@ -8,7 +8,7 @@ use std::{
 
 use pgls_analyser::STOP_CHECK_INTERVAL;
 use pgls_diagnostics::{DiagnosticExt, serde::Diagnostic as SDiagnostic};
-use pgls_pretty_print::{FormatConfig, FormatStatementParams};
+use pgls_pretty_print::{FormatConfig, FormatStatementParams, PlpgsqlRefusal};
 use pgls_text_size::{TextRange, TextSize};
 
 use pgls_query_ext::diagnostics::SyntaxDiagnostic;
@@ -17,6 +17,7 @@ use pgls_templating::Template;
 use super::{StatementId, document::Document, sql_function};
 use crate::{
     WorkspaceError,
+    diagnostics::PlpgsqlBodyLeftAsWritten,
     features::format::{PullFormattingResult, StatementFormatResult},
     settings::FormatterSettings,
 };
@@ -69,7 +70,8 @@ pub(super) fn format_document(
     let mut formatted_output = String::new();
 
     let mut format_candidates = Vec::new();
-    for stmt in doc.statements() {
+    // The statements of PL/pgSQL bodies are left as written.
+    for stmt in doc.statements().filter(|stmt| !stmt.is_plpgsql()) {
         if stops() {
             return None;
         }
@@ -78,8 +80,8 @@ pub(super) fn format_document(
     }
     let mut formatted_sql_fn_bodies = HashMap::new();
 
-    // Only format SQL function bodies if skip_fn_bodies is false. A body with several
-    // statements is left as written.
+    // Only format SQL function bodies if skip_fn_bodies is false, like PL/pgSQL bodies below. A
+    // body with several statements is left as written.
     if !settings.skip_fn_bodies {
         let mut statements_per_body: HashMap<StatementId, usize> = HashMap::new();
         for (stmt, _) in &format_candidates {
@@ -228,10 +230,43 @@ pub(super) fn format_document(
                 };
                 if let Some(formatted_sql_fn_body) = formatted_sql_fn_bodies.get(stmt.id()) {
                     // Copies the tree only for the functions whose body is replaced.
-                    sql_function::set_formatted_sql_fn_body(
+                    sql_function::set_formatted_fn_body(
                         Arc::make_mut(&mut ast),
                         formatted_sql_fn_body,
                     );
+                } else if !settings.skip_fn_bodies
+                    // The body the linter reads, which isn't compiled again.
+                    && let Some(body) = doc.plpgsql_body(stmt)
+                {
+                    // Left as written when it can't be formatted safely, see `PlpgsqlRefusal`,
+                    // with an information that says why.
+                    let reason = match &tagged {
+                        Some(_) => Some(
+                            "the statement has template placeholders, which the formatter can't \
+                             place in a PL/pgSQL body yet"
+                                .to_string(),
+                        ),
+                        None => {
+                            match pgls_pretty_print::format_plpgsql_body(&ast, &body, &config) {
+                                Ok(formatted) => {
+                                    sql_function::set_formatted_fn_body(
+                                        Arc::make_mut(&mut ast),
+                                        &formatted,
+                                    );
+                                    None
+                                }
+                                Err(PlpgsqlRefusal::NotPlpgsql) => None,
+                                Err(refusal) => Some(refusal.to_string()),
+                            }
+                        }
+                    };
+                    if let Some(reason) = reason {
+                        diagnostics.push(SDiagnostic::new(
+                            pgls_diagnostics::Error::from(PlpgsqlBodyLeftAsWritten { reason })
+                                .with_file_path(path)
+                                .with_file_span(stmt_range),
+                        ));
+                    }
                 }
 
                 match pgls_pretty_print::format_statement(FormatStatementParams {
@@ -324,7 +359,7 @@ pub(super) fn format_document(
 /// the formatter writes its output with `\n`. The lines of a block comment stay as written, also
 /// one that runs to the end of the text.
 fn collapse_blank_lines(text: &str) -> String {
-    let lexed = pgls_lexer::lex(text);
+    let lexed = pgls_lexer::Lexer::without_copy_data(text).lex();
     let block_comments: Vec<TextRange> = lexed
         .tokens()
         .enumerate()
@@ -382,7 +417,7 @@ fn restore_named_parameters(
     original_ast: &pgls_query::NodeEnum,
     tagged: Option<&pgls_templating::Tagged>,
 ) -> Option<String> {
-    use pgls_lexer::{SyntaxKind, lex};
+    use pgls_lexer::{Lexer, SyntaxKind};
 
     let conversion = pgls_lexer::convert_to_positional_params_with_metadata(original);
 
@@ -410,7 +445,8 @@ fn restore_named_parameters(
         return None;
     }
 
-    let lexed = lex(formatted);
+    // A statement holds no COPY data, see [`Lexer::without_copy_data`].
+    let lexed = Lexer::without_copy_data(formatted).lex();
     let mut restored = String::with_capacity(formatted.len());
 
     for (idx, kind) in lexed.tokens().enumerate() {
@@ -422,7 +458,9 @@ fn restore_named_parameters(
 
         let replacement = match kind {
             SyntaxKind::IDENT => conversion.identifier_replacements.get(text),
-            SyntaxKind::STRING => conversion.string_replacements.get(text),
+            SyntaxKind::STRING | SyntaxKind::DOLLAR_QUOTED_STRING => {
+                conversion.string_replacement(kind, text)
+            }
             SyntaxKind::POSITIONAL_PARAM => text
                 .trim_start_matches('$')
                 .parse::<usize>()
@@ -452,7 +490,7 @@ fn restore_named_parameters(
         .map(String::as_str)
         .collect();
     let parameters = |text: &str| {
-        let lexed = lex(text);
+        let lexed = Lexer::without_copy_data(text).lex();
         let mut parameters: Vec<String> = lexed
             .tokens()
             .enumerate()
@@ -510,14 +548,10 @@ fn restore_named_parameters(
             restored_text
         };
         let mut restored_ast = pgls_query::parse(&restored_text).ok()?.into_root()?;
-        // The formatted body of a SQL function, which `original_ast` has, see
-        // `sql_function::set_formatted_sql_fn_body`.
-        if let (
-            pgls_query::NodeEnum::CreateFunctionStmt(written),
-            pgls_query::NodeEnum::CreateFunctionStmt(formatted),
-        ) = (&mut written_ast, original_ast)
-            && let (Some(body), Some(formatted_body)) =
-                (written.option_value_mut("as"), formatted.option_value("as"))
+        // The formatted body of a function or `DO` block, which `original_ast` has, see
+        // `sql_function::set_formatted_fn_body`.
+        if let (Some(body), Some(formatted_body)) =
+            (written_ast.string_body_mut(), original_ast.string_body())
         {
             *body = formatted_body.to_string();
         }

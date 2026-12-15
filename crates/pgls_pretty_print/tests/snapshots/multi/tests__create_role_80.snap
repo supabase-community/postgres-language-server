@@ -1,7 +1,6 @@
 ---
 source: crates/pgls_pretty_print/tests/tests.rs
 input_file: crates/pgls_pretty_print/tests/data/multi/create_role.sql
-snapshot_kind: text
 ---
 create role regress_role_super superuser;
 
@@ -133,7 +132,7 @@ set session authorization regress_tenant;
 
 create table tenant_table (i int);
 
-create index tenant_idx on tenant_table using btree (i);
+create index tenant_idx on tenant_table (i);
 
 create view tenant_view
 as select * from pg_catalog.pg_class;

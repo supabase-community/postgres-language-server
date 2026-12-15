@@ -4,6 +4,7 @@ use crate::{
     adapters::{get_cursor_position, to_lsp},
     documents::Document,
     session::{Session, SessionHandle},
+    session_state::Event,
 };
 use anyhow::{Result, anyhow};
 use pgls_analyse::Applicability;
@@ -18,9 +19,7 @@ use pgls_workspace::features::code_actions::{
     CodeActionKind, CodeActionsParams, CodeActionsResult, CommandActionCategory,
     ExecuteStatementParams, FixFileMode, FixFileParams, SUPPRESSION_ACTION_CATEGORY,
 };
-use pgls_workspace::workspace::{
-    GetFileContentParams, InvalidateSchemaCacheParams, SchemaCacheScope,
-};
+use pgls_workspace::workspace::{GetFileContentParams, InvalidateSnapshotParams, SnapshotScope};
 use std::sync::Arc;
 
 /// What [`get_actions`] reads from the workspace for a request.
@@ -42,7 +41,7 @@ fn requested_kinds(params: &ls_types::CodeActionParams) -> Option<&[ls_types::Co
         .filter(|kinds| !kinds.is_empty())
 }
 
-#[tracing::instrument(level = "debug", skip(session, doc), err)]
+#[tracing::instrument(level = "debug", skip(session, doc))]
 pub(crate) fn pull_actions(
     session: &Session,
     doc: &Document,
@@ -55,7 +54,7 @@ pub(crate) fn pull_actions(
     let requested = requested_kinds(&params);
     let fixed = requested
         .is_some_and(|kinds| kinds.iter().any(|kind| covers(kind, FIX_ALL_KIND)))
-        .then(|| fixed_file(session, path.clone()))
+        .then(|| fixed_file(session, doc, path.clone()))
         .transpose()?
         .flatten();
     let actions =
@@ -69,6 +68,7 @@ pub(crate) fn pull_actions(
                 cursor_position,
                 only: vec![],
                 skip: vec![],
+                generation: doc.generation,
             })?)
         };
     Ok(PulledActions {
@@ -129,7 +129,7 @@ pub(crate) fn get_actions(
                             .map(|reason| CodeActionDisabled { reason }),
                         ..Default::default()
                     }),
-                    CommandActionCategory::InvalidateSchemaCache => Some(CodeAction {
+                    CommandActionCategory::InvalidateSnapshot => Some(CodeAction {
                         title: title.clone(),
                         kind: Some(ls_types::CodeActionKind::EMPTY),
                         command: Some({
@@ -237,11 +237,16 @@ fn covers(requested: &ls_types::CodeActionKind, kind: &str) -> bool {
 }
 
 /// The text of the document and the text with all safe fixes applied, if a fix applies.
-fn fixed_file(session: &Session, path: pgls_fs::PgLSPath) -> Result<Option<(String, String)>> {
+fn fixed_file(
+    session: &Session,
+    doc: &Document,
+    path: pgls_fs::PgLSPath,
+) -> Result<Option<(String, String)>> {
     let project_key = session.project_key(&path);
     let content = session.workspace.get_file_content(GetFileContentParams {
         project_key,
         path: path.clone(),
+        generation: doc.generation,
     })?;
     let fixed = session.workspace.fix_file(FixFileParams {
         project_key,
@@ -249,6 +254,7 @@ fn fixed_file(session: &Session, path: pgls_fs::PgLSPath) -> Result<Option<(Stri
         fix_file_mode: FixFileMode::SafeFixes,
         only: vec![],
         skip: vec![],
+        generation: doc.generation,
     })?;
     if fixed.fixes_applied == 0 || fixed.code == content {
         return Ok(None);
@@ -331,7 +337,7 @@ fn workspace_edit(
 pub(crate) fn command_id(command: &CommandActionCategory) -> String {
     match command {
         CommandActionCategory::ExecuteStatement(_) => "pgls.executeStatement".into(),
-        CommandActionCategory::InvalidateSchemaCache => "pgls.invalidateSchemaCache".into(),
+        CommandActionCategory::InvalidateSnapshot => "pgls.invalidateSnapshot".into(),
     }
 }
 
@@ -390,7 +396,7 @@ pub(crate) async fn execute_command(
              * Updating all diagnostics: the changes caused by the statement execution
              * might affect many files.
              */
-            session.update_all_diagnostics().await;
+            session.send(Event::Refresh.into()).await;
 
             let message_type = if result.error.is_some() {
                 MessageType::ERROR
@@ -406,7 +412,7 @@ pub(crate) async fn execute_command(
             let mut value = serde_json::to_value(&result)?;
             // The workspace locates an error by its offset, the client by its line and character.
             if let Some(offset) = result.error.and_then(|error| error.position) {
-                let position = session.document(&doc_url).ok().and_then(|doc| {
+                let position = session.snapshot(&doc_url).await.and_then(|doc| {
                     to_lsp::position(&doc.line_index, offset, session.position_encoding()).ok()
                 });
                 if let Some(error) = value
@@ -418,22 +424,27 @@ pub(crate) async fn execute_command(
             }
             Ok(Some(value))
         }
-        "pgls.invalidateSchemaCache" => {
+        "pgls.invalidateSnapshot" => {
             session
                 .workspace
-                .invalidate_schema_cache(InvalidateSchemaCacheParams {
-                    scope: SchemaCacheScope::All,
+                .invalidate_snapshot(InvalidateSnapshotParams {
+                    scope: SnapshotScope::All,
                 })?;
             // Everything that depends on the schema is out of date.
-            session.update_all_diagnostics().await;
+            session.send(Event::Refresh.into()).await;
 
             session
                 .client
-                .show_message(MessageType::INFO, "Schema cache invalidated")
+                .show_message(MessageType::INFO, "Snapshot invalidated")
                 .await;
 
             Ok(None)
         }
+        // An editor extension from before 1.0 would otherwise get "Unknown command".
+        "pgls.invalidateSchemaCache" => Err(anyhow!(
+            "`pgls.invalidateSchemaCache` was renamed to `pgls.invalidateSnapshot` in 1.0. \
+             Update the editor extension."
+        )),
         any => Err(anyhow!(format!("Unknown command: {any}"))),
     }
 }

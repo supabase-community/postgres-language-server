@@ -16,7 +16,7 @@ pub(crate) async fn get_test_deps(
 ) -> (tree_sitter::Tree, pgls_catalog::Snapshot) {
     if let Some(setup) = setup {
         test_db
-            .execute(setup)
+            .execute(sqlx::AssertSqlSafe(setup))
             .await
             .expect("Failed to execute setup query");
     }
@@ -75,6 +75,7 @@ pub(crate) fn get_test_params<'a>(
         tree,
         text,
         function: None,
+        plpgsql_slot: None,
     }
 }
 
@@ -540,6 +541,7 @@ impl TestCompletionsCase {
             search_path: &["public".to_owned()],
             tree: &tree,
             function: None,
+            plpgsql_slot: None,
         };
 
         let items = complete(params);
@@ -625,7 +627,10 @@ impl<'a> TestCompletionsSuite<'a> {
         let mut final_snapshot = String::new();
 
         if let Some(setup) = self.setup {
-            self.pool.execute(setup).await.expect("Problem with Setup");
+            self.pool
+                .execute(sqlx::AssertSqlSafe(setup))
+                .await
+                .expect("Problem with Setup");
             writeln!(final_snapshot, "***Setup***").unwrap();
             writeln!(final_snapshot).unwrap();
             write!(final_snapshot, "{}", unindent(setup)).unwrap();

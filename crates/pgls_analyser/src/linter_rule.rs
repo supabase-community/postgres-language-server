@@ -11,8 +11,8 @@ use pgls_text_size::{TextRange, TextSize};
 use std::fmt::Debug;
 use std::ops::Range;
 
-use crate::AnalysableStatement;
 use crate::linter_context::LinterRuleContext;
+use crate::{AnalysableStatement, CollectReferences};
 
 /// Trait implemented by all AST-based linter rules
 pub trait LinterRule: RuleMeta + Sized {
@@ -22,13 +22,38 @@ pub trait LinterRule: RuleMeta + Sized {
     /// name resolution of each statement, only when an enabled rule reads them.
     const READS_LOOKUPS: bool = false;
 
-    /// Whether the rule reports an error that Postgres also raises when it prepares the
-    /// statement, without a position. The database check doesn't report Postgres' error again
-    /// for a statement the rule reported, see [`crate::StatementAnalysis`].
-    const REPORTS_DATABASE_ERROR: bool = false;
+    /// Of which statements the rule reads [`LinterRuleContext::references`]. The references are
+    /// collected by the name resolution of those statements, only when an enabled rule reads
+    /// them.
+    const READS_REFERENCES: CollectReferences = CollectReferences::None;
+
+    /// What the rule runs on: each statement, or each PL/pgSQL function.
+    const SCOPE: RuleScope = RuleScope::Statement;
+
+    /// Whether the rule runs on the statements and expressions of PL/pgSQL function bodies, see
+    /// [`AnalysableStatement::is_plpgsql`]. Rules that report an error of the statement itself,
+    /// like the typecheck rules, do. Rules about running a migration, like those about locks or
+    /// the transaction of the file, don't: a body runs when the function is called. The
+    /// migration rules ([`pgls_analyse::AppliesTo::Migration`]) see the statements of `DO`
+    /// blocks, which run with the migration, see [`LinterRuleContext::in_do_block`].
+    const IN_PLPGSQL_BODIES: bool = false;
 
     /// Execute the rule on the given AST context
     fn run(rule_context: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic>;
+}
+
+/// What a rule runs on, see [`LinterRule::SCOPE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleScope {
+    /// Each statement of the file, and each statement of a SQL function body.
+    Statement,
+    /// Each PL/pgSQL function that a `CREATE FUNCTION` or `CREATE PROCEDURE` creates, and each
+    /// PL/pgSQL `DO` block, once, with its parse tree: [`LinterRuleContext::plpgsql`].
+    PlpgsqlFunction,
+    /// Each statement, like [`Self::Statement`], with [`LinterRuleContext::plpgsql`] set on those
+    /// of [`Self::PlpgsqlFunction`]: for a rule whose check of statements also covers PL/pgSQL
+    /// functions, like `assignmentTypeMismatch` for the assignments of their variables.
+    StatementAndPlpgsqlFunction,
 }
 
 /// Diagnostic object returned by a single linter rule

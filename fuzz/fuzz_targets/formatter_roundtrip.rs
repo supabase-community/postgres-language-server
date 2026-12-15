@@ -1,6 +1,7 @@
 //! The formatter on any text that parses as one statement: `format_statement` doesn't panic,
 //! doesn't refuse because its output doesn't parse back to the same AST, and its output formats to
-//! itself (`FormatConfig::round_trip_failure`). The same oracle as the corpus test.
+//! itself, and so does the PL/pgSQL body of a function or `DO` block
+//! (`FormatConfig::round_trip_failure`). The same oracle as the corpus test.
 //!
 //! Every input is also formatted as a file without a template, whole and in a range picked from
 //! its bytes, and an input with a `%` or a `{` as a Go printf and a Rust fmt template, through the
@@ -25,6 +26,7 @@ const INPUT_LEN_MAX: usize = 2000;
 static RENDER_ERROR: Skip = Skip::new("the formatter can't render the statement");
 static UNPLACEABLE_COMMENT: Skip = Skip::new("the formatter can't place a comment");
 static COMMENT_LAYOUT_CYCLE: Skip = Skip::new("the formatter's comment layout doesn't stabilize");
+static LOST_EMPTY_STRING: Skip = Skip::new("the AST doesn't keep an empty string of the statement");
 static SPLITTER_CUT: Skip =
     Skip::new("file or template: the splitter cuts the rendered text where Postgres doesn't");
 static UNREADABLE_PLACEHOLDER: Skip =
@@ -37,6 +39,7 @@ static SKIPS: Skips = Skips::new(
         &RENDER_ERROR,
         &UNPLACEABLE_COMMENT,
         &COMMENT_LAYOUT_CYCLE,
+        &LOST_EMPTY_STRING,
         &SPLITTER_CUT,
         &UNREADABLE_PLACEHOLDER,
         &PARAMETER_AFTER_DOLLAR,
@@ -100,6 +103,7 @@ fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
         Err(FormatError::RenderError { .. }) => RENDER_ERROR.count(),
         Err(FormatError::UnplaceableComment { .. }) => UNPLACEABLE_COMMENT.count(),
         Err(FormatError::NonIdempotentCommentLayout { .. }) => COMMENT_LAYOUT_CYCLE.count(),
+        Err(FormatError::LostEmptyString) => LOST_EMPTY_STRING.count(),
         // `round_trip_failure` reports these as failures.
         Err(FormatError::ParseError { .. } | FormatError::BetaUnsupported { .. }) => {}
     }

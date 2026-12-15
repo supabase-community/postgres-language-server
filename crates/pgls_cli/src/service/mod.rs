@@ -508,19 +508,19 @@ mod tests {
     };
     use pgls_workspace::features::completions::GetCompletionsParams;
     use pgls_workspace::features::diagnostics::{
-        CheckDatabaseConnectionParams, DatabaseChecks, PullDatabaseDiagnosticsParams,
-        PullFileDiagnosticsParams,
+        CheckDatabaseConnectionParams, PullDatabaseDiagnosticsParams, PullFileDiagnosticsParams,
     };
     use pgls_workspace::features::format::PullFileFormattingParams;
+    use pgls_workspace::features::goto_definition::GoToDefinitionParams;
     use pgls_workspace::features::inlay_hints::PullInlayHintsParams;
     use pgls_workspace::features::on_hover::OnHoverParams;
+    use pgls_workspace::features::references::FindReferencesParams;
     use pgls_workspace::features::semantic_tokens::PullSemanticTokensParams;
     use pgls_workspace::workspace::{
         ChangeFileParams, CloseFileParams, FindProjectParams, GetFileContentParams,
-        InvalidateSchemaCacheParams, IsPathIgnoredParams, OpenFileParams,
-        RegisterProjectFolderParams, SchemaCacheScope, StatementId, TransportRequest,
-        UnregisterProjectFolderParams, UpdateNestedSettingsParams, UpdateSettingsParams,
-        WorkspaceClient, WorkspaceTransport,
+        InvalidateSnapshotParams, IsPathIgnoredParams, OpenFileParams, RegisterProjectFolderParams,
+        SnapshotScope, StatementId, TransportRequest, UnregisterProjectFolderParams,
+        UpdateNestedSettingsParams, UpdateSettingsParams, WorkspaceClient, WorkspaceTransport,
     };
     use pgls_workspace::{DynRef, TransportError, Workspace};
     use serde::Serialize;
@@ -650,6 +650,7 @@ mod tests {
         assert_eq!(
             client
                 .get_file_content(GetFileContentParams {
+                    generation: None,
                     project_key,
                     path: path.clone(),
                 })
@@ -665,11 +666,11 @@ mod tests {
                 max_diagnostics: 100,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Reuse,
             })
             .unwrap();
         let formatting = client
             .pull_file_formatting(PullFileFormattingParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 range: None,
@@ -690,6 +691,7 @@ mod tests {
             .unwrap();
         client
             .pull_code_actions(CodeActionsParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 cursor_position: TextSize::new(0),
@@ -699,6 +701,7 @@ mod tests {
             .unwrap();
         client
             .fix_file(FixFileParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 fix_file_mode: FixFileMode::SafeFixes,
@@ -708,6 +711,7 @@ mod tests {
             .unwrap();
         client
             .get_completions(GetCompletionsParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position: TextSize::new(0),
@@ -715,13 +719,32 @@ mod tests {
             .unwrap();
         client
             .on_hover(OnHoverParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 position: TextSize::new(0),
             })
             .unwrap();
         client
+            .go_to_definition(GoToDefinitionParams {
+                project_key,
+                path: path.clone(),
+                position: TextSize::new(0),
+                generation: None,
+            })
+            .unwrap();
+        client
+            .find_references(FindReferencesParams {
+                project_key,
+                path: path.clone(),
+                position: TextSize::new(0),
+                include_declaration: true,
+                generation: None,
+            })
+            .unwrap();
+        client
             .pull_inlay_hints(PullInlayHintsParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 range: TextRange::up_to(TextSize::of(content)),
@@ -729,6 +752,7 @@ mod tests {
             .unwrap();
         client
             .pull_semantic_tokens(PullSemanticTokensParams {
+                generation: None,
                 project_key,
                 path: path.clone(),
                 range: None,
@@ -749,8 +773,8 @@ mod tests {
             .unwrap();
         client.execute_statement(execute).unwrap();
         client
-            .invalidate_schema_cache(InvalidateSchemaCacheParams {
-                scope: SchemaCacheScope::Connections,
+            .invalidate_snapshot(InvalidateSnapshotParams {
+                scope: SnapshotScope::Connections,
             })
             .unwrap();
 

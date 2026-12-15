@@ -1,7 +1,6 @@
 ---
 source: crates/pgls_pretty_print/tests/tests.rs
 input_file: crates/pgls_pretty_print/tests/data/multi/cluster.sql
-snapshot_kind: text
 ---
 create table clstr_tst_s (
   rf_a serial primary key,
@@ -16,13 +15,13 @@ create table clstr_tst (
   constraint clstr_tst_con foreign key (b) references clstr_tst_s
 );
 
-create index clstr_tst_b on clstr_tst using btree (b);
+create index clstr_tst_b on clstr_tst (b);
 
-create index clstr_tst_c on clstr_tst using btree (c);
+create index clstr_tst_c on clstr_tst (c);
 
-create index clstr_tst_c_b on clstr_tst using btree (c, b);
+create index clstr_tst_c_b on clstr_tst (c, b);
 
-create index clstr_tst_b_c on clstr_tst using btree (b, c);
+create index clstr_tst_b_c on clstr_tst (b, c);
 
 insert into clstr_tst_s (b) values (0);
 
@@ -375,13 +374,13 @@ create table clstrpart3 partition of clstrpart default partition by range(a);
 
 create table clstrpart33 partition of clstrpart3 default;
 
-create index clstrpart_only_idx on only clstrpart using btree (a);
+create index clstrpart_only_idx on only clstrpart (a);
 
 cluster clstrpart using clstrpart_only_idx;
 
 drop index clstrpart_only_idx;
 
-create index clstrpart_idx on clstrpart using btree (a);
+create index clstrpart_idx on clstrpart (a);
 
 create temporary table old_cluster_info
 as
@@ -433,7 +432,7 @@ drop table clstrpart;
 create table ptnowner (i int unique)
 partition by list(i);
 
-create index ptnowner_i_idx on ptnowner using btree (i);
+create index ptnowner_i_idx on ptnowner (i);
 
 create table ptnowner1 partition of ptnowner for values in (1);
 
@@ -484,7 +483,7 @@ drop role regress_ptnowner;
 
 create table clstr_4 as select * from tenk1;
 
-create index cluster_sort on clstr_4 using btree (hundred, thousand, tenthous);
+create index cluster_sort on clstr_4 (hundred, thousand, tenthous);
 
 set enable_indexscan = off;
 
@@ -523,11 +522,9 @@ create table clstr_expression (
 insert into clstr_expression (a, b)
 select g.i % 42, 'prefix' || g.i from generate_series(1, 133) as g (i);
 
-create index clstr_expression_minus_a on clstr_expression using btree ((-a), b);
+create index clstr_expression_minus_a on clstr_expression ((-a), b);
 
-create index clstr_expression_upper_b on clstr_expression using btree (
-  (upper(b))
-);
+create index clstr_expression_upper_b on clstr_expression ((upper(b)));
 
 begin;
 

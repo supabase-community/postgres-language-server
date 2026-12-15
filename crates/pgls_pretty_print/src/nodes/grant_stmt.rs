@@ -125,7 +125,9 @@ pub(super) fn emit_grant_stmt(e: &mut EventEmitter, n: &GrantStmt) {
             _ => emit_node(e, node),
         });
     } else if !n.objects.is_empty() {
-        emit_grant_list(e, &n.objects, emit_node);
+        // A type or a domain is a list of the parts of its name, `schema.name`.
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L7932
+        emit_grant_list(e, &n.objects, emit_any_name);
     }
 
     // TO/FROM - allow line break before this clause

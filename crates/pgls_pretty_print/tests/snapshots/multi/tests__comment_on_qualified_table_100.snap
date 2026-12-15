@@ -1,0 +1,23 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/multi/comment_on_qualified_table.sql
+---
+comment on constraint c on public.t is 'x';
+
+comment on constraint c on public.t is 'x';
+
+comment on constraint c on public.t is null;
+
+comment on policy p on public.t is 'x';
+
+comment on trigger tr on public.t is 'x';
+
+comment on rule r on public.t is 'x';
+
+comment on trigger tr on db.public.t is 'x';
+
+comment on constraint c on t is 'x';
+
+comment on constraint c on domain public.d is 'x';
+
+comment on column public.t.a is 'x';

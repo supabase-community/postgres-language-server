@@ -1,0 +1,14 @@
+---
+source: crates/pgls_cli/tests/assert_migrate.rs
+expression: written
+---
+=== shared/base.jsonc
+{
+  "extends": ["./tool.jsonc"],
+  "db": { "searchPath": ["app"] }
+}
+
+=== shared/tool.jsonc
+{
+  "migrations": { "tool": "dbmate" }
+}

@@ -3,6 +3,7 @@
 
 mod lock_level;
 mod locks;
+mod names;
 mod settings;
 #[cfg(test)]
 mod tests;
@@ -14,6 +15,7 @@ use crate::Catalog;
 
 pub use lock_level::{LockMode, TableLock, alter_table_cmd_lock, alter_table_lock, relation_locks};
 use locks::Locks;
+use names::QualifiedNames;
 use settings::Settings;
 pub use transaction::{NonTransactional, ends_transaction_block, prevents_transaction_block};
 
@@ -38,7 +40,7 @@ pub struct Session {
     /// Lock, timeout, and constraint state of the current transaction.
     locks: Locks,
     /// Tables (schema, name) that an `ALTER TABLE` changed, also in earlier transactions.
-    altered_tables: Vec<(String, String)>,
+    altered_tables: QualifiedNames,
     /// Whether a `BEGIN` opened a transaction block that hasn't ended yet. Postgres doesn't nest
     /// transaction blocks: a `BEGIN` in one only warns, and savepoints don't end it.
     explicit_block: bool,
@@ -159,9 +161,14 @@ impl Session {
         self.locks
             .has_not_valid_constraint(table, name, catalog, self.search_path())
     }
-    /// Returns the tables currently holding ACCESS EXCLUSIVE locks
-    pub fn access_exclusive_tables(&self) -> &[(String, String)] {
-        &self.locks.access_exclusive_tables
+    /// Returns the tables (schema, name) currently holding ACCESS EXCLUSIVE locks, in the
+    /// order the transaction locked them.
+    pub fn access_exclusive_tables(&self) -> impl ExactSizeIterator<Item = (&str, &str)> {
+        self.locks.access_exclusive_tables.iter()
+    }
+    /// Returns true if the transaction holds an ACCESS EXCLUSIVE lock on the table.
+    pub fn holds_access_exclusive_on(&self, schema: &str, name: &str) -> bool {
+        self.locks.access_exclusive_tables.contains(schema, name)
     }
     /// Returns true if the relation was created in this transaction. `catalog` resolves its
     /// name, like Postgres: an unqualified name is the first relation with that name on the
@@ -174,9 +181,7 @@ impl Session {
     /// like in [`Session::has_created_relation`].
     pub fn has_altered_table(&self, relation: &protobuf::RangeVar, catalog: &Catalog) -> bool {
         let (schema, name) = catalog.relation_name_of(relation, self.search_path());
-        self.altered_tables
-            .iter()
-            .any(|(s, n)| *s == schema && *n == name)
+        self.altered_tables.contains(&schema, &name)
     }
     /// Returns true if the transaction is currently holding an ACCESS EXCLUSIVE lock
     pub fn is_holding_access_exclusive(&self) -> bool {
@@ -204,6 +209,18 @@ impl Session {
     /// Update session state based on a statement. `catalog` is the catalog after the statement,
     /// see [`Catalog::apply`].
     pub fn apply(&mut self, stmt: &NodeEnum, catalog: &Catalog) {
+        self.apply_in_do_block(stmt, catalog);
+        // Outside a transaction block, the statement commits on its own.
+        if self.in_transaction() == Some(false) && !matches!(stmt, NodeEnum::TransactionStmt(_)) {
+            self.settings.commit();
+            self.locks.release();
+        }
+    }
+
+    /// Updates the session with `stmt`, a statement of the body of a `DO` block, like
+    /// [`Self::apply`]. It runs in the transaction of the `DO`, which commits after the body
+    /// outside a transaction block.
+    pub fn apply_in_do_block(&mut self, stmt: &NodeEnum, catalog: &Catalog) {
         match stmt {
             NodeEnum::TransactionStmt(stmt) => self.apply_transaction(stmt),
             NodeEnum::VariableSetStmt(stmt) => {
@@ -212,17 +229,12 @@ impl Session {
             }
             NodeEnum::AlterTableStmt(alter) => {
                 if let Some(relation) = &alter.relation {
-                    self.altered_tables
-                        .push(catalog.relation_name_of(relation, self.search_path()));
+                    let (schema, name) = catalog.relation_name_of(relation, self.search_path());
+                    self.altered_tables.insert(schema, name);
                 }
                 self.locks.apply(stmt, catalog, self.settings.search_path());
             }
             _ => self.locks.apply(stmt, catalog, self.settings.search_path()),
-        }
-        // Outside a transaction block, the statement commits on its own.
-        if self.in_transaction() == Some(false) && !matches!(stmt, NodeEnum::TransactionStmt(_)) {
-            self.settings.commit();
-            self.locks.release();
         }
     }
 

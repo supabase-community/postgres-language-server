@@ -18,6 +18,8 @@ use std::collections::HashMap;
 use std::str::FromStr;
 
 use lsp_types::*;
+use pgls_configuration::PartialConfiguration;
+use pgls_configuration::removed::RemovedSetting;
 use pgls_line_index::{LineIndex, PositionEncoding, WideEncoding, WideLineCol, changed_range};
 use pgls_text_size::TextSize;
 use serde::{Deserialize, Serialize};
@@ -134,7 +136,7 @@ impl DocumentState {
 /// `initializationOptions` of `initialize`, or as the `settings` of
 /// `workspace/didChangeConfiguration`, which replaces it:
 /// ```json
-/// {"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"migrations":{"sectionMarkers":"dbmate"}}}}
+/// {"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"migrations":{"tool":"dbmate"}}}}
 /// ```
 pub struct LspHandler {
     workspace: Workspace,
@@ -212,6 +214,8 @@ impl LspHandler {
             "shutdown" => self.shutdown(id),
             "textDocument/completion" => self.completion(params, id),
             "textDocument/hover" => self.hover(params, id),
+            "textDocument/definition" => self.definition(params, id),
+            "textDocument/references" => self.references(params, id),
             "textDocument/codeAction" => self.code_action(params, id),
             _ => JsonRpcResponse::error(id, -32601, &format!("Method not found: {method}")),
         }
@@ -267,6 +271,8 @@ impl LspHandler {
                     ..Default::default()
                 }),
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
+                definition_provider: Some(OneOf::Left(true)),
+                references_provider: Some(OneOf::Left(true)),
                 code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
                 ..Default::default()
             },
@@ -360,6 +366,85 @@ impl LspHandler {
         });
 
         JsonRpcResponse::success(id, hover)
+    }
+
+    fn definition(&mut self, params: Option<Value>, id: Value) -> JsonRpcResponse {
+        let params: GotoDefinitionParams = match params.and_then(|p| serde_json::from_value(p).ok())
+        {
+            Some(p) => p,
+            None => {
+                return JsonRpcResponse::error(id, -32602, "Invalid params for definition");
+            }
+        };
+
+        let uri = params.text_document_position_params.text_document.uri;
+        let position = params.text_document_position_params.position;
+
+        let Some(doc) = self.documents.get(uri.as_str()) else {
+            return JsonRpcResponse::error(id, -32002, &format!("Document not found: {uri:?}"));
+        };
+
+        let offset = position_to_offset(&doc.line_index, position);
+        let ranges = self
+            .workspace
+            .definition(uri.as_str(), offset as u32)
+            .unwrap_or_default();
+        let locations = Self::locations(&doc.line_index, &uri, ranges);
+
+        JsonRpcResponse::success(
+            id,
+            (!locations.is_empty()).then_some(GotoDefinitionResponse::Array(locations)),
+        )
+    }
+
+    fn references(&mut self, params: Option<Value>, id: Value) -> JsonRpcResponse {
+        let params: ReferenceParams = match params.and_then(|p| serde_json::from_value(p).ok()) {
+            Some(p) => p,
+            None => {
+                return JsonRpcResponse::error(id, -32602, "Invalid params for references");
+            }
+        };
+
+        let uri = params.text_document_position.text_document.uri;
+        let position = params.text_document_position.position;
+
+        let Some(doc) = self.documents.get(uri.as_str()) else {
+            return JsonRpcResponse::error(id, -32002, &format!("Document not found: {uri:?}"));
+        };
+
+        let offset = position_to_offset(&doc.line_index, position);
+        let ranges = self
+            .workspace
+            .references(
+                uri.as_str(),
+                offset as u32,
+                params.context.include_declaration,
+            )
+            .unwrap_or_default();
+        let locations = Self::locations(&doc.line_index, &uri, ranges);
+
+        JsonRpcResponse::success(id, (!locations.is_empty()).then_some(locations))
+    }
+
+    /// The locations of `ranges` in the document at `uri`, leaving out a range that can't be
+    /// placed.
+    fn locations(
+        line_index: &LineIndex,
+        uri: &Uri,
+        ranges: Vec<pgls_text_size::TextRange>,
+    ) -> Vec<Location> {
+        ranges
+            .into_iter()
+            .filter_map(|range| {
+                Some(Location::new(
+                    uri.clone(),
+                    Range {
+                        start: offset_to_position(line_index, range.start().into())?,
+                        end: offset_to_position(line_index, range.end().into())?,
+                    },
+                ))
+            })
+            .collect()
     }
 
     /// The fixes and suppressions of the lint diagnostics at the start of the range, like the
@@ -615,8 +700,9 @@ impl LspHandler {
     /// Replaces the configuration with `configuration`, in the shape of
     /// `postgres-language-server.jsonc`.
     fn configure(&mut self, configuration: Value) -> Result<(), WasmError> {
-        let configuration = serde_json::from_value(configuration)
-            .map_err(|e| WasmError::InvalidConfiguration(e.to_string()))?;
+        let configuration = PartialConfiguration::deserialize(&configuration).map_err(|e| {
+            WasmError::InvalidConfiguration(RemovedSetting::error_message(&configuration, &e))
+        })?;
         self.workspace.set_configuration(configuration)
     }
 
@@ -1068,7 +1154,7 @@ mod tests {
                 "method": "initialize",
                 "params": {
                     "capabilities": {},
-                    "initializationOptions": { "migrations": { "sectionMarkers": "dbmate" } }
+                    "initializationOptions": { "migrations": { "tool": "dbmate" } }
                 }
             })
             .to_string(),
@@ -1132,7 +1218,7 @@ mod tests {
 
         let msgs = change_configuration(
             &mut handler,
-            serde_json::json!({ "migrations": { "sectionMarkers": "dbmate" } }),
+            serde_json::json!({ "migrations": { "tool": "dbmate" } }),
         );
         assert_eq!(msgs.len(), 1, "{msgs:?}");
         assert_eq!(msgs[0]["method"], "textDocument/publishDiagnostics");
@@ -1146,7 +1232,7 @@ mod tests {
         // An invalid configuration is reported and keeps the previous one.
         let msgs = change_configuration(
             &mut handler,
-            serde_json::json!({ "migrations": { "sectionMarkers": "flyway" } }),
+            serde_json::json!({ "migrations": { "tool": "flyway" } }),
         );
         assert_eq!(msgs.len(), 1, "{msgs:?}");
         assert_eq!(msgs[0]["method"], "window/showMessage");

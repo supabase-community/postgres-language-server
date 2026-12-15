@@ -6,6 +6,11 @@ pub struct Keyword {
     /// The keyword in lowercase, e.g. `select`.
     pub name: &'static str,
     pub category: KeywordCategory,
+    /// Whether it's a column label without `AS`, e.g. `SELECT 1 abort`, rather than only after
+    /// `AS`. Every keyword is a column label after `AS`.
+    ///
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17259
+    pub bare_label: bool,
 }
 
 include!(concat!(env!("OUT_DIR"), "/keywords.rs"));
@@ -64,6 +69,16 @@ mod tests {
             KeywordCategory::of("zone"),
             Some(KeywordCategory::Unreserved)
         );
+        let bare_label = |name: &str| {
+            Keyword::ALL
+                .iter()
+                .find(|keyword| keyword.name == name)
+                .map(|keyword| keyword.bare_label)
+        };
+        assert_eq!(bare_label("abort"), Some(true));
+        assert_eq!(bare_label("case"), Some(true));
+        assert_eq!(bare_label("as"), Some(false));
+        assert_eq!(bare_label("on"), Some(false));
         assert_eq!(KeywordCategory::of("Select"), None);
         assert_eq!(KeywordCategory::of("users"), None);
         assert_eq!(KeywordCategory::of(""), None);

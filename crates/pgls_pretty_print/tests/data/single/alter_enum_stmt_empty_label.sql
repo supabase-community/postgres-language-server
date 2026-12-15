@@ -1,0 +1,1 @@
+ALTER TYPE o ADD VALUE '';

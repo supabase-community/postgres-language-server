@@ -243,6 +243,7 @@ impl Harness {
                 text: cut.text.to_owned(),
                 tree: &tree,
                 function: None,
+                plpgsql_slot: None,
             })
         }));
         let items = match items {

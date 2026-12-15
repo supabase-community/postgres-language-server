@@ -108,7 +108,7 @@ impl<'a> Query<'a> for TableAliasMatch<'a> {
         let mut to_return = vec![];
 
         matches.for_each(|m| {
-            if let [obj_ref, alias] = m.captures {
+            if let [obj_ref, alias] = m.captures() {
                 let (obj_ref, alias) = (obj_ref.node, alias.node);
                 if let Some((_, schema, table)) = parts_of_reference_query(obj_ref, stmt) {
                     to_return.push(QueryResult::TableAliases(TableAliasMatch {
@@ -122,6 +122,11 @@ impl<'a> Query<'a> for TableAliasMatch<'a> {
 
         to_return
     }
+}
+
+/// Compiles the queries of this module, see [`super::compile_queries`]. Whether they compiled.
+pub(super) fn compile() -> bool {
+    TS_QUERY.is_some()
 }
 
 #[cfg(test)]

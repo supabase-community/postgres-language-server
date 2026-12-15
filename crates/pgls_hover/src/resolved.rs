@@ -1,10 +1,13 @@
 //! Hover for names that the resolver resolved to exactly one object.
 
-use pgls_catalog::{Function, FunctionInfo, Snapshot, TypeId};
-use pgls_resolve::{ColumnSource, Reference};
+use pgls_catalog::{Catalog, Function, FunctionInfo, Snapshot, TypeId};
+use pgls_resolve::{ColumnSource, FunctionContext, Reference};
 use pgls_text_size::{TextRange, TextSize};
 
-use crate::{hoverables::Hoverable, hovered_node::HoveredNode};
+use crate::{
+    hoverables::{DerivedColumn, Hoverable, Variable},
+    hovered_node::HoveredNode,
+};
 
 /// The object that the hovered name resolves to, if one of `references` is of its kind and the
 /// object is in the snapshot. `position` is the cursor in `sql`, the statement.
@@ -32,27 +35,19 @@ pub(crate) fn resolved_hoverable<'a>(
                 },
             ) if span.is_some_and(|span| is_in_last_part(sql, span, position)) => match source {
                 ColumnSource::Relation { schema, name } => snapshot
-                    .columns
-                    .iter()
-                    .find(|candidate| {
-                        candidate.schema_name == *schema
-                            && candidate.table_name == *name
-                            && candidate.name == column.name
-                    })
+                    .find_cols(&column.name, Some(name), Some(schema))
+                    .into_iter()
+                    .next()
                     .map(Hoverable::Column),
-                ColumnSource::Cte { .. } | ColumnSource::Subquery { .. } => {
-                    Some(Hoverable::DerivedColumn(crate::hoverables::DerivedColumn {
-                        source: source.clone(),
-                        name: column.name.clone(),
-                        type_name: column.type_name.clone(),
-                    }))
-                }
+                ColumnSource::Cte { .. } | ColumnSource::Subquery { .. } => Some(
+                    Hoverable::DerivedColumn(DerivedColumn::new(source.clone(), column)),
+                ),
             },
             (HoveredNode::Table(_), Reference::Relation { relation, .. }) => snapshot
                 .tables
                 .iter()
                 .find(|table| table.schema == relation.schema && table.name == relation.name)
-                .map(Hoverable::Table),
+                .map(Hoverable::from),
             _ => None,
         })
 }
@@ -69,14 +64,74 @@ pub(crate) fn resolved_function<'a>(
     references.iter().find_map(|reference| match reference {
         Reference::Function { function, span, .. } => {
             if span.is_some_and(|span| !is_in_last_part(sql, span, position)) {
-                snapshot
-                    .find_schema(&function.schema)
-                    .map(Hoverable::Schema)
+                snapshot.find_schema(&function.schema).map(Hoverable::from)
             } else {
                 find_function(snapshot, function).map(Hoverable::Function)
             }
         }
         _ => None,
+    })
+}
+
+/// The parameter, PL/pgSQL variable or label that the name at `position` references, if one of
+/// `references` is one, of `function`, the function whose body the statement is in. On the label
+/// of a qualified name, like `outer` in `outer.total`, the label.
+pub(crate) fn resolved_variable(
+    references: &[Reference],
+    function: Option<&FunctionContext>,
+    sql: &str,
+    position: TextSize,
+) -> Option<Hoverable<'static>> {
+    let function = function?;
+    references
+        .iter()
+        .find_map(|reference| match reference {
+            Reference::Parameter { span, index, .. }
+                if span.is_some_and(|span| is_in_last_part(sql, span, position)) =>
+            {
+                Variable::parameter(function, *index)
+            }
+            Reference::Variable { span, index, .. }
+                if span.is_some_and(|span| is_in_last_part(sql, span, position)) =>
+            {
+                Variable::plpgsql(function, *index)
+            }
+            Reference::Label { span, index, .. }
+                if span.is_some_and(|span| span.contains_inclusive(position)) =>
+            {
+                Variable::label(function, *index)
+            }
+            _ => None,
+        })
+        .map(Hoverable::Variable)
+}
+
+/// The column of the field of a record that one of `references` references, like `price` of
+/// `r.price` and of `r.price := ...`, see [`FunctionContext::plpgsql_field`]: the column of the
+/// relation whose row type the record has, or else of the composite type. `function` is the
+/// function whose body the statement is in, and `catalog` the catalog as the statement sees it.
+pub(crate) fn resolved_field<'a>(
+    references: &[Reference],
+    function: Option<&FunctionContext>,
+    catalog: Option<&Catalog>,
+    search_path: &[String],
+    snapshot: &'a Snapshot,
+) -> Option<Hoverable<'a>> {
+    let (function, catalog) = (function?, catalog?);
+    references.iter().find_map(|reference| {
+        let (row, column) = function.plpgsql_field(reference, catalog, search_path)?;
+        let in_snapshot = snapshot.find_cols(&column.name, Some(&row.name), Some(&row.schema));
+        let hoverable = match in_snapshot.into_iter().next() {
+            Some(column) => Hoverable::Column(column),
+            None => Hoverable::DerivedColumn(DerivedColumn::new(
+                ColumnSource::Relation {
+                    schema: row.schema,
+                    name: row.name,
+                },
+                &column,
+            )),
+        };
+        Some(hoverable)
     })
 }
 

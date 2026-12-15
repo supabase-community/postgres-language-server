@@ -36,7 +36,7 @@ declare_lint_rule! {
         name: "requireConcurrentIndexCreation",
         severity: Severity::Warning,
         fix_kind: FixKind::Safe,
-        recommended: false,
+        recommended: true,
         applies_to: pgls_analyse::AppliesTo::Migration,
         sources: &[RuleSource::Squawk("require-concurrent-index-creation")],
     }
@@ -73,7 +73,11 @@ impl LinterRule for RequireConcurrentIndexCreation {
                     "Creating an index non-concurrently blocks writes to the table."
                 },
             )
-            .detail(None, "Use CREATE INDEX CONCURRENTLY to avoid blocking concurrent operations on the table.")
+            .detail(None, if ctx.in_do_block() {
+                "CREATE INDEX CONCURRENTLY can't run in a DO block. Create the index outside of it to build it concurrently."
+            } else {
+                "Use CREATE INDEX CONCURRENTLY to avoid blocking concurrent operations on the table."
+            })
             .maybe_fix(add_concurrently(ctx, stmt)),
         );
 

@@ -1,0 +1,37 @@
+---
+source: crates/pgls_cli/tests/assert_migrate.rs
+expression: files
+---
+=== postgres-language-server.jsonc
+{
+  "$schema": "./node_modules/@postgres-language-server/cli/schema.json",
+  "files": { "ignore": ["ignored/**"] },
+  "linter": {
+    "rules": {
+      // Dropping columns is fine here.
+      "banDropColumn": "off"
+    }
+  },
+  "db": { "searchPath": ["app"] }
+}
+
+=== nested/postgres-language-server.jsonc
+{
+  // The tool of the nested migrations.
+  "migrations": { "tool": "dbmate" }
+}
+
+=== migrations/0001_init.sql
+-- pgls-ignore-all lint
+alter table t drop column c;
+create function f() returns void as $$
+begin
+  -- pgls-ignore plpgsql_check
+  perform 1;
+end;
+$$ language plpgsql;
+
+=== nested/0002.sql
+-- migrate:up
+-- pgls-ignore preferBigInt: legacy table
+create table u (id int);

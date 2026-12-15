@@ -65,7 +65,7 @@ struct TestSetup<'a> {
 impl TestSetup<'_> {
     async fn test(self) {
         // Run setup SQL
-        sqlx::raw_sql(self.setup)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(self.setup))
             .execute(self.test_db)
             .await
             .expect("Failed to setup test database");
@@ -685,4 +685,30 @@ async fn configured_level_sets_the_severity(test_db: PgPool) {
     .await
     .expect("Failed to run splinter checks");
     assert_eq!(severities(configured), [Severity::Error]);
+}
+
+/// Objects that belong to an extension are skipped through `pg_depend` rows with
+/// `deptype = 'e'`. The joins also filter on `classid` so that Postgres can use
+/// `pg_depend_depender_index`; this checks they still match the right catalog:
+/// `pg_class` for the table, `pg_proc` for the function.
+#[pgls_test_utils::db_test]
+async fn extension_members_are_not_reported(test_db: PgPool) {
+    TestSetup {
+        name: "extension_members_are_not_reported",
+        setup: r#"
+            create schema ext;
+            create extension citext schema ext;
+
+            create table public.ext_table (title text);
+            create function public.ext_fn() returns int language sql as 'select 1';
+            alter extension citext add table public.ext_table;
+            alter extension citext add function public.ext_fn();
+
+            create table public.own_table (title text);
+            create function public.own_fn() returns int language sql as 'select 1';
+        "#,
+        test_db: &test_db,
+    }
+    .test()
+    .await;
 }

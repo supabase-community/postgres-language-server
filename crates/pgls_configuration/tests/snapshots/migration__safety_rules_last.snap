@@ -1,0 +1,12 @@
+---
+source: crates/pgls_configuration/tests/migration.rs
+expression: snapshot
+---
+{
+  "linter": {
+    "rules": {
+      "recommended": false,
+      "all": true
+    }
+  }
+}

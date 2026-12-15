@@ -1,0 +1,98 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+create table settings (name text, value text);
+
+create function setting(setting_name text) returns text immutable language plpgsql as $$
+declare
+  -- expect_lint/volatilityMismatch
+  started timestamptz := clock_timestamp();
+  result text;
+begin
+  -- expect_lint/volatilityMismatch
+  select value into result from settings where name = setting_name;
+  begin
+    if result is null then
+      -- expect_lint/volatilityMismatch
+      result := now()::text;
+    end if;
+  exception when others then
+    -- expect_lint/volatilityMismatch
+    result := random()::text;
+  end;
+  return result;
+end $$;
+
+-- A body in quotes.
+-- expect_lint/volatilityMismatch
+create function lucky() returns float8 stable language plpgsql as 'begin return random(); end';
+
+-- Allowed: no volatility to break.
+create procedure log_now() language plpgsql as $$
+begin
+  perform random();
+end $$;
+
+do $$
+begin
+  perform random();
+end $$;
+
+create function stable_setting(setting_name text) returns text stable language plpgsql as $$
+begin
+  return (select value from settings where name = setting_name) || now()::text;
+end $$;
+
+```
+
+# Diagnostics
+lint/volatilityMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × setting is declared IMMUTABLE, but calls clock_timestamp, which is VOLATILE.
+  
+  i Postgres may compute a call of an IMMUTABLE function once, while planning, and index expressions keep its results, so they can be outdated.
+  
+  i Declare the function VOLATILE, and check the functions that call it too.
+  
+
+
+lint/volatilityMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × setting is declared IMMUTABLE, but reads a table, which is STABLE.
+  
+  i Postgres may compute a call of an IMMUTABLE function once, while planning, and index expressions keep its results, so they can be outdated.
+  
+  i Declare the function STABLE, and check the functions that call it too.
+  
+
+
+lint/volatilityMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × setting is declared IMMUTABLE, but calls now, which is STABLE.
+  
+  i Postgres may compute a call of an IMMUTABLE function once, while planning, and index expressions keep its results, so they can be outdated.
+  
+  i Declare the function STABLE, and check the functions that call it too.
+  
+
+
+lint/volatilityMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × setting is declared IMMUTABLE, but calls random, which is VOLATILE.
+  
+  i Postgres may compute a call of an IMMUTABLE function once, while planning, and index expressions keep its results, so they can be outdated.
+  
+  i Declare the function VOLATILE, and check the functions that call it too.
+  
+
+
+lint/volatilityMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × lucky is declared STABLE, but calls random, which is VOLATILE.
+  
+  i Postgres may call a STABLE function once for many rows, so the VOLATILE call runs less often than written.
+  
+  i Declare the function VOLATILE, and check the functions that call it too.

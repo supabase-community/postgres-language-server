@@ -31,7 +31,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     DynRef, Workspace, WorkspaceError,
-    settings::{FilesSettings, Settings},
+    settings::{FilesSettings, SchemaFile, Settings},
     workspace::{
         NestedSettingsParams, ProjectKey, UpdateNestedSettingsParams, UpdateNestedSettingsResult,
     },
@@ -139,7 +139,7 @@ pub struct NestedConfiguration {
     /// Whether the configuration file was loaded and applied. The files below a configuration file
     /// that could not be applied use the default settings.
     pub result: Result<(), WorkspaceError>,
-    /// The files it extends.
+    /// The files it extends, and its schema file.
     pub extended_files: Vec<PathBuf>,
 }
 
@@ -306,8 +306,9 @@ pub fn apply_nested_configurations(
     })
 }
 
-/// The folders with a configuration file that [NestedConfigurationSearch] asks for.
-fn find_nested_configurations(
+/// The folders with a configuration file that [NestedConfigurationSearch] asks for, without
+/// loading them, and whether the search looked at every folder.
+pub fn find_nested_configurations(
     fs: &DynRef<'_, dyn FileSystem>,
     root: &Path,
     paths: Option<&[PathBuf]>,
@@ -448,13 +449,15 @@ fn load_nested_configuration(
     let configuration = layers.apply_nested(loaded.configuration, loaded.file_database.as_ref());
     let (vcs_base_path, gitignore_matches) =
         configuration.retrieve_gitignore_matches(fs, Some(directory))?;
+    let mut files = loaded.extended_files;
+    files.extend(SchemaFile::path_in(&configuration, Some(directory)));
     let nested = NestedSettingsParams {
         directory: directory.to_path_buf(),
         configuration,
         vcs_base_path,
         gitignore_matches,
     };
-    Ok((nested, loaded.extended_files))
+    Ok((nested, files))
 }
 
 /// - [Result]: if an error occurred while loading the configuration file.
@@ -516,6 +519,22 @@ fn load_config(
         should_error,
     )? {
         let AutoSearchResult { content, file_path } = auto_search_result;
+        // The search prefers the current name in the same folder, so this is the nearest
+        // configuration file. Ignoring it would silently apply another one.
+        if file_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(ConfigName::is_removed)
+        {
+            return Err(ConfigurationDiagnostic::invalid_configuration(format!(
+                "The configuration file {} has the name `{}`, which 1.0 removed. Rename it to `{}`. \
+                 `postgres-language-server migrate` can rewrite it.",
+                file_path.display(),
+                ConfigName::removed_jsonc(),
+                ConfigName::pgls_jsonc(),
+            ))
+            .into());
+        }
 
         let deserialized = parse_configuration(&content, Some(file_path.as_path()))?;
 
@@ -583,9 +602,7 @@ pub fn create_config(
         }
     })?;
 
-    // we now check if postgres-language-server or postgrestools is installed inside `node_modules` and if so, we use the schema from there
-    let postgrestools_node_schema_path =
-        Path::new("./node_modules/@postgrestools/postgrestools/schema.json");
+    // we now check if postgres-language-server is installed inside `node_modules` and if so, we use the schema from there
     let pgls_node_schema_path =
         Path::new("./node_modules/@postgres-language-server/cli/schema.json");
     // The schema path is relative to the configuration file.
@@ -597,14 +614,6 @@ pub fn create_config(
         .is_ok()
     {
         configuration.schema = pgls_node_schema_path.to_str().map(String::from);
-    } else if fs
-        .open_with_options(
-            &directory.join(postgrestools_node_schema_path),
-            OpenOptions::default().read(true),
-        )
-        .is_ok()
-    {
-        configuration.schema = postgrestools_node_schema_path.to_str().map(String::from);
     } else if VERSION == "0.0.0" {
         // VERSION is 0.0.0 if it has not been explicitly set (e.g local dev, as fallback)
         configuration.schema = Some(format!("{PGLS_WEBSITE}/latest/schema.json"));
@@ -637,8 +646,9 @@ pub fn parse_configuration(
     content: &str,
     path: Option<&Path>,
 ) -> Result<PartialConfiguration, ConfigurationDiagnostic> {
-    serde_json::from_str(&strip_jsonc(content, path)?)
-        .map_err(|error| ConfigurationDiagnostic::deserialization(path, content, &error))
+    let json = strip_jsonc(content, path)?;
+    serde_json::from_str(&json)
+        .map_err(|error| ConfigurationDiagnostic::deserialization(path, content, &json, &error))
 }
 
 /// Strips JSONC comments and trailing commas from input, returning valid JSON. They are replaced
@@ -665,6 +675,14 @@ pub trait PartialConfigurationExt {
         &mut self,
         fs: &DynRef<'_, dyn FileSystem>,
         file_path: &Path,
+        external_resolution_base_path: &Path,
+    ) -> Result<Vec<PathBuf>, WorkspaceError>;
+
+    /// Returns the path of each configuration file in `extends`, without reading them.
+    fn extends_paths(
+        &self,
+        fs: &DynRef<'_, dyn FileSystem>,
+        relative_resolution_base_path: &Path,
         external_resolution_base_path: &Path,
     ) -> Result<Vec<PathBuf>, WorkspaceError>;
 
@@ -702,19 +720,21 @@ impl PartialConfigurationExt for PartialConfiguration {
         apply_extends_transitively(self, fs, file_path, external_resolution_base_path)
     }
 
-    /// It attempts to deserialize all the configuration files that were specified in the `extends` property
-    fn deserialize_extends(
-        &mut self,
+    /// Resolves a path, relative to the folder of the configuration file, or starting with `~`
+    /// from the home directory; anything else is a package, resolved from
+    /// `external_resolution_base_path`.
+    fn extends_paths(
+        &self,
         fs: &DynRef<'_, dyn FileSystem>,
         relative_resolution_base_path: &Path,
         external_resolution_base_path: &Path,
-    ) -> Result<Vec<(PathBuf, PartialConfiguration)>, WorkspaceError> {
+    ) -> Result<Vec<PathBuf>, WorkspaceError> {
         let Some(extends) = &self.extends else {
             return Ok(Vec::new());
         };
 
         let home_directory = fs.home_directory();
-        let mut deserialized_configurations = vec![];
+        let mut paths = Vec::new();
         for extend_entry in extends.iter() {
             let extend_entry_as_path = Path::new(extend_entry);
 
@@ -741,7 +761,25 @@ impl PartialConfigurationExt for PartialConfiguration {
                         })?
                         .into_path_buf()
                 };
+            paths.push(extend_configuration_file_path);
+        }
+        Ok(paths)
+    }
 
+    /// It attempts to deserialize all the configuration files that were specified in the `extends` property
+    fn deserialize_extends(
+        &mut self,
+        fs: &DynRef<'_, dyn FileSystem>,
+        relative_resolution_base_path: &Path,
+        external_resolution_base_path: &Path,
+    ) -> Result<Vec<(PathBuf, PartialConfiguration)>, WorkspaceError> {
+        let paths = self.extends_paths(
+            fs,
+            relative_resolution_base_path,
+            external_resolution_base_path,
+        )?;
+        let mut deserialized_configurations = vec![];
+        for extend_configuration_file_path in paths {
             let mut file = fs
                 .open_with_options(
                     extend_configuration_file_path.as_path(),
@@ -1186,6 +1224,35 @@ mod tests {
         )
         .expect_err("too deep");
         assert!(error.to_string().contains("levels"), "{error}");
+    }
+
+    /// A configuration file with the name from before 1.0 is an error that names the new name,
+    /// also when a parent folder has a configuration file that would apply instead. With both
+    /// names in one folder, the new one applies.
+    #[test]
+    fn removed_file_name_is_an_error() {
+        let project = |with_new_name: bool| {
+            let mut fs = file_system();
+            fs.insert(project_directory().join(ConfigName::pgls_jsonc()), "{}");
+            let db = project_directory().join("db");
+            fs.insert(db.join(ConfigName::removed_jsonc()), "{}");
+            if with_new_name {
+                fs.insert(db.join(ConfigName::pgls_jsonc()), files_config(7));
+            }
+            fs
+        };
+        let hint = || ConfigurationPathHint::FromWorkspace(project_directory().join("db"));
+        let error = load_configuration(&DynRef::Owned(Box::new(project(false))), hint())
+            .expect_err("removed file name");
+        assert!(
+            error
+                .to_string()
+                .contains("Rename it to `postgres-language-server.jsonc`"),
+            "{error}"
+        );
+
+        let loaded = load(project(true), hint());
+        assert_eq!(max_file_size(&loaded), Some(7));
     }
 
     #[test]

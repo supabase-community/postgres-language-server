@@ -1,0 +1,24 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noUnreadVariables
+create function archive(id int) returns void language plpgsql as $$
+declare
+  moved int;
+begin
+  delete from items where items.id = archive.id;
+  get diagnostics moved = row_count;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noUnreadVariables ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The variable moved is assigned but never read.
+  
+  i Use its value, or remove the variable and its assignments.

@@ -29,6 +29,8 @@ pub(crate) fn server_capabilities(capabilities: &ClientCapabilities) -> ServerCa
                 change: Some(TextDocumentSyncKind::INCREMENTAL),
                 will_save: None,
                 will_save_wait_until: None,
+                // The diagnostics are of the text that the changes send. A save probes the
+                // database of a document checked without it, see `Event::DidSave`.
                 save: Some(TextDocumentSyncSaveOptions::SaveOptions(SaveOptions {
                     include_text: Some(false),
                 })),
@@ -71,6 +73,8 @@ pub(crate) fn server_capabilities(capabilities: &ClientCapabilities) -> ServerCa
         ),
         rename_provider: None,
         hover_provider: Some(HoverProviderCapability::Simple(true)),
+        definition_provider: Some(OneOf::Left(true)),
+        references_provider: Some(OneOf::Left(true)),
         inlay_hint_provider: Some(OneOf::Right(InlayHintServerCapabilities::Options(
             Default::default(),
         ))),

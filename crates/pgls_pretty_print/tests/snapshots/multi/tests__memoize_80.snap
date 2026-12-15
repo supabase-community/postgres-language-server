@@ -146,7 +146,7 @@ from
 
 insert into expr_key select * from expr_key;
 
-create index expr_key_idx_x_t on expr_key using btree (x, t);
+create index expr_key_idx_x_t on expr_key (x, t);
 
 vacuum (analyze) expr_key;
 
@@ -167,7 +167,7 @@ WHERE t2.unique1 < 1200;', true);
 
 create table flt (f double precision);
 
-create index flt_f_idx on flt using btree (f);
+create index flt_f_idx on flt (f);
 
 insert into flt
 values (cast('-0.0' as double precision)), (cast('+0.0' as double precision));
@@ -189,9 +189,9 @@ create table strtest (
   t text
 );
 
-create index strtest_n_idx on strtest using btree (n);
+create index strtest_n_idx on strtest (n);
 
-create index strtest_t_idx on strtest using btree (t);
+create index strtest_t_idx on strtest (t);
 
 insert into strtest
 values
@@ -224,9 +224,9 @@ insert into prt values (0), (0), (0), (0);
 
 insert into prt values (10), (10), (10), (10);
 
-create index iprt_p1_a on prt_p1 using btree (a);
+create index iprt_p1_a on prt_p1 (a);
 
-create index iprt_p2_a on prt_p2 using btree (a);
+create index iprt_p2_a on prt_p2 (a);
 
 analyze prt;
 

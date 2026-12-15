@@ -38,7 +38,8 @@ pub(super) fn emit_json_table(e: &mut EventEmitter, n: &JsonTable) {
         });
     }
 
-    if !n.columns.is_empty() {
+    if let Some(first) = n.columns.first() {
+        emit_comments_before_keyword(e, "columns", first);
         e.line(LineType::SoftOrSpace);
         e.token(TokenKind::COLUMNS_KW);
         e.space();

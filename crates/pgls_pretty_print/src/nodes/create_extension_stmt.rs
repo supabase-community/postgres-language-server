@@ -40,38 +40,40 @@ pub(super) fn emit_create_extension_stmt(e: &mut EventEmitter, n: &CreateExtensi
 ///   VERSION 'version'
 ///   CASCADE
 fn emit_extension_option(e: &mut EventEmitter, def: &pgls_query::protobuf::DefElem) {
-    match def.defname.as_str() {
-        "schema" => {
-            e.token(TokenKind::SCHEMA_KW);
-            if let Some(ref arg) = def.arg {
-                e.space();
-                // Schema name is a String node - emit_node dispatches to
-                // emit_string which uses emit_identifier_maybe_quoted
-                emit_node(e, arg);
+    emit_with_comments_at(e, def.location, |e| {
+        match def.defname.as_str() {
+            "schema" => {
+                e.token(TokenKind::SCHEMA_KW);
+                if let Some(ref arg) = def.arg {
+                    e.space();
+                    // Schema name is a String node - emit_node dispatches to
+                    // emit_string which uses emit_identifier_maybe_quoted
+                    emit_node(e, arg);
+                }
             }
-        }
-        "new_version" => {
-            e.token(TokenKind::VERSION_KW);
-            if let Some(ref arg) = def.arg {
-                e.space();
-                // Version must be a quoted string literal
-                if let Some(NodeEnum::String(s)) = &arg.node {
-                    emit_string_literal(e, s);
-                } else {
+            "new_version" => {
+                e.token(TokenKind::VERSION_KW);
+                if let Some(ref arg) = def.arg {
+                    e.space();
+                    // Version must be a quoted string literal
+                    if let Some(NodeEnum::String(s)) = &arg.node {
+                        emit_string_literal(e, s);
+                    } else {
+                        emit_node(e, arg);
+                    }
+                }
+            }
+            "cascade" => {
+                e.token(TokenKind::CASCADE_KW);
+            }
+            _ => {
+                // Fallback for unknown options
+                emit_keyword(e, &def.defname);
+                if let Some(ref arg) = def.arg {
+                    e.space();
                     emit_node(e, arg);
                 }
             }
         }
-        "cascade" => {
-            e.token(TokenKind::CASCADE_KW);
-        }
-        _ => {
-            // Fallback for unknown options
-            emit_keyword(e, &def.defname);
-            if let Some(ref arg) = def.arg {
-                e.space();
-                emit_node(e, arg);
-            }
-        }
-    }
+    });
 }

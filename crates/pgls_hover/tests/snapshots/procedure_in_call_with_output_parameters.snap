@@ -9,7 +9,7 @@ call hover_out(1, null)
 ```
 
 # Hover Results
-### `public.hover_out(IN a integer, OUT b integer) → void`  
+**`public.hover_out(IN a integer, OUT b integer) → void`**  
 ```plain  
 Procedure - Security INVOKER  
 ```  

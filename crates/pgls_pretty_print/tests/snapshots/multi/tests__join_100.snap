@@ -870,7 +870,7 @@ create temporary table tbl_ra (
 
 insert into tbl_ra select i, i % 100 from generate_series(1, 1000) as i;
 
-create index on tbl_ra using btree (b);
+create index on tbl_ra (b);
 
 analyze tbl_ra;
 
@@ -1163,7 +1163,7 @@ create type mycomptype as (id int, v bigint);
 
 create temporary table tidv (idv mycomptype);
 
-create index on tidv using btree (idv);
+create index on tidv (idv);
 
 select a.idv, b.idv from tidv as a, tidv as b where a.idv = b.idv;
 

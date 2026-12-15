@@ -26,6 +26,9 @@ desktop.ini
 
 node_modules/
 
+# Failures tear's property tests save for replay
+.tear-failures/
+
 **/dist/
 
 # Linters to port rules from (see .agents/skills/port-lint-rule)

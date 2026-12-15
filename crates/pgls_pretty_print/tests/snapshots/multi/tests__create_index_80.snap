@@ -2,35 +2,35 @@
 source: crates/pgls_pretty_print/tests/tests.rs
 input_file: crates/pgls_pretty_print/tests/data/multi/create_index.sql
 ---
-create index onek_unique1 on onek using btree (unique1 int4_ops);
+create index onek_unique1 on onek (unique1 int4_ops);
 
-create index if not exists onek_unique1 on onek using btree (unique1 int4_ops);
+create index if not exists onek_unique1 on onek (unique1 int4_ops);
 
-create index onek_unique2 on onek using btree (unique2 int4_ops);
+create index onek_unique2 on onek (unique2 int4_ops);
 
-create index onek_hundred on onek using btree (hundred int4_ops);
+create index onek_hundred on onek (hundred int4_ops);
 
-create index onek_stringu1 on onek using btree (stringu1 name_ops);
+create index onek_stringu1 on onek (stringu1 name_ops);
 
-create index tenk1_unique1 on tenk1 using btree (unique1 int4_ops);
+create index tenk1_unique1 on tenk1 (unique1 int4_ops);
 
-create index tenk1_unique2 on tenk1 using btree (unique2 int4_ops);
+create index tenk1_unique2 on tenk1 (unique2 int4_ops);
 
-create index tenk1_hundred on tenk1 using btree (hundred int4_ops);
+create index tenk1_hundred on tenk1 (hundred int4_ops);
 
-create index tenk1_thous_tenthous on tenk1 using btree (thousand, tenthous);
+create index tenk1_thous_tenthous on tenk1 (thousand, tenthous);
 
-create index tenk2_unique1 on tenk2 using btree (unique1 int4_ops);
+create index tenk2_unique1 on tenk2 (unique1 int4_ops);
 
-create index tenk2_unique2 on tenk2 using btree (unique2 int4_ops);
+create index tenk2_unique2 on tenk2 (unique2 int4_ops);
 
-create index tenk2_hundred on tenk2 using btree (hundred int4_ops);
+create index tenk2_hundred on tenk2 (hundred int4_ops);
 
-create index rix on road using btree (name text_ops);
+create index rix on road (name text_ops);
 
-create index iix on ihighway using btree (name text_ops);
+create index iix on ihighway (name text_ops);
 
-create index six on shighway using btree (name text_ops);
+create index six on shighway (name text_ops);
 
 comment on index six_wrong is 'bad index';
 
@@ -38,13 +38,12 @@ comment on index six is 'good index';
 
 comment on index six is null;
 
-create index onek2_u1_prtl on onek2 using btree (unique1 int4_ops)
+create index onek2_u1_prtl on onek2 (unique1 int4_ops)
 where unique1 < 20 or unique1 > 980;
 
-create index onek2_u2_prtl on onek2 using btree (unique2 int4_ops)
-where stringu1 < 'B';
+create index onek2_u2_prtl on onek2 (unique2 int4_ops) where stringu1 < 'B';
 
-create index onek2_stu1_prtl on onek2 using btree (stringu1 name_ops)
+create index onek2_stu1_prtl on onek2 (stringu1 name_ops)
 where onek2.stringu1 >= 'J' and onek2.stringu1 < 'K';
 
 create table slow_emp4000 (home_base box);
@@ -541,10 +540,9 @@ create table unique_tbl (
   t text
 );
 
-create unique index unique_idx1 on unique_tbl using btree (i);
+create unique index unique_idx1 on unique_tbl (i);
 
-create unique index unique_idx2 on unique_tbl using btree (i)
-nulls not distinct;
+create unique index unique_idx2 on unique_tbl (i) nulls not distinct;
 
 insert into unique_tbl values (1, 'one');
 
@@ -564,15 +562,13 @@ drop index unique_idx1, unique_idx2;
 
 insert into unique_tbl (t) values ('seven');
 
-create unique index unique_idx3 on unique_tbl using btree (i);
+create unique index unique_idx3 on unique_tbl (i);
 
-create unique index unique_idx4 on unique_tbl using btree (i)
-nulls not distinct;
+create unique index unique_idx4 on unique_tbl (i) nulls not distinct;
 
 delete from unique_tbl where t = 'seven';
 
-create unique index unique_idx4 on unique_tbl using btree (i)
-nulls not distinct;
+create unique index unique_idx4 on unique_tbl (i) nulls not distinct;
 
 select pg_get_indexdef(cast('unique_idx3' as regclass));
 
@@ -585,9 +581,7 @@ create table func_index_heap (
   f2 text
 );
 
-create unique index func_index_index on func_index_heap using btree (
-  (textcat(f1, f2))
-);
+create unique index func_index_index on func_index_heap ((textcat(f1, f2)));
 
 insert into func_index_heap values ('ABC', 'DEF');
 
@@ -606,9 +600,7 @@ create table func_index_heap (
   f2 text
 );
 
-create unique index func_index_index on func_index_heap using btree (
-  (f1 || f2) text_ops
-);
+create unique index func_index_index on func_index_heap ((f1 || f2) text_ops);
 
 insert into func_index_heap values ('ABC', 'DEF');
 
@@ -620,7 +612,7 @@ insert into func_index_heap values ('ABCD', 'EF');
 
 insert into func_index_heap values ('QWERTY');
 
-create index on func_index_heap using btree ((f1 || f2), (row(f1, f2)));
+create index on func_index_heap ((f1 || f2), (row(f1, f2)));
 
 create table covering_index_heap (
   f1 int,
@@ -628,10 +620,7 @@ create table covering_index_heap (
   f3 text
 );
 
-create unique index covering_index_index on covering_index_heap using btree (
-  f1,
-  f2
-)
+create unique index covering_index_index on covering_index_heap (f1, f2)
 include (f3);
 
 insert into covering_index_heap values (1, 1, 'AAA');
@@ -642,8 +631,7 @@ insert into covering_index_heap values (1, 2, 'BBB');
 
 insert into covering_index_heap values (1, 4, 'AAA');
 
-create unique index covering_pkey on covering_index_heap using btree (f1, f2)
-include (f3);
+create unique index covering_pkey on covering_index_heap (f1, f2) include (f3);
 
 alter table covering_index_heap
   add constraint covering_pkey primary key using index covering_pkey;
@@ -655,37 +643,33 @@ create table concur_heap (
   f2 text
 );
 
-create index concurrently concur_index1 on concur_heap using btree (f2, f1);
+create index concurrently concur_index1 on concur_heap (f2, f1);
 
-create index concurrently if not exists concur_index1
-  on concur_heap
-  using btree (f2, f1);
+create index concurrently if not exists concur_index1 on concur_heap (f2, f1);
 
 insert into concur_heap values ('a', 'b');
 
 insert into concur_heap values ('b', 'b');
 
-create unique index concurrently concur_index2 on concur_heap using btree (f1);
+create unique index concurrently concur_index2 on concur_heap (f1);
 
-create unique index concurrently if not exists concur_index2
-  on concur_heap
-  using btree (f1);
+create unique index concurrently if not exists concur_index2 on concur_heap (
+  f1
+);
 
 insert into concur_heap values ('b', 'x');
 
-create unique index concurrently concur_index3 on concur_heap using btree (f2);
+create unique index concurrently concur_index3 on concur_heap (f2);
 
-create index concurrently concur_index4 on concur_heap using btree (f2)
-where f1 = 'a';
+create index concurrently concur_index4 on concur_heap (f2) where f1 = 'a';
 
-create index concurrently concur_index5 on concur_heap using btree (f2)
-where f1 = 'x';
+create index concurrently concur_index5 on concur_heap (f2) where f1 = 'x';
 
-create index concurrently on concur_heap using btree ((f2 || f1));
+create index concurrently on concur_heap ((f2 || f1));
 
 begin;
 
-create index concurrently concur_index7 on concur_heap using btree (f1);
+create index concurrently concur_index7 on concur_heap (f1);
 
 commit;
 
@@ -699,7 +683,7 @@ BEGIN
   RETURN true;
 END; $$;
 
-create index concurrently concur_index8 on concur_heap using btree (f1)
+create index concurrently concur_index8 on concur_heap (f1)
 where predicate_stable();
 
 drop index concur_index8;
@@ -708,7 +692,7 @@ drop function predicate_stable();
 
 begin;
 
-create index std_index on concur_heap using btree (f2);
+create index std_index on concur_heap (f2);
 
 commit;
 
@@ -730,7 +714,7 @@ on commit preserve rows;
 
 insert into concur_temp values (1, 'foo'), (2, 'bar');
 
-create index concurrently concur_temp_ind on concur_temp using btree (f1);
+create index concurrently concur_temp_ind on concur_temp (f1);
 
 drop index concurrently concur_temp_ind;
 
@@ -746,13 +730,13 @@ on commit drop;
 
 insert into concur_temp values (1, 'foo'), (2, 'bar');
 
-create index concurrently concur_temp_ind on concur_temp using btree (f1);
+create index concurrently concur_temp_ind on concur_temp (f1);
 
 commit;
 
 insert into concur_temp values (1, 'foo'), (2, 'bar');
 
-create index concurrently concur_temp_ind on concur_temp using btree (f1);
+create index concurrently concur_temp_ind on concur_temp (f1);
 
 drop index concurrently concur_temp_ind;
 
@@ -790,12 +774,12 @@ create table cwi_test (
 
 insert into cwi_test values (1, 2), (3, 4), (5, 6);
 
-create unique index cwi_uniq_idx on cwi_test using btree (a, b);
+create unique index cwi_uniq_idx on cwi_test (a, b);
 
 alter table cwi_test
   add primary key using index cwi_uniq_idx;
 
-create unique index cwi_uniq2_idx on cwi_test using btree (b, a);
+create unique index cwi_uniq2_idx on cwi_test (b, a);
 
 alter table cwi_test
   drop constraint cwi_uniq_idx,
@@ -803,12 +787,12 @@ alter table cwi_test
 
 drop index cwi_replaced_pkey;
 
-create unique index cwi_uniq3_idx on cwi_test using btree (a desc);
+create unique index cwi_uniq3_idx on cwi_test (a desc);
 
 alter table cwi_test
   add unique using index cwi_uniq3_idx;
 
-create unique index cwi_uniq4_idx on cwi_test using btree (b collate "POSIX");
+create unique index cwi_uniq4_idx on cwi_test (b collate "POSIX");
 
 alter table cwi_test
   add unique using index cwi_uniq4_idx;
@@ -818,7 +802,7 @@ drop table cwi_test;
 create table cwi_test (a int)
 partition by hash(a);
 
-create unique index on cwi_test using btree (a);
+create unique index on cwi_test (a);
 
 alter table cwi_test
   add primary key using index cwi_test_a_idx;
@@ -830,7 +814,7 @@ create table cwi_test (
   b int
 );
 
-create unique index cwi_a_nnd on cwi_test using btree (a) nulls not distinct;
+create unique index cwi_a_nnd on cwi_test (a) nulls not distinct;
 
 alter table cwi_test
   add primary key using index cwi_a_nnd;
@@ -839,11 +823,11 @@ drop table cwi_test;
 
 create table syscol_table (a int);
 
-create index on syscol_table using btree (ctid);
+create index on syscol_table (ctid);
 
-create index on syscol_table using btree ((ctid >= '(1000,0)'));
+create index on syscol_table ((ctid >= '(1000,0)'));
 
-create index on syscol_table using btree (a) where ctid >= '(1000,0)';
+create index on syscol_table (a) where ctid >= '(1000,0)';
 
 drop table syscol_table;
 
@@ -852,10 +836,7 @@ create table onek_with_null as select unique1, unique2 from onek;
 insert into onek_with_null (unique1, unique2)
 values (null, -1), (null, 2147483647), (null, null), (100, null), (500, null);
 
-create unique index onek_nulltest on onek_with_null using btree (
-  unique2,
-  unique1
-);
+create unique index onek_nulltest on onek_with_null (unique2, unique1);
 
 set enable_seqscan = off;
 
@@ -893,10 +874,7 @@ limit 1;
 
 drop index onek_nulltest;
 
-create unique index onek_nulltest on onek_with_null using btree (
-  unique2 desc,
-  unique1
-);
+create unique index onek_nulltest on onek_with_null (unique2 desc, unique1);
 
 select count(*) from onek_with_null where unique1 is null;
 
@@ -935,7 +913,7 @@ limit 1;
 
 drop index onek_nulltest;
 
-create unique index onek_nulltest on onek_with_null using btree (
+create unique index onek_nulltest on onek_with_null (
   unique2 desc nulls last,
   unique1
 );
@@ -970,7 +948,7 @@ limit 1;
 
 drop index onek_nulltest;
 
-create unique index onek_nulltest on onek_with_null using btree (
+create unique index onek_nulltest on onek_with_null (
   unique2 nulls first,
   unique1
 );
@@ -1005,7 +983,7 @@ limit 1;
 
 drop index onek_nulltest;
 
-create unique index onek_nulltest on onek_with_null using btree (unique2);
+create unique index onek_nulltest on onek_with_null (unique2);
 
 set enable_seqscan = off;
 
@@ -1342,11 +1320,7 @@ create table dupindexcols
 as
   select unique1 as id, cast(stringu2 as text) as f1 from tenk1;
 
-create index dupindexcols_i on dupindexcols using btree (
-  f1,
-  id,
-  f1 text_pattern_ops
-);
+create index dupindexcols_i on dupindexcols (f1, id, f1 text_pattern_ops);
 
 analyze dupindexcols;
 
@@ -1604,15 +1578,13 @@ reindex (concurrently) table concur_reindex_tab;
 alter table concur_reindex_tab
   add column c2 text;
 
-create unique index concur_reindex_ind1 on concur_reindex_tab using btree (c1);
+create unique index concur_reindex_ind1 on concur_reindex_tab (c1);
 
-create index concur_reindex_ind2 on concur_reindex_tab using btree (c2);
+create index concur_reindex_ind2 on concur_reindex_tab (c2);
 
-create unique index concur_reindex_ind3 on concur_reindex_tab using btree (
-  (abs(c1))
-);
+create unique index concur_reindex_ind3 on concur_reindex_tab ((abs(c1)));
 
-create index concur_reindex_ind4 on concur_reindex_tab using btree (c1, c1, c2);
+create index concur_reindex_ind4 on concur_reindex_tab (c1, c1, c2);
 
 alter table concur_reindex_tab
   add primary key using index concur_reindex_ind1;
@@ -1689,7 +1661,7 @@ order by 1,
 
 create table testcomment (i int);
 
-create index testcomment_idx1 on testcomment using btree (i);
+create index testcomment_idx1 on testcomment (i);
 
 comment on index testcomment_idx1 is 'test comment';
 
@@ -1707,7 +1679,7 @@ drop table testcomment;
 
 create table concur_clustered (i int);
 
-create index concur_clustered_i_idx on concur_clustered using btree (i);
+create index concur_clustered_i_idx on concur_clustered (i);
 
 alter table concur_clustered
   cluster on concur_clustered_i_idx;
@@ -1726,7 +1698,7 @@ drop table concur_clustered;
 
 create table concur_replident (i int not null);
 
-create unique index concur_replident_i_idx on concur_replident using btree (i);
+create unique index concur_replident_i_idx on concur_replident (i);
 
 alter table concur_replident
   replica identity using index concur_replident_i_idx;
@@ -1795,37 +1767,27 @@ partition of concur_reindex_part
 for values from (10) to (20)
 partition by list(c2);
 
-create index concur_reindex_part_index on only concur_reindex_part using btree (
-  c1
-);
+create index concur_reindex_part_index on only concur_reindex_part (c1);
 
-create index concur_reindex_part_index_0
-  on only concur_reindex_part_0
-  using btree (c1);
+create index concur_reindex_part_index_0 on only concur_reindex_part_0 (c1);
 
 alter index concur_reindex_part_index
   attach partition
   concur_reindex_part_index_0;
 
-create index concur_reindex_part_index_10
-  on only concur_reindex_part_10
-  using btree (c1);
+create index concur_reindex_part_index_10 on only concur_reindex_part_10 (c1);
 
 alter index concur_reindex_part_index
   attach partition
   concur_reindex_part_index_10;
 
-create index concur_reindex_part_index_0_1
-  on only concur_reindex_part_0_1
-  using btree (c1);
+create index concur_reindex_part_index_0_1 on only concur_reindex_part_0_1 (c1);
 
 alter index concur_reindex_part_index_0
   attach partition
   concur_reindex_part_index_0_1;
 
-create index concur_reindex_part_index_0_2
-  on only concur_reindex_part_0_2
-  using btree (c1);
+create index concur_reindex_part_index_0_2 on only concur_reindex_part_0_2 (c1);
 
 alter index concur_reindex_part_index_0
   attach partition
@@ -2057,9 +2019,9 @@ create table concur_reindex_tab4 (c1 int);
 
 insert into concur_reindex_tab4 values (1), (1), (2);
 
-create unique index concurrently concur_reindex_ind5
-  on concur_reindex_tab4
-  using btree (c1);
+create unique index concurrently concur_reindex_ind5 on concur_reindex_tab4 (
+  c1
+);
 
 reindex (concurrently) index concur_reindex_ind5;
 
@@ -2081,16 +2043,14 @@ create table concur_exprs_tab (
 insert into concur_exprs_tab (c1, c2)
 values (1369652450, false), (414515746, true), (897778963, false);
 
-create unique index concur_exprs_index_expr on concur_exprs_tab using btree (
+create unique index concur_exprs_index_expr on concur_exprs_tab (
   (cast(c1 as text) collate "C")
 );
 
-create unique index concur_exprs_index_pred on concur_exprs_tab using btree (c1)
+create unique index concur_exprs_index_pred on concur_exprs_tab (c1)
 where cast(c1 as text) > cast(500000000 as text) collate "C";
 
-create unique index concur_exprs_index_pred_2 on concur_exprs_tab using btree (
-  (1 / c1)
-)
+create unique index concur_exprs_index_pred_2 on concur_exprs_tab ((1 / c1))
 where '-H' >= cast(c2 as text) collate "C";
 
 alter index concur_exprs_index_expr
@@ -2177,7 +2137,7 @@ on commit preserve rows;
 
 insert into concur_temp_tab_1 values (1, 'foo'), (2, 'bar');
 
-create index concur_temp_ind_1 on concur_temp_tab_1 using btree (c2);
+create index concur_temp_ind_1 on concur_temp_tab_1 (c2);
 
 reindex (concurrently) table concur_temp_tab_1;
 
@@ -2189,7 +2149,7 @@ reindex (concurrently) index concur_temp_ind_1;
 
 commit;
 
-create index concur_temp_ind_2 on concur_temp_tab_2 using btree (c2);
+create index concur_temp_ind_2 on concur_temp_tab_2 (c2);
 
 reindex (concurrently) table concur_temp_tab_2;
 
@@ -2205,7 +2165,7 @@ on commit preserve rows;
 
 insert into concur_temp_tab_3 values (1, 'foo'), (2, 'bar');
 
-create index concur_temp_ind_3 on concur_temp_tab_3 using btree (c2);
+create index concur_temp_ind_3 on concur_temp_tab_3 (c2);
 
 reindex (concurrently) index concur_temp_ind_3;
 
@@ -2255,9 +2215,9 @@ insert into bitmap_split_or select i, 2, 2 from generate_series(1, 1000) as i;
 
 vacuum (analyze) bitmap_split_or;
 
-create index t_b_partial_1_idx on bitmap_split_or using btree (b) where a = 1;
+create index t_b_partial_1_idx on bitmap_split_or (b) where a = 1;
 
-create index t_b_partial_2_idx on bitmap_split_or using btree (b) where a = 2;
+create index t_b_partial_2_idx on bitmap_split_or (b) where a = 2;
 
 select * from bitmap_split_or where (a = 1 or a = 2) and b = 2;
 
@@ -2265,9 +2225,9 @@ drop index t_b_partial_1_idx;
 
 drop index t_b_partial_2_idx;
 
-create index t_a_b_idx on bitmap_split_or using btree (a, b);
+create index t_a_b_idx on bitmap_split_or (a, b);
 
-create index t_b_c_idx on bitmap_split_or using btree (b, c);
+create index t_b_c_idx on bitmap_split_or (b, c);
 
 create statistics t_a_b_stat (mcv) on a, b from bitmap_split_or;
 
@@ -2304,11 +2264,11 @@ create table table2 (
 
 insert into table2 select generate_series(1, 400), 'abc';
 
-create index on table2 using btree (col2);
+create index on table2 (col2);
 
 create materialized view matview as select col1 from table2;
 
-create index on matview using btree (col1);
+create index on matview (col1);
 
 create view view
 as select col2 from table2;

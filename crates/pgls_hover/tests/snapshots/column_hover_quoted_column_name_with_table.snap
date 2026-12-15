@@ -9,7 +9,7 @@ select phone, id from users join phone_nums on "users"."email" = phone_nums.emai
 ```
 
 # Hover Results
-### `public.users.email`  
+**`public.users.email`**  
 ```plain  
 varchar(255) - not null
   

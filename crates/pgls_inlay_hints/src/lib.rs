@@ -55,6 +55,7 @@ pub fn inlay_hints(params: InlayHintsParams<'_>) -> Vec<InlayHint> {
         catalog: params.catalog,
         search_path: params.search_path,
         function: params.function,
+        transition_tables: None,
         sql: Some(params.sql),
         collect_references: true,
         collect_lookups: false,

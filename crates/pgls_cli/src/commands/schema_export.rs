@@ -1,7 +1,7 @@
-//! Schema export command for WASM bindings.
+//! Schema export command.
 //!
-//! This command connects to a PostgreSQL database and exports the database snapshot
-//! as JSON that can be used with the WASM bindings.
+//! This command connects to a PostgreSQL database and exports the database snapshot as JSON,
+//! which `db.schemaFile`, `check --schema-file` and the WASM bindings load.
 
 use pgls_catalog::Snapshot;
 use pgls_console::{ConsoleExt, EnvConsole, markup};

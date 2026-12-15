@@ -15,7 +15,7 @@ use tower_lsp_server::ls_types::{
 use tracing::warn;
 
 /// The completions at the position of `params`, `None` if the database can't be reached.
-#[tracing::instrument(level = "debug", skip(session, doc), err)]
+#[tracing::instrument(level = "debug", skip(session, doc))]
 pub(crate) fn pull_completions(
     session: &Session,
     doc: &Document,
@@ -31,6 +31,7 @@ pub(crate) fn pull_completions(
         project_key,
         path,
         position,
+        generation: doc.generation,
     }) {
         Ok(result) => Ok(Some(result)),
         Err(WorkspaceError::DatabaseConnectionError(_)) => Ok(None),
@@ -111,9 +112,11 @@ fn to_lsp_types_completion_item_kind(
         pgls_completions::CompletionItemKind::Table => ls_types::CompletionItemKind::CLASS,
         pgls_completions::CompletionItemKind::Column => ls_types::CompletionItemKind::FIELD,
         pgls_completions::CompletionItemKind::Parameter => ls_types::CompletionItemKind::VARIABLE,
+        pgls_completions::CompletionItemKind::Variable => ls_types::CompletionItemKind::VARIABLE,
         pgls_completions::CompletionItemKind::Schema => ls_types::CompletionItemKind::CLASS,
         pgls_completions::CompletionItemKind::Policy => ls_types::CompletionItemKind::CONSTANT,
         pgls_completions::CompletionItemKind::Role => ls_types::CompletionItemKind::CONSTANT,
         pgls_completions::CompletionItemKind::Keyword => ls_types::CompletionItemKind::KEYWORD,
+        pgls_completions::CompletionItemKind::Type => ls_types::CompletionItemKind::STRUCT,
     }
 }

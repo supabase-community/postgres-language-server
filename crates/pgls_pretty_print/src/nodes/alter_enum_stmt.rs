@@ -40,10 +40,9 @@ pub(super) fn emit_alter_enum_stmt(e: &mut EventEmitter, n: &AlterEnumStmt) {
             emit_if_not_exists(e);
         }
 
-        if !n.new_val.is_empty() {
-            e.space();
-            emit_single_quoted_str(e, &n.new_val);
-        }
+        // The label is required, but may be `''`.
+        e.space();
+        emit_single_quoted_str(e, &n.new_val);
 
         // Optional BEFORE/AFTER clause
         if !n.new_val_neighbor.is_empty() {

@@ -1,0 +1,23 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noReservedKeywordNames
+create function greet() returns text language plpgsql as $$
+declare
+  user text := 'alice';
+begin
+  return 'hello ' || user;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noReservedKeywordNames ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The name of the variable user is a reserved keyword.
+  
+  i SQL reads the name as the keyword unless it is quoted. Choose another name.

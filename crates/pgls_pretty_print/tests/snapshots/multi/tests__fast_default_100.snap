@@ -475,7 +475,7 @@ insert into t values (7), (8);
 
 select * from t order by pk;
 
-create index i on t using btree (c_int, c_text);
+create index i on t (c_int, c_text);
 
 select c_text from t where c_int = -1;
 
@@ -780,7 +780,7 @@ insert into t default values;
 alter table t
   add column a int default 1;
 
-create index on t using btree (a);
+create index on t (a);
 
 update t set a = null;
 

@@ -38,7 +38,6 @@ Results:
 public - public (Schema)
 pg_catalog - pg_catalog (Schema)
 pg_toast - pg_toast (Schema)
-description - public._sqlx_migrations.description (Column)
 
 --------------
 
@@ -87,9 +86,6 @@ update public.coos set n|
 Results:
 name - public.coos.name (Column)
 information_schema - information_schema (Schema)
-description - public._sqlx_migrations.description (Column)
-execution_time - public._sqlx_migrations.execution_time (Column)
-installed_on - public._sqlx_migrations.installed_on (Column)
 
 --------------
 
@@ -128,8 +124,8 @@ Results:
 id - public.coos.id (Column)
 name - public.coos.name (Column)
 current - current (Keyword)
-checksum - public._sqlx_migrations.checksum (Column)
-description - public._sqlx_migrations.description (Column)
+coos - public.coos (Table)
+_sqlx_migrations - public._sqlx_migrations (Table)
 
 --------------
 
@@ -138,9 +134,9 @@ update public.coos set name = 'cool' where i|
 Results:
 id - public.coos.id (Column)
 interval - interval (Keyword)
-installed_on - public._sqlx_migrations.installed_on (Column)
-description - public._sqlx_migrations.description (Column)
-execution_time - public._sqlx_migrations.execution_time (Column)
+information_schema - information_schema (Schema)
+public - public (Schema)
+_sqlx_migrations - public._sqlx_migrations (Table)
 
 --------------
 
@@ -156,9 +152,9 @@ update public.coos set name = 'cool' where id = |
 Results:
 name - public.coos.name (Column)
 id - public.coos.id (Column)
-checksum - public._sqlx_migrations.checksum (Column)
-description - public._sqlx_migrations.description (Column)
-execution_time - public._sqlx_migrations.execution_time (Column)
+coos - public.coos (Table)
+_sqlx_migrations - public._sqlx_migrations (Table)
+information_schema - information_schema (Schema)
 
 --------------
 

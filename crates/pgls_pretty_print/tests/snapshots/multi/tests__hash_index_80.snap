@@ -47,15 +47,11 @@ create index hash_txt_index on hash_txt_heap using hash (random text_ops);
 create index hash_f8_index on hash_f8_heap using hash (random float8_ops)
 with (fillfactor = 60);
 
-create unique index hash_f8_index_1 on hash_f8_heap using btree ((abs(random)));
+create unique index hash_f8_index_1 on hash_f8_heap ((abs(random)));
 
-create unique index hash_f8_index_2 on hash_f8_heap using btree (
-  (seqno + 1),
-  random
-);
+create unique index hash_f8_index_2 on hash_f8_heap ((seqno + 1), random);
 
-create unique index hash_f8_index_3 on hash_f8_heap using btree (random)
-where seqno > 1000;
+create unique index hash_f8_index_3 on hash_f8_heap (random) where seqno > 1000;
 
 select * from hash_i4_heap where hash_i4_heap.random = 843938989;
 

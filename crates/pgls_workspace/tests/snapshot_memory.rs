@@ -68,11 +68,13 @@ async fn measure_snapshot_memory() {
     let admin = PgPool::connect(&url).await.unwrap();
     let database = "pgls_snapshot_memory";
     admin
-        .execute(format!("drop database if exists {database}").as_str())
+        .execute(sqlx::AssertSqlSafe(format!(
+            "drop database if exists {database}"
+        )))
         .await
         .unwrap();
     admin
-        .execute(format!("create database {database}").as_str())
+        .execute(sqlx::AssertSqlSafe(format!("create database {database}")))
         .await
         .unwrap();
     let large_url = format!("{}/{database}", url.rsplit_once('/').unwrap().0);
@@ -96,13 +98,13 @@ async fn measure_snapshot_memory() {
     for kind in 0..20 {
         ddl.push_str(&format!("create type e{kind} as enum ('a', 'b', 'c');\n"));
     }
-    large.execute(ddl.as_str()).await.unwrap();
+    large.execute(sqlx::AssertSqlSafe(ddl)).await.unwrap();
     large.close().await;
 
     snapshot_bytes(&large_url).await;
 
     admin
-        .execute(format!("drop database {database}").as_str())
+        .execute(sqlx::AssertSqlSafe(format!("drop database {database}")))
         .await
         .unwrap();
 }

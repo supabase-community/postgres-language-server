@@ -28,7 +28,7 @@ fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
     let Ok(sql) = std::str::from_utf8(data) else {
         return;
     };
-    match pgls_lexer::lex(sql).scanner_difference() {
+    match pgls_lexer::Lexer::file(sql).lex().scanner_difference() {
         Ok(None) => {}
         Ok(Some(offset)) => panic!(
             "lexer_vs_scan: the lexer's tokens differ from the scanner's at {offset:?}\ninput: {sql:?}"

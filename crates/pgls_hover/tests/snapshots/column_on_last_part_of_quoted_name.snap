@@ -9,7 +9,7 @@ select "Hover.Users"."Id" from "Hover.Users"
 ```
 
 # Hover Results
-### `public.Hover.Users.Id`  
+**`public.Hover.Users.Id`**  
 ```plain  
 int4 - 🔑 primary key - not null
   

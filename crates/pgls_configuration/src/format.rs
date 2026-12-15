@@ -342,7 +342,8 @@ pub struct FormatConfiguration {
     /// configure a size of `1` to opt out.
     #[partial(bpaf(hide))]
     pub function_argument_groups: FunctionArgumentGroups,
-    /// If `true`, skip formatting of SQL function bodies (keep them verbatim). Default: `false`.
+    /// If `true`, skip formatting of SQL and PL/pgSQL function and `DO` bodies (keep them
+    /// verbatim). Default: `false`.
     #[partial(bpaf(long("skip-fn-bodies"), argument("true|false")))]
     pub skip_fn_bodies: bool,
     /// A list of Unix shell style patterns. The formatter will ignore files/folders that will match these patterns.

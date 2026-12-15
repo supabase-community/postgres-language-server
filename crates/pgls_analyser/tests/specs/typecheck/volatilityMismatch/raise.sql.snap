@@ -1,0 +1,41 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- The parameters of RAISE are expressions of the function too.
+-- expect_lint/volatilityMismatch
+-- expect_lint/volatilityMismatch
+create table check_con_tbl (f1 int);
+create function check_now() returns bool language plpgsql immutable as $$
+begin
+  raise notice 'now = %', now();
+  return true;
+end $$;
+create function check_con_function(check_con_tbl) returns bool as $$
+begin
+  raise notice 'input = %', row_to_json($1);
+  return $1.f1 > 0;
+end $$ language plpgsql immutable;
+
+```
+
+# Diagnostics
+lint/volatilityMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × check_now is declared IMMUTABLE, but calls now, which is STABLE.
+  
+  i Postgres may compute a call of an IMMUTABLE function once, while planning, and index expressions keep its results, so they can be outdated.
+  
+  i Declare the function STABLE, and check the functions that call it too.
+  
+
+
+lint/volatilityMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × check_con_function is declared IMMUTABLE, but calls row_to_json, which is STABLE.
+  
+  i Postgres may compute a call of an IMMUTABLE function once, while planning, and index expressions keep its results, so they can be outdated.
+  
+  i Declare the function STABLE, and check the functions that call it too.

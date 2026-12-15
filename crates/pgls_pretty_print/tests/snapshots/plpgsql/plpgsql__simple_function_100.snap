@@ -1,0 +1,15 @@
+---
+source: crates/pgls_pretty_print/tests/plpgsql.rs
+input_file: crates/pgls_pretty_print/tests/data/plpgsql/simple_function.sql
+---
+create or replace function cs_fmt_browser_version(v_name varchar, v_version varchar)
+returns varchar
+language plpgsql
+as $$
+begin
+  if v_version is null then
+    return v_name;
+  end if;
+  return v_name || '/' || v_version;
+end;
+$$;

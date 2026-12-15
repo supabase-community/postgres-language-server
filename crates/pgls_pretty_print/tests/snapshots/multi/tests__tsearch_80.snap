@@ -963,7 +963,7 @@ select count(*) from test_tsquery where keyword >= 'new <-> york';
 
 select count(*) from test_tsquery where keyword > 'new <-> york';
 
-create unique index bt_tsq on test_tsquery using btree (keyword);
+create unique index bt_tsq on test_tsquery (keyword);
 
 set enable_seqscan = off;
 

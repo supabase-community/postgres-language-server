@@ -1,0 +1,23 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/requireReturn
+create function touch(item int) returns timestamptz language plpgsql as $$
+begin
+  update items set updated_at = now() where id = item;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/requireReturn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Control reaches the end of this function without a RETURN.
+  
+  i The end of the function's body.
+  
+  i Postgres raises an error when a function ends without a RETURN. Return a value, or raise an exception, on every path.

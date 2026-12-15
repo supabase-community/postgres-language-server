@@ -1,7 +1,6 @@
 ---
 source: crates/pgls_pretty_print/tests/tests.rs
 input_file: crates/pgls_pretty_print/tests/data/multi/maintain_every.sql
-snapshot_kind: text
 ---
 create role regress_maintain;
 
@@ -12,7 +11,7 @@ create temporary table past_inh_db_other ();
 create temporary table past_inh_db_child ()
 inherits (past_inh_db_parent);
 
-create index on past_inh_db_parent using btree ((1));
+create index on past_inh_db_parent ((1));
 
 analyze past_inh_db_parent;
 

@@ -1,0 +1,31 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- A call of a function that only truncates a table leaves the catalog known to later
+-- statements.
+-- expect_lint/volatilityMismatch
+create table check_con_tbl (f1 int);
+create function truncate_in_subxact() returns void language plpgsql as $$
+begin
+  truncate check_con_tbl;
+end $$;
+select truncate_in_subxact();
+create function check_con_function(check_con_tbl) returns bool as $$
+begin
+  raise notice 'input = %', row_to_json($1);
+  return $1.f1 > 0;
+end $$ language plpgsql immutable;
+
+```
+
+# Diagnostics
+lint/volatilityMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × check_con_function is declared IMMUTABLE, but calls row_to_json, which is STABLE.
+  
+  i Postgres may compute a call of an IMMUTABLE function once, while planning, and index expressions keep its results, so they can be outdated.
+  
+  i Declare the function STABLE, and check the functions that call it too.

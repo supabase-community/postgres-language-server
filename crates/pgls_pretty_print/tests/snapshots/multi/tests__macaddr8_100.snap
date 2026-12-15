@@ -1,7 +1,6 @@
 ---
 source: crates/pgls_pretty_print/tests/tests.rs
 input_file: crates/pgls_pretty_print/tests/data/multi/macaddr8.sql
-snapshot_kind: text
 ---
 select cast('08:00:2b:01:02:03     ' as macaddr8);
 
@@ -94,7 +93,7 @@ insert into macaddr8_data values (21, '08002b0102030405');
 
 select * from macaddr8_data order by 1;
 
-create index macaddr8_data_btree on macaddr8_data using btree (b);
+create index macaddr8_data_btree on macaddr8_data (b);
 
 create index macaddr8_data_hash on macaddr8_data using hash (b);
 

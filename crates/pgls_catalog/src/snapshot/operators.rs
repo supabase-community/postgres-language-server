@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 use super::code::Code;
-use crate::OperatorKind;
+use crate::{Behavior, OperatorKind};
 
 /// An operator present in pg_operator.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -20,6 +20,10 @@ pub struct PostgresOperator {
     pub left: i64,
     pub right: i64,
     pub result: i64,
+    /// The volatility of the operator's function, `pg_proc.provolatile` of `oprcode`. Unknown
+    /// for a shell operator and in snapshots from before it was loaded.
+    #[serde(default)]
+    pub volatility: Code<Behavior>,
 }
 #[cfg(feature = "db")]
 impl SnapshotItem for PostgresOperator {

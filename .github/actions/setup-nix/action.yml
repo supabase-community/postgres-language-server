@@ -1,0 +1,34 @@
+name: Setup Nix
+description: Install Nix with its store on a Blacksmith sticky disk, so `nix develop` finds the dev shell already there
+
+runs:
+  using: composite
+  steps:
+    # A flake.lock, flake.nix or toolchain change starts a new disk, so the store doesn't grow across them and needs no
+    # garbage collection; Blacksmith evicts a disk 7 days after its last mount. As with the target directories
+    # (.github/actions/cargo-cache), only runs on main commit it, and the number after `nix` is its generation.
+    - name: Decide whether to commit
+      id: disk
+      shell: bash
+      env:
+        COMMIT: ${{ github.ref == 'refs/heads/main' }}
+      run: echo "commit=$([ "$COMMIT" = true ] && echo on-change || echo false)" >> "$GITHUB_OUTPUT"
+
+    - name: Mount the Nix store
+      uses: useblacksmith/stickydisk@v1.8.0
+      with:
+        key: ${{ github.repository }}-nix-1-${{ runner.arch }}-${{ hashFiles('flake.lock', 'flake.nix', 'rust-toolchain.toml') }}
+        path: /nix
+        commit: ${{ steps.disk.outputs.commit }}
+
+    # Single-user, so it keeps a store that's already mounted at /nix, and the runner user owns it.
+    - name: Install Nix
+      uses: nixbuild/nix-quick-install-action@v36
+
+    # Nix's fetcher cache holds the flake's locked inputs, and its eval cache the evaluated dev shell.
+    - name: Keep Nix's caches on the disk
+      shell: bash
+      run: |
+        mkdir -p /nix/var/cache/nix ~/.cache
+        rm -rf ~/.cache/nix
+        ln -s /nix/var/cache/nix ~/.cache/nix

@@ -1,0 +1,26 @@
+// A configuration from 0.x.
+{
+  "$schema": "./node_modules/@postgrestools/postgrestools/schema.json",
+  /* The database checks run against */
+  "db": {
+    "host": "localhost",
+    "database": "postgres"
+  },
+  "migrations": {
+    "migrationsDir": "supabase/migrations", // relative to this file
+    "sectionMarkers": "dbmate",
+  },
+  "typecheck": {
+    "searchPath": ["public"],
+  },
+  "linter": {
+    "rules": {
+      "safety": {
+        // keep this
+        "banDropColumn": "error",
+        "preferBigintOverSmallint": "warn",
+      },
+    },
+  },
+  "plpgsqlCheck": { "enabled": false },
+}

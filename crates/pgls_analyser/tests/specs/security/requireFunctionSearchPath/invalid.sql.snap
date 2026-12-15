@@ -1,0 +1,151 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/requireFunctionSearchPath
+-- expect_lint/requireFunctionSearchPath
+-- expect_lint/requireFunctionSearchPath
+-- expect_lint/requireFunctionSearchPath
+-- expect_lint/requireFunctionSearchPath
+-- expect_lint/requireFunctionSearchPath
+-- expect_lint/requireFunctionSearchPath
+-- expect_lint/requireFunctionSearchPath
+-- expect_lint/requireFunctionSearchPath
+-- expect_lint/requireFunctionSearchPath
+create function app.balance(account int) returns numeric
+language sql security definer
+as 'select sum(amount) from app.transfers where transfers.account = balance.account';
+
+create procedure app.archive() language plpgsql as $$
+begin
+  insert into app.archive select * from app.transfers;
+end
+$$;
+
+do $$ begin perform 1; end $$;
+
+-- Reset by a later clause.
+create function app.f() returns int language sql set search_path = pg_catalog, pg_temp reset search_path as 'select 1';
+create function app.g() returns int language sql set search_path = pg_catalog, pg_temp set search_path to default as 'select 1';
+create function app.h() returns int language sql set search_path = pg_catalog, pg_temp reset all as 'select 1';
+
+-- pg_catalog after another schema, and no pg_temp.
+create function app.i() returns int language plpgsql set search_path = app, pg_catalog as $$
+begin
+  return 1;
+end
+$$;
+
+-- pg_temp before pg_catalog.
+create function app.j() returns int language sql set search_path = pg_temp, pg_catalog, app as 'select 1';
+
+-- An empty search_path still searches the temporary schema first.
+create function app.k() returns int language sql set search_path = '' as 'select 1';
+
+-- Names match as written: "PG_TEMP" is another schema.
+create function app.l() returns int language sql set search_path = pg_catalog, "PG_TEMP" as 'select 1';
+
+```
+
+# Diagnostics
+lint/requireFunctionSearchPath ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Function doesn't set the search_path.
+  
+  i It looks up the objects of its body through the search_path of the session that calls it, where a schema the caller can create objects in, or a temporary object, can shadow them.
+  
+  i As SECURITY DEFINER, it runs the objects it finds with the privileges of its owner.
+  
+  i Add SET search_path = pg_catalog, pg_temp, with the schemas it uses between them.
+  
+
+
+lint/requireFunctionSearchPath ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Procedure doesn't set the search_path.
+  
+  i It looks up the objects of its body through the search_path of the session that calls it, where a schema the caller can create objects in, or a temporary object, can shadow them.
+  
+  i Add SET search_path = pg_catalog, pg_temp, with the schemas it uses between them.
+  
+
+
+lint/requireFunctionSearchPath ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Function doesn't set the search_path.
+  
+  i It looks up the objects of its body through the search_path of the session that calls it, where a schema the caller can create objects in, or a temporary object, can shadow them.
+  
+  i Add SET search_path = pg_catalog, pg_temp, with the schemas it uses between them.
+  
+
+
+lint/requireFunctionSearchPath ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Function doesn't set the search_path.
+  
+  i It looks up the objects of its body through the search_path of the session that calls it, where a schema the caller can create objects in, or a temporary object, can shadow them.
+  
+  i Add SET search_path = pg_catalog, pg_temp, with the schemas it uses between them.
+  
+
+
+lint/requireFunctionSearchPath ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Function doesn't set the search_path.
+  
+  i It looks up the objects of its body through the search_path of the session that calls it, where a schema the caller can create objects in, or a temporary object, can shadow them.
+  
+  i Add SET search_path = pg_catalog, pg_temp, with the schemas it uses between them.
+  
+
+
+lint/requireFunctionSearchPath ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × pg_catalog isn't first on the search_path of the function.
+  
+  i Built-in functions, operators and types can be shadowed by the objects of the schemas before it.
+  
+  i Move pg_catalog to the front.
+  
+
+
+lint/requireFunctionSearchPath ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × pg_temp isn't on the search_path of the function.
+  
+  i Postgres then searches the temporary schema of the session first, so a temporary table, view or type of the caller shadows the objects of every schema.
+  
+  i Add pg_temp at the end of the search_path.
+  
+
+
+lint/requireFunctionSearchPath ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × pg_catalog isn't first on the search_path of the function.
+  
+  i Built-in functions, operators and types can be shadowed by the objects of the schemas before it.
+  
+  i Move pg_catalog to the front.
+  
+
+
+lint/requireFunctionSearchPath ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × pg_temp isn't on the search_path of the function.
+  
+  i Postgres then searches the temporary schema of the session first, so a temporary table, view or type of the caller shadows the objects of every schema.
+  
+  i Add pg_temp at the end of the search_path.
+  
+
+
+lint/requireFunctionSearchPath ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × pg_temp isn't on the search_path of the function.
+  
+  i Postgres then searches the temporary schema of the session first, so a temporary table, view or type of the caller shadows the objects of every schema.
+  
+  i Add pg_temp at the end of the search_path.

@@ -40,6 +40,8 @@ declare_lint_rule! {
 impl LinterRule for UnknownFunction {
     type Options = ();
 
+    const IN_PLPGSQL_BODIES: bool = true;
+
     fn run(ctx: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic> {
         ctx.findings().filter_map(|finding| match &finding.kind {
                 FindingKind::UnknownFunction {

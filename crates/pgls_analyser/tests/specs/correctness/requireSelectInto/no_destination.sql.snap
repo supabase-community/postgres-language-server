@@ -1,0 +1,99 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/requireSelectInto
+-- expect_lint/requireSelectInto
+-- expect_lint/requireSelectInto
+-- expect_lint/requireSelectInto
+-- expect_lint/requireSelectInto
+-- expect_lint/requireSelectInto
+-- expect_lint/requireSelectInto
+create function f(a int) returns void language plpgsql as $$
+begin
+  select a + 1;
+  if a > 0 then
+    with x as (select a) select * from x;
+  end if;
+  values (1);
+  insert into t values (a) returning a;
+  explain select 1;
+exception when others then
+  delete from t where id = a returning *;
+end
+$$;
+
+create function g() returns void language plpgsql as 'begin select 1; end';
+
+```
+
+# Diagnostics
+lint/requireSelectInto ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The rows of this query go nowhere.
+  
+  i PL/pgSQL fails when it runs a query that returns rows without INTO.
+  
+  i Use PERFORM to run it for its side effects, or SELECT ... INTO to keep its first row.
+  
+
+
+lint/requireSelectInto ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The rows of this query go nowhere.
+  
+  i PL/pgSQL fails when it runs a query that returns rows without INTO.
+  
+  i Use PERFORM to run it for its side effects, or SELECT ... INTO to keep its first row.
+  
+
+
+lint/requireSelectInto ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The rows of this query go nowhere.
+  
+  i PL/pgSQL fails when it runs a query that returns rows without INTO.
+  
+  i Use PERFORM to run it for its side effects, or SELECT ... INTO to keep its first row.
+  
+
+
+lint/requireSelectInto ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The rows of this query go nowhere.
+  
+  i PL/pgSQL fails when it runs a query that returns rows without INTO.
+  
+  i Add INTO to keep the first row it returns, or remove RETURNING.
+  
+
+
+lint/requireSelectInto ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The rows of this query go nowhere.
+  
+  i PL/pgSQL fails when it runs a query that returns rows without INTO.
+  
+  i Add INTO to keep its first row, or loop over its rows with FOR ... IN.
+  
+
+
+lint/requireSelectInto ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The rows of this query go nowhere.
+  
+  i PL/pgSQL fails when it runs a query that returns rows without INTO.
+  
+  i Add INTO to keep the first row it returns, or remove RETURNING.
+  
+
+
+lint/requireSelectInto ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The rows of this query go nowhere.
+  
+  i PL/pgSQL fails when it runs a query that returns rows without INTO.
+  
+  i Use PERFORM to run it for its side effects, or SELECT ... INTO to keep its first row.

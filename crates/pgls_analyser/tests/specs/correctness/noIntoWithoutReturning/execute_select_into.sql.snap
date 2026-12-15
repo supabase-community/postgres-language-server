@@ -1,0 +1,51 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- EXECUTE of a SELECT INTO, which Postgres doesn't implement.
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+create function f() returns void language plpgsql as $$
+declare
+  r record;
+begin
+  execute 'select 1 as id into items';
+  execute 'select 1 as id into items' into r;
+  -- Postgres reads the result of the last statement.
+  execute 'select 1; select 1 as id into items';
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × EXECUTE can't run a SELECT INTO.
+  
+  i Postgres fails with "EXECUTE of SELECT ... INTO is not implemented" when it runs it.
+  
+  i Use EXECUTE ... INTO to store the row in variables, or CREATE TABLE ... AS to create a table.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × EXECUTE can't run a SELECT INTO.
+  
+  i Postgres fails with "EXECUTE of SELECT ... INTO is not implemented" when it runs it.
+  
+  i Use EXECUTE ... INTO to store the row in variables, or CREATE TABLE ... AS to create a table.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × EXECUTE can't run a SELECT INTO.
+  
+  i Postgres fails with "EXECUTE of SELECT ... INTO is not implemented" when it runs it.
+  
+  i Use EXECUTE ... INTO to store the row in variables, or CREATE TABLE ... AS to create a table.

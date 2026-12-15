@@ -1,18 +1,17 @@
 ---
 source: crates/pgls_pretty_print/tests/tests.rs
 input_file: crates/pgls_pretty_print/tests/data/multi/database.sql
-snapshot_kind: text
 ---
-create database regression_tbd with encoding = 'utf8'
+create database regression_tbd with encoding = utf8
 lc_collate = 'C'
 lc_ctype = 'C'
-template = 'template0';
+template = template0;
 
 alter database regression_tbd rename to regression_utf8;
 
-alter database regression_utf8 tablespace = 'regress_tblspace';
+alter database regression_utf8 tablespace = regress_tblspace;
 
-alter database regression_utf8 tablespace = 'pg_default';
+alter database regression_utf8 tablespace = pg_default;
 
 alter database regression_utf8 connection_limit = 123;
 

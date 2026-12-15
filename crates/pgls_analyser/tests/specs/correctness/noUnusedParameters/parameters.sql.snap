@@ -1,0 +1,52 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noUnusedParameters
+-- expect_lint/noUnusedParameters
+-- expect_lint/noUnusedParameters
+-- expect_lint/noUnusedParameters
+-- Named, unnamed and array parameters, in procedures and quoted bodies. (libpg_query can't compile
+-- a VARIADIC parameter without the catalog, so such functions aren't analysed.)
+create function f(a int, int, d int[]) returns int language plpgsql as $$
+begin
+  return 1;
+end
+$$;
+
+create procedure p(a int) language plpgsql as 'begin null; end';
+
+```
+
+# Diagnostics
+lint/noUnusedParameters ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The parameter a is never used.
+  
+  i Remove it, or leave it unnamed if callers must pass it.
+  
+
+
+lint/noUnusedParameters ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The parameter $2 is never used.
+  
+  i Remove it, or leave it unnamed if callers must pass it.
+  
+
+
+lint/noUnusedParameters ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The parameter d is never used.
+  
+  i Remove it, or leave it unnamed if callers must pass it.
+  
+
+
+lint/noUnusedParameters ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The parameter a is never used.
+  
+  i Remove it, or leave it unnamed if callers must pass it.

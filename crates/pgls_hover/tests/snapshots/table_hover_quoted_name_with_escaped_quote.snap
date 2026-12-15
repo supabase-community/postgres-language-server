@@ -9,7 +9,7 @@ select * from "a""b" where
 ```
 
 # Hover Results
-### `public.a"b` - 🔓 RLS disabled  
+**`public.a"b` - 🔓 RLS disabled**  
 ```plain  
 Columns:
 - escaped_id: int4 - nullable

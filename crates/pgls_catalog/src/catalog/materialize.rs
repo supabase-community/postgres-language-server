@@ -18,9 +18,9 @@ use crate::typing::{Type, TypeId};
 impl Catalog {
     /// The database snapshot with the changes of the file applied.
     ///
-    /// Objects created by the file only carry what the file says about them: names, kinds, and
-    /// column types. Objects the catalog can't follow keep their database definition. `None`
-    /// without a database snapshot.
+    /// Objects created by the file only carry what the file says about them: names, kinds,
+    /// column types, and the arguments and results of functions. Objects the catalog can't
+    /// follow keep their database definition. `None` without a database snapshot.
     pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
         let base = self.base.as_ref()?;
         if self.schemas.is_empty()
@@ -42,12 +42,8 @@ impl Catalog {
             sequences: FxHashSet::default(),
         };
 
-        // Before the schemas are dropped, so that a function moved out of a dropped schema
-        // stays.
+        builder.apply_schemas(self);
         builder.update_database_functions(&self.functions);
-        for schema in &self.dropped_schemas {
-            builder.drop_schema(schema);
-        }
         for (name, exists) in &self.schemas {
             if *exists {
                 builder.create_schema(name);
@@ -88,7 +84,7 @@ impl Catalog {
                 builder.define_type(key, type_);
             }
         }
-        builder.add_file_functions(&self.functions);
+        builder.add_file_functions(self);
 
         let mut replaced_indexes = FxHashSet::default();
         let mut defined_indexes = Vec::new();
@@ -166,25 +162,59 @@ impl Builder {
         id
     }
 
-    fn drop_schema(&mut self, name: &str) {
+    /// Gives the database objects the names their schemas have in the file, and removes those of
+    /// the schemas it dropped. A database function the file still has stays, wherever it is:
+    /// [`Self::update_database_functions`] moves it to its schema in the file.
+    fn apply_schemas(&mut self, catalog: &Catalog) {
+        if catalog.dropped_schemas.is_empty() && catalog.renamed_schemas.is_empty() {
+            return;
+        }
+        let kept: FxHashSet<i64> = catalog
+            .functions
+            .values()
+            .filter_map(|entry| match entry {
+                Entry::Defined(overloads) => Some(overloads.iter().filter_map(|f| f.id)),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        // Whether an object in `schema` stays, after renaming its schema.
+        let stays = |schema: &mut String| match catalog.file_schema(schema) {
+            Some(name) => {
+                if name != schema {
+                    *schema = name.to_owned();
+                }
+                true
+            }
+            None => false,
+        };
         let snapshot = &mut self.snapshot;
-        snapshot.schemas.retain(|schema| schema.name != name);
-        snapshot.tables.retain(|table| table.schema != name);
-        snapshot.columns.retain(|column| column.schema_name != name);
+        snapshot
+            .schemas
+            .retain_mut(|schema| stays(&mut schema.name));
+        snapshot.tables.retain_mut(|table| stays(&mut table.schema));
+        snapshot
+            .columns
+            .retain_mut(|column| stays(&mut column.schema_name));
         snapshot
             .functions
-            .retain(|function| function.schema != name);
-        snapshot.types.retain(|type_| type_.schema != name);
+            .retain_mut(|function| kept.contains(&function.id) || stays(&mut function.schema));
+        snapshot.types.retain_mut(|type_| stays(&mut type_.schema));
+        snapshot
+            .operators
+            .retain_mut(|operator| stays(&mut operator.schema));
         snapshot
             .sequences
-            .retain(|sequence| sequence.schema != name);
-        snapshot.indexes.retain(|index| index.schema != name);
+            .retain_mut(|sequence| stays(&mut sequence.schema));
+        snapshot
+            .indexes
+            .retain_mut(|index| stays(&mut index.schema));
         snapshot
             .policies
-            .retain(|policy| policy.schema_name != name);
+            .retain_mut(|policy| stays(&mut policy.schema_name));
         snapshot
             .triggers
-            .retain(|trigger| trigger.table_schema != name);
+            .retain_mut(|trigger| stays(&mut trigger.table_schema));
     }
 
     fn create_schema(&mut self, name: &str) {
@@ -439,7 +469,10 @@ impl Builder {
     /// altered, renamed or moved keeps its database definition, with the schema, name and
     /// volatility the file gave it. One that the file dropped or replaced is no longer in its
     /// function set and is removed.
-    fn update_database_functions(&mut self, functions: &FxHashMap<Key, Entry<Vec<FunctionInfo>>>) {
+    fn update_database_functions(
+        &mut self,
+        functions: &FxHashMap<Key, Entry<Vec<Arc<FunctionInfo>>>>,
+    ) {
         let mut database_functions: FxHashMap<i64, &FunctionInfo> = FxHashMap::default();
         let mut changed_sets: FxHashSet<(&str, &str)> = FxHashSet::default();
         for ((schema, name), entry) in functions {
@@ -448,7 +481,7 @@ impl Builder {
                     database_functions.extend(
                         overloads
                             .iter()
-                            .filter_map(|function| Some((function.id?, function))),
+                            .filter_map(|function| Some((function.id?, &**function))),
                     );
                     changed_sets.insert((schema, name));
                 }
@@ -472,19 +505,22 @@ impl Builder {
         });
     }
 
-    /// Adds the functions the file created.
-    fn add_file_functions(&mut self, functions: &FxHashMap<Key, Entry<Vec<FunctionInfo>>>) {
-        for (key, entry) in functions {
+    /// Adds the functions the file created to the snapshot of `catalog`.
+    fn add_file_functions(&mut self, catalog: &Catalog) {
+        for (key, entry) in catalog.functions.iter() {
             if let Entry::Defined(overloads) = entry {
                 for function in overloads.iter().filter(|function| function.id.is_none()) {
-                    self.add_function(key, function);
+                    self.add_function(catalog, key, function);
                 }
             }
         }
     }
 
-    fn add_function(&mut self, (schema, name): &Key, info: &FunctionInfo) {
+    fn add_function(&mut self, catalog: &Catalog, (schema, name): &Key, info: &FunctionInfo) {
         let signature = info.signature.as_ref();
+        let procedure = info.kind == FunctionKind::Procedure;
+        let argument_types =
+            signature.and_then(|signature| signature.arguments_text(catalog, procedure));
         let args = signature
             .map(|signature| {
                 signature
@@ -524,6 +560,9 @@ impl Builder {
                 .and_then(|s| s.return_type.as_ref())
                 .and_then(|id| self.id_for(id)),
             args: crate::snapshot::FunctionArgs { args },
+            identity_argument_types: argument_types.clone(),
+            argument_types,
+            return_type: signature.and_then(|signature| signature.result_text(catalog, procedure)),
             behavior: info.volatility.unwrap_or_default(),
             ..Default::default()
         });

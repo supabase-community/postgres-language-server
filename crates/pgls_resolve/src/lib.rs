@@ -8,10 +8,6 @@
 //! joins of items whose columns are not known, `XMLTABLE`/`JSON_TABLE` and `TABLESAMPLE`, the
 //! `ORDER BY` of set operations, recursive CTEs, and statements with psql identifier parameters
 //! (`:schema.table`).
-//!
-//! It also decides whether a statement is [`Resolution::database_only`]: whether everything it
-//! references comes unchanged from the database, so that checking it against the database gives
-//! the right answer.
 
 mod column_name;
 #[cfg(test)]
@@ -22,8 +18,19 @@ pub use lookups::{LookupKind, OperatorConstruct, SearchPathLookup};
 #[cfg(test)]
 mod lookup_tests;
 mod nodes;
+pub use nodes::create_function_stmt::{DeclaredResult, ResultShape};
 mod output;
 pub use output::{QueryOutput, Star, TargetOutput};
+mod plpgsql;
+pub use plpgsql::{
+    DynamicParam, PlpgsqlAlias, PlpgsqlLabel, PlpgsqlLabelKind, PlpgsqlNames, PlpgsqlScope,
+    PlpgsqlScopes, PlpgsqlShadowed, PlpgsqlSymbol, PlpgsqlVariable, PlpgsqlVariableKind,
+    VariableConflict,
+};
+#[cfg(test)]
+mod plpgsql_tests;
+mod plpgsql_usage;
+pub use plpgsql_usage::{PlpgsqlDefaultFieldRead, PlpgsqlFieldRead, PlpgsqlUsage};
 #[cfg(test)]
 mod reference_tests;
 mod resolver;
@@ -40,19 +47,24 @@ mod utils;
 mod volatility;
 pub use volatility::contains_volatile_functions;
 
-use pgls_catalog::Catalog;
-use pgls_catalog::typing::{TypedColumn, resolve_unknown_outputs};
+use std::sync::Arc;
+
+use pgls_catalog::typing::{Type, TypedColumn, lookup_rowtype_domain, resolve_unknown_outputs};
+use pgls_catalog::{Catalog, ColumnInfo, Lookup, TypeInfo, TypeKind};
 use pgls_query::{NodeEnum, protobuf};
 use pgls_text_size::TextRange;
 use resolver::Resolver;
 
-/// A parameter of the SQL function whose body is being resolved.
+/// A parameter of the function whose body is being resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionParam {
     pub name: Option<String>,
     pub type_schema: Option<String>,
     pub type_name: String,
     pub is_array: bool,
+    /// How the function passes the parameter, like `OUT`. `FuncParamDefault` for a parameter
+    /// without a mode, which is an `IN` parameter.
+    pub mode: protobuf::FunctionParameterMode,
 }
 
 impl FunctionParam {
@@ -68,13 +80,70 @@ impl FunctionParam {
         }
         label
     }
+
+    /// The type of the parameter in the body of its function. Postgres parses the body when the
+    /// function is called, with polymorphic parameters (`anyelement`, `anyarray`, ...) resolved
+    /// to the types of the call's arguments ([`prepare_sql_fn_parse_info`]), so their type in
+    /// the body is unknown. Other pseudo-types are not allowed for parameters of SQL functions
+    /// ([`fmgr_sql_validator`]).
+    ///
+    /// [`prepare_sql_fn_parse_info`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/functions.c#L286
+    /// [`fmgr_sql_validator`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_proc.c#L873
+    pub fn type_in(&self, catalog: &Catalog, search_path: &[String]) -> Option<Type> {
+        let Lookup::Found(info) =
+            catalog.type_(self.type_schema.as_deref(), &self.type_name, search_path)
+        else {
+            return None;
+        };
+        if info.kind == Some(TypeKind::Pseudo) {
+            return None;
+        }
+        if self.is_array {
+            let element = info.id.as_ref()?;
+            let Lookup::Found(array) = catalog.type_by_id(element) else {
+                return None;
+            };
+            return array.array.clone().map(Type::Named);
+        }
+        info.id.clone().map(Type::Named)
+    }
+
+    /// The parameter's type if it isn't an array, or the base type of a domain, see
+    /// [`lookup_rowtype_domain`], whose fields are its attributes if it is a composite type.
+    ///
+    /// Cost: a type lookup, and one per domain.
+    pub(crate) fn row_type(&self, catalog: &Catalog, search_path: &[String]) -> Option<TypeInfo> {
+        if self.is_array {
+            return None;
+        }
+        let info = catalog
+            .type_(self.type_schema.as_deref(), &self.type_name, search_path)
+            .found()?;
+        lookup_rowtype_domain(catalog, info).map(Arc::unwrap_or_clone)
+    }
 }
 
-/// The SQL function whose body is being resolved. Its parameters are in scope.
+/// The function whose body is being resolved. Its parameters are in scope, and in a PL/pgSQL
+/// function its variables, see [`FunctionContext::plpgsql`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionContext {
     pub function_name: String,
     pub params: Vec<FunctionParam>,
+    /// The names in scope at an expression of a PL/pgSQL function, `None` in a SQL function.
+    pub plpgsql: Option<PlpgsqlScope>,
+    /// The volatility that the function declares, `VOLATILE` if it declares none. `None` for a
+    /// procedure and a `DO` block, which have none.
+    pub volatility: Option<pgls_catalog::Behavior>,
+}
+
+/// A transition table of the triggers that run a PL/pgSQL trigger function, like `new_table` in
+/// `REFERENCING NEW TABLE AS new_table`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransitionTable {
+    pub name: String,
+    /// The columns of the table of the triggers that name it, as they see it. `None` if they
+    /// are on different tables, or the table or its columns aren't certain.
+    pub columns: Option<Vec<ColumnInfo>>,
 }
 
 pub struct ResolveParams<'a> {
@@ -82,8 +151,11 @@ pub struct ResolveParams<'a> {
     pub catalog: &'a Catalog,
     /// The explicit search path of the session.
     pub search_path: &'a [String],
-    /// Set when the statement is the body of a SQL function.
+    /// Set when the statement is in the body of a SQL or PL/pgSQL function.
     pub function: Option<&'a FunctionContext>,
+    /// The transition tables of the triggers that run the PL/pgSQL trigger function of
+    /// `function`. `None` if they aren't known, so that any name may be one.
+    pub transition_tables: Option<&'a [TransitionTable]>,
     /// The statement text, used to compute the spans of findings and references.
     pub sql: Option<&'a str>,
     /// Whether to collect the [`Resolution::references`].
@@ -170,6 +242,17 @@ pub enum FindingKind {
     InvalidMerge(MergeError),
     /// An `INTO` on a select of a set operation other than the left-most one.
     IntoNotOnFirstSelect,
+    /// An unqualified name in a PL/pgSQL function is both a variable and a column, under
+    /// `#variable_conflict error`, or the `plpgsql.variable_conflict` setting `error`, its
+    /// default. Postgres raises `42702 ambiguous_column`
+    /// ([`plpgsql_post_column_ref`]).
+    ///
+    /// [`plpgsql_post_column_ref`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1183
+    VariableConflict {
+        name: String,
+        /// The relations with a column of this name.
+        relations: Vec<String>,
+    },
     /// The final statement of a SQL function doesn't return what the function is declared to
     /// return.
     FunctionReturnMismatch {
@@ -230,9 +313,6 @@ pub struct Finding {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Resolution {
     pub findings: Vec<Finding>,
-    /// `true` if every relation, function, and type the statement references exists unchanged
-    /// in the database, and the statement contains nothing the resolver doesn't understand.
-    pub database_only: bool,
     /// The names that resolve to exactly one object, in the order the resolver visits them.
     /// Empty unless [`ResolveParams::collect_references`] is set.
     pub references: Vec<Reference>,
@@ -257,10 +337,22 @@ pub enum Reference {
         location: i32,
         /// The span of the (possibly qualified) function name.
         span: Option<TextRange>,
-        function: pgls_catalog::FunctionInfo,
+        /// Shared with the catalog.
+        function: std::sync::Arc<pgls_catalog::FunctionInfo>,
         /// The parameter that each argument of the call is passed to, in the order of the call's
         /// arguments. Expanded variadic arguments all go to the variadic parameter.
         arguments: Vec<ResolvedCallArgument>,
+    },
+    /// An operator, like `+` in `a + b` or `=` in `a IN (b, c)`, at the location of its
+    /// expression. Where an expression applies several operators, like `>=` and `<=` for
+    /// `BETWEEN`, only the first one has a reference, and the `=` that `CASE x WHEN y` compares
+    /// with has none.
+    Operator {
+        /// The location of the operator expression in the statement.
+        location: i32,
+        /// The span of the operator.
+        span: Option<TextRange>,
+        operator: pgls_catalog::OperatorInfo,
     },
     /// A column reference, like `name`, `u.name`, or `public.users.name`.
     Column {
@@ -301,6 +393,45 @@ pub enum Reference {
         /// The span of the whole parameter reference, including the function name qualifier.
         span: Option<TextRange>,
         /// The index of the parameter in [`FunctionContext::params`].
+        index: usize,
+    },
+    /// A variable of the PL/pgSQL function whose body is resolved, by name (`total`) or
+    /// qualified by the label of its block (`outer.total`).
+    Variable {
+        /// The location of the variable reference in the statement.
+        location: i32,
+        /// The span of the whole variable reference, including the label.
+        span: Option<TextRange>,
+        /// The index of the variable in [`PlpgsqlNames::variables`].
+        index: usize,
+    },
+    /// A field of a record of the function whose body is resolved, like `price` of `r.price`
+    /// and of `outer.r.price`: of a PL/pgSQL variable that PL/pgSQL reads as a record, or of a
+    /// composite parameter. Where the statements of the body name it, like `r.price := ...`, see
+    /// [`PlpgsqlNames::targets`]. Its column, if the record's row type is known, see
+    /// [`FunctionContext::plpgsql_field`].
+    Field {
+        /// The location of the field's name in the statement, or of the qualified name if the
+        /// statement's text isn't known.
+        location: i32,
+        /// The span of the field's name.
+        span: Option<TextRange>,
+        /// The record, by its `dno`: the parameters are the first datums, see
+        /// [`PlpgsqlSymbol::Datum`].
+        record: usize,
+        /// The field's name.
+        name: String,
+    },
+    /// The label of a block or loop of the PL/pgSQL function whose body is resolved, as the
+    /// qualifier of a variable, like `outer` of `outer.total`. Where the statements of the body
+    /// name it, like `<<outer>>` and `EXIT outer`, see [`PlpgsqlNames::declarations`] and
+    /// [`PlpgsqlNames::targets`].
+    Label {
+        /// The location of the name in the statement.
+        location: i32,
+        /// The span of the label.
+        span: Option<TextRange>,
+        /// The index of the label in [`PlpgsqlNames::labels`].
         index: usize,
     },
     /// A string literal that is coerced to an enum type, like `'happy'` in `mood = 'happy'`, or
@@ -379,10 +510,14 @@ impl Reference {
     pub fn location(&self) -> i32 {
         match self {
             Self::Function { location, .. }
+            | Self::Operator { location, .. }
             | Self::Column { location, .. }
             | Self::Relation { location, .. }
             | Self::Type { location, .. }
             | Self::Parameter { location, .. }
+            | Self::Variable { location, .. }
+            | Self::Field { location, .. }
+            | Self::Label { location, .. }
             | Self::EnumLiteral { location, .. }
             | Self::Cte { location, .. }
             | Self::Alias { location, .. }
@@ -395,10 +530,14 @@ impl Reference {
     pub fn span(&self) -> Option<TextRange> {
         match self {
             Self::Function { span, .. }
+            | Self::Operator { span, .. }
             | Self::Column { span, .. }
             | Self::Relation { span, .. }
             | Self::Type { span, .. }
             | Self::Parameter { span, .. }
+            | Self::Variable { span, .. }
+            | Self::Field { span, .. }
+            | Self::Label { span, .. }
             | Self::EnumLiteral { span, .. }
             | Self::Cte { span, .. }
             | Self::Alias { span, .. }
@@ -437,7 +576,9 @@ pub fn resolve(params: ResolveParams<'_>) -> Resolution {
         params.function,
         params.sql,
     )
-    .collecting(params.collect_references, params.collect_lookups);
+    .collecting(params.collect_references, params.collect_lookups)
+    .with_transition_tables(params.transition_tables)
+    .reporting_variable_conflicts(resolves_variables(params.stmt));
     let mut output = nodes::resolve_statement(&mut resolver, params.stmt);
     // Only the entries of a relation's columns need spans, and computing them scans the tokens
     // of the statement.
@@ -450,9 +591,8 @@ pub fn resolve(params: ResolveParams<'_>) -> Resolution {
         }
     }
     roles_and_schemas::record_roles_and_schemas(&mut resolver, params.stmt);
-    resolver.check_function_params();
 
-    resolver.into_resolution(output, supports_database_check(params.stmt))
+    resolver.into_resolution(output)
 }
 
 /// The output columns of `query`, like the query of a view, `CREATE TABLE AS` or `SELECT INTO`,
@@ -470,6 +610,7 @@ pub fn query_columns(
         catalog,
         search_path,
         function,
+        transition_tables: None,
         sql: None,
         collect_references: false,
         collect_lookups: false,
@@ -490,6 +631,7 @@ pub(crate) fn apply_resolved(
         catalog,
         search_path,
         function: None,
+        transition_tables: None,
         sql: None,
         collect_references: false,
         collect_lookups: false,
@@ -510,19 +652,18 @@ fn creates_relation(stmt: &NodeEnum) -> bool {
     }
 }
 
-/// Whether the statement kind can be checked against the database with `EXPLAIN`.
-fn supports_database_check(stmt: &NodeEnum) -> bool {
-    match stmt {
-        NodeEnum::SelectStmt(select) => select.into_clause_of_query().is_none(),
-        NodeEnum::InsertStmt(_)
-        | NodeEnum::UpdateStmt(_)
-        | NodeEnum::DeleteStmt(_)
-        | NodeEnum::MergeStmt(_) => true,
-        NodeEnum::CreateTableAsStmt(stmt) => matches!(
-            stmt.query.as_deref().and_then(|query| query.node.as_ref()),
-            Some(NodeEnum::SelectStmt(_))
-        ),
-        NodeEnum::ViewStmt(_) => true,
-        _ => false,
-    }
+/// Whether PL/pgSQL resolves its variables in `stmt` when it parses it with its hooks, before it
+/// runs. Utility statements such as `CREATE VIEW` are only parsed when they run, without the
+/// hooks ([`transformStmt`]).
+///
+/// [`transformStmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L355
+fn resolves_variables(stmt: &NodeEnum) -> bool {
+    matches!(
+        stmt,
+        NodeEnum::SelectStmt(_)
+            | NodeEnum::InsertStmt(_)
+            | NodeEnum::UpdateStmt(_)
+            | NodeEnum::DeleteStmt(_)
+            | NodeEnum::MergeStmt(_)
+    )
 }

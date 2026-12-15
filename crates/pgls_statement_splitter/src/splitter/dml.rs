@@ -73,12 +73,15 @@ fn search_and_cycle(p: &mut Splitter) -> SplitterResult {
 ///
 /// EXPLAIN is a prefix to the statement it explains, so after consuming the
 /// prefix we delegate to the splitter function of the inner statement instead
-/// of treating its leading keyword as a new statement start.
+/// of treating its leading keyword as a new statement start. The statement can be
+/// a query in parentheses, e.g. `EXPLAIN (SELECT 1)`, which isn't an option list.
+///
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12049
 pub(crate) fn explain(p: &mut Splitter) -> SplitterResult {
     p.expect(SyntaxKind::EXPLAIN_KW)?;
 
     // EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON, ...) <statement>
-    if p.current() == SyntaxKind::L_PAREN {
+    if p.current() == SyntaxKind::L_PAREN && !p.at_parenthesised_query() {
         p.parenthesis()?;
     } else {
         // legacy EXPLAIN [ANALYZE | ANALYSE] [VERBOSE] <statement>
@@ -93,6 +96,11 @@ pub(crate) fn explain(p: &mut Splitter) -> SplitterResult {
         | SyntaxKind::INSERT_KW
         | SyntaxKind::UPDATE_KW
         | SyntaxKind::DELETE_KW => query(p),
+        // A query in parentheses, which a set operation or `ORDER BY` may follow
+        SyntaxKind::L_PAREN => {
+            p.parenthesis()?;
+            p.unknown(SyntaxKind::SELECT_KW)
+        }
         // EXPLAIN CREATE TABLE AS / CREATE MATERIALIZED VIEW AS
         SyntaxKind::CREATE_KW => create(p),
         // MERGE, VALUES, EXECUTE, DECLARE

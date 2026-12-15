@@ -5,7 +5,7 @@ mod alias;
 mod column_ref;
 mod common_table_expr;
 mod copy_stmt;
-mod create_function_stmt;
+pub(crate) mod create_function_stmt;
 mod create_table_as_stmt;
 mod declare_cursor_stmt;
 mod delete_stmt;
@@ -122,7 +122,6 @@ pub(super) fn resolve_node_enum(r: &mut Resolver, node: &NodeEnum) -> Option<Que
         //
         // [`PrepareQuery`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/prepare.c#L59
         NodeEnum::PrepareStmt(n) => {
-            r.depends_on_file();
             for argtype in &n.argtypes {
                 if let Some(NodeEnum::TypeName(type_name)) = argtype.node.as_ref() {
                     resolve_type_name(r, type_name);
@@ -217,7 +216,7 @@ pub(super) fn resolve_node_enum(r: &mut Resolver, node: &NodeEnum) -> Option<Que
                 .and_then(|number| number.checked_sub(1))
                 .filter(|&index| index < params)
             {
-                r.record_parameter(index, n.location);
+                r.record_parameter(index, n.location, 1);
             }
         }
         // Field names in indirection (`(row).field`) and leaves.
@@ -230,7 +229,6 @@ pub(super) fn resolve_node_enum(r: &mut Resolver, node: &NodeEnum) -> Option<Que
         // Anything else (DDL, XML and JSON expressions, ...) is not checked, but its types are
         // recorded.
         _ => {
-            r.depends_on_file();
             record_type_names(r, node);
             record_unresolved(r, node.to_ref(), r.in_any_query());
         }
@@ -240,7 +238,6 @@ pub(super) fn resolve_node_enum(r: &mut Resolver, node: &NodeEnum) -> Option<Que
 
 /// Looks up the relations of `TRUNCATE` or `LOCK`.
 fn lookup_relations(r: &mut Resolver, relations: &[Node]) {
-    r.depends_on_file();
     for relation in relations {
         if let Some(NodeEnum::RangeVar(relation)) = relation.node.as_ref() {
             lookup_relation(r, relation);

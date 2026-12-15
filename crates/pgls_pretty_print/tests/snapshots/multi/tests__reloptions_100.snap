@@ -1,7 +1,6 @@
 ---
 source: crates/pgls_pretty_print/tests/tests.rs
 input_file: crates/pgls_pretty_print/tests/data/multi/reloptions.sql
-snapshot_kind: text
 ---
 create table reloptions_test (i int)
 with (fillfactor = 30, autovacuum_enabled = 'false', autovacuum_analyze_scale_factor = 0.2);
@@ -146,25 +145,24 @@ from
 where
   oid = (select reltoastrelid from pg_class where oid = cast('reloptions_test' as regclass));
 
-create index reloptions_test_idx on reloptions_test using btree (s) with (fillfactor = 30);
+create index reloptions_test_idx on reloptions_test (s) with (fillfactor = 30);
 
 select reloptions from pg_class where oid = cast('reloptions_test_idx' as regclass);
 
-create index reloptions_test_idx on reloptions_test using btree (s) with (not_existing_option = 2);
+create index reloptions_test_idx on reloptions_test (s) with (not_existing_option = 2);
 
-create index reloptions_test_idx on reloptions_test using btree (s)
-with (not_existing_ns.fillfactor = 2);
+create index reloptions_test_idx on reloptions_test (s) with (not_existing_ns.fillfactor = 2);
 
-create index reloptions_test_idx2 on reloptions_test using btree (s) with (fillfactor = 1);
+create index reloptions_test_idx2 on reloptions_test (s) with (fillfactor = 1);
 
-create index reloptions_test_idx2 on reloptions_test using btree (s) with (fillfactor = 130);
+create index reloptions_test_idx2 on reloptions_test (s) with (fillfactor = 130);
 
 alter index reloptions_test_idx
   set (fillfactor = 40);
 
 select reloptions from pg_class where oid = cast('reloptions_test_idx' as regclass);
 
-create index reloptions_test_idx3 on reloptions_test using btree (s);
+create index reloptions_test_idx3 on reloptions_test (s);
 
 alter index reloptions_test_idx3
   set (fillfactor = 40);

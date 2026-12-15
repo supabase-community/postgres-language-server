@@ -1,0 +1,24 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noShadowedVariables
+do $$
+declare x int;
+begin
+  declare x text; begin null; end;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noShadowedVariables ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The variable x shadows a variable of an enclosing block.
+  
+  i The shadowed variable is declared here.
+  
+  i Where the variable is in scope, the outer one can only be read qualified with the label of its block. Rename the variable.

@@ -5,7 +5,6 @@ expression: snapshot
 # Input
 ```
 -- Volatile functions anywhere in the default rewrite the table, even in Postgres 11+.
--- catalog: builtin
 -- expect_lint/addingFieldWithDefault
 ALTER TABLE users ADD COLUMN token uuid DEFAULT gen_random_uuid();
 -- expect_lint/addingFieldWithDefault

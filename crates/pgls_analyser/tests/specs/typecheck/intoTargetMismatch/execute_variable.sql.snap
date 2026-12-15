@@ -1,0 +1,27 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- A variable whose value is certainly SQL that returns more columns than the variables of INTO.
+create function f(out lo int, out hi int) language plpgsql as $$
+declare
+  sql text;
+begin
+  -- expect_lint/intoTargetMismatch
+  sql := 'select 1';
+  execute sql into lo, hi;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/intoTargetMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The query returns 1 column for 2 variables.
+  
+  i PL/pgSQL sets the variables without a column to NULL.
+  
+  i Make the query return a column for each variable.

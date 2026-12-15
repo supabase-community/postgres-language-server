@@ -4,11 +4,11 @@ input_file: crates/pgls_pretty_print/tests/data/multi/temp.sql
 ---
 create table temptest (col int);
 
-create index i_temptest on temptest using btree (col);
+create index i_temptest on temptest (col);
 
 create temporary table temptest (tcol int);
 
-create index i_temptest on temptest using btree (tcol);
+create index i_temptest on temptest (tcol);
 
 select * from temptest;
 
@@ -42,7 +42,7 @@ create temporary table temptest (col int);
 
 select * from temptest;
 
-create index on temptest using btree ((bit_length('')));
+create index on temptest ((bit_length('')));
 
 begin;
 

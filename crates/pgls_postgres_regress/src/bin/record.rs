@@ -23,7 +23,7 @@ use pgls_postgres_regress::{
     preprocess, split,
 };
 use sqlx::{
-    Column, ConnectOptions, Connection, Executor, PgConnection, Row, Statement as _,
+    Column, ConnectOptions, Connection, Executor, PgConnection, Row, SqlSafeStr, Statement as _,
     postgres::PgConnectOptions,
 };
 
@@ -246,11 +246,13 @@ async fn record_file(
 ) -> Result<(Vec<Statement>, Vec<String>)> {
     let db = format!("regress_{file_no}");
     // A database left over from an interrupted run.
-    sqlx::raw_sql(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"))
-        .execute(&mut *admin)
-        .await
-        .map_err(|e| format!("drop {db}: {e}"))?;
-    sqlx::raw_sql(&format!("CREATE DATABASE {db}"))
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS {db} WITH (FORCE)"
+    )))
+    .execute(&mut *admin)
+    .await
+    .map_err(|e| format!("drop {db}: {e}"))?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db}")))
         .execute(&mut *admin)
         .await
         .map_err(|e| format!("create {db}: {e}"))?;
@@ -283,13 +285,15 @@ async fn record_file(
         drop_owned(&mut conn, &roles).await;
         conn.close().await.ok();
     }
-    sqlx::raw_sql(&format!("DROP DATABASE {db} WITH (FORCE)"))
-        .execute(&mut *admin)
-        .await
-        .map_err(|e| format!("drop {db}: {e}"))?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE {db} WITH (FORCE)"
+    )))
+    .execute(&mut *admin)
+    .await
+    .map_err(|e| format!("drop {db}: {e}"))?;
     drop_owned(admin, &roles).await;
     for role in &roles {
-        sqlx::raw_sql(&format!("DROP ROLE IF EXISTS {role}"))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
             .execute(&mut *admin)
             .await
             .ok();
@@ -401,7 +405,12 @@ impl Client {
     ///
     /// [`SendRowDescriptionMessage`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/common/printtup.c#L166
     async fn output_types(&mut self, sql: &str, builtin: &TypeNames) -> Option<Vec<String>> {
-        let oids = match tokio::time::timeout(CLIENT_TIMEOUT, self.conn.prepare(sql)).await {
+        let oids = match tokio::time::timeout(
+            CLIENT_TIMEOUT,
+            self.conn.prepare(sqlx::AssertSqlSafe(sql).into_sql_str()),
+        )
+        .await
+        {
             Err(_) => {
                 self.stuck = true;
                 return None;
@@ -440,7 +449,7 @@ impl Client {
         if self.stuck {
             return Verdict::Skipped;
         }
-        let execute = sqlx::raw_sql(sql).execute(&mut self.conn);
+        let execute = sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut self.conn);
         match tokio::time::timeout(CLIENT_TIMEOUT, execute).await {
             Err(_) => {
                 self.stuck = true;
@@ -477,10 +486,13 @@ impl TypeNames {
              join pg_catalog.pg_namespace n on n.oid = t.typnamespace \
              where {filter}"
         );
-        let rows = tokio::time::timeout(CLIENT_TIMEOUT, sqlx::raw_sql(&query).fetch_all(conn))
-            .await
-            .ok()?
-            .ok()?;
+        let rows = tokio::time::timeout(
+            CLIENT_TIMEOUT,
+            sqlx::raw_sql(sqlx::AssertSqlSafe(query)).fetch_all(conn),
+        )
+        .await
+        .ok()?
+        .ok()?;
         rows.iter()
             .map(|row| {
                 let oid = u32::try_from(row.try_get::<i64, _>(0).ok()?).ok()?;
@@ -503,7 +515,7 @@ async fn regress_roles(conn: &mut PgConnection) -> Result<Vec<String>> {
 
 async fn drop_owned(conn: &mut PgConnection, roles: &[String]) {
     for role in roles {
-        sqlx::raw_sql(&format!("DROP OWNED BY {role} CASCADE"))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP OWNED BY {role} CASCADE")))
             .execute(&mut *conn)
             .await
             .ok();

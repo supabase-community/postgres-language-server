@@ -14,7 +14,7 @@
 //! ```ignore
 //! // JavaScript/TypeScript usage (via Emscripten bindings)
 //! const workspace = new Workspace();
-//! workspace.configure('{"migrations":{"sectionMarkers":"dbmate"}}');
+//! workspace.configure('{"migrations":{"tool":"dbmate"}}');
 //! workspace.set_schema(schemaJson);
 //! workspace.insert_file("/query.sql", "SELECT * FROM users;");
 //! const errors = workspace.parse("SELECT * FROM users;");
@@ -26,15 +26,17 @@ use pgls_analyse::RuleCategories;
 use pgls_configuration::{Merge, PartialConfiguration, PartialFormatConfiguration};
 use pgls_diagnostics::Diagnostic as _;
 use pgls_fs::PgLSPath;
-use pgls_text_size::TextSize;
+use pgls_text_size::{TextRange, TextSize};
 use pgls_workspace::Workspace as WorkspaceTrait;
 use pgls_workspace::features::code_actions::{
     CodeAction, CodeActionsParams, FixFileMode, FixFileParams, FixFileResult,
 };
 use pgls_workspace::features::completions::GetCompletionsParams;
-use pgls_workspace::features::diagnostics::{DatabaseChecks, PullFileDiagnosticsParams};
+use pgls_workspace::features::diagnostics::PullFileDiagnosticsParams;
 use pgls_workspace::features::format::PullFileFormattingParams;
+use pgls_workspace::features::goto_definition::GoToDefinitionParams;
 use pgls_workspace::features::on_hover::OnHoverParams;
+use pgls_workspace::features::references::FindReferencesParams;
 use pgls_workspace::workspace::{
     ChangeFileParams, CloseFileParams, OpenFileParams, ProjectKey, RegisterProjectFolderParams,
     UpdateSettingsParams,
@@ -93,7 +95,8 @@ impl From<pgls_diagnostics::serde::Diagnostic> for Diagnostic {
 pub struct FormatResult {
     /// The formatted SQL. Statements that could not be formatted are kept verbatim.
     pub formatted: String,
-    /// Diagnostics for statements that could not be formatted.
+    /// Diagnostics for statements that could not be formatted, and an information for each
+    /// PL/pgSQL body left as written.
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -134,6 +137,25 @@ pub struct Statement {
     pub start: u32,
     /// End byte offset in the original SQL string
     pub end: u32,
+}
+
+/// A range of a file, e.g. a declaration from [`Workspace::definition`].
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Range {
+    /// Start byte offset in the file
+    pub start: u32,
+    /// End byte offset in the file
+    pub end: u32,
+}
+
+impl From<TextRange> for Range {
+    fn from(range: TextRange) -> Self {
+        Range {
+            start: u32::from(range.start()),
+            end: u32::from(range.end()),
+        }
+    }
 }
 
 /// In-memory file system for storing SQL files.
@@ -240,7 +262,7 @@ impl Workspace {
     }
 
     /// Set the configuration, in the shape of `postgres-language-server.jsonc`, e.g.
-    /// `{"migrations":{"sectionMarkers":"dbmate"}}`. It replaces the previous configuration;
+    /// `{"migrations":{"tool":"dbmate"}}`. It replaces the previous configuration;
     /// an empty string goes back to the defaults.
     ///
     /// There is no project folder, so `migrationsDir` and `after` don't apply: every file can be a
@@ -379,7 +401,6 @@ impl Workspace {
                 max_diagnostics: u32::MAX,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Run,
             })
             .map_err(|e| WasmError::ParseError(format!("Lint failed: {e}")))?;
 
@@ -400,6 +421,7 @@ impl Workspace {
         let result = self
             .inner
             .pull_code_actions(CodeActionsParams {
+                generation: None,
                 project_key: self.project_key,
                 path: PgLSPath::new(PathBuf::from(path)),
                 cursor_position: TextSize::from(offset),
@@ -416,6 +438,7 @@ impl Workspace {
         self.fs.read(path)?;
         self.inner
             .fix_file(FixFileParams {
+                generation: None,
                 project_key: self.project_key,
                 path: PgLSPath::new(PathBuf::from(path)),
                 fix_file_mode: if unsafe_fixes {
@@ -506,6 +529,7 @@ impl Workspace {
         let result = self
             .inner
             .pull_file_formatting(PullFileFormattingParams {
+                generation: None,
                 project_key: self.project_key,
                 path,
                 range: None,
@@ -540,6 +564,7 @@ impl Workspace {
         let result = self
             .inner
             .get_completions(GetCompletionsParams {
+                generation: None,
                 project_key: self.project_key,
                 path: pgls_path,
                 position: TextSize::from(offset),
@@ -554,11 +579,13 @@ impl Workspace {
                     pgls_completions::CompletionItemKind::Table => "table",
                     pgls_completions::CompletionItemKind::Column => "column",
                     pgls_completions::CompletionItemKind::Parameter => "parameter",
+                    pgls_completions::CompletionItemKind::Variable => "variable",
                     pgls_completions::CompletionItemKind::Function => "function",
                     pgls_completions::CompletionItemKind::Schema => "schema",
                     pgls_completions::CompletionItemKind::Policy => "policy",
                     pgls_completions::CompletionItemKind::Role => "role",
                     pgls_completions::CompletionItemKind::Keyword => "keyword",
+                    pgls_completions::CompletionItemKind::Type => "type",
                 };
                 CompletionItem {
                     label: c.label,
@@ -589,6 +616,7 @@ impl Workspace {
         let result = self
             .inner
             .on_hover(OnHoverParams {
+                generation: None,
                 project_key: self.project_key,
                 path: pgls_path,
                 position: TextSize::from(offset),
@@ -601,6 +629,63 @@ impl Workspace {
         } else {
             Ok(Some(blocks.join("\n\n")))
         }
+    }
+
+    /// Where the name at a position in a file is declared: a variable or parameter of a PL/pgSQL
+    /// function. Like hover, it needs a schema.
+    ///
+    /// # Arguments
+    /// * `path` - The virtual file path
+    /// * `offset` - The byte offset in the file
+    ///
+    /// # Returns
+    /// The ranges of the declarations in the file, empty if there are none.
+    pub fn definition(&self, path: &str, offset: u32) -> Result<Vec<TextRange>, WasmError> {
+        // Verify file exists
+        let _content = self.fs.read(path)?;
+
+        let result = self
+            .inner
+            .go_to_definition(GoToDefinitionParams {
+                project_key: self.project_key,
+                path: PgLSPath::new(PathBuf::from(path)),
+                position: TextSize::from(offset),
+                generation: None,
+            })
+            .map_err(|e| WasmError::ParseError(format!("Go to definition failed: {e}")))?;
+        Ok(result.into_iter().collect())
+    }
+
+    /// The uses of the name at a position in a file in its PL/pgSQL function, see
+    /// [`Self::definition`].
+    ///
+    /// # Arguments
+    /// * `path` - The virtual file path
+    /// * `offset` - The byte offset in the file
+    /// * `include_declaration` - Whether the declaration is one of the uses
+    ///
+    /// # Returns
+    /// The ranges of the uses in the file, in order, empty if there are none.
+    pub fn references(
+        &self,
+        path: &str,
+        offset: u32,
+        include_declaration: bool,
+    ) -> Result<Vec<TextRange>, WasmError> {
+        // Verify file exists
+        let _content = self.fs.read(path)?;
+
+        let result = self
+            .inner
+            .find_references(FindReferencesParams {
+                project_key: self.project_key,
+                path: PgLSPath::new(PathBuf::from(path)),
+                position: TextSize::from(offset),
+                include_declaration,
+                generation: None,
+            })
+            .map_err(|e| WasmError::ParseError(format!("Find references failed: {e}")))?;
+        Ok(result.into_iter().collect())
     }
 
     /// Parse SQL and return parse errors (if any).
@@ -815,7 +900,7 @@ mod tests {
         assert_eq!(safe_fixes(&workspace, "/dbmate.sql"), DBMATE_MIGRATION);
 
         workspace
-            .configure(r#"{"migrations":{"sectionMarkers":"dbmate"}}"#)
+            .configure(r#"{"migrations":{"tool":"dbmate"}}"#)
             .unwrap();
         assert_eq!(
             safe_fixes(&workspace, "/dbmate.sql"),
@@ -824,7 +909,7 @@ mod tests {
 
         // Comments and trailing commas are allowed, like in the configuration file.
         workspace
-            .configure("{\n  // goose\n  \"migrations\": { \"sectionMarkers\": \"goose\" },\n}")
+            .configure("{\n  // goose\n  \"migrations\": { \"tool\": \"goose\" },\n}")
             .unwrap();
         assert_eq!(
             safe_fixes(&workspace, "/goose.sql"),
@@ -837,12 +922,12 @@ mod tests {
         let mut workspace = Workspace::new();
         workspace.insert_file("/dbmate.sql", DBMATE_MIGRATION);
         workspace
-            .configure(r#"{"migrations":{"sectionMarkers":"dbmate"}}"#)
+            .configure(r#"{"migrations":{"tool":"dbmate"}}"#)
             .unwrap();
 
         // An invalid configuration keeps the previous one.
         assert!(matches!(
-            workspace.configure(r#"{"migrations":{"sectionMarkers":"flyway"}}"#),
+            workspace.configure(r#"{"migrations":{"tool":"flyway"}}"#),
             Err(WasmError::InvalidConfiguration(_))
         ));
         assert!(matches!(
@@ -870,9 +955,7 @@ mod tests {
         let mut workspace = Workspace::new();
         workspace.insert_file("/dbmate.sql", DBMATE_MIGRATION);
         workspace
-            .configure(
-                r#"{"format":{"keywordCase":"upper"},"migrations":{"sectionMarkers":"dbmate"}}"#,
-            )
+            .configure(r#"{"format":{"keywordCase":"upper"},"migrations":{"tool":"dbmate"}}"#)
             .unwrap();
 
         // The options of a call go on top of the `format` section of the configuration.

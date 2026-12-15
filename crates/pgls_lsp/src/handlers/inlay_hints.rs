@@ -12,7 +12,7 @@ use crate::{
 };
 
 /// The hints of the range of `params`, `None` if the database can't be reached.
-#[tracing::instrument(level = "debug", skip(session, doc), err)]
+#[tracing::instrument(level = "debug", skip(session, doc))]
 pub(crate) fn pull_inlay_hints(
     session: &Session,
     doc: &Document,
@@ -27,10 +27,11 @@ pub(crate) fn pull_inlay_hints(
         project_key,
         path,
         range,
+        generation: doc.generation,
     }) {
         Ok(result) => Ok(Some(result)),
         Err(WorkspaceError::DatabaseConnectionError(_)) => {
-            session.checked_without_database();
+            session.answered_without_database(&url);
             Ok(None)
         }
         Err(e) => Err(e.into()),

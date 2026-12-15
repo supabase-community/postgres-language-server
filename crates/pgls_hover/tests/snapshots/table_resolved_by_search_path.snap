@@ -10,7 +10,7 @@ select * from hover_users
 ```
 
 # Hover Results
-### `public.hover_users` - 🔓 RLS disabled  
+**`public.hover_users` - 🔓 RLS disabled**  
 ```plain  
 Columns:
 - id: int4 - not null

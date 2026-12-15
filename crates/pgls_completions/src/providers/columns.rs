@@ -6,7 +6,8 @@ use pgls_treesitter::{DerivedRelationMatch, TreeSitterQueriesExecutor, Treesitte
 
 use crate::{
     CompletionItemKind, CompletionText,
-    builder::{CompletionBuilder, PossibleCompletionItem},
+    builder::{CompletionBuilder, Description, PossibleCompletionItem},
+    providers::ItemText,
     providers::helper::get_range_to_replace,
     relevance::{CompletionRelevanceData, filtering::CompletionFilter, scoring::CompletionScore},
 };
@@ -18,46 +19,54 @@ use super::helper::{Qualifier, with_schema_or_alias};
 const DERIVED_RELATIONS_MAX: usize = 32;
 
 pub(crate) fn complete_columns<'a>(
-    ctx: &TreesitterContext<'a>,
     snapshot: &'a Snapshot,
     derived: &'a DerivedColumns,
     builder: &mut CompletionBuilder<'a>,
 ) {
     for col in snapshot.columns.iter().chain(&derived.columns) {
         let relevance = CompletionRelevanceData::Column(col);
+        let filter = CompletionFilter::from(relevance.clone());
+        // Most candidates are filtered out: skip building their text.
+        if !builder.is_relevant(&filter) {
+            continue;
+        }
 
         let item = PossibleCompletionItem {
-            label: col.name.clone(),
+            label: col.name.as_str().into(),
             score: CompletionScore::from(relevance.clone()),
-            filter: CompletionFilter::from(relevance),
+            filter,
             description: if col.schema_name.is_empty() {
-                col.table_name.clone()
+                Description::new(col.table_name.as_str())
             } else {
-                format!("{}.{}", col.schema_name, col.table_name)
+                Description::joined(&col.schema_name, ".", &col.table_name)
             },
             kind: CompletionItemKind::Column,
-            completion_text: Some(get_completion_text(ctx, col)),
-            detail: col.type_name.as_ref().map(|t| t.to_string()),
+            completion_text: ItemText::Column(col),
+            detail: col.type_name.as_deref().map(Into::into),
         };
 
-        builder.add_item(item);
+        builder.add_relevant_item(item);
     }
 }
 
 /// The columns of the CTEs and of the subqueries in FROM of the statement, which aren't in the
-/// snapshot. Each is a column of a relation without a schema, named like the CTE or the alias of
-/// the subquery, so that it is filtered and ranked like the columns of the snapshot.
+/// snapshot, and the fields of the record of a PL/pgSQL function before the cursor. Each is a
+/// column of a relation without a schema, named like the CTE, the alias of the subquery or the
+/// record, so that it is filtered and ranked like the columns of the snapshot. The fields of
+/// `label.record` have the label as their schema.
 pub(crate) struct DerivedColumns {
     columns: Vec<Column>,
 }
 
 impl DerivedColumns {
     /// Resolves the query of each CTE and subquery against `catalog`, like hover does, with the
-    /// parameters of `function` in scope in a SQL function body. Without a catalog, there are
-    /// none.
+    /// parameters of `function` in scope in a SQL function body, and looks up the row type of the
+    /// record that the qualifier at the cursor names in a PL/pgSQL function, see
+    /// [`FunctionContext::plpgsql_record_type`]. Without a catalog, there are none.
     ///
     /// Cost: a parse and a resolution of each CTE and subquery of the statement, up to
-    /// [`DERIVED_RELATIONS_MAX`], with the CTEs before it.
+    /// [`DERIVED_RELATIONS_MAX`], with the CTEs before it, and after a qualifier in a PL/pgSQL
+    /// function, the lookup of the record.
     pub(crate) fn new(
         ctx: &TreesitterContext,
         catalog: Option<&Catalog>,
@@ -68,6 +77,24 @@ impl DerivedColumns {
         let Some(catalog) = catalog else {
             return Self { columns };
         };
+
+        if let (Some(function), Some(record)) = (function, ctx.tail_qualifier_sanitized()) {
+            let label = ctx.head_qualifier_sanitized();
+            let names: Vec<&str> = label.iter().chain([&record]).map(String::as_str).collect();
+            let fields = function
+                .plpgsql_record_type(&names, catalog, search_path)
+                .and_then(|row| row.attributes)
+                .unwrap_or_default();
+            columns.extend(fields.into_iter().zip(1..).map(|(field, number)| {
+                Self::column(
+                    field.name,
+                    record.clone(),
+                    label.clone(),
+                    number,
+                    field.type_name,
+                )
+            }));
+        }
 
         let mut executor = TreeSitterQueriesExecutor::new(ctx.tree.root_node(), ctx.text);
         executor.add_query_results::<DerivedRelationMatch>();
@@ -98,36 +125,49 @@ impl DerivedColumns {
             let table_name = relation.get_name(ctx.text);
             columns.extend(output.into_iter().zip(1..).map(|(column, number)| {
                 let type_name = match &column.ty {
-                    Some(Type::Named(id)) => catalog.type_by_id(id).found().map(|info| info.name),
+                    Some(Type::Named(id)) => {
+                        catalog.type_by_id(id).found().map(|info| info.name.clone())
+                    }
                     _ => None,
                 };
-                // Completions read the names, the type name and whether it is a primary key.
-                Column {
-                    name: column.name,
-                    table_name: table_name.clone(),
-                    table_oid: 0,
-                    class_kind: ColumnClassKind::Unknown,
-                    number,
-                    schema_name: String::new(),
-                    type_id: 0,
-                    type_name,
-                    is_nullable: true,
-                    is_primary_key: false,
-                    is_unique: false,
-                    default_expr: None,
-                    generated: Default::default(),
-                    identity: Default::default(),
-                    varchar_length: None,
-                    comment: None,
-                }
+                Self::column(column.name, table_name.clone(), None, number, type_name)
             }));
         }
 
         Self { columns }
     }
+
+    /// The column `name` of the relation `table_name` in the schema `schema_name`, if any.
+    /// Completions read the names, the type name and whether it is a primary key.
+    fn column(
+        name: String,
+        table_name: String,
+        schema_name: Option<String>,
+        number: i64,
+        type_name: Option<String>,
+    ) -> Column {
+        Column {
+            name,
+            table_name,
+            table_oid: 0,
+            class_kind: ColumnClassKind::Unknown,
+            number,
+            schema_name: schema_name.unwrap_or_default(),
+            type_id: 0,
+            type_name,
+            is_nullable: true,
+            is_primary_key: false,
+            is_unique: false,
+            default_expr: None,
+            generated: Default::default(),
+            identity: Default::default(),
+            varchar_length: None,
+            comment: None,
+        }
+    }
 }
 
-fn get_completion_text(ctx: &TreesitterContext, col: &Column) -> CompletionText {
+pub(super) fn get_completion_text(ctx: &TreesitterContext, col: &Column) -> CompletionText {
     // A `column_identifier` is a column name that can't be qualified, like the target of
     // `SET col = ...` or a column of an INSERT column list. The alias is a name, which is quoted
     // again if needed.
@@ -1300,6 +1340,7 @@ mod tests {
             type_schema: Some("pg_catalog".to_owned()),
             type_name: type_name.to_owned(),
             is_array,
+            mode: pgls_query::protobuf::FunctionParameterMode::FuncParamIn,
         };
         let function = pgls_resolve::FunctionContext {
             function_name: "fn".to_owned(),
@@ -1307,6 +1348,8 @@ mod tests {
                 param("user_id", "int4", false),
                 param("names", "text", true),
             ],
+            plpgsql: None,
+            volatility: None,
         };
         let items = complete(crate::CompletionParams {
             catalog: Some(&catalog),

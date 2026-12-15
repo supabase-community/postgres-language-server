@@ -1,25 +1,25 @@
 //! The lint and typecheck analysis of a document.
 
-use std::{path::Path, sync::Arc};
+use std::{borrow::Cow, path::Path, sync::Arc, time::Duration};
 
 use pgls_analyse::{AnalysisFilter, RuleCategories, RuleCategoriesBuilder, RuleFilter};
 use pgls_analyser::{
-    Analyser, AnalyserConfig, AnalyserParams, AnalysisResult, Direction, FileKind,
-    LinterDiagnostic, LinterOptions, STOP_CHECK_INTERVAL,
+    AnalysableStatement, Analyser, AnalyserConfig, AnalyserParams, AnalysisCheckpoint,
+    AnalysisResult, Direction, FileKind, LinterDiagnostic, Lookahead,
 };
 use pgls_configuration::RuleSelector;
 use pgls_fs::PgLSPath;
 use pgls_migrations::Role;
 use pgls_query_ext::diagnostics::SyntaxDiagnostic;
+use pgls_suppressions::Suppressions;
 use pgls_text_size::{TextRange, TextSize};
 
 use super::{
     WorkspaceServer,
-    analyser::AnalyserVisitorBuilder,
-    document::{Document, StatementWalkInput},
+    document::Document,
+    document_cache::{LintContext, LintResumption, MigrationContext},
 };
 use crate::{
-    configuration::to_analyser_rules,
     settings::{PathSettings, Settings},
     workspace::ProjectKey,
 };
@@ -33,6 +33,13 @@ pub(crate) struct DocumentAnalysis {
     disabled_rules: Vec<RuleFilter<'static>>,
     /// The migration sections that are not linted: the down sections without `lintDown`.
     skipped_sections: Vec<TextRange>,
+    /// Whether it had the catalog of the database of its settings, rather than none or the one of
+    /// `db.schemaFile`.
+    with_database: bool,
+    /// The number of top-level statements of the document, and whether it has migration
+    /// sections, see [`super::document_cache::LintCache::resumption`].
+    statement_count: usize,
+    has_sections: bool,
 }
 
 impl DocumentAnalysis {
@@ -41,10 +48,23 @@ impl DocumentAnalysis {
         &self.result.diagnostics
     }
 
-    /// What the analyser learned about the statement at `range`, if it analysed it.
-    #[cfg(feature = "db")]
-    pub(crate) fn statement(&self, range: TextRange) -> Option<&pgls_analyser::StatementAnalysis> {
-        self.result.statement(range)
+    /// Whether it had the catalog of the database of its settings.
+    pub(crate) fn with_database(&self) -> bool {
+        self.with_database
+    }
+
+    /// The suppressions of `doc`, the analysed document, with the scopes where the pragmas and
+    /// in-comment options of plpgsql_check turn the rules that port its checks off, see
+    /// [`pgls_analyser::PlpgsqlCheckScope`]. A copy only where the file has such scopes.
+    pub(crate) fn suppressions<'d>(&self, doc: &'d Document) -> Cow<'d, Suppressions> {
+        if self.result.plpgsql_check_scopes.is_empty() {
+            return Cow::Borrowed(doc.suppressions());
+        }
+        Cow::Owned(
+            doc.suppressions()
+                .clone()
+                .with_plpgsql_check_scopes(&self.result.plpgsql_check_scopes),
+        )
     }
 
     pub(crate) fn syntax_diagnostics(&self) -> &[SyntaxDiagnostic] {
@@ -55,6 +75,20 @@ impl DocumentAnalysis {
         &self.disabled_rules
     }
 
+    /// The top-level statements whose rules looked at the statements after them, see
+    /// [`AnalysisResult::lookahead`].
+    pub(crate) fn lookahead(&self) -> &[(TextSize, Lookahead)] {
+        &self.result.lookahead
+    }
+
+    pub(crate) fn statement_count(&self) -> usize {
+        self.statement_count
+    }
+
+    pub(crate) fn has_sections(&self) -> bool {
+        self.has_sections
+    }
+
     /// Whether `offset` is in a migration section that isn't linted.
     pub(crate) fn is_skipped(&self, offset: TextSize) -> bool {
         self.skipped_sections
@@ -63,13 +97,16 @@ impl DocumentAnalysis {
     }
 }
 
-/// Which rules a request runs, and when it stops.
+/// Which rules a request runs, when it stops, and when it came in.
 pub(super) struct AnalysisRequest<'a> {
     pub(super) categories: RuleCategories,
     pub(super) only: &'a [RuleSelector],
     pub(super) skip: &'a [RuleSelector],
     /// Checked while analysing, see [`Analyser::analyse_until`].
     pub(super) should_stop: &'a dyn Fn() -> bool,
+    /// When the request came in, see [`WorkspaceServer::now`]. Its database calls are backed off
+    /// and count as uses at this time.
+    pub(super) now: Duration,
 }
 
 impl<'a> AnalysisRequest<'a> {
@@ -78,12 +115,14 @@ impl<'a> AnalysisRequest<'a> {
         only: &'a [RuleSelector],
         skip: &'a [RuleSelector],
         should_stop: &'a dyn Fn() -> bool,
+        now: Duration,
     ) -> Self {
         Self {
             categories: RuleCategoriesBuilder::default().all().build(),
             only,
             skip,
             should_stop,
+            now,
         }
     }
 }
@@ -109,30 +148,68 @@ impl WorkspaceServer {
     ///
     /// The analysis that the editor asks for after every edit and on every code action request,
     /// with every category and no rule selection, is kept in the document's cache until its
-    /// content, the settings, or the database snapshot change.
+    /// content, the settings, or the database snapshot change. After an edit, it resumes at the
+    /// statement of the edit and keeps the diagnostics of the statements before it, see
+    /// [`super::document_cache::LintCache`].
+    ///
+    /// Cost: building the input of the walk is O(statements); the walk and the rules are
+    /// O(statements from the checkpoint that the analysis resumes from), all of them without
+    /// one.
     pub(super) fn analyse_document(
         &self,
         project_key: ProjectKey,
         settings: &PathSettings<'_>,
         path: &PgLSPath,
         doc: &Document,
-        request: AnalysisRequest,
+        request: &AnalysisRequest,
     ) -> Option<Arc<DocumentAnalysis>> {
-        let snapshot = self.database_snapshot(settings);
+        let snapshot = self.database_snapshot(settings, request.now);
         let is_default = request.categories == RuleCategories::all()
             && request.only.is_empty()
             && request.skip.is_empty();
         if !is_default {
             return self
-                .analyse(settings, path, doc, snapshot, &request)
-                .map(Arc::new);
+                .analyse(settings, path, doc, snapshot, request, None, Vec::new())
+                .map(|(analysis, _)| Arc::new(analysis));
         }
-        let key = self.cache_key(project_key, snapshot.as_ref());
-        doc.cache().analysis(&key, doc.generation(), || {
-            self.analyse(settings, path, doc, snapshot, &request)
-        })
+        let key = self.cache_key(project_key, doc, snapshot.as_ref());
+        let sections = doc.migration_sections();
+        let ranges = doc.statement_ranges();
+        let lint = LintContext {
+            sections,
+            statement_count: ranges.len(),
+        };
+        // The top-level statement where the last edit starts.
+        let edited = doc.edited_at().and_then(|edited_at| {
+            let after = ranges.partition_point(|range| range.start() <= edited_at);
+            Some(ranges.get(after.checked_sub(1)?)?.start())
+        });
+        doc.cache().analysis(
+            &key,
+            doc.generation(),
+            &lint,
+            &MigrationContext::new(sections, ranges),
+            edited,
+            |resumption, checkpoints| {
+                self.analyse(
+                    settings,
+                    path,
+                    doc,
+                    snapshot,
+                    request,
+                    resumption,
+                    checkpoints,
+                )
+            },
+        )
     }
 
+    /// Analyses `doc`, from `resumption` on if it is set, and records checkpoints at the starts
+    /// `checkpoints`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the settings, the document and how to analyse it"
+    )]
     fn analyse(
         &self,
         settings: &PathSettings<'_>,
@@ -140,34 +217,40 @@ impl WorkspaceServer {
         doc: &Document,
         snapshot: Option<Arc<pgls_catalog::Snapshot>>,
         request: &AnalysisRequest,
-    ) -> Option<DocumentAnalysis> {
+        resumption: Option<LintResumption>,
+        checkpoints: Vec<TextSize>,
+    ) -> Option<(DocumentAnalysis, Vec<AnalysisCheckpoint>)> {
         let AnalysisRequest {
             categories,
             only,
             skip,
             should_stop,
+            now: _,
         } = *request;
         /*
          * Static analysis: the lint rules, and the typecheck rules when a database schema is
          * available. The catalog starts from the database schema and follows the DDL of the
          * file.
          */
+        let with_database = snapshot.as_ref().is_some_and(|snapshot| {
+            settings
+                .db
+                .schema_file
+                .as_ref()
+                .is_none_or(|schema_file| !Arc::ptr_eq(&schema_file.catalog, snapshot))
+        });
         let typecheck = settings.typecheck.enabled && snapshot.is_some();
         let search_path = match snapshot.as_deref() {
-            Some(snapshot) => snapshot.expand_search_path(&settings.typecheck.search_path),
-            None => settings.typecheck.search_path.clone(),
+            Some(snapshot) => snapshot.expand_search_path(&settings.db.search_path),
+            None => settings.db.search_path.clone(),
         };
         let catalog_base = snapshot
             .as_ref()
             .map(|snapshot| self.catalog_base(snapshot));
 
-        let (enabled_rules, disabled_rules) = AnalyserVisitorBuilder::new(settings)
-            .with_linter_rules(settings.path(), only, skip)
-            .finish();
-
-        let options = LinterOptions {
-            rules: to_analyser_rules(settings),
-        };
+        let rule_set = settings.linter_rule_set(only, skip);
+        let enabled_rules = rule_set.enabled_rules(settings, settings.path());
+        let disabled_rules = rule_set.disabled_rules.clone();
 
         let filter = AnalysisFilter {
             categories,
@@ -176,7 +259,7 @@ impl WorkspaceServer {
         };
 
         let analyser = Analyser::new(AnalyserConfig {
-            options: &options,
+            options: &rule_set.options,
             filter,
         });
         // Which rules a lint run spends its time in, with `--log-level=debug`. The clock isn't
@@ -211,24 +294,45 @@ impl WorkspaceServer {
                 .any(|section| section.contains(range.start()))
         };
 
-        let mut analysable_stmts = vec![];
-        let mut syntax_diagnostics = vec![];
-        let mut unparsable = vec![];
-        for (i, stmt) in doc.statements().enumerate() {
-            if (i + 1).is_multiple_of(STOP_CHECK_INTERVAL) && should_stop() {
-                return None;
-            }
-            let StatementWalkInput {
-                analysable,
-                syntax_error,
-                unparsable: unparsable_stmt,
-            } = doc.walk_input(stmt);
-            analysable_stmts.extend(analysable.filter(|stmt| !is_skipped(stmt.range)));
-            syntax_diagnostics.extend(syntax_error);
-            unparsable.extend(unparsable_stmt.filter(|stmt| !is_skipped(stmt.range)));
+        let input = doc.document_walk_input(should_stop)?;
+        // The walk only visits the statements from where it resumes, but those before it are
+        // still looked at, see `WalkParams::from`.
+        #[cfg(test)]
+        {
+            let resumes_at = resumption
+                .as_ref()
+                .map_or(TextSize::from(0), |resumption| resumption.from.at());
+            self.analysed_statements.fetch_add(
+                doc.statements()
+                    .filter(|stmt| stmt.range().start() >= resumes_at)
+                    .count(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
+        let analysable_stmts: Arc<[AnalysableStatement]> = if skipped_sections.is_empty() {
+            Arc::clone(&input.stmts)
+        } else {
+            input
+                .stmts
+                .iter()
+                .filter(|stmt| !is_skipped(stmt.range))
+                .cloned()
+                .collect()
+        };
+        let syntax_diagnostics = input.syntax_errors.clone();
+        let unparsable = input
+            .unparsable
+            .iter()
+            .filter(|stmt| !is_skipped(stmt.range))
+            .cloned()
+            .collect();
 
-        let result = analyser.analyse_until(
+        let (from, previous) = match resumption {
+            Some(LintResumption { previous, from }) => (Some(from), Some(previous)),
+            None => (None, None),
+        };
+        let resumed_at = from.as_ref().map(AnalysisCheckpoint::at);
+        let mut result = analyser.analyse_until(
             AnalyserParams {
                 stmts: analysable_stmts,
                 unparsable,
@@ -237,19 +341,18 @@ impl WorkspaceServer {
                 file_kind: self.file_kind(settings, path.as_path()),
                 sections: sections.to_vec(),
                 typecheck,
+                from,
+                checkpoints,
             },
             should_stop,
         );
         if result.stopped {
             return None;
         }
-        #[cfg(feature = "db")]
-        debug_assert!(
-            result
-                .statements
-                .is_sorted_by(|a, b| a.range.start() < b.range.start()),
-            "the analysed statements are in the order of the document"
-        );
+        let checkpoints = std::mem::take(&mut result.checkpoints);
+        if let Some((previous, at)) = previous.zip(resumed_at) {
+            result = result.resumed(&previous.result, at);
+        }
         if !result.rule_timings.is_empty() {
             let mut timings: Vec<_> = result.rule_timings.iter().collect();
             timings.sort_unstable_by_key(|timing| std::cmp::Reverse(timing.duration));
@@ -266,12 +369,18 @@ impl WorkspaceServer {
             tracing::debug!(path = %path.as_path().display(), "Rule timings:\n{timings}");
         }
 
-        Some(DocumentAnalysis {
-            result,
-            syntax_diagnostics,
-            disabled_rules,
-            skipped_sections,
-        })
+        Some((
+            DocumentAnalysis {
+                result,
+                syntax_diagnostics,
+                disabled_rules,
+                skipped_sections,
+                with_database,
+                statement_count: doc.statement_ranges().len(),
+                has_sections: !sections.is_empty(),
+            },
+            checkpoints,
+        ))
     }
 
     /// The lint diagnostics of a document that are not suppressed.
@@ -281,20 +390,13 @@ impl WorkspaceServer {
         settings: &PathSettings<'_>,
         path: &PgLSPath,
         doc: &Document,
-        only: &[RuleSelector],
-        skip: &[RuleSelector],
+        request: &AnalysisRequest,
     ) -> Vec<LinterDiagnostic> {
-        // `fix_file` analyses documents of its own, which nobody else changes.
-        let Some(analysis) = self.analyse_document(
-            project_key,
-            settings,
-            path,
-            doc,
-            AnalysisRequest::all(only, skip, &|| false),
-        ) else {
+        let Some(analysis) = self.analyse_document(project_key, settings, path, doc, request)
+        else {
             return Vec::new();
         };
-        let suppressions = doc.suppressions();
+        let suppressions = analysis.suppressions(doc);
         analysis
             .lint_diagnostics()
             .iter()

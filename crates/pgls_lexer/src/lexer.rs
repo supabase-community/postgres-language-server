@@ -21,7 +21,23 @@ enum CopyFromStdin {
     Stdin,
 }
 
-/// Lexer that processes input text into tokens and diagnostics
+impl SyntaxKind {
+    /// The kind of the word `text` with `after` after it: a keyword or an identifier. The `N` of
+    /// a national character string `N'…'` is the keyword `NCHAR`, as in Postgres' scanner, and
+    /// the string after it a token of its own:
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L519-L543
+    pub(crate) fn word(text: &str, after: &str) -> SyntaxKind {
+        if text.eq_ignore_ascii_case("n") && after.starts_with('\'') {
+            return SyntaxKind::NCHAR_KW;
+        }
+        SyntaxKind::from_keyword(text).unwrap_or(SyntaxKind::IDENT)
+    }
+}
+
+/// Lexer that processes input text into tokens and diagnostics. Whether the lines after a `COPY …
+/// FROM STDIN;` are COPY data depends on where psql's statement starts in the whole text, so each
+/// caller says whether it lexes a whole file ([`Lexer::file`]) or text cut out of one
+/// ([`Lexer::without_copy_data`]).
 pub struct Lexer<'a> {
     text: &'a str,
     kind: Vec<SyntaxKind>,
@@ -40,14 +56,30 @@ pub struct Lexer<'a> {
     has_copy: bool,
     /// Whether COPY data starts after the next line break.
     copy_data_next: bool,
-    /// Whether no line after the current offset is `\.`, so no COPY data follows any more.
+    /// Whether no COPY data follows any more: no line after the current offset is `\.`, or the
+    /// text holds none, see [`Lexer::without_copy_data`].
     copy_end_missing: bool,
     copy_data: Vec<u32>,
 }
 
 impl<'a> Lexer<'a> {
-    /// Create a new lexer for the given text
-    pub fn new(text: &'a str) -> Self {
+    /// A lexer for the whole text of a file, which reads the lines after a `COPY … FROM STDIN;`
+    /// up to a `\.` line as COPY data, as psql does. Text cut out of a file is lexed with
+    /// [`Lexer::without_copy_data`].
+    pub fn file(text: &'a str) -> Self {
+        Self::new(text, false)
+    }
+
+    /// A lexer for text that holds no COPY data, like a statement or a run of statements cut
+    /// out of a longer text: whether data follows a `COPY … FROM STDIN` depends on where psql's
+    /// statement starts in the whole text, which may be before the text, as after the `x` of
+    /// `copy t from stdin; x`, whose line psql reads on after the data. The statements of the
+    /// splitter hold no COPY data, so this lexes them to the same tokens as the whole text.
+    pub fn without_copy_data(text: &'a str) -> Self {
+        Self::new(text, true)
+    }
+
+    fn new(text: &'a str, copy_end_missing: bool) -> Self {
         Self {
             text,
             kind: Vec::new(),
@@ -61,7 +93,7 @@ impl<'a> Lexer<'a> {
             copy: CopyFromStdin::No,
             has_copy: false,
             copy_data_next: false,
-            copy_end_missing: false,
+            copy_end_missing,
             copy_data: Vec::new(),
         }
     }
@@ -252,9 +284,12 @@ impl<'a> Lexer<'a> {
                 }
                 pgls_tokenizer::TokenKind::VerticalTab => SyntaxKind::VERTICAL_TAB,
                 pgls_tokenizer::TokenKind::FormFeed => SyntaxKind::FORM_FEED,
-                pgls_tokenizer::TokenKind::Ident => {
-                    SyntaxKind::from_keyword(token_text).unwrap_or(SyntaxKind::IDENT)
-                }
+                pgls_tokenizer::TokenKind::Ident => SyntaxKind::word(
+                    token_text,
+                    self.text
+                        .get(self.offset + token_text.len()..)
+                        .unwrap_or_default(),
+                ),
                 pgls_tokenizer::TokenKind::Literal { kind, .. } => {
                     self.extend_literal(token_text.len(), kind);
                     return;

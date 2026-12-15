@@ -1,11 +1,15 @@
+use pgls_configuration::removed::RemovedFlag;
 use pgls_console::markup;
 use pgls_diagnostics::adapters::IoError;
 use pgls_diagnostics::{
     Advices, Category, Diagnostic, Error, LogCategory, MessageAndDescription, Severity, Visit,
     category,
 };
+use pgls_line_index::LineIndex;
 use pgls_text_edit::TextEdit;
+use pgls_text_size::TextRange;
 use pgls_workspace::WorkspaceError;
+use pgls_workspace::features::format::PullFormattingResult;
 use std::fmt::{self, Formatter};
 use std::path::Path;
 use std::process::{ExitCode, Termination};
@@ -45,6 +49,8 @@ pub enum CliDiagnostic {
     NoFilesWereProcessed(NoFilesWereProcessed),
     /// Emitted when there's an error emitted when using stdin mode
     Stdin(StdinDiagnostic),
+    /// An environment variable is set under the name it had before 1.0
+    RemovedEnvVariable(RemovedEnvVariable),
 }
 
 #[derive(Debug, Diagnostic)]
@@ -171,6 +177,20 @@ pub struct ServerNotRunning;
 
 #[derive(Debug, Diagnostic)]
 #[diagnostic(
+    category = "flags/invalid",
+    severity = Error,
+    message(
+        description = "The environment variable {removed} was removed in 1.0. Set {replacement} instead.",
+        message("The environment variable "<Emphasis>{self.removed}</Emphasis>" was removed in 1.0. Set "<Emphasis>{self.replacement}</Emphasis>" instead.")
+    )
+)]
+pub struct RemovedEnvVariable {
+    removed: &'static str,
+    replacement: &'static str,
+}
+
+#[derive(Debug, Diagnostic)]
+#[diagnostic(
     category = "internalError/io",
     severity = Error,
     message(
@@ -247,6 +267,14 @@ impl CliDiagnostic {
         })
     }
 
+    /// Returned when the command line uses a flag that was removed, see [`RemovedFlag`]
+    pub fn removed_flag(flag: &RemovedFlag) -> Self {
+        Self::ParseError(ParseDiagnostic {
+            source: None,
+            message: MessageAndDescription::from(flag.message()),
+        })
+    }
+
     /// Returned when a required argument is not present in the command line
     pub fn missing_argument(argument: impl Into<String>, subcommand: impl Into<String>) -> Self {
         Self::MissingArgument(MissingArgument {
@@ -307,6 +335,15 @@ impl CliDiagnostic {
         Self::ServerNotRunning(ServerNotRunning)
     }
 
+    /// Emitted when the environment variable `removed`, the name of `replacement` before 1.0,
+    /// is set
+    pub fn removed_env_variable(removed: &'static str, replacement: &'static str) -> Self {
+        Self::RemovedEnvVariable(RemovedEnvVariable {
+            removed,
+            replacement,
+        })
+    }
+
     /// Emitted when the end configuration (`postgres-language-server.jsonc` file + CLI arguments + LSP configuration)
     /// results in a combination of options that doesn't allow to run the command correctly.
     ///
@@ -360,6 +397,40 @@ pub(crate) struct FormatDiffDiagnostic {
 }
 
 impl FormatDiffDiagnostic {
+    /// The diffs that `format` shows for a file without `--write`: one per changed statement, or
+    /// one of the whole file when only the blank lines between statements change.
+    pub(crate) fn of_file(file_name: &str, result: &PullFormattingResult) -> Vec<Self> {
+        // Lines end at `\n`, `\r\n` and a lone `\r`, like in the diagnostics' line numbers. One
+        // index for all the statements: counting the lines before each one is quadratic.
+        let line_index = LineIndex::new(&result.original);
+        let mut diffs: Vec<Self> = result
+            .statements
+            .iter()
+            .map(|stmt| {
+                let start_line = line_index
+                    .line_col(stmt.range.start())
+                    .map_or(0, |line_col| line_col.line);
+                Self {
+                    file_name: file_name.to_string(),
+                    diff: TextEdit::from_unicode_words(&stmt.original, &stmt.formatted),
+                    start_line,
+                    statement: true,
+                }
+            })
+            .collect();
+
+        // Only the blank lines between statements change: show the whole file.
+        if result.statements.is_empty() && result.original != result.formatted {
+            diffs.push(Self {
+                file_name: file_name.to_string(),
+                diff: TextEdit::from_unicode_words(&result.original, &result.formatted),
+                start_line: 0,
+                statement: false,
+            });
+        }
+        diffs
+    }
+
     /// The header names the line, because a diff of a single line is printed without line
     /// numbers, and in a large file it couldn't be found otherwise.
     fn message_text(&self) -> String {
@@ -402,9 +473,129 @@ impl Diagnostic for FormatDiffDiagnostic {
     }
 }
 
+/// What `migrate` reports about a file: a change that `--write` makes, or something it doesn't
+/// rewrite.
+#[derive(Debug)]
+pub(crate) struct MigrateDiagnostic {
+    pub file_name: Option<String>,
+    pub span: Option<TextRange>,
+    pub message: String,
+    pub severity: Severity,
+    /// The change of the file without `--write`.
+    pub diff: Option<TextEdit>,
+}
+
+impl MigrateDiagnostic {
+    /// The change that `--write` makes to the file.
+    pub(crate) fn diff(file_name: &str, message: impl Into<String>, old: &str, new: &str) -> Self {
+        Self {
+            file_name: Some(file_name.to_string()),
+            span: None,
+            message: message.into(),
+            severity: Severity::Error,
+            diff: (old != new).then(|| TextEdit::from_unicode_words(old, new)),
+        }
+    }
+
+    /// Something that `migrate` doesn't rewrite, which the user has to change.
+    pub(crate) fn manual(file_name: Option<&str>, message: impl Into<String>) -> Self {
+        Self {
+            file_name: file_name.map(str::to_string),
+            span: None,
+            message: message.into(),
+            severity: Severity::Warning,
+            diff: None,
+        }
+    }
+
+    /// What the user should know about a change.
+    pub(crate) fn note(file_name: &str, message: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Information,
+            ..Self::manual(Some(file_name), message)
+        }
+    }
+}
+
+impl Diagnostic for MigrateDiagnostic {
+    fn category(&self) -> Option<&'static Category> {
+        Some(category!("migrate"))
+    }
+
+    fn severity(&self) -> Severity {
+        self.severity
+    }
+
+    fn location(&self) -> pgls_diagnostics::Location<'_> {
+        pgls_diagnostics::Location::builder()
+            .resource(&self.file_name)
+            .span(&self.span)
+            .build()
+    }
+
+    fn description(&self, fmt: &mut Formatter<'_>) -> fmt::Result {
+        fmt.write_str(&self.message)
+    }
+
+    fn message(&self, fmt: &mut pgls_console::fmt::Formatter<'_>) -> std::io::Result<()> {
+        fmt.write_str(&self.message)
+    }
+
+    fn advices(&self, visitor: &mut dyn Visit) -> std::io::Result<()> {
+        match &self.diff {
+            Some(diff) => visitor.record_diff_with_offset(diff, 0),
+            None => Ok(()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     use crate::CliDiagnostic;
+    use crate::diagnostics::FormatDiffDiagnostic;
+    use pgls_test_utils::scaling::{CpuTime, LinearTime};
+    use pgls_text_size::{TextRange, TextSize};
+    use pgls_workspace::features::format::{PullFormattingResult, StatementFormatResult};
+
+    #[test]
+    fn the_diffs_of_a_file_take_linear_time() {
+        // A file where `format` changes every statement, as the workspace returns it.
+        let original = "select   1;";
+        let formatted = "select 1;";
+        LinearTime::new(
+            "the diffs of a file where every statement changes",
+            |repeats| {
+                let line = original.len() + "\n".len();
+                PullFormattingResult {
+                    original: format!("{original}\n").repeat(repeats),
+                    formatted: format!("{formatted}\n").repeat(repeats),
+                    statements: (0..repeats)
+                        .map(|i| StatementFormatResult {
+                            original: original.to_string(),
+                            formatted: formatted.to_string(),
+                            range: TextRange::at(
+                                TextSize::try_from(i * line).unwrap_or_default(),
+                                TextSize::of(original),
+                            ),
+                        })
+                        .collect(),
+                    diagnostics: Vec::new(),
+                }
+            },
+            |result| {
+                let start = CpuTime::now();
+                let diffs = FormatDiffDiagnostic::of_file("file.sql", result);
+                let elapsed = start.elapsed();
+                assert_eq!(diffs.len(), result.statements.len());
+                assert_eq!(
+                    diffs.last().map(|diff| diff.start_line as usize + 1),
+                    Some(result.statements.len()),
+                );
+                elapsed
+            },
+        )
+        .assert();
+    }
 
     #[test]
     fn termination_diagnostic_size() {

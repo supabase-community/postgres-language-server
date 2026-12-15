@@ -332,7 +332,7 @@ select
 from
   generate_series(1, 100000) as r;
 
-create index i_bmtest on bmscantest using btree (a);
+create index i_bmtest on bmscantest (a);
 
 select count(*) from bmscantest where a > 1;
 
@@ -732,7 +732,7 @@ create operator class int4_custom_ops
   operator 5 > (int4, int4),
   function 1 my_cmp(int4, int4);
 
-create unique index parallel_hang_idx on parallel_hang using btree (i int4_custom_ops);
+create unique index parallel_hang_idx on parallel_hang (i int4_custom_ops);
 
 set debug_parallel_query = 'on';
 

@@ -1,20 +1,16 @@
 # Configuration
 
-This guide will help you to understand how to configure the Postgres Language Server. It explains the structure of the configuration file and how the configuration is resolved.
+The Postgres Language Server reads its settings from CLI options or a configuration file named `postgres-language-server.jsonc`. Create one per project so that everyone on the team gets the same results in the CLI and in their editor. Many options of the configuration file are also CLI options.
 
-The Postgres Language Server allows you to customize its behavior using CLI options or a configuration file named `postgres-language-server.jsonc`. We recommend that you create a configuration file for each project. This ensures that each team member has the same configuration in the CLI and in any editor that allows Biome integration. Many of the options available in a configuration file are also available in the CLI.
+## Configuration sources
 
-## Client configuration overrides
+Settings apply from lowest to highest precedence: the built-in defaults, the configuration file, the environment (`DATABASE_URL`, `PGHOST` and the related variables), then the overrides of the editor (see [Configuration overrides](reference/editor_integration.md#configuration-overrides)) or the options of the CLI.
 
-Clients can issue the LSP request `pgls/set_configuration_overrides` with parameters `{ "overrides": { ... } }` to apply runtime configuration, or `{ "overrides": null }` to clear it. The `overrides` value replaces the previous client override layer; it does not merge with the previous request. The layer is sticky across configuration file reloads. `workspace/didChangeConfiguration` also writes this same sticky layer.
-
-Configuration precedence, from lowest to highest, is: built-in defaults, the configuration file on disk, environment configuration (`DATABASE_URL`, `PGHOST`, and related variables) captured when the server starts, then the sticky client override. The client deliberately has higher precedence than the environment: it is an explicit live instruction from the editor for this session, while the environment describes the shell where the server started. Environment configuration continues to override the file. Clearing the overrides restores the file-plus-environment baseline.
-
-The options of the CLI, such as `--search_path` or `--host`, take the place of the client override for a run of the CLI, with the same precedence and the same rules: a list replaces the list of the configuration file instead of being appended to it, so `--search_path app` searches `app` only, and a connection option (`--host`, `--port`, `--username`, `--password`, `--database`) replaces its part of a `db.connectionString` of the configuration file or the environment and keeps the rest, so `--database app_test` connects to the same server with the same credentials, unless `--connection-string` is passed too.
+The options of the CLI, such as `--search-path` or `--host`, take the place of the client override for a run of the CLI, with the same precedence and the same rules: a list replaces the list of the configuration file instead of being appended to it, so `--search-path app` searches `app` only, and a connection option (`--host`, `--port`, `--username`, `--password`, `--database`) replaces its part of a `db.connectionString` of the configuration file or the environment and keeps the rest, so `--database app_test` connects to the same server with the same credentials, unless `--connection-string` is passed too.
 
 ## Configuration file structure
 
-A configuration file is usually placed in your project’s root folder. It is organized around the tools that are provided. All tools are enabled by default, but some require additional setup like a database connection or the `plpgsql_check` extension.
+A configuration file is usually placed in your project’s root folder. It is organized around the tools that are provided. All tools except pglinter are enabled by default, and some require additional setup like a database connection.
 
 ```json
 {
@@ -32,9 +28,6 @@ A configuration file is usually placed in your project’s root folder. It is or
     }
   },
   "typecheck": {
-    "enabled": true
-  },
-  "plpgsqlCheck": {
     "enabled": true
   },
   "format": {
@@ -83,10 +76,10 @@ Available groups: `correctness`, `safety`, `destructive`, `style`, `typecheck`, 
 
 ### Typecheck group
 
-The rules in the `typecheck` group need a database connection. Two settings affect them:
+The rules in the `typecheck` group need the schema of a database, from a connection or from a schema file in `db.schemaFile` (see [Type checking without a database](features/type_checking.md#without-a-database)). Two settings affect them:
 
-- `typecheck.enabled: false` turns typechecking off entirely: the `typecheck` rules and the [legacy `EXPLAIN`-based check](features/type_checking.md#legacy-explain-based-checking).
-- `linter.groups.typecheck` sets the level of the `typecheck` rules, like any other group. Setting it to `"off"` turns the rules off, but leaves the legacy `EXPLAIN`-based check on.
+- `typecheck.enabled: false` turns the `typecheck` rules off.
+- `linter.groups.typecheck` sets the level of the `typecheck` rules, like any other group.
 
 ### Precedence
 
@@ -97,24 +90,16 @@ From highest to lowest:
 3. `linter.groups.<group>` — group level
 4. `linter.rules.recommended` / `linter.rules.all` preset (nursery never enabled)
 
-### Deprecated `linter.rules.safety` form
+### Removed `linter.rules.safety` form
 
-The former nested form `linter.rules.safety.<rule>` is still accepted but prints a deprecation warning. Use `linter.rules.<rule>` instead.
-
-Removed rules:
-
-| Old rule | Replacement |
-| --- | --- |
-| `preferBigintOverInt` | `preferBigInt` with `{ "checkInt": true }` |
-| `preferBigintOverSmallint` | `preferBigInt` with `{ "checkSmallint": true }` |
-| `concurrentRefreshMatviewLock` | Dropped; `requireConcurrentRefreshMatview` covers it |
+The nested form `linter.rules.safety.<rule>` from before 0.27 is an error since 1.0. `postgres-language-server migrate` rewrites it, see [Upgrading to 1.0](guides/upgrading_to_1_0.md).
 
 ## Where the configuration is loaded from
 
 The configuration is resolved in this order, and the first match wins:
 
 1. The path passed with `--config-path`, or the configuration path set in your editor. The language server (`lsp-proxy`, `start`) also reads it from `PGLS_CONFIG_PATH`; `check` and `format` only take `--config-path`. Not finding a configuration file there is an error.
-2. A `postgres-language-server.jsonc` (or the deprecated `postgrestools.jsonc`) in the project directory or any of its parent directories. The project directory is the working directory of the CLI, or the workspace folder in an editor.
+2. A `postgres-language-server.jsonc` in the project directory or any of its parent directories. A `postgrestools.jsonc`, the name from before 1.0, is an error. The project directory is the working directory of the CLI, or the workspace folder in an editor.
 3. The user configuration, a `postgres-language-server.jsonc` in your configuration directory:
 
    | Platform | Location |
@@ -169,35 +154,7 @@ The entries can point at files in different places:
 
 ## Configuring a database connection
 
-Some tools that the Postgres Language Server provides are implemented as mere interfaces on top of functionality that is provided by the database itself. This ensures correctness, but requires an active connection to a Postgres database. We strongly recommend to only connect to a local development database.
-
-```json
-{
-  "$schema": "https://pg-language-server.com/latest/schema.json",
-  "db": {
-    "host": "127.0.0.1",
-    "port": 5432,
-    "username": "postgres",
-    "password": "postgres",
-    "database": "postgres",
-    "connTimeoutSecs": 10,
-    "allowStatementExecutionsAgainst": ["127.0.0.1:5432/*", "localhost:5432/*"]
-  }
-}
-```
-
-When you need to pass additional Postgres settings (e.g. `sslmode`, `options`,
-`application_name`) you can provide a connection string instead of the
-individual fields. The URI takes precedence over any other connection fields.
-
-```json
-{
-  "db": {
-    "connectionString": "postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable",
-    "allowStatementExecutionsAgainst": ["localhost:5432/*"]
-  }
-}
-```
+The `db` section sets the connection that type checking, completions, hover, PL/pgSQL checks and database linting use. See [Configure database connection](guides/configure_database.md). Instead of a connection, `db.schemaFile` can point at a schema file that `schema-export` wrote, for everything but database linting and executing statements (see [Type checking without a database](features/type_checking.md#without-a-database)). A nested configuration file has its own `db.schemaFile`, relative to its folder.
 
 ## Nested configurations / monorepos
 
@@ -253,72 +210,8 @@ Things to keep in mind:
 
 ## SQL templates of Go and Rust programs
 
-Some SQL files are format strings of a program, like the queries a Go program fills in with `fmt.Sprintf`, or a Rust program with `format!`. Set `templating.syntax` to read them as such: `"go-printf"` for Go's `fmt.Sprintf`, `"rust-fmt"` for Rust's `format!`, or `"none"`, the default. `templating.include` and `templating.ignore` select the files with globs, like `files.include` and `files.ignore`. Without `include`, every file of the configuration is a template.
-
-```json
-{
-  "templating": {
-    "syntax": "go-printf",
-    "include": ["internal/queries/**/*.sql"]
-  }
-}
-```
-
-Check, lint and the editor features then read the SQL around the directives:
-
-- A directive (`%s`, `%d`, `%[1]v`, `%5.2f` of [Go](https://pkg.go.dev/fmt#hdr-Printing), `{}`, `{0}`, `{name}`, `{name:>8}` of [Rust](https://doc.rust-lang.org/std/fmt/index.html#syntax)) is analysed like a psql variable, as goose's `ENVSUB` expansions are (see [Checking migrations](guides/checking_migrations.md)): as an identifier after keywords like `TABLE`, `FROM` or `REFERENCES` and before a `.`, and as a value elsewhere. So `select * from %s.%s where id = %d` reads two identifiers and a value. A statement whose directives are all values, like `select * from users where id = %d`, is typechecked; one with a directive in an identifier isn't. An identifier with a directive, like `app_%s`, `tenant_{schema}` or `"%s"`, is one identifier. Directives that take different arguments are different values, like the two `%s` of `where a = %s and b = %s`, and the same argument twice, like `%[1]s` or `{name}`, is one value. A statement with more than 53 distinct arguments may not get a placeholder of its own for each of them, and then isn't typechecked.
-- A directive directly after a name, a value, a `)`, a `]` or another directive, like `select a %s from t` or `from t {alias}`, is reported: it would be an alias without `AS` or a part of a clause, and a placeholder can only stand for a name or a value. Write `as %s` for an alias. Directives that are part of a name, like `app_%s`, are fine.
-- Directives in string literals and comments stay as written. A statement with a directive in a string literal isn't typechecked, since its value is unknown.
-- `%%` writes `%` in Go, `{{` and `}}` write `{` and `}` in Rust. In string literals they stay as written. Elsewhere, Go's `%%` is read as the `%` operator, so `id %% 2` is the modulo `id % 2`.
-- A `%` or `{` that doesn't start a directive, like the `%` of `7 % 2` or the `{` of `'{1,2}'`, is read as SQL. Go and Rust would reject or mangle it, so write `%%` and `{{` in the template.
-- Fixes that would edit a directive are left out, and statements with a directive can't be executed from the editor.
-- The formatter formats the statements around the directives and keeps each directive as written. Go and Rust take the arguments of `%s` and `{}` by position, so it checks that the formatted statement has its directives, also those in strings and comments, in the same order and at the same places. A statement where it can't, like one with a `%` that is no directive, is left as written, with a diagnostic.
-
-The setting applies per configuration file, so Go and Rust templates in different folders of one project each get a [nested configuration](#nested-configurations-monorepos), or one configuration selects them with `include`. `--template-syntax=go-printf|rust-fmt|none` of `check`, `format` and `parse` replaces `templating.syntax` for one run, in every configuration file; `none` switches it off. `parse` uses the configuration file of the folder of `--file`, or `--config-path`. A file that is also a goose migration with `ENVSUB` is read as a template: where the file has template directives, their placeholders take the place of the `ENVSUB` expansions, which stay as written.
+SQL files that a Go or Rust program fills in with `fmt.Sprintf` or `format!` can be read as templates, see [SQL Templates in Go and Rust](guides/sql_templates.md).
 
 ## Specifying files to process
 
-You can control the files/folders to process using different strategies, either CLI, configuration and VCS.
-
-### Include files via CLI
-The first way to control which files and folders are processed is to list them in the CLI. In the following command, we only check `file1.sql` and all the files in the `src` folder, because folders are recursively traversed.
-
-```shell
-postgres-language-server check file1.js src/
-```
-
-### Control files via configuration
-
-The configuration file can be used to refine which files are processed. You can explicitly list the files to be processed using the `files.include` field. `files.include` accepts glob patterns such as sql/**/*.sql. Negated patterns starting with `!` can be used to exclude files.
-
-Paths and globs inside the configuration file are resolved relative to the folder the configuration file is in. An exception to this is when a configuration file is extended by another. The [user configuration](#where-the-configuration-is-loaded-from) is resolved relative to the project directory.
-
-#### Include files via configuration
-Let’s take the following configuration, where we want to include only SQL files (`.sql`) that are inside the `sql/` folder:
-
-```json
-{
-  "files": {
-    "include": ["sql/**/*.sql"]
-  }
-}
-```
-
-#### Exclude files via configuration
-If you want to exclude files and folders from being processed, you can use the `files.ignore` .
-
-In the following example, we include all files, except those in any test/ folder:
-
-```json
-{
-  "files": {
-    "ignore": [
-      "**/test",
-    ]
-  }
-}
-```
-
-#### Control files via VCS
-You can ignore files ignored by your [VCS](guides/vcs_integration.md).
-
+Which files are processed is set on the command line, with `files.include` and `files.ignore`, or by your VCS, see [Files and VCS](guides/vcs_integration.md).

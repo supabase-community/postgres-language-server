@@ -1,0 +1,37 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- The $n of constant dynamic SQL have the types of the values of USING.
+create function typecheck_ret_execute_using(t text) returns setof int language plpgsql as $$
+begin
+  -- expect_lint/plpgsqlReturnTypeMismatch
+  return query execute 'select $1' using t;
+  -- expect_lint/plpgsqlReturnTypeMismatch
+  return query execute 'select $1' using 'a';
+  return query execute 'select $1' using 1;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Column 1 of the query is of type text, but the function returns integer.
+  
+  i PL/pgSQL matches the columns by position, and each must be of exactly the declared type. It fails when the statement runs.
+  
+  i Return the declared columns, and cast those of another type.
+  
+
+
+lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Column 1 of the query is of type text, but the function returns integer.
+  
+  i PL/pgSQL matches the columns by position, and each must be of exactly the declared type. It fails when the statement runs.
+  
+  i Return the declared columns, and cast those of another type.
