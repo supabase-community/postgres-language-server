@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use pgls_lexer::convert_to_positional_params;
+use pgls_lexer::convert_to_positional_params_with_metadata;
 use pgls_query_ext::{
     diagnostics::*,
     function_body::{EmbeddedStatement, Language, sql_function_body},
@@ -15,6 +15,25 @@ use crate::workspace::StatementId;
 /// The tree of a statement, or why it doesn't parse.
 pub(crate) type ParseResult = Result<Arc<pgls_query::NodeEnum>, SyntaxDiagnostic>;
 
+/// What the scan of a statement's text for client-side parameters, before it is parsed, found
+/// that the analysis reads, see [`PgQueryStore::get_or_cache_parameters`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ParameterScan {
+    /// Identifiers of the statement are parameters, like psql's `:schema.table`, see
+    /// `AnalysableStatement::has_identifier_parameters`.
+    pub(crate) identifier_parameters: bool,
+    /// Values of the statement are only known when it runs: psql fills in the string of a
+    /// `:'name'`, and a placeholder after a type name, like psql's `at :x` or Go's `at %s`, is
+    /// what the host writes there, not the typed literal that libpg_query reads.
+    pub(crate) unknown_values: bool,
+}
+
+/// The parse result of a statement, with what the scan before it found.
+struct Parsed {
+    result: Arc<ParseResult>,
+    parameters: ParameterScan,
+}
+
 /// A statement embedded in a top-level statement, with the context of the function whose body
 /// it is in: its parameters, and in a PL/pgSQL body the names in scope at it. `None` where the
 /// function can't be read, see [`FunctionContext::from_create_function`] and
@@ -25,7 +44,7 @@ pub(crate) type Embedded = (EmbeddedStatement, Option<Arc<FunctionContext>>);
 /// no longer in the document, see [`PgQueryStore::remove`].
 pub(super) struct PgQueryStore {
     /// The tree is in an `Arc` of its own, so that the analyser can share it.
-    ast_db: Mutex<FxHashMap<StatementId, Arc<ParseResult>>>,
+    ast_db: Mutex<FxHashMap<StatementId, Parsed>>,
     /// The body of each PL/pgSQL function and `DO` block, split and compiled once, which the
     /// features, the walk and the analyser share. `None` where the body can't be found, see [`PlpgsqlBody::of`].
     plpgsql_db: Mutex<FxHashMap<StatementId, Option<Arc<PlpgsqlBody>>>>,
@@ -36,7 +55,7 @@ pub(super) struct PgQueryStore {
 /// The results that [`PgQueryStore::take`] took out of a store, for the caller to drop.
 #[derive(Default)]
 pub(super) struct ParseEntries {
-    ast_db: FxHashMap<StatementId, Arc<ParseResult>>,
+    ast_db: FxHashMap<StatementId, Parsed>,
     plpgsql_db: FxHashMap<StatementId, Option<Arc<PlpgsqlBody>>>,
     embedded_db: FxHashMap<StatementId, Arc<[Embedded]>>,
 }
@@ -171,25 +190,62 @@ impl PgQueryStore {
         statement: &StatementId,
         may_insert: impl Fn() -> bool,
     ) -> Arc<ParseResult> {
+        self.get_or_cache_parsed(statement, may_insert).0
+    }
+
+    /// What the scan of `statement` for client-side parameters found, which is cached with its
+    /// tree, see [`get_or_cache_ast`](Self::get_or_cache_ast). The default if it doesn't parse.
+    pub(super) fn get_or_cache_parameters(
+        &self,
+        statement: &StatementId,
+        may_insert: impl Fn() -> bool,
+    ) -> ParameterScan {
+        self.get_or_cache_parsed(statement, may_insert).1
+    }
+
+    /// Cost: a scan of the statement for its parameters and a parse, once per text of the
+    /// statement.
+    fn get_or_cache_parsed(
+        &self,
+        statement: &StatementId,
+        may_insert: impl Fn() -> bool,
+    ) -> (Arc<ParseResult>, ParameterScan) {
         let mut cache = self.ast_db.lock();
 
         if let Some(existing) = cache.get(statement) {
-            return existing.clone();
+            return (Arc::clone(&existing.result), existing.parameters);
         }
 
-        let r = Arc::new(
-            pgls_query::parse(&convert_to_positional_params(statement.content()))
-                .map_err(SyntaxDiagnostic::from)
-                .and_then(|ast| {
-                    ast.into_root().map(Arc::new).ok_or_else(|| {
-                        SyntaxDiagnostic::new("No root node found in parse result", None)
-                    })
-                }),
-        );
+        let conversion = convert_to_positional_params_with_metadata(statement.content());
+        let result = pgls_query::parse(&conversion.sql)
+            .map_err(SyntaxDiagnostic::from)
+            .and_then(|ast| {
+                ast.into_root().map(Arc::new).ok_or_else(|| {
+                    SyntaxDiagnostic::new("No root node found in parse result", None)
+                })
+            });
+        let parameters = match &result {
+            Ok(root) => ParameterScan {
+                identifier_parameters: conversion.has_identifier_parameters,
+                unknown_values: !conversion.string_replacements.is_empty()
+                    || (!conversion.value_replacements.is_empty()
+                        && root
+                            .literal_parameters()
+                            .any(|param| conversion.replaces_value(param.number))),
+            },
+            Err(_) => ParameterScan::default(),
+        };
+        let result = Arc::new(result);
         if may_insert() {
-            cache.insert(statement.clone(), r.clone());
+            cache.insert(
+                statement.clone(),
+                Parsed {
+                    result: Arc::clone(&result),
+                    parameters,
+                },
+            );
         }
-        r
+        (result, parameters)
     }
 
     /// The body of the PL/pgSQL function that `statement` creates, or of the PL/pgSQL `DO` block
@@ -277,7 +333,7 @@ mod tests {
     fn test_positional_params_in_grant() {
         let input = "grant usage on schema public, app_public, app_hidden to :DB_ROLE;";
 
-        let result = convert_to_positional_params(input);
+        let result = pgls_lexer::convert_to_positional_params(input);
 
         assert_eq!(
             result,
@@ -316,7 +372,7 @@ CROSS JOIN :raw_data.migration_infos;
     #[test]
     fn preserves_array_slice_syntax_when_normalizing_parameters() {
         let input = "SELECT array_to_string(arr[3:array_upper(arr, 1)], ',') FROM t;";
-        let normalized = convert_to_positional_params(input);
+        let normalized = pgls_lexer::convert_to_positional_params(input);
 
         assert_eq!(normalized, input);
 

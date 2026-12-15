@@ -9499,6 +9499,84 @@ create trigger resumed_later before update on {table}
     );
 }
 
+/// The analysis and the editor walks of a content share what they take of its statements: it
+/// is built once per edit, by whichever request comes first.
+#[pgls_test_utils::db_test]
+async fn diagnostics_and_hover_share_the_walk_input(test_db: PgPool) {
+    let (workspace, project_key) = get_test_workspace_with_database(&test_db);
+    let path = PgLSPath::new("test.sql");
+    let file = |value: &str| {
+        format!(
+            "create table shared_items (id int, price int);
+update shared_items set price = {value} where id = 1;
+"
+        )
+    };
+    let builds = || {
+        workspace
+            .document(&path)
+            .expect("the document is open")
+            .cache()
+            .walk_input_builds()
+    };
+    let diagnostics = || {
+        workspace
+            .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+                project_key,
+                path: path.clone(),
+                categories: RuleCategories::all(),
+                max_diagnostics: u32::MAX,
+                only: vec![],
+                skip: vec![],
+            })
+            .expect("Unable to pull diagnostics");
+    };
+    let hover = |content: &str| {
+        let offset = content.rfind("price =").expect("needle in content");
+        let blocks = workspace
+            .on_hover(OnHoverParams {
+                generation: None,
+                project_key,
+                path: path.clone(),
+                position: u32::try_from(offset).unwrap().into(),
+            })
+            .expect("Unable to hover")
+            .markdown_blocks;
+        assert!(
+            blocks
+                .iter()
+                .any(|block| block.contains("`public.shared_items.price`")),
+            "{blocks:?}"
+        );
+    };
+
+    let content = file("1");
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.clone(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    diagnostics();
+    hover(&content);
+    assert_eq!(builds(), 1, "hover takes the input of the diagnostics");
+
+    let content = file("2");
+    workspace
+        .change_file(crate::workspace::ChangeFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.clone(),
+            version: 2,
+        })
+        .expect("Unable to change test file");
+    hover(&content);
+    diagnostics();
+    assert_eq!(builds(), 2, "the diagnostics take the input of hover");
+}
+
 /// After an edit, the analysis resumes at the statement of the edit and keeps the diagnostics
 /// of the statements before it, unless one of them looks at the statements after it, like a
 /// `BEGIN` that is never committed. The diagnostics are those of a document opened on the text.
