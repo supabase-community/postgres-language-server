@@ -5,7 +5,10 @@
 //! linear time, the larger input takes `SCALE` times as long, with quadratic `SCALE²`. The check
 //! allows `RATIO_MAX`, three times the linear ratio, and takes the fastest of `TIMED_RUNS` runs,
 //! so a noisy CI machine doesn't fail it, while a quadratic loop does. The work is timed with
-//! [`CpuTime`], since a busy machine preempts the larger input more often.
+//! [`CpuTime`], since a busy machine preempts the larger input more often. A ratio above
+//! `RATIO_MAX` measures both inputs again, up to `REMEASURES_MAX` times, and keeps the fastest run
+//! of each: CPU time still grows when other tests share the core or its caches, which made
+//! linear work take 29.7 times as long once, while a quadratic loop stays above it.
 //!
 //! A quadratic part much cheaper than the work per repeat only shows on far larger inputs than
 //! the pull requests can afford, so the nightly run multiplies the calibrated minimum by
@@ -37,6 +40,10 @@ const REPEATS_MAX: usize = 1 << 22;
 
 /// How many runs of each input are timed; the fastest counts.
 const TIMED_RUNS: usize = 3;
+
+/// How many times a ratio above `RATIO_MAX` measures both inputs again before it fails. A
+/// passing check measures each input once, so only a failing one takes longer.
+const REMEASURES_MAX: usize = 2;
 
 /// Work that grows with a number of repeats, on the input that `input` builds and timed by `run`.
 pub struct LinearTime<I, R> {
@@ -97,19 +104,38 @@ impl<T, I: FnMut(usize) -> T, R: FnMut(&T) -> Duration> LinearTime<I, R> {
                 self.name
             );
         }
-        let large = self.fastest(repeats * SCALE);
-        let ratio = large.as_secs_f64() / small.as_secs_f64().max(f64::EPSILON);
+        let mut large = self.fastest(repeats * SCALE);
+        let mut ratio = Self::ratio(small, large);
         println!(
             "{}: {repeats} → {} repeats, {ratio:.1}× ({small:?} → {large:?})",
             self.name,
             repeats * SCALE
         );
+        // A neighbour that slows down the runs of one input passes by the next measure, while a
+        // quadratic loop is as slow in each.
+        let mut remeasures = 0;
+        while ratio > RATIO_MAX && remeasures < REMEASURES_MAX {
+            remeasures += 1;
+            small = small.min(self.fastest(repeats));
+            large = large.min(self.fastest(repeats * SCALE));
+            ratio = Self::ratio(small, large);
+            println!(
+                "{}: measured again ({remeasures} of {REMEASURES_MAX}), {ratio:.1}× \
+                 ({small:?} → {large:?})",
+                self.name
+            );
+        }
         assert!(
             ratio <= RATIO_MAX,
             "{}: {SCALE} times the input ({repeats} repeats) takes {ratio:.1} times as long \
              ({small:?} → {large:?}), at most {RATIO_MAX} is linear",
             self.name
         );
+    }
+
+    /// How many times as long `large` takes as `small`.
+    fn ratio(small: Duration, large: Duration) -> f64 {
+        large.as_secs_f64() / small.as_secs_f64().max(f64::EPSILON)
     }
 
     /// `CALIBRATION_FACTOR_VAR`, or `CALIBRATION_FACTOR_DEFAULT` without it.
@@ -183,5 +209,46 @@ impl CpuTime {
 
     pub fn elapsed(self) -> Duration {
         self.start.elapsed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_neighbour_that_slows_down_one_measure_passes() {
+        // The runs of the first larger input, `SCALE` times the input before, take 4 times as
+        // long, like the CI run whose linear work took 29.7 times as long.
+        let mut last = 0;
+        let mut slowed_down = false;
+        let mut bursts = 0;
+        LinearTime::new(
+            "linear work with a burst",
+            |repeats| repeats,
+            |&repeats: &usize| {
+                if repeats != last {
+                    slowed_down = repeats == SCALE * last && bursts == 0;
+                    bursts += usize::from(slowed_down);
+                    last = repeats;
+                }
+                let micros = if slowed_down { 4 * repeats } else { repeats };
+                Duration::from_micros(u64::try_from(micros).unwrap_or(u64::MAX))
+            },
+        )
+        .assert();
+    }
+
+    #[test]
+    #[should_panic(expected = "at most 24 is linear")]
+    fn quadratic_work_fails() {
+        LinearTime::new(
+            "quadratic work",
+            |repeats| repeats,
+            |&repeats: &usize| {
+                Duration::from_nanos(u64::try_from(repeats * repeats).unwrap_or(u64::MAX))
+            },
+        )
+        .assert();
     }
 }

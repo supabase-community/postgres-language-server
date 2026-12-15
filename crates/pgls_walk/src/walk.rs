@@ -1946,7 +1946,7 @@ select * from missing_c;";
             ("public", "log_row", "plpgsql", Some(&log_row)),
             ("pg_catalog", "now", "internal", None),
         ]);
-        // Each call reads the body of `log_row` again.
+        // Each call looks up `log_row`, whose body the walk reads once.
         LinearTime::new(
             "walking calls to database functions",
             |statements| {

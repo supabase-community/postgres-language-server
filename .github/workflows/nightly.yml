@@ -106,10 +106,11 @@ jobs:
   # Runs the checks that the lexer, the splitter, the formatter, formatting a file and an edit take
   # linear time (crates/pgls_postgres_regress/tests/scaling.rs,
   # crates/pgls_workspace/tests/time_scaling.rs), and the `linear_time` tests of the walk, the
-  # analyser, the document and the PL/pgSQL flow, on inputs calibrated to 30 times the time the
-  # pull requests use. A quadratic part much cheaper than the work per statement, like a substring
-  # search of the file per line, only shows on these. They are optimized: unoptimized, the slow work
-  # per statement hides such a part at any affordable size.
+  # analyser, the document, the PL/pgSQL flow and the CLI's format diffs, on inputs calibrated to 30
+  # times the time the pull requests use. A quadratic part much cheaper than the work per statement,
+  # like a substring search of the file per line, only shows on these. They are optimized:
+  # unoptimized, the slow work per statement hides such a part at any affordable size. Pull requests
+  # run the ones in the files they change once the same way, in "Build Release".
   scaling:
     name: Scaling
     runs-on: blacksmith-4vcpu-ubuntu-2404
@@ -133,10 +134,11 @@ jobs:
         with:
           tree-sitter-ref: v0.25.9
       - name: Build
-        run: cargo test --release -p pgls_analyser -p pgls_postgres_regress -p pgls_query_ext -p pgls_walk -p pgls_workspace --lib --test scaling --test time_scaling --no-run
-      # One test at a time, so that they don't slow each other down.
+        run: cargo test --release -p pgls_analyser -p pgls_cli -p pgls_postgres_regress -p pgls_query_ext -p pgls_walk -p pgls_workspace --lib --test scaling --test time_scaling --no-run
+      # One test at a time, so that they don't slow each other down. Without stopping at the first
+      # failing test binary, which would hide the results of the ones after it.
       - name: Check
-        run: cargo test --release -p pgls_analyser -p pgls_postgres_regress -p pgls_query_ext -p pgls_walk -p pgls_workspace --lib --test scaling --test time_scaling -- linear_time --nocapture --test-threads 1
+        run: cargo test --release -p pgls_analyser -p pgls_cli -p pgls_postgres_regress -p pgls_query_ext -p pgls_walk -p pgls_workspace --lib --test scaling --test time_scaling --no-fail-fast -- linear_time --nocapture --test-threads 1
         env:
           SCALING_CALIBRATION_FACTOR: 30
 

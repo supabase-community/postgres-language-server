@@ -295,10 +295,12 @@ impl Splitter<'_> {
                 // `within` holds `PREPARE` up to it, see [`Splitter::unknown`]. After any other
                 // `AS`, the keyword is a column label, e.g. in `SELECT 1 AS insert INTO t`, a
                 // SELECT INTO, whose `INTO` doesn't make the `SELECT` after it a query of the
-                // statement.
+                // statement. Unless that `AS` is a name itself, e.g. the label of `SELECT x AS
+                // as`, see [`Splitter::after_name_keyword`].
                 // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12107
                 (SyntaxKind::INSERT_KW | SyntaxKind::UPDATE_KW | SyntaxKind::DELETE_KW, _)
-                    if self.look_back() == Some(SyntaxKind::AS_KW) =>
+                    if self.look_back() == Some(SyntaxKind::AS_KW)
+                        && !self.after_name_keyword() =>
                 {
                     !within.contains(&SyntaxKind::PREPARE_KW)
                 }

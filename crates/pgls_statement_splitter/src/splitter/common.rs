@@ -384,7 +384,19 @@ impl Splitter<'_> {
                 kind => {
                     if let Some(start) = self.statement_start(&within) {
                         let prev = self.look_back();
-                        let continues = start.continues_after(prev, cte_query);
+                        // An `AS` that is a name, e.g. the label of `SELECT x AS as` or the
+                        // column of `x.as`, comes before no query: an INSERT, UPDATE or DELETE
+                        // after it is a column label, as in `SELECT t.as insert INTO u`, or starts
+                        // a statement, which the parser decides, see [`crate::split`].
+                        let after_as_name = prev == Some(SyntaxKind::AS_KW)
+                            && matches!(
+                                kind,
+                                SyntaxKind::INSERT_KW
+                                    | SyntaxKind::UPDATE_KW
+                                    | SyntaxKind::DELETE_KW
+                            )
+                            && self.after_name_keyword();
+                        let continues = !after_as_name && start.continues_after(prev, cte_query);
                         // A keyword of the `after` lists can also be a name that ends a finished
                         // statement, like the cursor in `MOVE also`, the column in `... ORDER BY
                         // after` or the setting's value in `SET geqo = on`, so the keyword after
@@ -401,7 +413,7 @@ impl Splitter<'_> {
                             let operand = if self.at_operand() {
                                 !(self.after_name_keyword() && self.after_finished_statement())
                             } else if self.after_unfinished_statement() {
-                                false
+                                self.finishes_unfinished_statement()
                             } else {
                                 break;
                             };
