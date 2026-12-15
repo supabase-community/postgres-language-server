@@ -47,7 +47,7 @@ pub(crate) fn resolved_hoverable<'a>(
                 .tables
                 .iter()
                 .find(|table| table.schema == relation.schema && table.name == relation.name)
-                .map(Hoverable::Table),
+                .map(Hoverable::from),
             _ => None,
         })
 }
@@ -64,9 +64,7 @@ pub(crate) fn resolved_function<'a>(
     references.iter().find_map(|reference| match reference {
         Reference::Function { function, span, .. } => {
             if span.is_some_and(|span| !is_in_last_part(sql, span, position)) {
-                snapshot
-                    .find_schema(&function.schema)
-                    .map(Hoverable::Schema)
+                snapshot.find_schema(&function.schema).map(Hoverable::from)
             } else {
                 find_function(snapshot, function).map(Hoverable::Function)
             }

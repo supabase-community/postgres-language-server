@@ -4,6 +4,8 @@
 //! [`FuncnameGetCandidates`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/namespace.c#L1192
 //! [`OpernameGetCandidates`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/namespace.c#L1888
 
+use std::sync::Arc;
+
 use super::Candidate;
 use crate::typing::TypeId;
 use crate::{FunctionInfo, OperatorInfo, OperatorKind};
@@ -20,14 +22,14 @@ use crate::{FunctionInfo, OperatorInfo, OperatorKind};
 ///
 /// [`FuncnameGetCandidates`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/namespace.c#L1192
 pub(super) fn expand_candidates(
-    functions: Vec<FunctionInfo>,
+    functions: Vec<Arc<FunctionInfo>>,
     nargs: usize,
     names: &[String],
     expand_variadic: bool,
     include_out_arguments: bool,
-) -> Option<Vec<Candidate<FunctionInfo>>> {
+) -> Option<Vec<Candidate<Arc<FunctionInfo>>>> {
     // Candidates, and whether each expands variadic arguments.
-    let mut expanded: Vec<(Candidate<FunctionInfo>, bool)> = Vec::new();
+    let mut expanded: Vec<(Candidate<Arc<FunctionInfo>>, bool)> = Vec::new();
     for function in functions {
         let signature = function.signature.as_ref()?;
         let arguments = signature.call_arguments(include_out_arguments);
@@ -171,6 +173,10 @@ pub(super) fn match_named_call(
 /// an operator's argument types are unknown.
 ///
 /// [`OpernameGetCandidates`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/namespace.c#L1888
+// Its only caller is `select_operator`, on the path of every operator expression. Without the
+// hint, the compiler stopped inlining it there once function candidates were shared, and
+// `check` ran about 1% more instructions on files of operator expressions.
+#[inline]
 pub(super) fn visible_operators(
     operators: Vec<OperatorInfo>,
     kind: OperatorKind,

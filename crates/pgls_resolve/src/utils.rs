@@ -69,8 +69,10 @@ pub(super) fn row_columns(r: &Resolver<'_>, ty: &Type) -> Option<Option<Vec<Type
         // A snapshot may lack the kind (`typtype` is optional in its JSON); the attributes
         // alone still give the columns of a composite type.
         Some(TypeKind::Composite) | None => Some(Some(
-            info.attributes?
-                .into_iter()
+            info.attributes
+                .as_ref()?
+                .iter()
+                .cloned()
                 .map(TypedColumn::from)
                 .collect(),
         )),

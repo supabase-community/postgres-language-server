@@ -3,7 +3,7 @@ use pgls_query::{NodeEnum, NodeRef, protobuf::TypeName};
 
 use super::Resolver;
 use crate::{FindingKind, Reference, lookups::record_type};
-use pgls_catalog::Lookup;
+use pgls_catalog::{Lookup, TypeInfo};
 
 pub(super) fn resolve_type_name(r: &mut Resolver, n: &TypeName) {
     record_type(r, n);
@@ -28,7 +28,7 @@ pub(super) fn resolve_type_name(r: &mut Resolver, n: &TypeName) {
                 r.record(Reference::Type {
                     location: n.location,
                     span: r.type_name_span(n.location),
-                    type_info,
+                    type_info: TypeInfo::clone(&type_info),
                 });
             }
         }
@@ -65,7 +65,7 @@ pub(super) fn record_type_names(r: &mut Resolver, node: &NodeEnum) {
             r.record(Reference::Type {
                 location: n.location,
                 span: r.type_name_span(n.location),
-                type_info,
+                type_info: TypeInfo::clone(&type_info),
             });
         }
     }

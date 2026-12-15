@@ -14,7 +14,7 @@ begin
   for r in c(lo, lo + 10) loop
     return next r;
   end loop;
-  for r in c(a := lo, b := 5) loop
+  for r in c(b := 5, a := lo) loop
     return next r;
   end loop;
   open c(1, 2);

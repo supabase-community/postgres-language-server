@@ -405,7 +405,7 @@ async fn derived_columns_are_typed(test_db: PgPool) {
         catalog
             .type_(Some("pg_catalog"), name, &path)
             .found()
-            .and_then(|ty| ty.id)
+            .and_then(|ty| ty.id.clone())
             .map(Type::Named)
     };
     let (source, view) = (columns("typed_source"), columns("typed_view"));

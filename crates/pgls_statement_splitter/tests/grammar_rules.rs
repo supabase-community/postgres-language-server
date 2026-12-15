@@ -1,7 +1,8 @@
 //! Splits one sentence per rule of Postgres' grammar and per pair of a rule and a rule of a
 //! nonterminal on its right side (`LrParser::rule_sentences`, `LrParser::rule_pair_sentences`),
-//! those of lists of keyword options (`LrParser::keyword_list_sentences`), and the pairs of a
-//! statement inside each statement that takes it (`LrParser::nested_pair_sentences`), on its own
+//! those of lists of keyword options (`LrParser::keyword_list_sentences`), the pairs of a
+//! statement inside each statement that takes it (`LrParser::nested_pair_sentences`), and the
+//! chains of three rules through a unit rule (`LrParser::rule_chain_sentences`), on its own
 //! and with a statement after it where a `;` is missing, and compares the cuts with the parser
 //! (`SplitResult::parser_difference`) and the grammar (`SplitResult::missed_cut`). The
 //! regression statements don't use every rule, and the cut checks of `pgls_postgres_regress` only
@@ -9,7 +10,9 @@
 //! statement inside another, like `WITH a AS (SELECT) (SELECT)` in a view, is in a state of the
 //! splitter that the same pair on its own isn't (#1767). So is a SELECT in parentheses where a
 //! `(` can also open a list, like `EXPLAIN (TABLE a)`: the pairs only reach `select_with_parens`
-//! with its shortest SELECT inside, so the sentence of each rule that is a SELECT is put there.
+//! with its shortest SELECT inside, so the sentence of each rule that is a SELECT is put there,
+//! and the chains put a few rules of the SELECT there and in the other places of the pairs, like
+//! `TABLE a` after CTEs in a view.
 
 use pgls_pretty_print::normalize_ast;
 use pgls_query::{LrParser, NodeEnum, RuleSentence};
@@ -51,6 +54,7 @@ fn the_splitter_cuts_sentences_of_every_rule_like_the_parser() {
     sentences.extend(LrParser::rule_pair_sentences());
     sentences.extend(LrParser::keyword_list_sentences());
     sentences.extend(LrParser::nested_pair_sentences());
+    sentences.extend(LrParser::rule_chain_sentences());
     let mut cut = Vec::new();
     let mut missed = Vec::new();
     for RuleSentence { rule, sql } in &sentences {

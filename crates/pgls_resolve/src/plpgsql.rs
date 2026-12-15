@@ -172,7 +172,7 @@ impl PlpgsqlVariable {
         if info.kind == Some(TypeKind::Pseudo) {
             return None;
         }
-        info.id.map(Type::Named)
+        info.id.clone().map(Type::Named)
     }
 
     /// The composite type of the variable, if the declaration names one that the catalog
@@ -187,13 +187,15 @@ impl PlpgsqlVariable {
     /// [`build_datatype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1974
     pub(crate) fn row_type(&self, catalog: &Catalog, search_path: &[String]) -> Option<TypeInfo> {
         let info = self.named_type(catalog, search_path)?;
-        lookup_rowtype_domain(catalog, info).filter(|info| info.kind == Some(TypeKind::Composite))
+        lookup_rowtype_domain(catalog, info)
+            .filter(|info| info.kind == Some(TypeKind::Composite))
+            .map(Arc::unwrap_or_clone)
     }
 
     /// The type that [`Self::row_type_name`] names, if the catalog knows it.
     ///
     /// Cost: a type lookup.
-    fn named_type(&self, catalog: &Catalog, search_path: &[String]) -> Option<TypeInfo> {
+    fn named_type(&self, catalog: &Catalog, search_path: &[String]) -> Option<Arc<TypeInfo>> {
         let (schema, name) = self.row_type_name.as_ref()?;
         catalog.type_(schema.as_deref(), name, search_path).found()
     }
@@ -207,9 +209,12 @@ impl PlpgsqlVariable {
     ///
     /// [`build_datatype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L1974
     pub(crate) fn is_scalar_in(&self, catalog: &Catalog, search_path: &[String]) -> bool {
-        let ty = self
-            .type_in(catalog, search_path)
-            .or_else(|| self.named_type(catalog, search_path)?.id.map(Type::Named));
+        let ty = self.type_in(catalog, search_path).or_else(|| {
+            self.named_type(catalog, search_path)?
+                .id
+                .clone()
+                .map(Type::Named)
+        });
         ty.is_some_and(|ty| type_is_rowtype(catalog, &ty) == Decision::Known(false))
     }
 

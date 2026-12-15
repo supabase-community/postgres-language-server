@@ -13,6 +13,11 @@ inputs:
   commit:
     description: Whether this job may commit the disk on main, e.g. only one job of a matrix that builds the same
     default: "true"
+  toolchain-key:
+    description: >-
+      A hash of the files that define the toolchain besides rust-toolchain.toml, e.g. flake.lock for a job that builds
+      in the Nix shell: its linker writes the Nix glibc into every build script, so a new store needs a new disk.
+    default: ""
   max-gb:
     description: >-
       The most the disk may hold before a run on main starts it again from empty. Builds of older lockfiles stay on
@@ -38,7 +43,7 @@ runs:
     - name: Mount the target directory
       uses: useblacksmith/stickydisk@v1.8.0
       with:
-        key: ${{ github.repository }}-cargo-2-${{ inputs.name }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
+        key: ${{ github.repository }}-cargo-2-${{ inputs.name }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}${{ inputs.toolchain-key && format('-{0}', inputs.toolchain-key) || '' }}
         path: ${{ inputs.path }}
         commit: ${{ steps.disk.outputs.commit }}
 

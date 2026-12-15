@@ -154,7 +154,7 @@ pub(crate) fn check_generic_type_consistency(
                     Decision::Unknown => return Decision::Unknown,
                 };
                 let element = match c.type_by_id(&flattened) {
-                    Lookup::Found(info) => info.element,
+                    Lookup::Found(info) => info.element.clone(),
                     _ => return Decision::Unknown,
                 };
                 let Some(element) = element else {
@@ -253,7 +253,7 @@ pub(crate) fn resolve_polymorphic_result(
         |p: Polymorphic| p.is_scalar() && p.family() == Some(PolymorphicFamily::Compatible);
 
     let array_of = |id: &TypeId| match c.type_by_id(id) {
-        Lookup::Found(info) => match info.array {
+        Lookup::Found(info) => match info.array.clone() {
             Some(array) => Decision::Known(Some(Type::Named(array))),
             None => Decision::Unknown,
         },
@@ -457,7 +457,7 @@ mod common_type_tests {
             Selection::Match(Type::Named(TypeId::Snapshot(1700)))
         );
         let domain = match catalog.type_(Some("public"), "typing_int_domain", &[]) {
-            Lookup::Found(info) => info.id.unwrap(),
+            Lookup::Found(info) => info.id.clone().unwrap(),
             other => panic!("expected test domain in snapshot, got {other:?}"),
         };
         assert_eq!(
@@ -498,6 +498,7 @@ mod polymorphic_tests {
                 .found()
                 .unwrap()
                 .id
+                .clone()
                 .unwrap()
         };
         let anyelement = id("anyelement");

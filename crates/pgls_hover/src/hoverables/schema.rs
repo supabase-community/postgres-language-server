@@ -5,13 +5,25 @@ use pgls_treesitter::TreesitterContext;
 
 use crate::{contextual_priority::ContextualPriority, to_markdown::ToHoverMarkdown};
 
-impl ToHoverMarkdown for Schema {
+/// A schema to hover, with the size of its relations as `pg_size_pretty` writes it, if it is
+/// known. The snapshot has no sizes, see [`crate::RelationSizes`].
+#[derive(Debug)]
+pub(crate) struct SchemaWithSize<'a> {
+    pub(crate) schema: &'a Schema,
+    pub(crate) size: Option<String>,
+}
+
+impl ToHoverMarkdown for SchemaWithSize<'_> {
     fn hover_headline<W: Write>(
         &self,
         writer: &mut W,
         _snapshot: &Snapshot,
     ) -> Result<(), std::fmt::Error> {
-        write!(writer, "`{}` - owned by {}", self.name, self.owner)?;
+        write!(
+            writer,
+            "`{}` - owned by {}",
+            self.schema.name, self.schema.owner
+        )?;
 
         Ok(())
     }
@@ -21,17 +33,17 @@ impl ToHoverMarkdown for Schema {
         writer: &mut W,
         _snapshot: &Snapshot,
     ) -> Result<bool, std::fmt::Error> {
-        if let Some(comment) = &self.comment {
+        if let Some(comment) = &self.schema.comment {
             write!(writer, "Comment: '{comment}'")?;
             writeln!(writer)?;
             writeln!(writer)?;
         }
 
-        if !self.allowed_creators.is_empty() {
+        if !self.schema.allowed_creators.is_empty() {
             write!(writer, "CREATE privileges:")?;
             writeln!(writer)?;
 
-            for creator in &self.allowed_creators {
+            for creator in &self.schema.allowed_creators {
                 write!(writer, "- {creator}")?;
                 writeln!(writer)?;
             }
@@ -39,11 +51,11 @@ impl ToHoverMarkdown for Schema {
             writeln!(writer)?;
         }
 
-        if !self.allowed_users.is_empty() {
+        if !self.schema.allowed_users.is_empty() {
             write!(writer, "USAGE privileges:")?;
             writeln!(writer)?;
 
-            for user in &self.allowed_users {
+            for user in &self.schema.allowed_users {
                 write!(writer, "- {user}")?;
                 writeln!(writer)?;
             }
@@ -60,10 +72,13 @@ impl ToHoverMarkdown for Schema {
         _snapshot: &Snapshot,
     ) -> Result<bool, std::fmt::Error> {
         writeln!(writer)?;
+        if let Some(size) = &self.size {
+            write!(writer, "~{size}, ")?;
+        }
         write!(
             writer,
-            "~{}, {} tables, {} views, {} functions",
-            self.total_size, self.table_count, self.view_count, self.function_count,
+            "{} tables, {} views, {} functions",
+            self.schema.table_count, self.schema.view_count, self.schema.function_count,
         )?;
         Ok(true)
     }

@@ -2,7 +2,7 @@ use crate::cli_options::CliOptions;
 use crate::commands::{Targets, enforce_exit_codes, print_diagnostics, read_stdin_payload};
 use crate::diagnostics::DatabaseUnavailable;
 use crate::execute::{run_files, run_stdin};
-use crate::reporter::Report;
+use crate::reporter::{Report, ReportConfig};
 use crate::{CliDiagnostic, CliSession, VcsIntegration};
 use crate::{ExecutionConfig, ExecutionMode};
 use pgls_configuration::{PartialConfiguration, RuleSelector};
@@ -53,7 +53,8 @@ pub(crate) fn check(
         skip: args.skip.clone(),
     };
     let execution = ExecutionConfig::new(mode, max_diagnostics, &args.targets)
-        .with_skip_errors(cli_options.skip_errors);
+        .with_skip_errors(cli_options.skip_errors)
+        .with_report_config(ReportConfig::from_cli_options(cli_options));
 
     let database_errors = check_database_connection(&session)?;
     if let Some(stdin_path) = args.targets.stdin_file_path() {

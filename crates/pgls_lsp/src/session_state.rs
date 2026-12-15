@@ -52,6 +52,12 @@ const PROBE_RETRIES_MAX: u32 = 8;
 /// and its document is checked again on its next run.
 const PROBES_WAITING_MAX: usize = 256;
 
+/// How many times as long as its last run a change of a document waits before its run starts,
+/// within [`DebounceDurations::diagnostics_min`] and [`DebounceDurations::diagnostics_max`], see
+/// [`SessionState::debounce_of`]. While someone types steadily, at most about a third of the
+/// time goes to runs of text that the next keystroke replaces.
+const DIAGNOSTICS_DEBOUNCE_FACTOR: u32 = 2;
+
 /// See the module documentation.
 #[derive(Clone)]
 pub(crate) struct SessionState {
@@ -110,6 +116,9 @@ struct Slot {
     /// documents of another database that is down would otherwise be checked again after every
     /// probe of a database that is up, and mark the session again (#1692).
     checked_without_database: bool,
+    /// How long the last finished run of the document took, from its start until its result
+    /// came back, see [`SessionState::debounce_of`]. `None` until a run finished.
+    analysis: Option<Duration>,
 }
 
 #[derive(Clone, Copy)]
@@ -117,6 +126,8 @@ struct Run {
     id: u64,
     /// The generation of the document that the run analyses.
     generation: Option<u64>,
+    /// When the run started, the time since the session started.
+    started: Duration,
 }
 
 /// What happens to the session, in the order the task handles it.
@@ -364,7 +375,7 @@ impl SessionState {
                 s.wanted = None;
                 // A clear that an earlier close left waiting stays: the run below replaces it,
                 // or, if the run fails, it clears the diagnostics of the closed document.
-                self.start(slot, effects);
+                self.start(slot, now, effects);
             }
             Event::DidChange { uri, version, text } => {
                 let Some(slot) = self.open_slot(&uri) else {
@@ -382,10 +393,10 @@ impl SessionState {
                     version,
                     line_index,
                 };
-                let at = now + self.debounce.diagnostics;
                 let Some(s) = self.slots.get_mut(slot as usize) else {
                     return;
                 };
+                let at = now + Self::debounce_of(self.debounce, s.analysis);
                 s.doc = doc;
                 // The run of the old text stays current until the debounce fires, and its
                 // diagnostics are dropped.
@@ -434,7 +445,7 @@ impl SessionState {
                         .get_mut(slot)
                         .and_then(|s| s.wanted.take_if(|at| *at <= now));
                     if due.is_some() {
-                        self.start(slot as u32, effects);
+                        self.start(slot as u32, now, effects);
                     }
                 }
             }
@@ -444,7 +455,7 @@ impl SessionState {
                     s.retry = None;
                     s.checked_without_database = false;
                 }
-                self.refresh(effects);
+                self.refresh(now, effects);
             }
             Event::Analysed {
                 slot,
@@ -461,6 +472,12 @@ impl SessionState {
                     return;
                 };
                 s.run = None;
+                // A run that a change stopped or that failed says nothing about how long the
+                // document takes. One whose text changed while it ran does: it analysed a whole
+                // text of the document.
+                if diagnostics.is_some() {
+                    s.analysis = Some(now.saturating_sub(current.started));
+                }
                 // The document was closed or changed since the run started, possibly closed and
                 // opened again with the same version.
                 if !s.open || current.generation != s.doc.generation {
@@ -538,7 +555,7 @@ impl SessionState {
                 s.retry = None;
                 s.retries = 0;
                 if std::mem::take(&mut s.checked_without_database) {
-                    self.start(slot, effects);
+                    self.start(slot, now, effects);
                     effects.push(Effect::RefreshEditorFeatures);
                 }
                 // The session doesn't know which database a document has. The other documents
@@ -617,6 +634,7 @@ impl SessionState {
             retry: None,
             retries: 0,
             checked_without_database: false,
+            analysis: None,
         };
         let slot = match self.free.pop() {
             Some(slot) => {
@@ -658,17 +676,32 @@ impl SessionState {
 
     /// Runs every open document again, and asks the client to request inlay hints and semantic
     /// tokens again, which may have changed too.
-    fn refresh(&mut self, effects: &mut Vec<Effect>) {
+    fn refresh(&mut self, now: Duration, effects: &mut Vec<Effect>) {
         for slot in 0..self.slots.len() {
             if self.slots.get(slot).is_some_and(|s| s.open) {
-                self.start(slot as u32, effects);
+                self.start(slot as u32, now, effects);
             }
         }
         effects.push(Effect::RefreshEditorFeatures);
     }
 
-    /// Starts a run of the document in `slot`, which replaces its current run.
-    fn start(&mut self, slot: u32, effects: &mut Vec<Effect>) {
+    /// How long a change of a document waits before its run starts, when its last run took
+    /// `analysis`: [`DIAGNOSTICS_DEBOUNCE_FACTOR`] times that, within the bounds of `debounce`,
+    /// and the longest until a run finished. A small document is checked almost at once after a
+    /// keystroke; a large one, whose run would mostly analyse text that the next keystroke
+    /// replaces, still waits for the burst to end. O(1).
+    pub(crate) fn debounce_of(debounce: DebounceDurations, analysis: Option<Duration>) -> Duration {
+        let max = debounce.diagnostics_max;
+        let min = debounce.diagnostics_min.min(max);
+        analysis.map_or(max, |analysis| {
+            analysis
+                .saturating_mul(DIAGNOSTICS_DEBOUNCE_FACTOR)
+                .clamp(min, max)
+        })
+    }
+
+    /// Starts a run of the document in `slot` at `now`, which replaces its current run.
+    fn start(&mut self, slot: u32, now: Duration, effects: &mut Vec<Effect>) {
         let Some(s) = self.slots.get_mut(slot as usize) else {
             return;
         };
@@ -677,6 +710,7 @@ impl SessionState {
         s.run = Some(Run {
             id,
             generation: s.doc.generation,
+            started: now,
         });
         effects.push(Effect::Analyse(Analyse {
             slot,
@@ -780,9 +814,11 @@ impl SessionState {
             s.run
                 .map(|run| {
                     let generation = run.generation.map(|g| rank(generations, g));
-                    (rank(runs, run.id), generation)
+                    let running = now.saturating_sub(run.started);
+                    (rank(runs, run.id), generation, running)
                 })
                 .hash(state);
+            s.analysis.hash(state);
             s.wanted.map(|at| at.saturating_sub(now)).hash(state);
             let retry = s.retry.map(|at| at.saturating_sub(now));
             (retry, s.retries, s.checked_without_database).hash(state);
@@ -920,6 +956,128 @@ mod tests {
     /// The generation of the document's current state, if it is open.
     fn generation(state: &SessionState) -> Option<u64> {
         state.snapshot(&uri()).and_then(|doc| doc.generation)
+    }
+
+    /// Steps `state` with `event` at `now`.
+    fn step_at(state: &mut SessionState, now: Duration, event: Event) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        state.step(now, event, |w| generation_of(&w), &mut effects);
+        effects
+    }
+
+    /// The debounce of a change of a document opened at zero whose first run took `took`.
+    fn debounce_after(took: Duration) -> Duration {
+        let mut state = state();
+        let (slot, run) = open(&mut state, 0);
+        let finished = Event::Analysed {
+            slot,
+            run,
+            diagnostics: Some(Vec::new()),
+            without_database: false,
+        };
+        step_at(&mut state, took, finished);
+        let changed = Event::DidChange {
+            uri: uri(),
+            version: 1,
+            text: "select 2;".into(),
+        };
+        let now = took + Duration::from_secs(1);
+        step_at(&mut state, now, changed);
+        state.next_deadline().expect("the change is debounced") - now
+    }
+
+    /// A change of a document waits twice as long as its last run took, within the bounds.
+    #[test]
+    fn the_debounce_follows_the_last_run() {
+        let ms = Duration::from_millis;
+        let debounce = DebounceDurations::default();
+        assert_eq!(debounce_after(ms(8)), debounce.diagnostics_min);
+        assert_eq!(debounce_after(ms(100)), ms(200));
+        assert_eq!(debounce_after(ms(450)), debounce.diagnostics_max);
+        assert_eq!(
+            SessionState::debounce_of(debounce, None),
+            debounce.diagnostics_max,
+            "a document not analysed yet waits the longest"
+        );
+        let inverted = DebounceDurations {
+            diagnostics_min: ms(500),
+            ..debounce
+        };
+        assert_eq!(
+            SessionState::debounce_of(inverted, Some(ms(1))),
+            inverted.diagnostics_max,
+            "the shortest debounce is capped by the longest"
+        );
+    }
+
+    /// A run that a change stopped doesn't shorten the debounce: it took less than a whole run.
+    #[test]
+    fn a_stopped_run_keeps_the_debounce() {
+        let mut state = state();
+        let first = open(&mut state, 0);
+        let finished = Event::Analysed {
+            slot: first.0,
+            run: first.1,
+            diagnostics: Some(Vec::new()),
+            without_database: false,
+        };
+        step_at(&mut state, Duration::from_millis(400), finished);
+        let refreshed = run_of(&step_at(&mut state, Duration::from_secs(1), Event::Refresh));
+        let stopped = Event::Analysed {
+            slot: refreshed.0,
+            run: refreshed.1,
+            diagnostics: None,
+            without_database: false,
+        };
+        step_at(&mut state, Duration::from_millis(1001), stopped);
+        let now = Duration::from_secs(2);
+        let changed = Event::DidChange {
+            uri: uri(),
+            version: 1,
+            text: "select 2;".into(),
+        };
+        step_at(&mut state, now, changed);
+        assert_eq!(
+            state.next_deadline(),
+            Some(now + DebounceDurations::default().diagnostics_max)
+        );
+    }
+
+    /// Changes within the short debounce of a small document still start one run, of the last
+    /// text, and the run of an older text publishes nothing.
+    #[test]
+    fn a_short_debounce_still_coalesces() {
+        let ms = Duration::from_millis;
+        let mut state = state();
+        let (slot, run) = open(&mut state, 0);
+        let finished = Event::Analysed {
+            slot,
+            run,
+            diagnostics: Some(Vec::new()),
+            without_database: false,
+        };
+        assert_eq!(sent(&step_at(&mut state, ms(5), finished)), [Some(0)]);
+        step(&mut state, Event::Sent);
+        for (version, at) in [(1, ms(100)), (2, ms(130)), (3, ms(160))] {
+            let changed = Event::DidChange {
+                uri: uri(),
+                version,
+                text: format!("select {version};"),
+            };
+            assert!(step_at(&mut state, at, changed).is_empty());
+            assert!(step_at(&mut state, at + ms(20), Event::Timer).is_empty());
+        }
+        assert_eq!(state.next_deadline(), Some(ms(160) + ms(50)));
+        let effects = timer(&mut state);
+        assert_eq!(
+            effects
+                .iter()
+                .filter(|effect| matches!(effect, Effect::Analyse(_)))
+                .count(),
+            1
+        );
+        let last = run_of(&effects);
+        assert_eq!(sent(&analysed(&mut state, last)), [Some(3)]);
     }
 
     /// #1008: the version repeats on a reopen, the generation doesn't.

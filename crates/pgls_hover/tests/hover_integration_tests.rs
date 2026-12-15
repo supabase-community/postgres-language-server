@@ -5,12 +5,75 @@
     reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
 )]
 
-use pgls_catalog::{Catalog, Snapshot};
-use pgls_hover::{OnHoverParams, on_hover};
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use pgls_catalog::{Catalog, Schema, Snapshot, Table};
+use pgls_hover::{OnHoverParams, RelationSizes, on_hover};
 use pgls_resolve::{ResolveParams, resolve};
 use pgls_test_utils::QueryWithCursorPosition;
 use pgls_text_size::TextSize;
 use sqlx::{Executor, PgPool};
+
+/// The sizes that a hover asked for, none of which it gets.
+#[derive(Default)]
+struct AskedSizes {
+    tables: RefCell<Vec<Table>>,
+    schemas: RefCell<Vec<Schema>>,
+}
+
+impl RelationSizes for AskedSizes {
+    fn table_bytes(&self, table: &Table) -> Option<i64> {
+        self.tables.borrow_mut().push(table.clone());
+        None
+    }
+
+    fn schema_size(&self, schema: &Schema) -> Option<String> {
+        self.schemas.borrow_mut().push(schema.clone());
+        None
+    }
+}
+
+/// The sizes that the database has, of the objects of [`AskedSizes`], as the workspace looks
+/// them up.
+#[derive(Default)]
+struct KnownSizes {
+    tables: HashMap<i64, i64>,
+    schemas: HashMap<i64, String>,
+}
+
+impl KnownSizes {
+    async fn of(asked: AskedSizes, test_db: &PgPool) -> Self {
+        let mut known = Self::default();
+        for table in asked.tables.into_inner() {
+            if let Some(bytes) = pgls_catalog::sizes::table_bytes(test_db, &table)
+                .await
+                .unwrap()
+            {
+                known.tables.insert(table.id, bytes);
+            }
+        }
+        for schema in asked.schemas.into_inner() {
+            if let Some(size) = pgls_catalog::sizes::schema_size(test_db, &schema)
+                .await
+                .unwrap()
+            {
+                known.schemas.insert(schema.id, size);
+            }
+        }
+        known
+    }
+}
+
+impl RelationSizes for KnownSizes {
+    fn table_bytes(&self, table: &Table) -> Option<i64> {
+        self.tables.get(&table.id).copied()
+    }
+
+    fn schema_size(&self, schema: &Schema) -> Option<String> {
+        self.schemas.get(&schema.id).cloned()
+    }
+}
 
 async fn test_hover_at_cursor(name: &str, query: String, setup: Option<&str>, test_db: &PgPool) {
     test_hover_at_cursor_on(name, query, setup, test_db, None).await;
@@ -95,17 +158,28 @@ async fn test_hover_in_file(
         })
         .collect::<Vec<_>>();
 
-    let hover_results = on_hover(OnHoverParams {
-        position,
-        snapshot: &snapshot,
-        stmt_sql: &sql,
-        ts_tree: &tree,
-        references: &references,
-        function: None,
-        catalog: None,
-        search_path: &[],
-    })
-    .unwrap_or_default();
+    // Hover asks for the sizes of what it shows; the second hover gets them from the database.
+    let hover = |sizes: &dyn RelationSizes| {
+        on_hover(OnHoverParams {
+            position,
+            snapshot: &snapshot,
+            stmt_sql: &sql,
+            ts_tree: &tree,
+            references: &references,
+            function: None,
+            catalog: None,
+            search_path: &[],
+            sizes,
+        })
+        .unwrap_or_default()
+    };
+    let asked = AskedSizes::default();
+    let without_sizes = hover(&asked);
+    let sizes = KnownSizes::of(asked, test_db).await;
+    let hover_results = hover(&sizes);
+    if sizes.tables.is_empty() && sizes.schemas.is_empty() {
+        assert_eq!(without_sizes, hover_results);
+    }
 
     let mut snapshot = String::new();
     snapshot.push_str("# Input\n");

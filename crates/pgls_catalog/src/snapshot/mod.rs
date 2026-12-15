@@ -13,6 +13,8 @@ mod roles;
 mod schemas;
 mod search_path;
 mod sequences;
+#[cfg(feature = "db")]
+pub mod sizes;
 mod tables;
 mod triggers;
 mod types;

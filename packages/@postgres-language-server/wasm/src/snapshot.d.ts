@@ -210,7 +210,6 @@ export interface Schema {
   name: string;
   owner: string;
   table_count: number;
-  total_size: string;
   view_count: number;
 }
 export interface Sequence {
@@ -219,7 +218,6 @@ export interface Sequence {
   schema: string;
 }
 export interface Table {
-  bytes: number;
   comment?: string;
   dead_rows_estimate: number;
   id: number;
@@ -233,7 +231,6 @@ export interface Table {
   rls_enabled: boolean;
   rls_forced: boolean;
   schema: string;
-  size: string;
   table_kind: TableKind;
 }
 export interface Trigger {

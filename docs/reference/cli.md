@@ -300,7 +300,7 @@ Exports the database schema to JSON, for `db.schemaFile` and the WASM bindings. 
 - **`--config-path`**=_`PATH`_ &mdash; 
   Set the file path to the configuration file, or the directory path to find `postgres-language-server.jsonc`. If used, it disables the default configuration file resolution.
 - **`--max-diagnostics`**=_`<none|<NUMBER>>`_ &mdash; 
-  Cap the amount of diagnostics displayed. When `none` is provided, the limit is lifted.
+  Cap the amount of diagnostics displayed, including the diffs of `format`. When `none` is provided, the limit is lifted.
   Default: `20`.
 - **`--skip-errors`** &mdash; 
   Skip over files containing syntax errors instead of emitting an error diagnostic.
