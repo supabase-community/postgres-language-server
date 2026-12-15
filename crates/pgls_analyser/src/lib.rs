@@ -1158,7 +1158,7 @@ declare
                 });
                 let started = CpuTime::now();
                 let result = analyser.analyse(crate::AnalyserParams {
-                    stmts,
+                    stmts: stmts.into(),
                     search_path: vec!["public".into()],
                     ..Default::default()
                 });
