@@ -21,6 +21,8 @@
 //! column label in `select 1 as insert into a`, a SELECT INTO, or the column `begin` before its
 //! label `atomic`: those are put in too, in the places of a name of [`NAME_PLACES`].
 
+use std::collections::HashSet;
+
 use pgls_pretty_print::normalize_ast;
 use pgls_query::{LrParser, NodeEnum, RuleSentence};
 use pgls_statement_splitter::{SplitResult, split};
@@ -40,9 +42,11 @@ const PARENTHESISED_QUERY_PLACES: [&str; 3] = ["explain", "insert into a", "with
 /// each with the tokens put after the keyword there. After a column label, a table alias, a
 /// column and a type name, the tokens that make it a statement start, see [`AFTER_LABEL`]: also
 /// in the query of a view and of a prepared statement, where an `AS` comes before the query too.
-/// After a column or an argument that has a type, the types that make `update`, `alter` and
-/// `begin` one, see [`TYPES`]. In the other places, the token the grammar puts after the name.
-const NAME_PLACES: [(&str, &[&str]); 18] = [
+/// After a window name of `OVER`, the same as after a column. After a column or an argument that
+/// has a type, the types that make `update`, `alter` and `begin` one, see [`TYPES`], or an
+/// argument's mode, see [`ARGUMENT_MODES`]. In the other places, the tokens the grammar puts
+/// after the name.
+const NAME_PLACES: [(&str, &[&str]); 40] = [
     // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17251
     ("select 1 as {}", &AFTER_LABEL),
     ("select 1 {}", &AFTER_LABEL),
@@ -62,10 +66,58 @@ const NAME_PLACES: [(&str, &[&str]); 18] = [
     ("delete from a returning 1 as {}", &[""]),
     // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8576
     ("create function a({})", &TYPES),
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8507
+    ("create function a({} int)", &ARGUMENT_MODES),
+    ("create function a(in {})", &TYPES),
+    ("create function a(out {})", &TYPES),
+    ("create function a(inout {})", &TYPES),
+    ("create function a(in out {})", &TYPES),
+    ("create function a(variadic {})", &TYPES),
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8889
+    ("create function a() returns table ({})", &TYPES),
     // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3814
     ("create table a ({})", &TYPES),
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L2385
+    ("alter table a add {}", &TYPES),
+    ("alter table a add column {}", &TYPES),
+    ("alter table a add if not exists {}", &TYPES),
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L2425
+    (
+        "alter table a alter {}",
+        &["type int", "set default 1", "drop not null"],
+    ),
+    ("alter table a alter column {}", &["type int"]),
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L2606
+    ("alter table a drop {}", &[""]),
     // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L14111
     ("select from a() as b({})", &TYPES),
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L6413
+    ("create type a as ({})", &TYPES),
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L16387
+    ("select window {} as ()", &[""]),
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L16399
+    ("select a() over {}", &AFTER_LABEL),
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L16445
+    ("select a() over ({})", &[""]),
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L14165
+    ("select from xmltable('a' passing 'b' columns {})", &TYPES),
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L14284
+    (
+        "select from xmltable(xmlnamespaces('a' as {}), 'b' passing 'c' columns a int)",
+        &[""],
+    ),
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L14343
+    ("select from json_table('a', 'b' columns ({}))", &TYPES),
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L14331
+    (
+        "select from json_table('a', 'b' as {} columns (a int))",
+        &[""],
+    ),
+    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L14423
+    (
+        "select from json_table('a', 'b' columns (nested 'c' as {} columns (a int)))",
+        &[""],
+    ),
     // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L16729
     ("select a({} => 1)", &[""]),
     // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L13040
@@ -84,6 +136,10 @@ const AFTER_LABEL: [&str; 6] = ["into a", "from a", "only a", "a set a = 1", "at
 /// The types after which `update`, `alter` and `begin` start a statement or a block: a name, a
 /// `col_name_keyword`, one of the objects of `ALTER`, and `atomic`.
 const TYPES: [&str; 4] = ["a", "int", "text", "atomic"];
+
+/// The modes after an argument's name, before its type.
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8566
+const ARGUMENT_MODES: [&str; 5] = ["in", "out", "inout", "in out", "variadic"];
 
 /// How many texts per finding the report shows, the shortest first.
 const REPORTED_TEXTS_MAX: usize = 20;
@@ -122,6 +178,9 @@ fn the_splitter_cuts_sentences_of_every_rule_like_the_parser() {
             }
         }
     }
+    // A quarter of the sentences come again, e.g. a pair that is the sentence of its rule.
+    let mut seen = HashSet::new();
+    sentences.retain(|RuleSentence { sql, .. }| seen.insert(sql.clone()));
     let mut cut = Vec::new();
     let mut missed = Vec::new();
     for RuleSentence { rule, sql } in &sentences {
