@@ -353,6 +353,35 @@ impl<'a> Splitter<'a> {
             .is_some_and(|idx| self.kind(idx) == SyntaxKind::DATABASE_KW)
     }
 
+    /// Whether the current statement creates a routine, `CREATE [OR REPLACE] FUNCTION |
+    /// PROCEDURE`, the only statement with a `BEGIN ATOMIC` body. Like psql, which tracks `BEGIN`
+    /// only there. Elsewhere `begin atomic` are names, e.g. the column `begin` and its label
+    /// `atomic` in `SELECT begin atomic`. Looks at its first four tokens.
+    ///
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8859
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/fe_utils/psqlscan.l#L1079
+    fn in_create_routine(&self) -> bool {
+        let Some(start) = self.current_stmt_start else {
+            return false;
+        };
+        let mut kinds = (start..self.current_pos)
+            .filter(|&idx| !self.is_trivia(idx))
+            .map(|idx| self.kind(idx));
+        let routine = |kind| {
+            matches!(
+                kind,
+                Some(SyntaxKind::FUNCTION_KW | SyntaxKind::PROCEDURE_KW)
+            )
+        };
+        kinds.next() == Some(SyntaxKind::CREATE_KW)
+            && match kinds.next() {
+                Some(SyntaxKind::OR_KW) => {
+                    kinds.next() == Some(SyntaxKind::REPLACE_KW) && routine(kinds.next())
+                }
+                kind => routine(kind),
+            }
+    }
+
     /// Whether the statement up to the token at `end` parses, or `None` beyond the limits.
     ///
     /// Cost: a parse of the statement up to that token, unless the verdicts have it, at most

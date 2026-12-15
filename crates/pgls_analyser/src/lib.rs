@@ -1141,11 +1141,20 @@ declare
                 (uses, sql)
             },
             |(uses, sql)| {
-                // The analyser takes the statements, so each run parses them again.
+                // The analyser takes the statements, so each run parses them again. The body is
+                // compiled before the timing, as the workspace passes it: libpg_query's compile
+                // looks each declared name up in a list of the names before it
+                // (`plpgsql_ns_lookup`), which is quadratic in the declarations of a block.
                 let range = TextRange::at(TextSize::from(0), TextSize::of(sql.as_str()));
                 let root = pgls_query::parse(sql).unwrap().into_root().unwrap();
                 let body = AnalysableStatement::function_body(&root, sql, range);
-                let mut stmts = vec![AnalysableStatement::new(root, range).with_sql(sql)];
+                let plpgsql = pgls_query_ext::plpgsql_body::PlpgsqlBody::of(&root, sql)
+                    .map(std::sync::Arc::new);
+                let mut stmts = vec![
+                    AnalysableStatement::new(root, range)
+                        .with_sql(sql)
+                        .with_plpgsql(plpgsql),
+                ];
                 stmts.extend(body);
                 let rule_filter = RuleFilter::Rule("correctness", "noUnassignedRecord");
                 let options = LinterOptions::default();
