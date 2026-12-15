@@ -34,9 +34,9 @@ pub use linter_registry::{
 };
 pub use linter_rule::{LinterDiagnostic, LinterRule, RuleFix, RuleScope};
 pub use pgls_walk::{
-    AnalysableStatement, AnalysedFileContext, CollectReferences, Direction, ResolveOptions,
-    STOP_CHECK_INTERVAL, Unit, UnparsableStatement, Walk, WalkParams, WalkState, is_plain_query,
-    walk_statements,
+    AnalysableStatement, AnalysedFileContext, CollectReferences, Direction, Lookahead,
+    ResolveOptions, STOP_CHECK_INTERVAL, Unit, UnparsableStatement, Walk, WalkParams, WalkState,
+    is_plain_query, walk_statements,
 };
 pub use plpgsql_check_scope::PlpgsqlCheckScope;
 
@@ -122,6 +122,45 @@ pub struct AnalyserParams {
     pub sections: Vec<Unit>,
     /// Whether the rules of the typecheck group run.
     pub typecheck: bool,
+    /// Resumes an analysis at a checkpoint that an analysis of the same text before it recorded,
+    /// with the same parameters other than the statements. The statements are still all of
+    /// them, but only those from [`AnalysisCheckpoint::at`] on are analysed, see
+    /// [`AnalysisResult::resumed`].
+    pub from: Option<AnalysisCheckpoint>,
+    /// The starts of top-level statements where to record a checkpoint, in file order, see
+    /// [`AnalysisResult::checkpoints`].
+    pub checkpoints: Vec<TextSize>,
+}
+
+/// The state of an analysis before a top-level statement, to resume it from, see
+/// [`AnalyserParams::from`]. Like a [`WalkState`], it only depends on the text before the
+/// statement and the parameters of the analysis other than the statements.
+#[derive(Clone)]
+pub struct AnalysisCheckpoint {
+    walk: WalkState,
+    /// Whether the typecheck rules still run, see [`Analyser::analyse_until`].
+    typecheck: bool,
+}
+
+impl std::fmt::Debug for AnalysisCheckpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnalysisCheckpoint")
+            .field("at", &self.at())
+            .field("typecheck", &self.typecheck)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AnalysisCheckpoint {
+    /// The start of the statement before which it was recorded.
+    pub fn at(&self) -> TextSize {
+        self.walk.at()
+    }
+
+    /// See [`WalkState::fits`].
+    pub fn fits(&self, sections: &[Unit]) -> bool {
+        self.walk.fits(sections)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -137,6 +176,71 @@ pub struct AnalysisResult {
     /// the file turn checks off, in the order in which they start, see [`PlpgsqlCheckScope`]. The
     /// suppressions of the file apply them.
     pub plpgsql_check_scopes: Vec<PlpgsqlCheckScope>,
+    /// The start of the top-level statement of each diagnostic of [`Self::diagnostics`]: the
+    /// statement, or the function whose body it is in. In file order.
+    pub diagnostic_statements: Vec<TextSize>,
+    /// The top-level statements whose rules looked at the statements after them, in file
+    /// order. Their diagnostics may change with an edit after them, see [`Lookahead`].
+    pub lookahead: Vec<(TextSize, Lookahead)>,
+    /// The states at [`AnalyserParams::checkpoints`] that the analysis got to.
+    pub checkpoints: Vec<AnalysisCheckpoint>,
+}
+
+impl AnalysisResult {
+    /// The result of an analysis resumed at `at` ([`AnalyserParams::from`]), `self`, with what
+    /// `previous`, an analysis of the same text before `at`, found before it: the result of an
+    /// analysis of the whole file, if no statement before `at` looked at the statements after
+    /// it in a way that the text after `at` changes, see [`Self::lookahead`]. The caller checks
+    /// that.
+    ///
+    /// Cost: a copy of the diagnostics of `previous` before `at`.
+    pub fn resumed(mut self, previous: &AnalysisResult, at: TextSize) -> AnalysisResult {
+        debug_assert!(
+            self.diagnostic_statements.iter().all(|start| *start >= at),
+            "a resumed analysis has no diagnostics before where it resumed"
+        );
+        let diagnostics = previous
+            .diagnostic_statements
+            .partition_point(|start| *start < at);
+        self.diagnostics = previous
+            .diagnostics
+            .get(..diagnostics)
+            .unwrap_or_default()
+            .iter()
+            .cloned()
+            .chain(self.diagnostics)
+            .collect();
+        self.diagnostic_statements = previous
+            .diagnostic_statements
+            .get(..diagnostics)
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .chain(self.diagnostic_statements)
+            .collect();
+        // A scope lies inside its statement, and statements don't overlap.
+        let scopes = previous
+            .plpgsql_check_scopes
+            .partition_point(|scope| scope.range.start() < at);
+        self.plpgsql_check_scopes = previous
+            .plpgsql_check_scopes
+            .get(..scopes)
+            .unwrap_or_default()
+            .iter()
+            .cloned()
+            .chain(self.plpgsql_check_scopes)
+            .collect();
+        let lookahead = previous.lookahead.partition_point(|(start, _)| *start < at);
+        self.lookahead = previous
+            .lookahead
+            .get(..lookahead)
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .chain(self.lookahead)
+            .collect();
+        self
+    }
 }
 
 /// How often a rule was called in one analysis, and how long the calls took in all.
@@ -189,7 +293,16 @@ impl<'a> Analyser<'a> {
     ) -> AnalysisResult {
         let mut result = AnalysisResult::default();
 
-        let mut typecheck = params.typecheck && params.catalog_base.is_some();
+        let mut typecheck = match &params.from {
+            Some(from) => from.typecheck,
+            None => params.typecheck && params.catalog_base.is_some(),
+        };
+        let typecheck_before = typecheck;
+        // The start of the statement that turned the typecheck rules off.
+        let mut typecheck_off_at: Option<TextSize> = None;
+        // The start of the top-level statement of the current statement.
+        let mut top_start = TextSize::from(0);
+        let from_at = params.from.as_ref().map(AnalysisCheckpoint::at);
 
         let rules: Vec<_> = self
             .registry
@@ -238,8 +351,8 @@ impl<'a> Analyser<'a> {
             sections: &params.sections,
             end: TextSize::from(u32::MAX),
             best_effort: false,
-            from: None,
-            checkpoints: &[],
+            from: params.from.map(|from| from.walk),
+            checkpoints: &params.checkpoints,
             resolve: ResolveOptions {
                 collect_references,
                 collect_lookups,
@@ -247,10 +360,20 @@ impl<'a> Analyser<'a> {
             should_stop,
         };
         let walk = walk_statements(walk, |stmt, file_context| {
+            debug_assert!(
+                from_at.is_none_or(|at| stmt.range.start() >= at),
+                "a resumed walk only visits the statements from where it resumed"
+            );
             let root = &*stmt.root;
+            if stmt.function.is_none() {
+                top_start = stmt.range.start();
+            }
             // The catalog can't follow statements on placeholder names, like `drop table :name`,
             // so the rest of the file isn't typechecked.
             if stmt.has_identifier_parameters && !is_plain_query(root) {
+                if typecheck {
+                    typecheck_off_at = Some(stmt.range.start());
+                }
                 typecheck = false;
             }
             // Postgres doesn't validate the body of a SQL function created while
@@ -357,6 +480,9 @@ impl<'a> Analyser<'a> {
                 }
 
                 result
+                    .diagnostic_statements
+                    .extend(std::iter::repeat_n(top_start, diagnostics.len()));
+                result
                     .diagnostics
                     .extend(diagnostics.into_iter().map(|mut diagnostic| {
                         debug_assert_in_statement(&diagnostic, stmt);
@@ -378,8 +504,27 @@ impl<'a> Analyser<'a> {
                         diagnostic
                     }));
             }
+            // What the rules and the resolution of the statement looked at.
+            let lookahead = file_context.take_lookahead();
+            if lookahead.any() {
+                match result.lookahead.last_mut() {
+                    Some((start, seen)) if *start == top_start => {
+                        seen.later_statements |= lookahead.later_statements;
+                        seen.statement_count |= lookahead.statement_count;
+                    }
+                    _ => result.lookahead.push((top_start, lookahead)),
+                }
+            }
         });
         result.stopped = walk.stopped;
+        result.checkpoints = walk
+            .checkpoints
+            .into_iter()
+            .map(|walk| AnalysisCheckpoint {
+                typecheck: typecheck_before && typecheck_off_at.is_none_or(|off| off >= walk.at()),
+                walk,
+            })
+            .collect();
 
         result
     }

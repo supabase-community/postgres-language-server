@@ -144,10 +144,16 @@ pub fn split(sql: &str) -> SplitResult {
             if holds_back {
                 // The recovery of the range asks the parser about the same pieces of it again and
                 // again.
-                let mut verdicts =
-                    ParseVerdicts::new(range, &Lexer::new(&sql[range]).without_copy_data().lex());
+                let lexed = Lexer::new(&sql[range]).without_copy_data().lex();
+                let mut verdicts = ParseVerdicts::new(range, &lexed);
                 if !verdicts.parses(range, &sql[range])
-                    && result.push_split_at_operand_keywords(sql, range, false, &mut verdicts)
+                    && result.push_split_at_operand_keywords(
+                        sql,
+                        range,
+                        &lexed,
+                        false,
+                        &mut verdicts,
+                    )
                 {
                     continue;
                 }
@@ -198,7 +204,7 @@ pub fn split(sql: &str) -> SplitResult {
         let (ranges_len, errors_len) = (result.ranges.len(), result.errors.len());
         if !whole_parses
             && holds_back
-            && result.push_split_at_operand_keywords(sql, range, false, &mut verdicts)
+            && result.push_split_at_operand_keywords(sql, range, &fragment, false, &mut verdicts)
         {
             if result
                 .ranges
@@ -220,7 +226,13 @@ pub fn split(sql: &str) -> SplitResult {
             if (recovered.operand_keywords.any_in(piece)
                 || recovered.unfinished_keywords.any_in(piece))
                 && !verdicts.parses(piece + offset, &sql[piece + offset])
-                && result.push_split_at_operand_keywords(sql, piece + offset, true, &mut verdicts)
+                && result.push_split_at_operand_keywords(
+                    sql,
+                    piece + offset,
+                    &Lexer::new(&sql[piece + offset]).without_copy_data().lex(),
+                    true,
+                    &mut verdicts,
+                )
             {
                 split_again.push(piece);
             } else {
@@ -349,19 +361,23 @@ impl SplitResult {
     /// as (select 1) cycle (1; select s%insert into t select`, the `with` starts a statement, and
     /// the `insert` is a column.
     ///
-    /// Cost: per split of the rest, at most [`OPERAND_KEYWORD_SPLITS_MAX`], two split passes over
-    /// the rest and a parse of each statement in it with a keyword after an operand. Each piece
-    /// of the range is parsed once, see [`ParseVerdicts`]: the statements of the rest are the
-    /// same at each split up to the next keyword after an operand, and the two passes ask about
-    /// the same statements up to the first keyword they treat differently. Those parses are at
-    /// most [`OPERAND_KEYWORD_PARSES_MAX`] per range, each of at most
+    /// `lexed` is the tokens of the range, lexed without COPY data. The rest of the range from a
+    /// split on is its tokens from there on, see [`Lexed::suffix`], so the range is lexed once.
+    ///
+    /// Cost: per split of the rest, at most [`OPERAND_KEYWORD_SPLITS_MAX`], a copy of its tokens,
+    /// two split passes over it and a parse of each statement in it with a keyword after an
+    /// operand. Each piece of the range is parsed once, see [`ParseVerdicts`]: the statements of
+    /// the rest are the same at each split up to the next keyword after an operand, and the two
+    /// passes ask about the same statements up to the first keyword they treat differently. Those
+    /// parses are at most [`OPERAND_KEYWORD_PARSES_MAX`] per range, each of at most
     /// [`OPERAND_KEYWORD_STATEMENT_LEN_MAX`] bytes, see [`OperandKeywordParses`]: 256 KiB per
-    /// range, whatever its length. A 20k-statement file with 100 garbage statements of 3 KB
-    /// splits in about 0.2 s in a release build, a 200 KB range of such garbage in about 20 ms.
+    /// range, whatever its length. A 20k-statement file with 100 garbage statements of 3 KB splits
+    /// in about 0.14 s in a release build, a 200 KB range of such garbage in about 20 ms.
     fn push_split_at_operand_keywords(
         &mut self,
         sql: &str,
         range: TextRange,
+        lexed: &Lexed,
         blank_line_is_boundary: bool,
         verdicts: &mut ParseVerdicts,
     ) -> bool {
@@ -373,9 +389,21 @@ impl SplitResult {
         for splits in 1..=OPERAND_KEYWORD_SPLITS_MAX {
             let rest = TextRange::new(from, range.end());
             let offset = rest.start();
-            let fragment = Lexer::new(&sql[rest]).without_copy_data().lex();
+            let suffix;
+            let fragment = if from == range.start() {
+                lexed
+            } else {
+                let sliced = lexed.suffix(from - range.start());
+                debug_assert!(sliced.is_some(), "no token of the range starts at {from:?}");
+                suffix = sliced.unwrap_or_else(|| Lexer::new(&sql[rest]).without_copy_data().lex());
+                debug_assert!(
+                    suffix.same_tokens(&Lexer::new(&sql[rest]).without_copy_data().lex()),
+                    "the tokens of the range from {from:?} on differ from a lex of the rest"
+                );
+                &suffix
+            };
             let held = split_pass(
-                &fragment,
+                fragment,
                 blank_line_is_boundary,
                 HoldBack::Operands,
                 Some((&mut *verdicts, offset)),
@@ -403,7 +431,7 @@ impl SplitResult {
                 return true;
             }
             let cut = split_pass(
-                &fragment,
+                fragment,
                 blank_line_is_boundary,
                 HoldBack::Nothing,
                 Some((&mut *verdicts, offset)),
@@ -550,6 +578,12 @@ const OPERAND_KEYWORD_STATEMENT_LEN_MAX: usize = 8 * 1024;
 /// around the change doesn't depend on the text outside of it.
 const EDIT_CONTEXT_STATEMENTS: usize = 2;
 
+/// How many times [`split_edited`] adds a statement after the change to the region when the
+/// statements after it don't line up with those of `old`, before it splits all of the text. A
+/// statement typed above another one changes whether the first pass cuts that one out of a longer
+/// range at almost every keystroke, and the statement after it lines up.
+const EDIT_CONTEXT_GROWTHS_MAX: usize = 2;
+
 /// Bytes that can open or close a string, a quoted identifier, a comment or a psql command. A
 /// change that touches one can change how everything after it is lexed.
 const LEXER_STATE_BYTES: &[u8] = b"$'\"/*-\\";
@@ -557,11 +591,11 @@ const LEXER_STATE_BYTES: &[u8] = b"$'\"/*-\\";
 /// Splits `new` like [`split`], reusing `previous`, the split of `old`.
 ///
 /// Only the statements around the part of the text that changed are split again: from
-/// [`EDIT_CONTEXT_STATEMENTS`] statements before it to as many after it. The rest is taken from
-/// `previous`, shifted by the change in length. The result is the same as `split(new)`. It
-/// falls back to splitting all of `new` when the change can affect statements far from it:
-/// when it touches a quote, a comment or a psql command, when the region holds COPY data, or
-/// when the statements at the edges of the region don't come out as before.
+/// [`EDIT_CONTEXT_STATEMENTS`] statements before it to as many after it, or a few more. The rest
+/// is taken from `previous`, shifted by the change in length. The result is the same as
+/// `split(new)`. It falls back to splitting all of `new` when the change can affect statements
+/// far from it: when it touches a quote, a comment or a psql command, when the region holds COPY
+/// data, or when the statements at the edges of the region don't come out as before.
 pub fn split_edited(old: &str, previous: &SplitResult, new: &str) -> SplitResult {
     split_region(old, previous, new).unwrap_or_else(|| split(new))
 }
@@ -575,10 +609,12 @@ pub fn split_edited(old: &str, previous: &SplitResult, new: &str) -> SplitResult
 /// 2. Pick the region: the statements of `previous` that the change touches, plus
 ///    [`EDIT_CONTEXT_STATEMENTS`] on each side and the rest of the ranges of the first pass they
 ///    were cut out of, and split that part of `new` alone.
-/// 3. Check that the context statements come out of the region as before, and the ones after
-///    the change cut out of a longer range of the first pass as before. If they don't, the
-///    change reaches beyond the region, the region's start isn't a statement start, or the first
-///    pass looks past the region's end.
+/// 3. Check that the context statements before the change come out of the region as before, and
+///    the statements at the end of the region as before from one that starts a range of the
+///    first pass after the change. If they don't, the change reaches beyond the region, the
+///    region's start isn't a statement start, or the first pass looks past the region's end.
+///    If the statements after the change don't line up, try again with one more of them, at
+///    most [`EDIT_CONTEXT_GROWTHS_MAX`] times.
 /// 4. Put the result together: `previous` before the region, the region, and `previous` after
 ///    the region, shifted by the change in length. The errors are combined the same way.
 fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitResult> {
@@ -615,20 +651,60 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
         return None;
     }
 
+    for growths in 0..=EDIT_CONTEXT_GROWTHS_MAX {
+        if let Some(result) = split_around(
+            old,
+            previous,
+            new,
+            change,
+            EDIT_CONTEXT_STATEMENTS + growths,
+        )? {
+            return Some(result);
+        }
+    }
+    tracing::debug!(
+        "split_edited: splitting all of the text, the statements after the change don't line up \
+         after {EDIT_CONTEXT_GROWTHS_MAX} more"
+    );
+    None
+}
+
+/// Steps 2 to 4 of [`split_region`], with `after_context` statements after the change. `None`
+/// means that the region can't be split on its own, and `Some(None)` that the statements after
+/// the change don't line up with those of `old`, which they may with more of them.
+fn split_around(
+    old: &str,
+    previous: &SplitResult,
+    new: &str,
+    change: TextChange,
+    after_context: usize,
+) -> Option<Option<SplitResult>> {
+    let TextChange {
+        start: prefix,
+        old_end,
+        new_end,
+    } = change;
+
     // Step 2: pick the region. All indices are into the statements of `previous`, so into `old`.
     let ranges = &previous.ranges;
     let to_size = |offset: usize| TextSize::try_from(offset).ok();
-    let (prefix_size, old_end_size) = (to_size(prefix)?, to_size(old_end)?);
+    let old_end_size = to_size(old_end)?;
     // The statements from `touched` to `after` (exclusive) are the ones that the change touches:
     // `touched` is the first one that doesn't end before the change, `after` the first one that
-    // starts at or after its end. A statement that ends right where the change starts counts as
-    // touched, because typing at its end can extend it. The statements from `first` to `last`
-    // (exclusive) are split again: the touched ones, and `EDIT_CONTEXT_STATEMENTS` on each side,
-    // fewer at the start or the end of the file.
-    let touched = ranges.partition_point(|range| range.end() < prefix_size);
+    // starts at or after its end. A statement that ends right where the change starts, or only
+    // whitespace before it, counts as touched, because typing at its end can extend it: typing
+    // after `select ` extends `select`. The statements from `first` to `last` (exclusive) are
+    // split again: the touched ones, `EDIT_CONTEXT_STATEMENTS` before them and `after_context`
+    // after them, fewer at the start or the end of the file.
+    let touched_from = to_size(
+        old.get(..prefix)?
+            .trim_end_matches(|c: char| c.is_ascii_whitespace())
+            .len(),
+    )?;
+    let touched = ranges.partition_point(|range| range.end() < touched_from);
     let after = ranges.partition_point(|range| range.start() < old_end_size);
     let mut first = touched.saturating_sub(EDIT_CONTEXT_STATEMENTS);
-    let mut last = (after + EDIT_CONTEXT_STATEMENTS).min(ranges.len());
+    let mut last = (after + after_context).min(ranges.len());
     // The region starts and ends between ranges of the first pass in `old`: the recovery cuts a
     // range by all of its text, so the statements cut out of one, and their errors, depend on
     // the text on both sides of an edge of the region inside it. `select select- a comment with
@@ -693,7 +769,8 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
     let region = split(&new[start..new_region_end]);
     // The same in `new`: if the recovery cut the last statement of the region out of a longer
     // range, the range can run on after the region, unless it starts after the change where a
-    // range started in `old`, since the text from there on is the same.
+    // range started in `old`, since the text from there on is the same. A larger region can end
+    // after it.
     if last < ranges.len()
         && region
             .ranges
@@ -720,7 +797,7 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
         if !last_range_start
             .is_some_and(|range_start| range_start >= new_end && starts_range_in_old(range_start))
         {
-            return None;
+            return Some(None);
         }
     }
     let region_ranges: Vec<TextRange> = region.ranges.iter().map(|range| *range + offset).collect();
@@ -778,37 +855,40 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
 
     // Step 3: the statements before and after the change come out as before, so the region
     // doesn't depend on the text around it. The context statements before the change must be
-    // exactly the old ones, the context statements after it the old ones shifted. If the change
-    // reaches one of them, e.g. it merges a touched statement into it, the ranges differ here
-    // and the whole file is split instead.
+    // exactly the old ones, the statements at the end of the region the old ones shifted. If the
+    // change reaches one of them, e.g. it merges a touched statement into it, the ranges differ
+    // here and the whole file is split instead.
     let before = touched - first;
     if first > 0 && region_ranges.get(..before) != ranges.get(first..touched) {
         return None;
     }
     if last < ranges.len() {
-        let after_count = last - after;
-        if region_ranges.len() < after_count {
-            return None;
-        }
-        let expected = ranges
-            .get(after..last)?
-            .iter()
-            .map(|range| shift(*range))
-            .collect::<Option<Vec<_>>>()?;
-        if region_ranges.get(region_ranges.len() - after_count..) != Some(expected.as_slice()) {
-            return None;
-        }
         // They have to be cut out of a longer range of the first pass as before, too: the first
         // pass looks a few tokens past the end of the region, where `with` at the end of the
         // text starts a CTE but `with alter` doesn't, so it can cut a range at the last `with`
-        // of the region that the whole text keeps whole.
-        let recovered_in_region = region
-            .ranges
-            .get(region.ranges.len() - after_count..)?
-            .iter()
-            .map(|range| region.is_recovered(range.start()));
-        if !recovered_in_region.eq((after..last).map(recovered)) {
-            return None;
+        // of the region that the whole text keeps whole. `lined_up` is the first statement of
+        // `old` from which they all do. Cost: a comparison per statement of the region.
+        let lined_up = last
+            - region_ranges
+                .iter()
+                .zip(&region.ranges)
+                .rev()
+                .zip(ranges.get(..last)?.iter().rev())
+                .take_while(|&((&new_range, region_range), &old_range)| {
+                    shift(old_range) == Some(new_range)
+                        && region.is_recovered(region_range.start())
+                            == previous.is_recovered(old_range.start())
+                })
+                .count();
+        // Either all the context statements after the change line up, or they do from a
+        // statement `sync` after the change, with one after it, that starts a range of the first
+        // pass in `old` and so in the region. The first pass starts afresh at a range's start, and
+        // reads only a few tokens before it, which are the same in `old` and `new` after the
+        // change. So the first passes of `old` and `new` agree from `sync` on, shifted, and the
+        // region's agrees with them to its end. The statements between the change and `sync`
+        // are the region's, like the touched ones.
+        if lined_up > after && !(lined_up..last - 1).any(|sync| !recovered(sync)) {
+            return Some(None);
         }
     }
 
@@ -938,7 +1018,7 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
         })
         .collect::<Option<_>>()?;
 
-    Some(SplitResult {
+    Some(Some(SplitResult {
         ranges: result_ranges,
         errors,
         lex_errors,
@@ -946,7 +1026,7 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
         recovered_starts,
         paren_signatures,
         after_psql_input,
-    })
+    }))
 }
 
 /// Splits `lexed`, see [`Splitter::new`]. With `verdicts`, the pass parses statements through
@@ -1727,6 +1807,33 @@ SELECT 1",
         }
         Tester::from("insert into s.table select 1")
             .expect_statements(vec!["insert into s.table select 1"]);
+    }
+
+    /// `TABLE u` or `VALUES (...)` after CTEs is the query of a statement that takes one, so a
+    /// `SELECT` after it starts a statement. Found by `LrParser::rule_chain_sentences`.
+    #[test]
+    fn embedded_cte_query_without_query_keyword() {
+        for query in ["table u", "values (1)", "values (1) order by 1"] {
+            for statement in [
+                "create view v as",
+                "create table t as",
+                "create materialized view v as",
+                "prepare p as",
+                "declare c cursor for",
+                "create rule r as on insert to t do also",
+                "insert into t",
+                "insert into t (a)",
+                "insert into t overriding user value",
+            ] {
+                let statement = format!("{statement} with c as (select 1) {query}");
+                Tester::from(format!("{statement}\nselect a").as_str())
+                    .expect_statements(vec![statement.as_str(), "select a"]);
+            }
+        }
+        // A column `values` of `SEARCH` is no query.
+        let search = "create view v as with recursive c (values) as (select 1) \
+                      search depth first by values set s select 1";
+        Tester::from(search).expect_statements(vec![search]);
     }
 
     #[test]
@@ -3740,6 +3847,95 @@ VALUES
             }
         }
         println!("{incremental_edits} of 1000 edits split incrementally");
+    }
+
+    /// Typing a statement above another one: while the typed one doesn't parse, the first pass
+    /// holds back the `create` after it, and the recovery cuts `create table` out of their range
+    /// again. So whether `create table` starts a range of the first pass flips at almost every
+    /// keystroke, and the region lines up only from the statement after it.
+    #[test]
+    fn split_edited_typing_above_a_statement() {
+        let typed = "select a.id from t where a.id = 1;";
+        let (before, after) = (
+            "select 1;\n\nselect 2;\n\nselect 3;\n\n",
+            "\ncreate table t (id int);\n\nselect 4;\n\nselect 5;\n\nselect 6;\n",
+        );
+        let mut old = format!("{before}{after}");
+        let mut previous = split(&old);
+        for end in 1..=typed.len() {
+            let new = format!("{before}{}{after}", &typed[..end]);
+            let expected = split(&new);
+            assert_eq!(
+                split_region(&old, &previous, &new).as_ref(),
+                Some(&expected),
+                "{new:?}"
+            );
+            (old, previous) = (new, expected);
+        }
+    }
+
+    /// The first letter of a word typed after `select ` extends the statement `select`, which
+    /// ends before the space, as typing right after `select` does.
+    #[test]
+    fn split_edited_new_word() {
+        let old = "select 1;\n\nselect 2;\n\nselect \n\nselect 3;\n\nselect 4;\n";
+        let previous = split(old);
+        let new = old.replace("select \n", "select a\n");
+        let expected = split(&new);
+        assert_eq!(
+            split_region(old, &previous, &new).as_ref(),
+            Some(&expected),
+            "{new:?}"
+        );
+    }
+
+    /// Typing each of [`STATEMENTS`] character by character into a document splits only the
+    /// statements around it, but for the keystrokes that touch a quote, a comment or psql input,
+    /// and those of a COPY, whose region holds one. [`split_edited_is_split`]'s random edits fall
+    /// back for those, and for unmatched parentheses, so they don't show how often typing does.
+    #[test]
+    fn split_edited_typing_statements() {
+        let document: Vec<&str> = STATEMENTS
+            .iter()
+            .filter(|statement| !statement.contains('\\'))
+            .take(10)
+            .copied()
+            .collect();
+        let (before, after) = document.split_at(5);
+        let mut keystrokes = 0;
+        let mut incremental = 0;
+        for typed in STATEMENTS {
+            for separator in ["\n\n", "\n"] {
+                let before = format!("{}\n\n", before.join("\n\n"));
+                let after = format!("{separator}{}\n", after.join("\n\n"));
+                let mut old = format!("{before}{after}");
+                let mut previous = split(&old);
+                for (at, typed_char) in typed.char_indices() {
+                    let end = at + typed_char.len_utf8();
+                    let new = format!("{before}{}{after}", &typed[..end]);
+                    let region = split_region(&old, &previous, &new);
+                    let expected = split(&new);
+                    if let Some(region) = &region {
+                        assert_eq!(region, &expected, "{new:?}");
+                    }
+                    let touches_lexer_state = typed[..end]
+                        .bytes()
+                        .rev()
+                        .take(2)
+                        .any(|byte| LEXER_STATE_BYTES.contains(&byte));
+                    if !touches_lexer_state && !typed.starts_with("copy") {
+                        keystrokes += 1;
+                        incremental += usize::from(region.is_some());
+                    }
+                    (old, previous) = (new, expected);
+                }
+            }
+        }
+        println!("{incremental} of {keystrokes} keystrokes split incrementally");
+        assert!(
+            incremental * 100 >= keystrokes * 95,
+            "{incremental} of {keystrokes}"
+        );
     }
 
     #[test]

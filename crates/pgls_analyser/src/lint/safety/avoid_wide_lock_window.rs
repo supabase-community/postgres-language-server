@@ -46,9 +46,7 @@ impl LinterRule for AvoidWideLockWindow {
         let mut diagnostics = vec![];
 
         let tx_state = ctx.session();
-        let existing_tables = tx_state.access_exclusive_tables();
-
-        if existing_tables.is_empty() {
+        if tx_state.access_exclusive_tables().len() == 0 {
             return diagnostics;
         }
 
@@ -62,14 +60,11 @@ impl LinterRule for AvoidWideLockWindow {
             _ => None,
         };
 
-        if let Some((schema, name)) = current_table {
-            let is_new_table = !existing_tables
-                .iter()
-                .any(|(s, n)| s == &schema && n == &name);
-
-            if is_new_table {
-                let full_name = format!("{schema}.{name}");
-                diagnostics.push(
+        if let Some((schema, name)) = current_table
+            && !tx_state.holds_access_exclusive_on(&schema, &name)
+        {
+            let full_name = format!("{schema}.{name}");
+            diagnostics.push(
                     LinterDiagnostic::new(
                         rule_category!(),
                         None,
@@ -82,7 +77,6 @@ impl LinterRule for AvoidWideLockWindow {
                         "This widens the lock window. Split into separate transactions to minimize lock duration.",
                     ),
                 );
-            }
         }
 
         diagnostics

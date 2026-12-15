@@ -20,7 +20,8 @@ pub(super) fn apply_alter_function_stmt(
         return;
     };
     // If the overload can't be identified, its function set becomes unknown.
-    if let Some(mut function) = c.take_function(object, search_path) {
+    if let Some(function) = c.take_function(object, search_path) {
+        let mut function = std::sync::Arc::unwrap_or_clone(function);
         function.volatility = Some(volatility);
         function.origin = Origin::File;
         c.add_function(function);

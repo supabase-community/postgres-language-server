@@ -120,8 +120,18 @@ impl WorkspaceServer {
     /// statements that were walked. `None` if the walk stopped because the document changed or
     /// the request was cancelled; it then records nothing.
     ///
-    /// Cost: O(statements between the checkpoint and `end`), plus a copy of the catalog's maps
-    /// for each checkpoint recorded.
+    /// The walk is given all statements of the file, like lint's: those before the checkpoint
+    /// and from `end` on aren't visited, but a statement sees them as in a walk of the whole
+    /// file from the start, like a trigger function sees the triggers before and after it, see
+    /// [`AnalysedFileContext::triggers_of`]. So what it resolves doesn't depend on where the walk
+    /// resumes or ends. The first statement that looks at the statements after it is recorded,
+    /// see [`WalkCache::record_lookahead`].
+    ///
+    /// Cost: O(statements) parse-cache lookups for the walk input, like lint's, O(statements
+    /// between the checkpoint and `end`) for the walk, plus a copy of the catalog's maps for each
+    /// checkpoint recorded. At 20k top-level statements (40k lines, release build), the input
+    /// takes about 20 ms and a walk resumed at the edited statement about 3 ms, against about
+    /// 300 ms for a walk from the start. A request whose result is cached doesn't walk.
     fn walk(
         &self,
         request: &EditorRequest,
@@ -155,7 +165,8 @@ impl WorkspaceServer {
         let mut stmts = Vec::new();
         let mut unparsable = Vec::new();
         let walk_start = from.as_ref().map_or(TextSize::from(0), |from| from.at());
-        for (i, stmt) in doc.statements_from(walk_start).enumerate() {
+        let visited = |at: TextSize| walk_start <= at && at < end;
+        for (i, stmt) in doc.statements().enumerate() {
             if (i + 1).is_multiple_of(STOP_CHECK_INTERVAL) && should_stop() {
                 return None;
             }
@@ -163,25 +174,37 @@ impl WorkspaceServer {
                 analysable: stmt,
                 unparsable: skipped,
                 ..
-            } = doc.walk_input(stmt);
-            let Some(stmt_start) = stmt
-                .as_ref()
-                .map(|stmt| stmt.range.start())
-                .or_else(|| skipped.as_ref().map(|skipped| skipped.range.start()))
-            else {
-                continue;
+            } = if visited(stmt.range().start()) {
+                doc.walk_input(stmt)
+            } else {
+                doc.unvisited_walk_input(stmt)
             };
-            if stmt_start >= end {
-                break;
-            }
             stmts.extend(stmt);
             unparsable.extend(skipped);
         }
+        // The statements that the walk visits.
+        let visited_stmts = stmts.partition_point(|stmt| stmt.range.start() < walk_start)
+            ..stmts.partition_point(|stmt| stmt.range.start() < end);
         #[cfg(test)]
         self.walked_statements.fetch_add(
-            stmts.len() + unparsable.len(),
+            visited_stmts.len()
+                + unparsable
+                    .iter()
+                    .filter(|skipped| visited(skipped.range.start()))
+                    .count(),
             std::sync::atomic::Ordering::Relaxed,
         );
+
+        // The start of the top-level statement of `stmt`.
+        let top_start = |stmt: &AnalysableStatement| {
+            ranges
+                .get(ranges.partition_point(|range| range.end() <= stmt.range.start()))
+                .map_or(stmt.range.start(), |range| range.start())
+        };
+        // The first top-level statement that looked at the statements after it.
+        let mut lookahead: Option<TextSize> = None;
+        let mut previous_top = None;
+        let mut visit = visit;
 
         let walk = pgls_walk::walk_statements(
             WalkParams {
@@ -204,7 +227,21 @@ impl WorkspaceServer {
                 },
                 should_stop: &should_stop,
             },
-            visit,
+            |stmt, file_context| {
+                let top = top_start(stmt);
+                // What the walk looked at after visiting the previous statement, and before
+                // this one, like the triggers of a trigger function: counted from the earlier
+                // of the two.
+                if file_context.take_lookahead().any() {
+                    let at = previous_top.unwrap_or(top);
+                    lookahead = Some(lookahead.map_or(at, |first: TextSize| first.min(at)));
+                }
+                visit(stmt, file_context);
+                if file_context.take_lookahead().any() {
+                    lookahead = Some(lookahead.map_or(top, |first: TextSize| first.min(top)));
+                }
+                previous_top = Some(top);
+            },
         );
         if walk.stopped {
             return None;
@@ -213,7 +250,12 @@ impl WorkspaceServer {
             for state in walk.checkpoints {
                 cache.record_checkpoint(state);
             }
+            if let Some(at) = lookahead {
+                cache.record_lookahead(at);
+            }
         });
+        stmts.truncate(visited_stmts.end);
+        stmts.drain(..visited_stmts.start);
         Some((walk.catalog, stmts))
     }
 
@@ -451,29 +493,27 @@ impl WorkspaceServer {
         })
     }
 
-    /// The references whose span contains `position`, in the innermost statement at `position`
-    /// (the body of a SQL function rather than its `CREATE FUNCTION`). Their spans are relative
-    /// to the start of that statement, which is returned with them. Empty if the statement's
-    /// text isn't the source text, like a function body with escaped quotes, since the spans
-    /// would then not point into the document.
-    pub(super) fn references_at(
+    /// `f` of each reference whose span contains `position`, in the innermost statement at
+    /// `position` (the body of a SQL function rather than its `CREATE FUNCTION`), with that
+    /// statement. Spans are in the statement text, which [`AnalysableStatement::document_range`]
+    /// maps to the document, also in a function body with escaped quotes.
+    pub(super) fn references_at<T>(
         &self,
         request: &EditorRequest,
         doc: &Document,
         position: TextSize,
-    ) -> (TextSize, Vec<Reference>) {
+        mut f: impl FnMut(&AnalysableStatement, &Reference) -> Option<T>,
+    ) -> Vec<T> {
         let resolved = self.resolved_statements(request, doc, TextRange::empty(position));
         let Some(innermost) = resolved
             .iter()
             .flat_map(|statements| statements.iter())
             .rfind(|resolved| resolved.stmt.range.contains(position))
-            .filter(|resolved| resolved.stmt.offsets.is_verbatim())
         else {
-            return (TextSize::default(), Vec::new());
+            return Vec::new();
         };
-        let start = innermost.stmt.range.start();
-        let position = position - start;
-        let references = innermost
+        let position = innermost.stmt.statement_offset(position);
+        innermost
             .references
             .iter()
             .filter(|reference| {
@@ -481,9 +521,8 @@ impl WorkspaceServer {
                     .span()
                     .is_some_and(|span| span.contains_inclusive(position))
             })
-            .cloned()
-            .collect();
-        (start, references)
+            .filter_map(|reference| f(&innermost.stmt, reference))
+            .collect()
     }
 
     /// The variable, parameter or label of the PL/pgSQL function at `position` that the name at

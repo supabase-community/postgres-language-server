@@ -218,9 +218,10 @@ impl PlpgsqlReturnTypeMismatch {
             ),
             Type::Named(id) => Some(
                 lookup_rowtype_domain(catalog, catalog.type_by_id(id).found()?)?
-                    .attributes?
-                    .into_iter()
-                    .map(|attribute| attribute.ty)
+                    .attributes
+                    .as_ref()?
+                    .iter()
+                    .map(|attribute| attribute.ty.clone())
                     .collect(),
             ),
             Type::UnknownLiteral => None,

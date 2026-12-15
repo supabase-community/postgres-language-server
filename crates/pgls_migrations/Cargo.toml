@@ -17,9 +17,11 @@ pgls_fs          = { workspace = true }
 pgls_lexer       = { workspace = true }
 pgls_templating  = { workspace = true }
 pgls_text_size   = { workspace = true }
+rustc-hash       = { workspace = true }
 schemars         = { workspace = true, optional = true }
 serde            = { workspace = true, features = ["derive"] }
 toml             = { workspace = true }
+tracing          = { workspace = true }
 
 [dev-dependencies]
 pgls_statement_splitter = { workspace = true }

@@ -1,6 +1,8 @@
 //! Facts about a single type: its base type, category, and array element, and the
 //! conversion between type names and type identities.
 
+use std::sync::Arc;
+
 use crate::Catalog;
 use crate::typing::{Decision, Type, TypeId, TypedColumn};
 use crate::{Lookup, TypeInfo, TypeKind};
@@ -9,7 +11,7 @@ use pgls_query::protobuf;
 
 /// The type with this identity. Unknown if it is missing too, as an identity always comes from
 /// the catalog.
-pub(super) fn info(c: &Catalog, id: &TypeId) -> Decision<TypeInfo> {
+pub(super) fn info(c: &Catalog, id: &TypeId) -> Decision<Arc<TypeInfo>> {
     match c.type_by_id(id) {
         Lookup::Found(t) => Decision::Known(t),
         _ => Decision::Unknown,
@@ -21,7 +23,7 @@ pub(super) fn info(c: &Catalog, id: &TypeId) -> Decision<TypeInfo> {
 pub(super) fn lookup_builtin(c: &Catalog, name: &str) -> Decision<Option<TypeId>> {
     c.type_(Some("pg_catalog"), name, &[])
         .into_decision()
-        .map(|t| t.and_then(|t| t.id))
+        .map(|t| t.and_then(|t| t.id.clone()))
 }
 
 /// The most domains [`base_type`] follows. Postgres' catalog has no cycles, but a snapshot
@@ -43,7 +45,7 @@ pub fn base_type(c: &Catalog, id: &TypeId) -> Decision<TypeId> {
             Some(_) => return Decision::Known(current),
             None => return Decision::Unknown,
         }
-        let Some(base) = meta.base else {
+        let Some(base) = meta.base.clone() else {
             return Decision::Unknown;
         };
         if base == current {
@@ -83,7 +85,7 @@ pub(crate) fn type_category(c: &Catalog, id: &TypeId) -> Decision<(char, bool)> 
 /// Cost: a lookup per domain, see [`base_type`].
 ///
 /// [`lookup_rowtype_tupdesc_domain`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/cache/typcache.c#L1971
-pub fn lookup_rowtype_domain(c: &Catalog, info: TypeInfo) -> Option<TypeInfo> {
+pub fn lookup_rowtype_domain(c: &Catalog, info: Arc<TypeInfo>) -> Option<Arc<TypeInfo>> {
     if info.kind != Some(TypeKind::Domain) {
         return Some(info);
     }
@@ -143,7 +145,7 @@ pub(crate) fn is_array_domain(c: &Catalog, id: &TypeId) -> Decision<bool> {
 /// [`get_element_type`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/cache/lsyscache.c#L3061
 pub(crate) fn array_element(c: &Catalog, id: &TypeId) -> Decision<Option<TypeId>> {
     match info(c, id) {
-        Decision::Known(t) => Decision::Known(t.element),
+        Decision::Known(t) => Decision::Known(t.element.clone()),
         Decision::Unknown => Decision::Unknown,
     }
 }
@@ -216,7 +218,7 @@ pub fn normalize_type_name(
     let Lookup::Found(info) = catalog.type_(schema, type_name, search_path) else {
         return (None, name.setof);
     };
-    let mut id = info.id;
+    let mut id = info.id.clone();
     if !name.array_bounds.is_empty() {
         let Some(current) = id.as_ref() else {
             return (None, name.setof);
@@ -224,7 +226,7 @@ pub fn normalize_type_name(
         let Lookup::Found(info) = catalog.type_by_id(current) else {
             return (None, name.setof);
         };
-        id = info.array;
+        id = info.array.clone();
     }
     (id, name.setof)
 }
@@ -264,7 +266,7 @@ fn format_named(c: &Catalog, id: &TypeId, search_path: &[String]) -> Option<Stri
         let Lookup::Found(info) = c.type_by_id(&id) else {
             return None;
         };
-        let Some(element) = info.element else {
+        let Some(element) = info.element.clone() else {
             break info;
         };
         if dimensions == FORMAT_ELEMENTS_MAX {

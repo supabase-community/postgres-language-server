@@ -68,8 +68,6 @@ pub struct Table {
     pub rls_forced: bool,
     pub replica_identity: ReplicaIdentity,
     pub table_kind: TableKind,
-    pub bytes: i64,
-    pub size: String,
     pub live_rows_estimate: i64,
     pub dead_rows_estimate: i64,
     pub comment: Option<String>,
