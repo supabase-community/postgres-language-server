@@ -36,7 +36,7 @@ pub struct Lexed<'a> {
     pub(crate) copy_data: Vec<u32>,
 }
 
-impl Lexed<'_> {
+impl<'a> Lexed<'a> {
     /// Returns the number of tokens
     pub fn len(&self) -> usize {
         self.kind.len()
@@ -128,6 +128,69 @@ impl Lexed<'_> {
                 span: self.text_range(it.token as usize),
             })
             .collect()
+    }
+
+    /// The tokens from the one that starts at `from` on, as `Lexer::new(&text[from..])
+    /// .without_copy_data().lex()` gives them, if this is a lex without COPY data. The tokenizer
+    /// reads each token from its first character on, so the tokens after `from` don't depend on
+    /// the text before it. Only [`Lexed::has_copy`] does: it is false here, since this doesn't
+    /// follow the statements. `None` if no token starts at `from`. Cost: a copy of the tokens
+    /// from `from` on, no lexing.
+    pub fn suffix(&self, from: TextSize) -> Option<Lexed<'a>> {
+        debug_assert!(
+            self.copy_data.is_empty(),
+            "a suffix of a lex with COPY data"
+        );
+        let from_u32 = u32::from(from);
+        let first = self.start.binary_search(&from_u32).ok()?;
+        let text = self.text.get(usize::from(from)..)?;
+        let kind = self.kind.get(first..)?.to_vec();
+        let line_ending_counts = self.line_ending_counts.get(first..)?.to_vec();
+        let has_blank_line = kind
+            .iter()
+            .zip(&line_ending_counts)
+            .any(|(&kind, &count)| kind == SyntaxKind::LINE_ENDING && count >= 2);
+        let first_u32 = first as u32;
+        Some(Lexed {
+            text,
+            kind,
+            start: self
+                .start
+                .get(first..)?
+                .iter()
+                .map(|&start| start - from_u32)
+                .collect(),
+            error: self
+                .error
+                .iter()
+                .filter(|error| error.token >= first_u32)
+                .map(|error| LexError {
+                    msg: error.msg.clone(),
+                    token: error.token - first_u32,
+                })
+                .collect(),
+            line_ending_counts,
+            has_blank_line,
+            has_copy: false,
+            copy_data: Vec::new(),
+        })
+    }
+
+    /// Whether `other` has the same tokens, text, errors and blank lines as `self`: all but
+    /// [`Lexed::has_copy`], see [`Lexed::suffix`].
+    pub fn same_tokens(&self, other: &Lexed) -> bool {
+        self.text == other.text
+            && self.kind == other.kind
+            && self.start == other.start
+            && self.line_ending_counts == other.line_ending_counts
+            && self.has_blank_line == other.has_blank_line
+            && self.copy_data == other.copy_data
+            && self.error.len() == other.error.len()
+            && self
+                .error
+                .iter()
+                .zip(&other.error)
+                .all(|(a, b)| a.token == b.token && a.msg == b.msg)
     }
 
     /// A token ends where the next one starts, and `EOF` at the end of the text.
