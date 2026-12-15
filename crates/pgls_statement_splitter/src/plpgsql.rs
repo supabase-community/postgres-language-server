@@ -302,7 +302,7 @@ impl PlpgsqlSplit {
     /// [`pl_gram.y`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y
     pub fn new(body: &str) -> Self {
         // A body is no psql input, so it holds no COPY data.
-        let lexed = Lexer::new(body).without_copy_data().lex();
+        let lexed = Lexer::without_copy_data(body).lex();
         PlpgsqlSplitter::new(&lexed, body).split()
     }
 

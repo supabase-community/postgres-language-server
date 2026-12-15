@@ -86,7 +86,7 @@ struct Boundaries {
 impl Boundaries {
     /// The boundaries of `sql`. Cost: one lexing, O(len).
     fn of(sql: &str) -> Self {
-        let lexed = pgls_lexer::lex(sql);
+        let lexed = pgls_lexer::Lexer::file(sql).lex();
         let mut tokens = Vec::new();
         let mut statements = Vec::new();
         let mut statement: Option<TextRange> = None;

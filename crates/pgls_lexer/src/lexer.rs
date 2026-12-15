@@ -72,8 +72,8 @@ impl LexerState {
     /// the text up to there, twice, a token at a time.
     pub fn lexes_alike(self, other: Self, text: &str, len_max: usize) -> Option<bool> {
         let (mut this, mut that) = (
-            Lexer::new(text).with_state(self),
-            Lexer::new(text).with_state(other),
+            Lexer::file(text).with_state(self),
+            Lexer::file(text).with_state(other),
         );
         while this.state != that.state {
             if this.offset > len_max {
@@ -104,7 +104,10 @@ impl SyntaxKind {
     }
 }
 
-/// Lexer that processes input text into tokens and diagnostics
+/// Lexer that processes input text into tokens and diagnostics. Whether the lines after a `COPY …
+/// FROM STDIN;` are COPY data depends on where psql's statement starts in the whole text, so each
+/// caller says whether it lexes a whole file ([`Lexer::file`]) or text cut out of one
+/// ([`Lexer::without_copy_data`]).
 pub struct Lexer<'a> {
     text: &'a str,
     kind: Vec<SyntaxKind>,
@@ -123,8 +126,23 @@ pub struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
-    /// Create a new lexer for the given text
-    pub fn new(text: &'a str) -> Self {
+    /// A lexer for the whole text of a file, which reads the lines after a `COPY … FROM STDIN;`
+    /// up to a `\.` line as COPY data, as psql does. Text cut out of a file is lexed with
+    /// [`Lexer::without_copy_data`].
+    pub fn file(text: &'a str) -> Self {
+        Self::new(text, false)
+    }
+
+    /// A lexer for text that holds no COPY data, like a statement or a run of statements cut
+    /// out of a longer text: whether data follows a `COPY … FROM STDIN` depends on where psql's
+    /// statement starts in the whole text, which may be before the text, as after the `x` of
+    /// `copy t from stdin; x`, whose line psql reads on after the data. The statements of the
+    /// splitter hold no COPY data, so this lexes them to the same tokens as the whole text.
+    pub fn without_copy_data(text: &'a str) -> Self {
+        Self::new(text, true)
+    }
+
+    fn new(text: &'a str, copy_end_missing: bool) -> Self {
         Self {
             text,
             kind: Vec::new(),
@@ -133,21 +151,14 @@ impl<'a> Lexer<'a> {
             offset: 0,
             line_ending_counts: Vec::new(),
             has_blank_line: false,
-            state: LexerState::default(),
+            state: LexerState {
+                copy_end_missing,
+                ..LexerState::default()
+            },
             has_copy: false,
             copy_data: Vec::new(),
             end: text.len(),
         }
-    }
-
-    /// Lexes the text as one that holds no COPY data, like a statement or a run of statements
-    /// cut out of a longer text: whether data follows a `COPY … FROM STDIN` depends on where
-    /// psql's statement starts in the whole text, which may be before the text, as after the
-    /// `x` of `copy t from stdin; x`, whose line psql reads on after the data. The statements of
-    /// the splitter hold no COPY data, so this lexes them to the same tokens as the whole text.
-    pub fn without_copy_data(mut self) -> Self {
-        self.state.copy_end_missing = true;
-        self
     }
 
     /// Lexes the text as one that follows text after which the lexer is in `state`, see

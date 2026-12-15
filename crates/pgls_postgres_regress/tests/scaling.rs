@@ -81,7 +81,7 @@ fn formatter_takes_linear_time() {
 /// What a workload runs.
 #[derive(Clone, Copy, Debug)]
 enum Component {
-    /// `pgls_lexer::lex` on the input.
+    /// `Lexer::file(..).lex()` on the input.
     Lexer,
     /// `pgls_statement_splitter::split` on the input.
     Splitter,
@@ -93,7 +93,7 @@ impl Component {
     fn run(self, sql: &str) {
         match self {
             Self::Lexer => {
-                std::hint::black_box(pgls_lexer::lex(sql));
+                std::hint::black_box(pgls_lexer::Lexer::file(sql).lex());
             }
             Self::Splitter => {
                 std::hint::black_box(pgls_statement_splitter::split(sql));

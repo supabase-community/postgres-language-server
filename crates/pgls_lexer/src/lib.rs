@@ -16,11 +16,6 @@ pub use crate::params::{
 pub use crate::testing::Uncompared;
 pub use pgls_tokenizer::{KeywordCategory, PlpgsqlKeyword};
 
-/// Lex the input string into tokens and diagnostics
-pub fn lex(input: &str) -> Lexed<'_> {
-    Lexer::new(input).lex()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -29,7 +24,7 @@ mod tests {
     #[test]
     fn test_basic_lexing() {
         let input = "SELECT * FROM users WHERE id = 1;";
-        let lexed = lex(input);
+        let lexed = Lexer::file(input).lex();
 
         // Check we have tokens
         assert!(!lexed.is_empty());
@@ -49,7 +44,7 @@ mod tests {
     #[test]
     fn test_lexing_with_errors() {
         let input = "SELECT 'unterminated string";
-        let lexed = lex(input);
+        let lexed = Lexer::file(input).lex();
 
         // Should have tokens
         assert!(!lexed.is_empty());
@@ -64,7 +59,7 @@ mod tests {
     #[test]
     fn test_lexing_string_params_with_errors() {
         let input = "SELECT :'unterminated string";
-        let lexed = lex(input);
+        let lexed = Lexer::file(input).lex();
 
         // Should have tokens
         assert!(!lexed.is_empty());
@@ -79,7 +74,7 @@ mod tests {
     #[test]
     fn test_lexing_identifier_params_with_errors() {
         let input = "SELECT :\"unterminated string";
-        let lexed = lex(input);
+        let lexed = Lexer::file(input).lex();
 
         // Should have tokens
         assert!(!lexed.is_empty());
@@ -94,7 +89,7 @@ mod tests {
     #[test]
     fn test_token_ranges() {
         let input = "SELECT id";
-        let lexed = lex(input);
+        let lexed = Lexer::file(input).lex();
 
         // First token should be a keyword (SELECT gets parsed as a keyword)
         let _first_kind = lexed.kind(0);
@@ -113,7 +108,7 @@ mod tests {
 
     #[test]
     fn eof_and_past_the_last_token() {
-        let lexed = lex("SELECT");
+        let lexed = Lexer::file("SELECT").lex();
         let eof = lexed.len() - 1;
         assert_eq!(lexed.kind(eof), SyntaxKind::EOF);
         assert_eq!(lexed.text(eof), "");
@@ -139,7 +134,7 @@ mod tests {
     #[test]
     fn test_empty_input() {
         let input = "";
-        let lexed = lex(input);
+        let lexed = Lexer::file(input).lex();
         assert_eq!(lexed.len(), 1);
         assert_eq!(lexed.kind(0), SyntaxKind::EOF);
         assert!(!lexed.has_blank_line());
@@ -147,14 +142,14 @@ mod tests {
 
     #[test]
     fn test_blank_line_detection() {
-        assert!(!lex("SELECT 1\nSELECT 2").has_blank_line());
-        assert!(lex("SELECT 1\n\nSELECT 2").has_blank_line());
+        assert!(!Lexer::file("SELECT 1\nSELECT 2").lex().has_blank_line());
+        assert!(Lexer::file("SELECT 1\n\nSELECT 2").lex().has_blank_line());
     }
 
     #[test]
     fn test_whitespace_handling() {
         let input = "  SELECT  \n  id  ";
-        let lexed = lex(input);
+        let lexed = Lexer::file(input).lex();
 
         // Collect non-whitespace tokens
         let mut non_whitespace = Vec::new();
@@ -193,7 +188,11 @@ mod tests {
             // nested block comments
             "/* /* */ */ SELECT /**/ 1 /*/**/*/ /* a /*/ b */ */",
         ] {
-            assert_eq!(lex(sql).scanner_difference(), Ok(None), "{sql:?}");
+            assert_eq!(
+                Lexer::file(sql).lex().scanner_difference(),
+                Ok(None),
+                "{sql:?}"
+            );
         }
     }
 
@@ -232,7 +231,7 @@ mod tests {
             ("\\copyright\nselect 1 from stdin;\n1\n", vec![]),
             ("select 1; copy t from stdin\n1\n", vec![]),
         ] {
-            let lexed = lex(sql);
+            let lexed = Lexer::file(sql).lex();
             let found: Vec<_> = (0..lexed.len())
                 .filter(|&idx| lexed.kind(idx) == SyntaxKind::COPY_DATA)
                 .map(|idx| lexed.text(idx))
@@ -251,7 +250,11 @@ mod tests {
             ("copy t from stdin;\n1\t'a\n\\.\n", Uncompared::CopyData),
             ("select 'a", Uncompared::Rejected),
         ] {
-            assert_eq!(lex(sql).scanner_difference(), Err(uncompared), "{sql:?}");
+            assert_eq!(
+                Lexer::file(sql).lex().scanner_difference(),
+                Err(uncompared),
+                "{sql:?}"
+            );
         }
     }
 
@@ -260,10 +263,14 @@ mod tests {
     #[test]
     fn text_with_a_nul_is_compared_up_to_it() {
         for sql in ["select 1\0 :a \\gset", "\0select", "select 'a', b\0'"] {
-            assert_eq!(lex(sql).scanner_difference(), Ok(None), "{sql:?}");
+            assert_eq!(
+                Lexer::file(sql).lex().scanner_difference(),
+                Ok(None),
+                "{sql:?}"
+            );
         }
         assert_eq!(
-            lex("select :a\0").scanner_difference(),
+            Lexer::file("select :a\0").lex().scanner_difference(),
             Err(Uncompared::PsqlVariable)
         );
     }
@@ -276,7 +283,7 @@ mod tests {
             "select bigint'1', uuid'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', bool'true'",
             "select xml'<a/>', e\"a\", U'a', ee'', x#y",
         ] {
-            let lexed = lex(sql);
+            let lexed = Lexer::file(sql).lex();
             assert_eq!(lexed.errors(), vec![], "{sql:?}");
             assert_eq!(lexed.scanner_difference(), Ok(None), "{sql:?}");
         }
@@ -287,7 +294,7 @@ mod tests {
     /// which the scanner reads as an operator. Found by `lexer_vs_scan` with `n'x'`.
     #[test]
     fn national_string_prefix_is_nchar() {
-        let lexed = lex("n'x'");
+        let lexed = Lexer::file("n'x'").lex();
         assert_eq!(lexed.kind(0), SyntaxKind::NCHAR_KW);
         assert_eq!(lexed.text(0), "n");
         assert_eq!(lexed.kind(1), SyntaxKind::STRING);
@@ -297,7 +304,11 @@ mod tests {
             "select N'x', n'', n'a'\n'b', n 'x', nn'x', an'x', n",
             "select $n'x', @n'x'",
         ] {
-            assert_eq!(lex(sql).scanner_difference(), Ok(None), "{sql:?}");
+            assert_eq!(
+                Lexer::file(sql).lex().scanner_difference(),
+                Ok(None),
+                "{sql:?}"
+            );
         }
     }
 
@@ -314,18 +325,16 @@ mod tests {
             "create function f() returns int language plpgsql as $f$ begin return 1; end $f$;\r\n\r\n",
             "\tselect 1.2.3, 1..2, .5, 0x1g, 1e, 1_000; select\u{b}\u{c} ` ? # ~",
         ] {
-            let lexed = Lexer::new(sql).without_copy_data().lex();
+            let lexed = Lexer::without_copy_data(sql).lex();
             for idx in 0..lexed.len() {
                 let from = lexed.range(idx).start();
                 let suffix = lexed.suffix(from).unwrap();
-                let rest = Lexer::new(&sql[usize::from(from)..])
-                    .without_copy_data()
-                    .lex();
+                let rest = Lexer::without_copy_data(&sql[usize::from(from)..]).lex();
                 assert!(suffix.same_tokens(&rest), "{sql:?} from {from:?}");
             }
         }
         // No token starts in the middle of one.
-        let lexed = Lexer::new("select 1").without_copy_data().lex();
+        let lexed = Lexer::without_copy_data("select 1").lex();
         assert!(lexed.suffix(1.into()).is_none());
     }
 
@@ -340,14 +349,14 @@ mod tests {
             "select (1; copy t from stdin;\n\\set x 1\n) copy t from stdin;\nz\n\\.\n",
             "copy t from stdin\nselect 1\nselect 2;\nx\n\\.\n",
         ] {
-            let lexed = Lexer::new(sql).lex();
+            let lexed = Lexer::file(sql).lex();
             for idx in 0..lexed.len() {
                 let from = usize::from(lexed.range(idx).start());
-                let before = Lexer::new(&sql[..from]).lex().end_state();
+                let before = Lexer::file(&sql[..from]).lex().end_state();
                 if before.copy_end_missing() && sql[from..].contains("\\.") {
                     continue;
                 }
-                let rest = Lexer::new(&sql[from..]).with_state(before).lex();
+                let rest = Lexer::file(&sql[from..]).with_state(before).lex();
                 for (offset, rest_idx) in (idx..lexed.len()).zip(0..) {
                     assert_eq!(
                         rest.kind(rest_idx),
@@ -382,8 +391,8 @@ mod tests {
     /// unless COPY data runs over it.
     #[test]
     fn lexes_alike_up_to_the_same_state() {
-        let fresh = Lexer::new("").lex().end_state();
-        let in_parens = Lexer::new("select (").lex().end_state();
+        let fresh = Lexer::file("").lex().end_state();
+        let in_parens = Lexer::file("select (").lex().end_state();
         assert_ne!(fresh, in_parens);
         for (text, alike) in [
             ("1;\n\\set x 1\ncopy t from stdin;\n1\n\\.\n", Some(true)),
@@ -409,9 +418,9 @@ mod tests {
             "select 1 \\gset\n\\echo 'a'\nselect 'unterminated\n\n\"also /* and $$ never",
             "copy t from stdin;\n1\t2\n\\.\nselect 1;\n",
         ] {
-            let lexed = Lexer::new(sql).without_copy_data().lex();
+            let lexed = Lexer::without_copy_data(sql).lex();
             for end in 0..=sql.len() + 1 {
-                let prefix = Lexer::new(sql).without_copy_data().up_to(end).lex();
+                let prefix = Lexer::without_copy_data(sql).up_to(end).lex();
                 let tokens = prefix.len() - 1;
                 for idx in 0..tokens {
                     assert_eq!(prefix.kind(idx), lexed.kind(idx), "{sql:?} up to {end}");
@@ -435,7 +444,7 @@ mod tests {
     fn finds_lex_errors() {
         // Test with unterminated block comment
         let input = "/* unterminated comment";
-        let lexed = lex(input);
+        let lexed = Lexer::file(input).lex();
         let errors = lexed.errors();
 
         // Should have error for unterminated block comment
@@ -445,7 +454,7 @@ mod tests {
 
         // Test with unterminated string
         let input2 = "SELECT 'unterminated string";
-        let lexed2 = lex(input2);
+        let lexed2 = Lexer::file(input2).lex();
         let errors2 = lexed2.errors();
 
         // Should have error for unterminated string

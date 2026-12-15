@@ -108,7 +108,9 @@ pub fn replacement_of_removed_id(id: &str) -> Option<String> {
 
 #[derive(Default)]
 pub struct AnalyserParams {
-    pub stmts: Vec<AnalysableStatement>,
+    /// The statements of the file, shared with the caller, like the workspace's cache of what the
+    /// walks over a document take of it.
+    pub stmts: Arc<[AnalysableStatement]>,
     /// The top-level statements that don't parse, in file order. Once one of them may have
     /// changed the catalog, nothing is known to be missing.
     pub unparsable: Vec<UnparsableStatement>,
@@ -827,7 +829,7 @@ mod tests {
                 .with_function(function);
             analyser
                 .analyse(crate::AnalyserParams {
-                    stmts: vec![stmt],
+                    stmts: vec![stmt].into(),
                     ..Default::default()
                 })
                 .diagnostics
@@ -869,7 +871,7 @@ mod tests {
 
         let results = analyser
             .analyse(crate::AnalyserParams {
-                stmts: vec![AnalysableStatement::new(ast.into_root().unwrap(), range)],
+                stmts: vec![AnalysableStatement::new(ast.into_root().unwrap(), range)].into(),
                 ..Default::default()
             })
             .diagnostics;
@@ -958,7 +960,7 @@ create function g() returns void language plpgsql as 'begin perform ''x'' || mis
             },
         });
         let result = analyser.analyse(crate::AnalyserParams {
-            stmts,
+            stmts: stmts.into(),
             catalog_base: Some(regress_catalog()),
             search_path: vec!["public".into()],
             typecheck: true,
@@ -1102,7 +1104,7 @@ end $$",
                 });
                 let started = CpuTime::now();
                 let result = analyser.analyse(crate::AnalyserParams {
-                    stmts,
+                    stmts: stmts.into(),
                     search_path: vec!["public".into()],
                     ..Default::default()
                 });
@@ -1156,7 +1158,7 @@ declare
                 });
                 let started = CpuTime::now();
                 let result = analyser.analyse(crate::AnalyserParams {
-                    stmts,
+                    stmts: stmts.into(),
                     search_path: vec!["public".into()],
                     ..Default::default()
                 });
@@ -1211,7 +1213,7 @@ end $$;\n"
         });
         let started = CpuTime::now();
         let result = analyser.analyse(crate::AnalyserParams {
-            stmts,
+            stmts: stmts.into(),
             catalog_base: Some(catalog_base.clone()),
             search_path: vec!["public".into()],
             typecheck: true,

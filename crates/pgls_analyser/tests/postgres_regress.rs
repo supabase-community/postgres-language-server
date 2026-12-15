@@ -267,7 +267,7 @@ fn check(catalog: &Arc<CatalogBase>, file: &File) -> Checked {
     } = Statements::of(file, &file.statements);
     let diagnostics = analyser
         .analyse(AnalyserParams {
-            stmts,
+            stmts: stmts.into(),
             unparsable,
             catalog_base: Some(catalog.clone()),
             search_path: vec!["public".into()],
@@ -603,7 +603,7 @@ fn plpgsql_function_rules_on_accepted_functions() {
         let ranges: Vec<TextRange> = stmts.iter().map(|stmt| stmt.range).collect();
         let diagnostics = analyser
             .analyse(AnalyserParams {
-                stmts,
+                stmts: stmts.into(),
                 unparsable,
                 catalog_base: Some(catalog.clone()),
                 search_path: vec!["public".into()],

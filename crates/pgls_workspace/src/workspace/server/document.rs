@@ -12,7 +12,7 @@ use pgls_query_ext::{
 use pgls_statement_splitter::{SplitResult, TextChange, plpgsql::PlpgsqlSlot};
 use pgls_suppressions::Suppressions;
 use pgls_text_size::{TextRange, TextSize};
-use pgls_walk::{AnalysableStatement, UnparsableStatement};
+use pgls_walk::{AnalysableStatement, STOP_CHECK_INTERVAL, UnparsableStatement};
 use rustc_hash::FxHashSet;
 
 use pgls_migrations::{MigrationTool, Preprocessed, PsqlSyntaxDiagnostic, Script, Unit};
@@ -561,7 +561,8 @@ impl Document {
         let Some(gap) = content.get(usize::from(range.end())..gap_end) else {
             return Some(Terminator::Semicolon);
         };
-        let ends_at_meta_command = pgls_lexer::lex(gap)
+        let ends_at_meta_command = pgls_lexer::Lexer::without_copy_data(gap)
+            .lex()
             .tokens()
             .find(|kind| !kind.is_trivia())
             .is_some_and(|kind| kind == SyntaxKind::META_COMMAND);
@@ -802,23 +803,49 @@ impl Document {
         Some(declarations)
     }
 
+    /// What the walks take of every statement of the document, see [`Self::walk_input`]: built
+    /// once per generation of the content, and shared by the analysis and the walks of the
+    /// editor features, see [`DocumentCache::walk_input`]. `None` if `should_stop` said to stop
+    /// before it was built.
+    ///
+    /// Cost: what is cached is shared. Otherwise O(statements) parse-cache lookups and a scan of
+    /// each statement's text for its parameters, about 20 ms at 20k top-level statements (40k
+    /// lines, release build).
+    pub(crate) fn document_walk_input(
+        &self,
+        should_stop: &dyn Fn() -> bool,
+    ) -> Option<Arc<DocumentWalkInput>> {
+        self.cache.walk_input(self.generation, || {
+            let mut stmts = Vec::new();
+            let mut syntax_errors = Vec::new();
+            let mut unparsable = Vec::new();
+            for (i, stmt) in self.statements().enumerate() {
+                if (i + 1).is_multiple_of(STOP_CHECK_INTERVAL) && should_stop() {
+                    return None;
+                }
+                let StatementWalkInput {
+                    analysable,
+                    syntax_error,
+                    unparsable: skipped,
+                } = self.walk_input(stmt);
+                stmts.extend(analysable);
+                syntax_errors.extend(syntax_error);
+                unparsable.extend(skipped);
+            }
+            Some(DocumentWalkInput {
+                stmts: stmts.into(),
+                syntax_errors,
+                unparsable,
+            })
+        })
+    }
+
     /// What the walk takes of `stmt`: the statement if it parses, its syntax error, and the
     /// statement again if it is a top-level statement that doesn't parse. A statement of a
     /// PL/pgSQL body has no syntax error of its own, since the body compiled: one that doesn't
     /// parse, or whose function can't be read, is left out. Constant dynamic SQL, which
     /// Postgres only parses when it runs, has its own.
     pub(crate) fn walk_input(&self, stmt: DocumentStatement) -> StatementWalkInput {
-        self.walk_input_of(stmt, true)
-    }
-
-    /// Like [`Self::walk_input`], for a statement that the walk doesn't visit, because it
-    /// resumes after it, see `WalkParams::from`: without what only the analysis of the
-    /// statement reads, its parameters and unknown values, which take a scan of its text.
-    pub(crate) fn unvisited_walk_input(&self, stmt: DocumentStatement) -> StatementWalkInput {
-        self.walk_input_of(stmt, false)
-    }
-
-    fn walk_input_of(&self, stmt: DocumentStatement, visited: bool) -> StatementWalkInput {
         let plpgsql = stmt.is_plpgsql();
         let dynamic = stmt.kind == Some(EmbeddedKind::PlpgsqlDynamicStatement);
         let DocumentStatement {
@@ -873,23 +900,7 @@ impl Document {
 
         StatementWalkInput {
             analysable: ast_option.map(|root| {
-                if !visited {
-                    return AnalysableStatement {
-                        offsets,
-                        kind,
-                        ..AnalysableStatement::new(root, range).with_sql(id.content())
-                    }
-                    .with_function(function.as_deref().cloned())
-                    .with_plpgsql(plpgsql_body);
-                }
-                let conversion =
-                    pgls_lexer::convert_to_positional_params_with_metadata(id.content());
-                // A placeholder after a type name, like psql's `at :x` or Go's `at %s`, is what
-                // the host writes there, not the typed literal that libpg_query reads.
-                let literal_placeholder = !conversion.value_replacements.is_empty()
-                    && root
-                        .literal_parameters()
-                        .any(|param| conversion.replaces_value(param.number));
+                let parameters = self.cache.parameters(&id, self.generation);
                 AnalysableStatement {
                     offsets,
                     kind,
@@ -897,13 +908,11 @@ impl Document {
                 }
                 .with_function(function.as_deref().cloned())
                 .with_plpgsql(plpgsql_body)
-                .with_identifier_parameters(conversion.has_identifier_parameters)
-                // psql fills in the string of a `:'name'` when it runs the statement.
+                .with_identifier_parameters(parameters.identifier_parameters)
                 // Two arguments of a template that got the same placeholder are one parameter.
                 .with_unknown_values(
-                    self.touches_unknown_value(range)
-                        || !conversion.string_replacements.is_empty()
-                        || literal_placeholder
+                    parameters.unknown_values
+                        || self.touches_unknown_value(range)
                         || self
                             .preprocessed()
                             .is_some_and(|preprocessed| preprocessed.shares_names_in(range)),
@@ -913,6 +922,17 @@ impl Document {
             unparsable,
         }
     }
+}
+
+/// What the walks take of all statements of a document, in file order, see
+/// [`Document::document_walk_input`].
+pub(crate) struct DocumentWalkInput {
+    /// The statements that parse, in the order of [`Document::statements`].
+    pub stmts: Arc<[AnalysableStatement]>,
+    /// Why statements don't parse, see [`StatementWalkInput::syntax_error`].
+    pub syntax_errors: Vec<SyntaxDiagnostic>,
+    /// The top-level statements that don't parse.
+    pub unparsable: Vec<UnparsableStatement>,
 }
 
 /// What the walk takes of a statement, see [`Document::walk_input`].

@@ -90,12 +90,10 @@ impl TextChange {
         );
         let mut window = RESYNC_WINDOW_BYTES;
         loop {
-            let old_lexed = Lexer::new(old_rest)
-                .without_copy_data()
+            let old_lexed = Lexer::without_copy_data(old_rest)
                 .up_to(old_end + window)
                 .lex();
-            let new_lexed = Lexer::new(new_rest)
-                .without_copy_data()
+            let new_lexed = Lexer::without_copy_data(new_rest)
                 .up_to(new_end + window)
                 .lex();
             if let Some(lined_up) = Self::lined_up(&old_lexed, old_end, &new_lexed, new_end) {
