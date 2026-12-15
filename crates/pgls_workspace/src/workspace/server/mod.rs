@@ -796,13 +796,9 @@ impl WorkspaceServer {
             return Vec::new();
         };
         let request = self.editor_request(project_key, path, settings, snapshot, doc);
-        let (stmt_start, references) = self.references_at(&request, doc, position);
-        references
-            .iter()
-            .filter_map(|reference| {
-                code_actions::expand_star::expand_star_action(reference, content, stmt_start)
-            })
-            .collect()
+        self.references_at(&request, doc, position, |stmt, reference| {
+            code_actions::expand_star::expand_star_action(reference, stmt, content)
+        })
     }
 
     /// Check whether a file is a configuration file
