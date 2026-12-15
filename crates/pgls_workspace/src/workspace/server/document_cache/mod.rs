@@ -2,6 +2,8 @@
 //!
 //! - Per statement text: the parse results and the tree-sitter trees. An edit only drops what
 //!   was cached for the statements it removed, see [`DocumentCache::remove_statements`].
+//! - Per generation of the content: the walk input of all statements, which the analysis and the
+//!   editor features share, see [`DocumentCache::walk_input`].
 //! - Per [`CacheKey`]: what also depends on the settings and the database, like the analysis of
 //!   the document. It is dropped when the key changes. When the content changes, the analysis is
 //!   kept to resume the next one from, see [`LintCache`].
@@ -22,7 +24,7 @@ use pgls_query_ext::plpgsql_body::PlpgsqlBody;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{StatementId, analysis::DocumentAnalysis};
+use super::{StatementId, analysis::DocumentAnalysis, document::DocumentWalkInput};
 use crate::workspace::ProjectKey;
 
 mod budget;
@@ -33,7 +35,7 @@ mod walk;
 
 pub(crate) use budget::CacheBudget;
 pub(crate) use lint::{LintCache, LintContext, LintResumption};
-pub(crate) use parse::{Embedded, ParseResult};
+pub(crate) use parse::{Embedded, ParameterScan, ParseResult};
 use parse::{ParseEntries, PgQueryStore};
 use tree::TreeSitterStore;
 pub(crate) use walk::{ContentChange, MigrationContext, ResolvedStatement, WalkCache};
@@ -79,6 +81,7 @@ pub struct DocumentCacheStats {
 #[must_use]
 pub(crate) struct StaleEntries {
     analysis: Option<Arc<DocumentAnalysis>>,
+    walk_input: Option<Arc<DocumentWalkInput>>,
     walk: WalkCache,
     lint: LintCache,
     /// Only taken out by [`DocumentCache::clear`]: an edit drops the parse results and trees of
@@ -102,6 +105,7 @@ impl StaleEntries {
     /// away.
     pub(crate) fn drop_in_background(self) {
         if self.analysis.is_none()
+            && self.walk_input.is_none()
             && self.walk.is_empty()
             && self.lint.is_empty()
             && self.parses.is_empty()
@@ -201,6 +205,16 @@ pub(crate) struct DocumentCache {
     parses: PgQueryStore,
     trees: TreeSitterStore,
     keyed: Mutex<KeyedCaches>,
+    /// The walk input of the content of a generation, see [`Self::walk_input`]. Only that of the
+    /// current generation is kept.
+    walk_input: Mutex<Option<(u64, Arc<DocumentWalkInput>)>>,
+    /// Held while building the walk input, so that a request that needs it while another one
+    /// builds it waits for that instead of building it too. It isn't `walk_input`, so that an
+    /// edit doesn't wait for a build.
+    building_walk_input: Mutex<()>,
+    /// How often the walk input was built, to test that requests share it.
+    #[cfg(test)]
+    walk_input_builds: AtomicU64,
     /// Held while analysing, so that concurrent requests wait for one analysis. It isn't
     /// `keyed`: an edit takes that while it holds the documents, and an analysis checks whether
     /// the document changed, which needs the documents.
@@ -224,6 +238,10 @@ impl DocumentCache {
             parses: PgQueryStore::new(),
             trees: TreeSitterStore::new(),
             keyed: Mutex::default(),
+            walk_input: Mutex::default(),
+            building_walk_input: Mutex::default(),
+            #[cfg(test)]
+            walk_input_builds: AtomicU64::default(),
             analysing: Mutex::default(),
         }
     }
@@ -269,6 +287,7 @@ impl DocumentCache {
         };
         StaleEntries {
             analysis: None,
+            walk_input: None,
             walk: WalkCache::default(),
             lint: stale,
             parses: ParseEntries::default(),
@@ -305,6 +324,7 @@ impl DocumentCache {
         let keyed = std::mem::take(&mut *self.keyed.lock());
         StaleEntries {
             analysis: keyed.analysis,
+            walk_input: self.walk_input.lock().take().map(|(_, input)| input),
             walk: keyed.walk,
             lint: keyed.lint,
             parses: self.parses.take(),
@@ -374,6 +394,7 @@ impl DocumentCache {
         drop(keyed);
         StaleEntries {
             analysis: None,
+            walk_input: None,
             walk: stale,
             lint: LintCache::default(),
             parses: ParseEntries::default(),
@@ -381,6 +402,50 @@ impl DocumentCache {
         }
         .drop_in_background();
         result
+    }
+
+    /// The walk input of the content of `generation`. `build` builds it if it isn't cached, or
+    /// another request builds it, which this one waits for; `None` if it stopped early. It is
+    /// kept if `generation` is still the current one.
+    ///
+    /// Cost: an `Arc` clone if it is cached.
+    pub(crate) fn walk_input(
+        &self,
+        generation: u64,
+        build: impl FnOnce() -> Option<DocumentWalkInput>,
+    ) -> Option<Arc<DocumentWalkInput>> {
+        let cached = || {
+            self.walk_input
+                .lock()
+                .as_ref()
+                .filter(|(cached, _)| *cached == generation)
+                .map(|(_, input)| Arc::clone(input))
+        };
+        if let Some(input) = cached() {
+            return Some(input);
+        }
+        let building = self.building_walk_input.lock();
+        if let Some(input) = cached() {
+            return Some(input);
+        }
+        #[cfg(test)]
+        self.walk_input_builds.fetch_add(1, Ordering::Relaxed);
+        let input = Arc::new(build()?);
+        // Checked under the lock, so that an edit, which changes the generation before it takes
+        // the input out, either takes this one out or keeps it from being stored.
+        let mut cached = self.walk_input.lock();
+        if self.is_current(generation) {
+            *cached = Some((generation, Arc::clone(&input)));
+        }
+        drop(cached);
+        drop(building);
+        Some(input)
+    }
+
+    /// How often the walk input was built, see [`Self::walk_input`].
+    #[cfg(test)]
+    pub(crate) fn walk_input_builds(&self) -> u64 {
+        self.walk_input_builds.load(Ordering::Relaxed)
     }
 
     /// Whether `generation` is the generation of the content the caches are for.
@@ -397,6 +462,9 @@ impl DocumentCache {
         self.generation.store(generation, Ordering::Release);
         StaleEntries {
             analysis: keyed.analysis.take(),
+            // After the generation changed, so that a build of the previous one isn't kept, see
+            // `Self::walk_input`.
+            walk_input: self.walk_input.lock().take().map(|(_, input)| input),
             walk: keyed.walk.content_changed(change),
             lint: keyed.lint.content_changed(change),
             parses: ParseEntries::default(),
@@ -408,6 +476,13 @@ impl DocumentCache {
     pub(crate) fn parse(&self, id: &StatementId, generation: u64) -> Arc<ParseResult> {
         self.parses
             .get_or_cache_ast(id, || self.is_current(generation))
+    }
+
+    /// What the scan of the statement `id` for client-side parameters found, see
+    /// [`PgQueryStore::get_or_cache_parameters`].
+    pub(crate) fn parameters(&self, id: &StatementId, generation: u64) -> ParameterScan {
+        self.parses
+            .get_or_cache_parameters(id, || self.is_current(generation))
     }
 
     /// The body of the PL/pgSQL function that `id` creates, or of the PL/pgSQL `DO` block it is,

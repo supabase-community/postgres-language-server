@@ -156,7 +156,7 @@ fn assert_lint(
     let is_typecheck = group == pgls_analyser::TYPECHECK_GROUP;
     let diagnostics = analyser
         .analyse(pgls_analyser::AnalyserParams {
-            stmts,
+            stmts: stmts.into(),
             catalog_base: (!test.no_catalog)
                 .then(|| std::sync::Arc::new(pgls_catalog::CatalogBase::empty())),
             search_path: vec!["public".into()],

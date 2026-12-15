@@ -17,11 +17,11 @@
 use std::time::{Duration, Instant};
 
 use pgls_analyse::RuleCategories;
-use pgls_configuration::{PartialConfiguration, database::PartialDatabaseConfiguration};
+use pgls_configuration::{Merge, PartialConfiguration, database::PartialDatabaseConfiguration};
 use pgls_fs::PgLSPath;
 use pgls_workspace::{
     Workspace,
-    features::diagnostics::PullFileDiagnosticsParams,
+    features::{diagnostics::PullFileDiagnosticsParams, on_hover::OnHoverParams},
     workspace::{
         ChangeFileParams, OpenFileParams, ProjectKey, RegisterProjectFolderParams,
         UpdateSettingsParams, server::WorkspaceServer,
@@ -76,11 +76,16 @@ impl Timing {
                 real_path: None,
             })
             .unwrap();
-        let mut configuration: PartialConfiguration =
+        let mut configuration = PartialConfiguration::init();
+        configuration.merge_with(
             serde_json::from_str(&format!(r#"{{ "files": {{ "maxSize": {} }} }}"#, u64::MAX))
-                .unwrap();
-        configuration.db = Some(PartialDatabaseConfiguration {
-            database: Some(database.to_string()),
+                .unwrap(),
+        );
+        configuration.merge_with(PartialConfiguration {
+            db: Some(PartialDatabaseConfiguration {
+                database: Some(database.to_string()),
+                ..Default::default()
+            }),
             ..Default::default()
         });
         workspace
@@ -128,9 +133,25 @@ impl Timing {
             .len()
     }
 
+    /// Hovers on the column `note` of the `update` at or after `offset`, the statement that the
+    /// keystrokes edit, and returns how many hover results there were.
+    fn hover(&self, offset: usize) -> usize {
+        let at = offset + self.content[offset..].find("set note").unwrap() + "set ".len();
+        self.workspace
+            .on_hover(OnHoverParams {
+                project_key: self.project_key,
+                path: self.path.clone(),
+                position: u32::try_from(at).unwrap().into(),
+                generation: None,
+            })
+            .unwrap()
+            .into_iter()
+            .count()
+    }
+
     /// Types a character into the string literal `'y'` of the `update` at or after `offset`,
-    /// and returns how long the diagnostics took after it.
-    fn keystroke(&mut self, offset: usize) -> Duration {
+    /// and returns how long the diagnostics took after it, and then hover after them.
+    fn keystroke(&mut self, offset: usize) -> (Duration, Duration) {
         let at = offset + self.content[offset..].find("note = 'y").unwrap() + "note = 'y".len();
         self.content.insert(at, 'y');
         self.version += 1;
@@ -144,7 +165,10 @@ impl Timing {
             .unwrap();
         let start = Instant::now();
         self.pull();
-        start.elapsed()
+        let diagnostics = start.elapsed();
+        let start = Instant::now();
+        assert!(self.hover(offset) > 0, "hover shows the column");
+        (diagnostics, start.elapsed())
     }
 }
 
@@ -168,14 +192,16 @@ async fn edit_diagnostics_timing(test_db: PgPool) {
                 let mut timing = Timing::open(&database, content.clone());
                 let offset = (content.len() as f64 * fraction) as usize;
                 let offset = content[..offset].rfind('\n').map_or(0, |line| line + 1);
-                let first = timing.keystroke(offset);
-                let mut rest: Vec<Duration> =
-                    (0..KEYSTROKES).map(|_| timing.keystroke(offset)).collect();
+                let (first, _) = timing.keystroke(offset);
+                let (mut rest, mut hovers): (Vec<Duration>, Vec<Duration>) =
+                    (0..KEYSTROKES).map(|_| timing.keystroke(offset)).unzip();
                 rest.sort_unstable();
+                hovers.sort_unstable();
                 eprintln!(
-                    "{lines:>6} lines, {name:<6}: first keystroke {:>7.1} ms, next ones (median) {:>7.1} ms",
+                    "{lines:>6} lines, {name:<6}: first keystroke {:>7.1} ms, next ones (median) {:>7.1} ms, hover after them (median) {:>6.1} ms",
                     first.as_secs_f64() * 1e3,
                     rest[KEYSTROKES / 2].as_secs_f64() * 1e3,
+                    hovers[KEYSTROKES / 2].as_secs_f64() * 1e3,
                 );
             }
         }
