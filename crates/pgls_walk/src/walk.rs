@@ -57,8 +57,10 @@ pub const STOP_CHECK_INTERVAL: usize = 64;
 #[derive(Clone)]
 pub struct WalkState {
     at: TextSize,
-    /// The start of the migration section that `at` is in, or zero before the first section.
-    section_start: TextSize,
+    /// The start of the migration section that `at` is in, or `None` before the first section.
+    /// Not zero there: a section can start at zero, after an edit that removes the statements
+    /// before its marker, and the state before it has no transaction mode of a section.
+    section_start: Option<TextSize>,
     catalog: Catalog,
     session: Session,
     /// In a down section, the catalog after the up sections before it.
@@ -79,17 +81,13 @@ impl WalkState {
     /// walk stopped. A marker inserted right before the statement changes that, even though the
     /// text before the statement's old start is the same.
     pub fn fits(&self, sections: &[Unit]) -> bool {
-        section_start(sections, self.at) == self.section_start
+        let section_start = sections
+            .iter()
+            .take_while(|section| section.range.start() <= self.at)
+            .last()
+            .map(|section| section.range.start());
+        section_start == self.section_start
     }
-}
-
-/// The start of the section that `offset` is in, or zero before the first section.
-fn section_start(sections: &[Unit], offset: TextSize) -> TextSize {
-    sections
-        .iter()
-        .take_while(|section| section.range.start() <= offset)
-        .last()
-        .map_or(TextSize::from(0), |section| section.range.start())
 }
 
 pub struct Walk {
@@ -186,7 +184,8 @@ pub fn walk_statements(
                     .position(|stmt| stmt.range.start() >= from.at)
                     .unwrap_or(unit.stmts.len());
                 debug_assert_eq!(
-                    from.section_start, unit.start,
+                    from.section_start,
+                    unit.section.map(|section| section.range.start()),
                     "the state fits the sections"
                 );
                 if let Some(up_catalog) = from.up_catalog {
@@ -276,7 +275,7 @@ pub fn walk_statements(
                      implicit_block: Option<TextSize>,
                      catalog_functions: &CatalogFunctions| WalkState {
             at,
-            section_start: unit.start,
+            section_start: unit.section.map(|section| section.range.start()),
             catalog: file_context.catalog().clone(),
             session: file_context.session().clone(),
             up_catalog: is_down.then(|| catalog.clone()),
@@ -1279,6 +1278,53 @@ mod tests {
         assert!(resumed.iter().any(|(.., looked_ahead)| *looked_ahead));
     }
 
+    /// A state before the first section doesn't fit a section that starts at the same offset,
+    /// as after an edit that removes the statements before the marker of the first section:
+    /// the statement after it runs in the section's transaction.
+    #[test]
+    fn a_state_before_the_sections_does_not_fit_a_section_at_its_offset() {
+        let sql = "vacuum a;";
+        let range = TextRange::up_to(TextSize::of(sql));
+        let stmts = [AnalysableStatement::new(
+            pgls_query::parse(sql)
+                .ok()
+                .and_then(|parsed| parsed.into_root())
+                .unwrap(),
+            range,
+        )
+        .with_sql(sql)];
+        let at = TextSize::from(0);
+        let state = walk_statements(
+            WalkParams {
+                stmts: &stmts,
+                unparsable: &[],
+                statement_ranges: &[range],
+                catalog_base: None,
+                search_path: &["public".into()],
+                sections: &[],
+                end: TextSize::of(sql),
+                best_effort: false,
+                from: None,
+                checkpoints: &[at],
+                resolve: Default::default(),
+                should_stop: &|| false,
+            },
+            |_, _| {},
+        )
+        .checkpoints
+        .pop()
+        .unwrap();
+        assert_eq!(state.at(), at);
+        assert!(state.fits(&[]));
+        let section = Unit {
+            range,
+            direction: Direction::Up,
+            transaction: true,
+            queries: Vec::new(),
+        };
+        assert!(!state.fits(&[section]));
+    }
+
     #[test]
     fn relations_from_queries_get_the_columns_of_the_resolution() {
         let columns = |catalog: &pgls_catalog::Catalog, name: &str| {
@@ -1946,7 +1992,7 @@ select * from missing_c;";
             ("public", "log_row", "plpgsql", Some(&log_row)),
             ("pg_catalog", "now", "internal", None),
         ]);
-        // Each call reads the body of `log_row` again.
+        // Each call looks up `log_row`, whose body the walk reads once.
         LinearTime::new(
             "walking calls to database functions",
             |statements| {
