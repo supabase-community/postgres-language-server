@@ -2772,6 +2772,44 @@ VALUES
         }
     }
 
+    /// An `insert` after `AS` is a column label, which makes the statement a SELECT INTO, so the
+    /// `select` after it starts a statement, also in a view or a prepared statement. Only the
+    /// `AS` of `PREPARE p AS` comes before an INSERT. Found by the `splitter_vs_parser` fuzz
+    /// target.
+    #[test]
+    fn select_after_an_insert_that_is_a_column_label() {
+        for (first, next) in [
+            (
+                "SELECT unistr('wrong: \\db99\\0061')as\nINSERT INTO combocidtest",
+                "SELECT 1 LIMIT 0;",
+            ),
+            ("select 1 as insert into t", "with x as (select 1) select 2"),
+            ("create view v as select 1 as insert into t", "select"),
+            ("prepare p as select 1 as insert into t", "select"),
+            (
+                "prepare p as with x as (select 1) select 1 as insert into t",
+                "select",
+            ),
+            (
+                "prepare p as insert into t select 1 as insert into u",
+                "select",
+            ),
+            ("select t.as insert into u", "select"),
+        ] {
+            Tester::from(format!("{first}\n{next}").as_str())
+                .expect_statements(vec![first, next])
+                .assert_no_errors();
+        }
+        for sql in [
+            "prepare p as insert into t\nselect 1",
+            "prepare p (int) as\n  insert into t select $1",
+        ] {
+            Tester::from(sql)
+                .expect_statements(vec![sql])
+                .assert_no_errors();
+        }
+    }
+
     /// Once a keyword after an operand starts a statement, a later one can be an operand of a
     /// statement after it: the `with` after `.` starts a statement, but the `insert` after `%`
     /// is a column of the `SELECT INTO`. Found by the `splitter_vs_parser` fuzz target.

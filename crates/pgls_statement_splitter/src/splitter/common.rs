@@ -321,8 +321,9 @@ impl Splitter<'_> {
     /// [`Splitter::statement_start`]. `statement` is the keyword the statement starts with, or
     /// `SCHEMA` for `CREATE SCHEMA`.
     pub(crate) fn unknown(&mut self, statement: SyntaxKind) -> SplitterResult {
-        // The statements the rest is in: `statement`, and `INSERT` once an `INSERT INTO` is
-        // skipped, e.g. in `PREPARE p AS INSERT INTO ...`, whose query may follow.
+        // The statements the rest is in: `statement`, or the statement of `PREPARE p AS` once it
+        // starts, and `INSERT` once an `INSERT INTO` is skipped, e.g. in `PREPARE p AS INSERT
+        // INTO ...`, whose query may follow.
         let mut within = [statement; 2];
         // Set by CTEs in a statement that takes a query, e.g. `PREPARE p AS WITH ...`: the
         // statement after the CTEs is that query.
@@ -420,6 +421,11 @@ impl Splitter<'_> {
                             cte_query = true;
                         } else if start.query {
                             cte_query = false;
+                        }
+                        // The statement of `PREPARE p AS` starts, so the rest is in it, where an
+                        // `AS` comes before a column label, see [`Splitter::statement_start`].
+                        if within.contains(&SyntaxKind::PREPARE_KW) {
+                            within = [kind; 2];
                         }
                         if kind == SyntaxKind::INSERT_KW && self.look_ahead() == SyntaxKind::INTO_KW
                         {

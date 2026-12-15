@@ -10,10 +10,13 @@
 //! splitter that the same pair on its own isn't (#1767). So is a SELECT in parentheses where a
 //! `(` can also open a list, like `EXPLAIN (TABLE a)`: the pairs only reach `select_with_parens`
 //! with its shortest SELECT inside, so the sentence of each rule that is a SELECT is put there.
+//! The sentences put a keyword only in the shortest context of its rule, never the splitter's
+//! statement keywords as a name before the token that makes one a statement start, like the
+//! column label in `select 1 as insert into a`, a SELECT INTO: those are put in too.
 
 use pgls_pretty_print::normalize_ast;
 use pgls_query::{LrParser, NodeEnum, RuleSentence};
-use pgls_statement_splitter::split;
+use pgls_statement_splitter::{SplitResult, split};
 
 /// The statement put after each sentence without a `;`.
 const STATEMENT_AFTER: &str = "select 1";
@@ -25,6 +28,23 @@ const STATEMENT_AFTER: &str = "select 1";
 /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12269
 /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12868
 const PARENTHESISED_QUERY_PLACES: [&str; 3] = ["explain", "insert into a", "with a as (select)"];
+
+/// The places of a name, with `{}` for it, that the splitter's statement keywords are put in: a
+/// column label and a table alias, with `AS` and without, also in the query of a view and of a
+/// prepared statement, where an `AS` comes before the query too.
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12107
+const NAME_PLACES: [&str; 6] = [
+    "select 1 as {}",
+    "select 1 {}",
+    "select from a as {}",
+    "select from a {}",
+    "create view a as select 1 as {}",
+    "prepare a as select 1 as {}",
+];
+
+/// The tokens put after a statement keyword in each of [`NAME_PLACES`]: those that make it a
+/// statement start, `INSERT INTO`, `DELETE FROM`, `UPDATE [ONLY] name [SET]`, and none.
+const AFTER_NAME: [&str; 5] = ["into a", "from a", "only a", "a set a = 1", ""];
 
 /// How many texts per finding the report shows, the shortest first.
 const REPORTED_TEXTS_MAX: usize = 20;
@@ -51,6 +71,19 @@ fn the_splitter_cuts_sentences_of_every_rule_like_the_parser() {
     sentences.extend(LrParser::rule_pair_sentences());
     sentences.extend(LrParser::keyword_list_sentences());
     sentences.extend(LrParser::nested_pair_sentences());
+    for keyword in SplitResult::statement_keywords() {
+        let keyword = keyword.description().trim_matches('"').to_ascii_lowercase();
+        for place in NAME_PLACES {
+            for after in AFTER_NAME {
+                sentences.push(RuleSentence {
+                    rule: format!("{keyword} as a name"),
+                    sql: format!("{} {after}", place.replace("{}", &keyword))
+                        .trim_end()
+                        .to_owned(),
+                });
+            }
+        }
+    }
     let mut cut = Vec::new();
     let mut missed = Vec::new();
     for RuleSentence { rule, sql } in &sentences {
