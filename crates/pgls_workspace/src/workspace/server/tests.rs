@@ -6941,9 +6941,9 @@ async fn test_code_actions_expand_star(test_db: PgPool) {
     assert!(expand_actions("* */").is_empty());
 }
 
-/// In `'...'` and `E'...'` bodies, whose text isn't the source text, the `*` is replaced at its
-/// place in the file, also after escaped quotes, and the columns are written as the body quotes
-/// them. A `$$` body takes them as they are.
+/// In `'...'`, `E'...'` and `U&'...'` bodies, whose text isn't the source text, the `*` is
+/// replaced at its place in the file, also after escapes, and the columns are written as the body
+/// quotes them. A `$$` body takes them as they are.
 #[pgls_test_utils::db_test]
 async fn test_code_actions_expand_star_in_quoted_bodies(test_db: PgPool) {
     let mut conf = PartialConfiguration::init();
@@ -6964,7 +6964,7 @@ async fn test_code_actions_expand_star_in_quoted_bodies(test_db: PgPool) {
         get_test_workspace(Some(conf)).expect("Unable to create test workspace");
 
     let path = PgLSPath::new("test.sql");
-    let content = r#"create table star_quoted (id int, "Mixed Case" text, "it's" text, "a\b" text);
+    let content = r#"create table star_quoted (id int, "Mixed Case" text, "it's" text, "a\b" text, "c!d" text);
 create function quoted_sql() returns setof record language sql
 as 'select ''x'' as tag, * from star_quoted';
 create function quoted_plpgsql() returns void language plpgsql as '
@@ -6977,6 +6977,14 @@ create function escaped_plpgsql() returns void language plpgsql as E'
 begin
   perform \'c\', * from star_quoted;
 end';
+create function unicode_plpgsql() returns void language plpgsql as U&'
+begin
+  perform ''\00e9'', * from star_quoted;
+end';
+create function uescape_plpgsql() returns void language plpgsql as U&'
+begin
+  perform ''!00e9'', * from star_quoted;
+end' uescape '!';
 create function dollar_plpgsql() returns void language plpgsql as $$
 begin
   perform 'd', * from star_quoted;
@@ -7021,7 +7029,7 @@ end $$;
         edits,
         [vec![RangeEdit {
             range,
-            new_text: r#"id, "Mixed Case", "it''s", "a\b""#.into(),
+            new_text: r#"id, "Mixed Case", "it''s", "a\b", "c!d""#.into(),
         }]]
     );
     let (edits, range) = expand_edits("''b'' || label, ");
@@ -7029,7 +7037,7 @@ end $$;
         edits,
         [vec![RangeEdit {
             range,
-            new_text: r#"id, "Mixed Case", "it''s", "a\b""#.into(),
+            new_text: r#"id, "Mixed Case", "it''s", "a\b", "c!d""#.into(),
         }]]
     );
     let (edits, range) = expand_edits(r"\'c\', ");
@@ -7037,7 +7045,23 @@ end $$;
         edits,
         [vec![RangeEdit {
             range,
-            new_text: r#"id, "Mixed Case", "it''s", "a\\b""#.into(),
+            new_text: r#"id, "Mixed Case", "it''s", "a\\b", "c!d""#.into(),
+        }]]
+    );
+    let (edits, range) = expand_edits(r"''\00e9'', ");
+    assert_eq!(
+        edits,
+        [vec![RangeEdit {
+            range,
+            new_text: r#"id, "Mixed Case", "it''s", "a\\b", "c!d""#.into(),
+        }]]
+    );
+    let (edits, range) = expand_edits("''!00e9'', ");
+    assert_eq!(
+        edits,
+        [vec![RangeEdit {
+            range,
+            new_text: r#"id, "Mixed Case", "it''s", "a\b", "c!!d""#.into(),
         }]]
     );
     let (edits, range) = expand_edits("'d', ");
@@ -7045,7 +7069,7 @@ end $$;
         edits,
         [vec![RangeEdit {
             range,
-            new_text: r#"id, "Mixed Case", "it's", "a\b""#.into(),
+            new_text: r#"id, "Mixed Case", "it's", "a\b", "c!d""#.into(),
         }]]
     );
 }
