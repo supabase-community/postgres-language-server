@@ -12,13 +12,12 @@ use pgls_fs::PgLSPath;
 use pgls_resolve::{ColumnSource, FunctionContext, PlpgsqlSymbol, Reference};
 use pgls_text_size::{TextRange, TextSize};
 use pgls_walk::{
-    AnalysableStatement, AnalysedFileContext, CollectReferences, ResolveOptions,
-    STOP_CHECK_INTERVAL, Unit, WalkParams,
+    AnalysableStatement, AnalysedFileContext, CollectReferences, ResolveOptions, Unit, WalkParams,
 };
 
 use super::{
     WorkspaceServer,
-    document::{Document, DocumentStatement, StatementWalkInput},
+    document::{Document, DocumentStatement},
     document_cache::{CacheKey, MigrationContext, ResolvedStatement, WalkCache},
 };
 use crate::settings::Settings;
@@ -127,11 +126,12 @@ impl WorkspaceServer {
     /// resumes or ends. The first statement that looks at the statements after it is recorded,
     /// see [`WalkCache::record_lookahead`].
     ///
-    /// Cost: O(statements) parse-cache lookups for the walk input, like lint's, O(statements
-    /// between the checkpoint and `end`) for the walk, plus a copy of the catalog's maps for each
-    /// checkpoint recorded. At 20k top-level statements (40k lines, release build), the input
-    /// takes about 20 ms and a walk resumed at the edited statement about 3 ms, against about
-    /// 300 ms for a walk from the start. A request whose result is cached doesn't walk.
+    /// Cost: the walk input, built once per edit and shared with the analysis, see
+    /// [`Document::document_walk_input`], O(statements between the checkpoint and `end`) for
+    /// the walk, plus a copy of the catalog's maps for each checkpoint recorded. At 20k top-level
+    /// statements (40k lines, release build), building the input takes about 20 ms, and a walk
+    /// resumed at the edited statement about 3 ms, against about 300 ms for a walk from the
+    /// start. A request whose result is cached doesn't walk.
     fn walk(
         &self,
         request: &EditorRequest,
@@ -162,26 +162,10 @@ impl WorkspaceServer {
         let checkpoints: Vec<TextSize> = edit_at.into_iter().chain([request_at]).collect();
         let from = request.with_walk(doc, |walk| walk.checkpoint_before(request_at, sections));
 
-        let mut stmts = Vec::new();
-        let mut unparsable = Vec::new();
+        let input = doc.document_walk_input(&should_stop)?;
+        let stmts = &input.stmts;
+        let unparsable = &input.unparsable;
         let walk_start = from.as_ref().map_or(TextSize::from(0), |from| from.at());
-        let visited = |at: TextSize| walk_start <= at && at < end;
-        for (i, stmt) in doc.statements().enumerate() {
-            if (i + 1).is_multiple_of(STOP_CHECK_INTERVAL) && should_stop() {
-                return None;
-            }
-            let StatementWalkInput {
-                analysable: stmt,
-                unparsable: skipped,
-                ..
-            } = if visited(stmt.range().start()) {
-                doc.walk_input(stmt)
-            } else {
-                doc.unvisited_walk_input(stmt)
-            };
-            stmts.extend(stmt);
-            unparsable.extend(skipped);
-        }
         // The statements that the walk visits.
         let visited_stmts = stmts.partition_point(|stmt| stmt.range.start() < walk_start)
             ..stmts.partition_point(|stmt| stmt.range.start() < end);
@@ -190,7 +174,9 @@ impl WorkspaceServer {
             visited_stmts.len()
                 + unparsable
                     .iter()
-                    .filter(|skipped| visited(skipped.range.start()))
+                    .filter(|skipped| {
+                        walk_start <= skipped.range.start() && skipped.range.start() < end
+                    })
                     .count(),
             std::sync::atomic::Ordering::Relaxed,
         );
@@ -208,8 +194,8 @@ impl WorkspaceServer {
 
         let walk = pgls_walk::walk_statements(
             WalkParams {
-                stmts: &stmts,
-                unparsable: &unparsable,
+                stmts,
+                unparsable,
                 statement_ranges: ranges,
                 catalog_base: Some(self.catalog_base(&request.snapshot)),
                 search_path: &request.snapshot.expand_search_path(&search_path),
@@ -254,9 +240,8 @@ impl WorkspaceServer {
                 cache.record_lookahead(at);
             }
         });
-        stmts.truncate(visited_stmts.end);
-        stmts.drain(..visited_stmts.start);
-        Some((walk.catalog, stmts))
+        let visited = stmts.get(visited_stmts).unwrap_or_default().to_vec();
+        Some((walk.catalog, visited))
     }
 
     /// The statements of the top-level statements that intersect `range` and start before its
@@ -493,29 +478,27 @@ impl WorkspaceServer {
         })
     }
 
-    /// The references whose span contains `position`, in the innermost statement at `position`
-    /// (the body of a SQL function rather than its `CREATE FUNCTION`). Their spans are relative
-    /// to the start of that statement, which is returned with them. Empty if the statement's
-    /// text isn't the source text, like a function body with escaped quotes, since the spans
-    /// would then not point into the document.
-    pub(super) fn references_at(
+    /// `f` of each reference whose span contains `position`, in the innermost statement at
+    /// `position` (the body of a SQL function rather than its `CREATE FUNCTION`), with that
+    /// statement. Spans are in the statement text, which [`AnalysableStatement::document_range`]
+    /// maps to the document, also in a function body with escaped quotes.
+    pub(super) fn references_at<T>(
         &self,
         request: &EditorRequest,
         doc: &Document,
         position: TextSize,
-    ) -> (TextSize, Vec<Reference>) {
+        mut f: impl FnMut(&AnalysableStatement, &Reference) -> Option<T>,
+    ) -> Vec<T> {
         let resolved = self.resolved_statements(request, doc, TextRange::empty(position));
         let Some(innermost) = resolved
             .iter()
             .flat_map(|statements| statements.iter())
             .rfind(|resolved| resolved.stmt.range.contains(position))
-            .filter(|resolved| resolved.stmt.offsets.is_verbatim())
         else {
-            return (TextSize::default(), Vec::new());
+            return Vec::new();
         };
-        let start = innermost.stmt.range.start();
-        let position = position - start;
-        let references = innermost
+        let position = innermost.stmt.statement_offset(position);
+        innermost
             .references
             .iter()
             .filter(|reference| {
@@ -523,9 +506,8 @@ impl WorkspaceServer {
                     .span()
                     .is_some_and(|span| span.contains_inclusive(position))
             })
-            .cloned()
-            .collect();
-        (start, references)
+            .filter_map(|reference| f(&innermost.stmt, reference))
+            .collect()
     }
 
     /// The variable, parameter or label of the PL/pgSQL function at `position` that the name at

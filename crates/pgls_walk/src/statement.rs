@@ -7,7 +7,7 @@ use pgls_query_ext::plpgsql_body::PlpgsqlBody;
 use pgls_resolve::FunctionContext;
 use pgls_text_size::{TextRange, TextSize};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AnalysableStatement {
     /// Shared with the workspace's cache of parsed statements, so that analysing a file doesn't
     /// copy every statement's tree.

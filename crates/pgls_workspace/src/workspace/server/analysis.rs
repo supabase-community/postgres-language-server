@@ -4,8 +4,8 @@ use std::{borrow::Cow, path::Path, sync::Arc, time::Duration};
 
 use pgls_analyse::{AnalysisFilter, RuleCategories, RuleCategoriesBuilder, RuleFilter};
 use pgls_analyser::{
-    Analyser, AnalyserConfig, AnalyserParams, AnalysisCheckpoint, AnalysisResult, Direction,
-    FileKind, LinterDiagnostic, Lookahead, STOP_CHECK_INTERVAL,
+    AnalysableStatement, Analyser, AnalyserConfig, AnalyserParams, AnalysisCheckpoint,
+    AnalysisResult, Direction, FileKind, LinterDiagnostic, Lookahead,
 };
 use pgls_configuration::RuleSelector;
 use pgls_fs::PgLSPath;
@@ -16,7 +16,7 @@ use pgls_text_size::{TextRange, TextSize};
 
 use super::{
     WorkspaceServer,
-    document::{Document, StatementWalkInput},
+    document::Document,
     document_cache::{LintContext, LintResumption, MigrationContext},
 };
 use crate::{
@@ -294,34 +294,38 @@ impl WorkspaceServer {
                 .any(|section| section.contains(range.start()))
         };
 
-        let mut analysable_stmts = vec![];
-        let mut syntax_diagnostics = vec![];
-        let mut unparsable = vec![];
+        let input = doc.document_walk_input(should_stop)?;
         // The walk only visits the statements from where it resumes, but those before it are
         // still looked at, see `WalkParams::from`.
-        let resumes_at = resumption
-            .as_ref()
-            .map_or(TextSize::from(0), |resumption| resumption.from.at());
-        for (i, stmt) in doc.statements().enumerate() {
-            if (i + 1).is_multiple_of(STOP_CHECK_INTERVAL) && should_stop() {
-                return None;
-            }
-            let StatementWalkInput {
-                analysable,
-                syntax_error,
-                unparsable: unparsable_stmt,
-            } = if stmt.range().start() < resumes_at {
-                doc.unvisited_walk_input(stmt)
-            } else {
-                #[cfg(test)]
-                self.analysed_statements
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                doc.walk_input(stmt)
-            };
-            analysable_stmts.extend(analysable.filter(|stmt| !is_skipped(stmt.range)));
-            syntax_diagnostics.extend(syntax_error);
-            unparsable.extend(unparsable_stmt.filter(|stmt| !is_skipped(stmt.range)));
+        #[cfg(test)]
+        {
+            let resumes_at = resumption
+                .as_ref()
+                .map_or(TextSize::from(0), |resumption| resumption.from.at());
+            self.analysed_statements.fetch_add(
+                doc.statements()
+                    .filter(|stmt| stmt.range().start() >= resumes_at)
+                    .count(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
+        let analysable_stmts: Arc<[AnalysableStatement]> = if skipped_sections.is_empty() {
+            Arc::clone(&input.stmts)
+        } else {
+            input
+                .stmts
+                .iter()
+                .filter(|stmt| !is_skipped(stmt.range))
+                .cloned()
+                .collect()
+        };
+        let syntax_diagnostics = input.syntax_errors.clone();
+        let unparsable = input
+            .unparsable
+            .iter()
+            .filter(|stmt| !is_skipped(stmt.range))
+            .cloned()
+            .collect();
 
         let (from, previous) = match resumption {
             Some(LintResumption { previous, from }) => (Some(from), Some(previous)),

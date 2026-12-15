@@ -464,9 +464,49 @@ pub struct OperatorInfo {
     pub kind: OperatorKind,
     pub left: Option<TypeId>,
     pub right: Option<TypeId>,
+    /// `None` for a shell operator, which has no function yet. Postgres rejects its use.
     pub result: Option<TypeId>,
     /// The volatility of the operator's function. `None` when unknown.
     pub volatility: Option<Behavior>,
+}
+
+impl OperatorInfo {
+    /// Whether the operator has exactly these argument types. `left` is `None` for a prefix
+    /// operator.
+    pub(crate) fn has_arguments(&self, left: Option<&TypeId>, right: &TypeId) -> bool {
+        self.left.as_ref() == left && self.right.as_ref() == Some(right)
+    }
+
+    /// Whether both have the same schema, name and argument types, the `OPERNAMENSP` key that
+    /// Postgres looks operators up by. A schema has one operator for each.
+    pub(crate) fn is_same_operator(&self, other: &Self) -> bool {
+        self.schema == other.schema
+            && self.name == other.name
+            && self.left == other.left
+            && self.right == other.right
+    }
+
+    /// A shell operator, made by [`OperatorShellMake`] for a commutator or negator that doesn't
+    /// exist.
+    ///
+    /// [`OperatorShellMake`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_operator.c#L193
+    pub(crate) fn shell(schema: String, name: String, left: Option<TypeId>, right: TypeId) -> Self {
+        Self {
+            // Not an oid of a built-in operator.
+            oid: 0,
+            schema,
+            name,
+            kind: if left.is_some() {
+                OperatorKind::Infix
+            } else {
+                OperatorKind::Prefix
+            },
+            left,
+            right: Some(right),
+            result: None,
+            volatility: None,
+        }
+    }
 }
 
 /// A cast implementation from pg_cast.

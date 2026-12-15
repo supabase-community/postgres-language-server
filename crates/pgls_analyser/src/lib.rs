@@ -108,7 +108,9 @@ pub fn replacement_of_removed_id(id: &str) -> Option<String> {
 
 #[derive(Default)]
 pub struct AnalyserParams {
-    pub stmts: Vec<AnalysableStatement>,
+    /// The statements of the file, shared with the caller, like the workspace's cache of what the
+    /// walks over a document take of it.
+    pub stmts: Arc<[AnalysableStatement]>,
     /// The top-level statements that don't parse, in file order. Once one of them may have
     /// changed the catalog, nothing is known to be missing.
     pub unparsable: Vec<UnparsableStatement>,
@@ -827,7 +829,7 @@ mod tests {
                 .with_function(function);
             analyser
                 .analyse(crate::AnalyserParams {
-                    stmts: vec![stmt],
+                    stmts: vec![stmt].into(),
                     ..Default::default()
                 })
                 .diagnostics
@@ -869,7 +871,7 @@ mod tests {
 
         let results = analyser
             .analyse(crate::AnalyserParams {
-                stmts: vec![AnalysableStatement::new(ast.into_root().unwrap(), range)],
+                stmts: vec![AnalysableStatement::new(ast.into_root().unwrap(), range)].into(),
                 ..Default::default()
             })
             .diagnostics;
@@ -958,7 +960,7 @@ create function g() returns void language plpgsql as 'begin perform ''x'' || mis
             },
         });
         let result = analyser.analyse(crate::AnalyserParams {
-            stmts,
+            stmts: stmts.into(),
             catalog_base: Some(regress_catalog()),
             search_path: vec!["public".into()],
             typecheck: true,
@@ -1102,12 +1104,66 @@ end $$",
                 });
                 let started = CpuTime::now();
                 let result = analyser.analyse(crate::AnalyserParams {
-                    stmts,
+                    stmts: stmts.into(),
                     search_path: vec!["public".into()],
                     ..Default::default()
                 });
                 let elapsed = started.elapsed();
                 assert_eq!(result.diagnostics.len(), *reads);
+                elapsed
+            },
+        )
+        .assert();
+    }
+
+    /// `noUnassignedRecord` checks each default that reads a field of a record and each
+    /// `RETURN NEXT` of a record like a read of its field: a `NULL` assigned last is found by a
+    /// binary search.
+    #[test]
+    fn defaults_and_returned_records_are_checked_in_linear_time() {
+        use pgls_text_size::TextSize;
+
+        LinearTime::new(
+            "following the defaults and returns of a record",
+            |uses| {
+                let sql = format!(
+                    "create function f() returns setof record language plpgsql as $$
+declare
+  r record;
+{}begin
+  select 1 as id into r;
+{}end $$",
+                    (0..uses)
+                        .map(|i| format!("  x{i} int := r.id;\n"))
+                        .collect::<String>(),
+                    "  r := null;\n  return next r;\n".repeat(uses)
+                );
+                (uses, sql)
+            },
+            |(uses, sql)| {
+                // The analyser takes the statements, so each run parses them again.
+                let range = TextRange::at(TextSize::from(0), TextSize::of(sql.as_str()));
+                let root = pgls_query::parse(sql).unwrap().into_root().unwrap();
+                let body = AnalysableStatement::function_body(&root, sql, range);
+                let mut stmts = vec![AnalysableStatement::new(root, range).with_sql(sql)];
+                stmts.extend(body);
+                let rule_filter = RuleFilter::Rule("correctness", "noUnassignedRecord");
+                let options = LinterOptions::default();
+                let analyser = Analyser::new(crate::AnalyserConfig {
+                    options: &options,
+                    filter: AnalysisFilter {
+                        enabled_rules: Some(slice::from_ref(&rule_filter)),
+                        ..Default::default()
+                    },
+                });
+                let started = CpuTime::now();
+                let result = analyser.analyse(crate::AnalyserParams {
+                    stmts: stmts.into(),
+                    search_path: vec!["public".into()],
+                    ..Default::default()
+                });
+                let elapsed = started.elapsed();
+                assert_eq!(result.diagnostics.len(), 2 * *uses);
                 elapsed
             },
         )
@@ -1157,7 +1213,7 @@ end $$;\n"
         });
         let started = CpuTime::now();
         let result = analyser.analyse(crate::AnalyserParams {
-            stmts,
+            stmts: stmts.into(),
             catalog_base: Some(catalog_base.clone()),
             search_path: vec!["public".into()],
             typecheck: true,

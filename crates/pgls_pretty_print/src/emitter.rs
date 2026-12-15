@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
-use pgls_query::protobuf::{PLpgSqlDatum, PLpgSqlFunction};
-use pgls_query_ext::plpgsql_body::PlpgsqlBody;
+use pgls_query::protobuf::{PLpgSqlDatum, PLpgSqlExpr, PLpgSqlFunction};
+use pgls_query_ext::plpgsql_body::{CursorArgument, PlpgsqlBody};
 use pgls_statement_splitter::plpgsql::PlpgsqlDeclaration;
 
 pub(crate) use crate::codegen::token_kind::TokenKind;
@@ -82,6 +82,10 @@ pub(crate) struct EventEmitter<'b> {
     plpgsql_declarations: Vec<Option<usize>>,
     /// The variables that are arguments of a cursor, which the cursor's declaration declares.
     plpgsql_cursor_arguments: HashSet<i32>,
+    /// The arguments that `OPEN` and `FOR` loops over a cursor pass, as written, by the address
+    /// of the query that PL/pgSQL builds of them, in ascending order, see
+    /// [`PlpgsqlBody::cursor_arguments`].
+    plpgsql_written_cursor_arguments: Vec<(usize, Vec<CursorArgument>)>,
 }
 
 impl<'b> EventEmitter<'b> {
@@ -127,6 +131,7 @@ impl<'b> EventEmitter<'b> {
             plpgsql_body: None,
             plpgsql_declarations: Vec::new(),
             plpgsql_cursor_arguments: HashSet::new(),
+            plpgsql_written_cursor_arguments: Vec::new(),
         }
     }
 
@@ -145,6 +150,15 @@ impl<'b> EventEmitter<'b> {
             .function()
             .map(PLpgSqlFunction::cursor_arguments)
             .unwrap_or_default();
+        self.plpgsql_written_cursor_arguments = body
+            .function()
+            .map(|function| body.cursor_arguments(function))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(query, arguments)| (std::ptr::from_ref(query) as usize, arguments))
+            .collect();
+        self.plpgsql_written_cursor_arguments
+            .sort_unstable_by_key(|(address, _)| *address);
         self.plpgsql_body = Some(body);
         self.plpgsql_declarations = declarations;
     }
@@ -171,6 +185,21 @@ impl<'b> EventEmitter<'b> {
     /// are in.
     pub(crate) fn plpgsql_body(&self) -> Option<&'b PlpgsqlBody> {
         self.plpgsql_body
+    }
+
+    /// The arguments that an `OPEN` or a `FOR` loop over a cursor of the PL/pgSQL function passes,
+    /// as written, of which PL/pgSQL builds `argquery`. `None` where they weren't found. Takes
+    /// O(log statements).
+    pub(crate) fn plpgsql_written_cursor_arguments(
+        &self,
+        argquery: &PLpgSqlExpr,
+    ) -> Option<Vec<CursorArgument>> {
+        let address = std::ptr::from_ref(argquery) as usize;
+        let index = self
+            .plpgsql_written_cursor_arguments
+            .binary_search_by_key(&address, |(address, _)| *address)
+            .ok()?;
+        Some(self.plpgsql_written_cursor_arguments.get(index)?.1.clone())
     }
 
     /// Whether the variable `dno` is an argument of a cursor, which isn't declared on its own.

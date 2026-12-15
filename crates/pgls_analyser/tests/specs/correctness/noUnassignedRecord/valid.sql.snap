@@ -1,6 +1,5 @@
 ---
 source: crates/pgls_analyser/tests/rules_tests.rs
-assertion_line: 154
 expression: snapshot
 ---
 # Input
@@ -87,6 +86,121 @@ begin
   end;
   select total as id into d;
   return total + d.id;
+end
+$$;
+
+-- Defaults that read a field of a record assigned before their block, `RETURN NEXT` of an
+-- assigned record or of a composite variable, and `NULL` assigned to a composite variable, or
+-- on some paths, or before a new row.
+create function unassigned_returned(p unassigned_items) returns setof unassigned_items language plpgsql as $$
+declare
+  r record;
+  typed unassigned_items;
+  n int := p.id;
+  t text := typed.name;
+begin
+  select n as id, t as name into r;
+  declare
+    x int := r.id;
+  begin
+    return next r;
+  end;
+  -- The default reads the outer `r`: the inner one is declared after it.
+  declare
+    y int := r.id;
+    r record;
+  begin
+    select y as id into r;
+  end;
+  for r in select * from unassigned_items loop
+    return next r;
+  end loop;
+  typed := null;
+  return next typed;
+  typed.id := 1;
+  if p.id > 0 then
+    r := null;
+  end if;
+  return next r;
+  r := null;
+  select 2 as id, 'y' as name into r;
+  return next r;
+end
+$$;
+
+-- Records read in a loop that a later statement of the loop assigns, where the first read may
+-- come after an assignment.
+create function unassigned_loops(n int) returns int language plpgsql as $$
+declare
+  a record;
+  b record;
+  c record;
+  d record;
+  e record;
+  f record;
+  g record;
+  k int;
+  total int := 0;
+begin
+  -- Assigned before the loop.
+  select 0 as id into a;
+  loop
+    total := total + a.id;
+    select total + 1 as id into a;
+    exit when a.id > 3;
+  end loop;
+  -- Assigned before the loop on some paths.
+  if n > 0 then
+    select n as id into b;
+  end if;
+  while total < n loop
+    total := total + b.id;
+    select total + 1 as id into b;
+  end loop;
+  -- Assigned before the read in a run that a `CONTINUE` ends.
+  loop
+    if total < n then
+      select total as id into c;
+      total := total + 1;
+      continue;
+    end if;
+    total := total + c.id;
+    exit;
+  end loop;
+  -- Assigned in an inner loop that an `EXIT` may leave before the assignment.
+  loop
+    loop
+      exit when total > n;
+      select total as id into d;
+      exit;
+    end loop;
+    total := total + d.id;
+    exit when total > 2 * n;
+  end loop;
+  -- Read in an inner loop that may not run, assigned after it in the outer loop.
+  for i in 1..n loop
+    for j in 2..i loop
+      total := total + e.id;
+    end loop;
+    select i as id into e;
+  end loop;
+  -- Read and assigned in different branches.
+  foreach k in array array[1, 2] loop
+    if k > 1 then
+      total := total + f.id;
+    else
+      select k as id into f;
+    end if;
+  end loop;
+  -- Assigned in an earlier branch, which an earlier run may take.
+  foreach k in array array[1, 2] loop
+    if k = 1 then
+      select k as id into g;
+    else
+      total := total + g.id;
+    end if;
+  end loop;
+  return total;
 end
 $$;
 

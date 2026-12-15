@@ -440,8 +440,9 @@ impl PlpgsqlFlow {
     ///   One with statements that may assign it, like an `IF` or a `FOR` loop that may run its
     ///   body zero times, isn't certain.
     /// - The body of a loop starts over after any of its statements, so a loop whose statements
-    ///   assign the variable after `at`, or `at` itself, isn't certain, but a `FOR` or `FOREACH`
-    ///   loop over the variable assigns it before each run of its body.
+    ///   assign the variable after `at`, or `at` itself, or in another branch of an `IF` that
+    ///   `at` is in, isn't certain, but a `FOR` or `FOREACH` loop over the variable assigns it
+    ///   before each run of its body.
     /// - An exception handler of a block runs after any statement of the block's body, so one
     ///   whose block's body assigns the variable isn't certain.
     /// - A block that declares the variable assigns it its default when it starts
@@ -460,6 +461,47 @@ impl PlpgsqlFlow {
         assignments: &[usize],
         at: usize,
     ) -> LastAssignment {
+        self.last_assignment_before(statements, dno, assignments, at, false)
+    }
+
+    /// The statement that assigns the variable `dno` last before control reaches the statement
+    /// `at` the first time, on every path to it, like [`Self::last_assignment`], which answers
+    /// for every time.
+    ///
+    /// A loop doesn't start over before control first reaches `at` in it, unless a run of its body
+    /// may end without reaching `at`, and then only the statements that such a run reaches may
+    /// come before. That run passes the statements before `at` in its list, which the walk looks
+    /// at anyway, but not those after it, nor the statements in them: a run reaches those only
+    /// through `at`. Any other statement of the loop's body may come before `at`, like one after
+    /// an `IF` or a nested loop that `at` is in, or in another branch of that `IF`.
+    /// PL/pgSQL keeps the variables of a loop's body from one run to the next
+    /// ([`exec_stmt_loop`]), so a record that no statement assigns before `at` on its first visit
+    /// is not assigned there.
+    ///
+    /// Takes O(depth of `at` × (log of the assignments + depth of `at`)), like
+    /// [`Self::last_assignment`].
+    ///
+    /// [`exec_stmt_loop`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L2643
+    pub fn last_assignment_on_first_visit(
+        &self,
+        statements: &[&PLpgSqlStmt],
+        dno: usize,
+        assignments: &[usize],
+        at: usize,
+    ) -> LastAssignment {
+        self.last_assignment_before(statements, dno, assignments, at, true)
+    }
+
+    /// The walk of [`Self::last_assignment`], or of [`Self::last_assignment_on_first_visit`] if
+    /// `first_visit`.
+    fn last_assignment_before(
+        &self,
+        statements: &[&PLpgSqlStmt],
+        dno: usize,
+        assignments: &[usize],
+        at: usize,
+        first_visit: bool,
+    ) -> LastAssignment {
         let assigns = |index: usize| assignments.binary_search(&index).is_ok();
         let first_from = |start: usize| assignments.partition_point(|&index| index < start);
         // The last assignment in `range`.
@@ -472,6 +514,15 @@ impl PlpgsqlFlow {
         };
         if self.statements.len() != statements.len() {
             return LastAssignment::Unknown;
+        }
+        // The first assignment at or after `at` that may come before it in a loop: on the first
+        // visit, not one of `at`'s list from `at` on, which are numbered right after it.
+        let mut later = first_from(at);
+        if first_visit && let Some(list) = self.statements.get(at).map(|flow| flow.list) {
+            later += assignments
+                .get(later..)
+                .unwrap_or_default()
+                .partition_point(|&index| self.in_list(index, list).is_some());
         }
         let mut current = at;
         loop {
@@ -523,11 +574,14 @@ impl PlpgsqlFlow {
                     if assigns(parent) {
                         return LastAssignment::Statement(parent);
                     }
-                    // The statements of the loop come after it, so the first assignment at or
-                    // after `at` outside the loop has none of the loop after it.
-                    if assignments
-                        .get(first_from(at))
-                        .is_some_and(|&index| self.in_list(index, flow.list).is_some())
+                    // An assignment of the body before `at` that the walk didn't come by is in
+                    // another branch of a statement that `at` is in, which an earlier run may
+                    // take. The statements of the loop come after it, so the first assignment
+                    // that may come before `at` outside the loop has none of the loop after it.
+                    if last_in(parent + 1..at).is_some()
+                        || assignments
+                            .get(later)
+                            .is_some_and(|&index| self.in_list(index, flow.list).is_some())
                     {
                         return LastAssignment::Unknown;
                     }
@@ -1037,36 +1091,7 @@ exception when others then
  perform p;
 end
 $$";
-        let function = pgls_query::parse_plpgsql(sql)
-            .unwrap()
-            .into_functions()
-            .remove(0);
-        let flow = PlpgsqlFlow::of(&function);
-        let statements: Vec<_> = function.statements().collect();
-        let lines: Vec<i32> = statements.iter().map(|stmt| stmt.lineno()).collect();
-        let at = |lineno: i32| lines.iter().position(|line| *line == lineno).unwrap();
-        let last = |name: &str, lineno: i32| {
-            let dno = function
-                .datums
-                .iter()
-                .position(|datum| datum.name() == Some(name))
-                .unwrap();
-            let assignments: Vec<usize> = statements
-                .iter()
-                .enumerate()
-                .filter(|(_, stmt)| {
-                    stmt.targets().into_iter().any(|target| {
-                        target == dno || function.datums[target].members().contains(&dno)
-                    })
-                })
-                .map(|(index, _)| index)
-                .collect();
-            match flow.last_assignment(&statements, dno, &assignments, at(lineno)) {
-                LastAssignment::Statement(index) => Some(lines[index]),
-                LastAssignment::Initial => Some(0),
-                LastAssignment::Unknown => None,
-            }
-        };
+        let last = |name: &str, lineno: i32| last_assignment_line(sql, name, lineno, false);
         // The statement before, not an `IF` that may assign it.
         assert_eq!(last("v", 5), Some(4));
         assert_eq!(last("v", 9), None);
@@ -1083,6 +1108,94 @@ $$";
         assert_eq!(last("p", 4), Some(0));
         assert_eq!(last("p", 31), Some(30));
         assert_eq!(last("p", 33), None);
+    }
+
+    #[test]
+    fn the_last_assignment_on_the_first_visit() {
+        let sql = "create function f(c boolean) returns void language plpgsql as $$
+declare a text; b text; d text; e text;
+begin
+ loop
+  perform a;
+  a := 'a';
+  exit;
+ end loop;
+ while c loop
+  if c then
+   perform b;
+  end if;
+  b := 'b';
+ end loop;
+ for i in 1..2 loop
+  for j in 1..2 loop
+   perform d;
+   if c then
+    d := 'd';
+   end if;
+  end loop;
+ end loop;
+ loop
+  if c then
+   e := 'e';
+  else
+   perform e;
+  end if;
+ end loop;
+end
+$$";
+        let last = |name: &str, lineno: i32| last_assignment_line(sql, name, lineno, false);
+        let first = |name: &str, lineno: i32| last_assignment_line(sql, name, lineno, true);
+        // A run reaches the statements after it in its list only through it, at any depth of
+        // nested loops.
+        assert_eq!(last("a", 5), None);
+        assert_eq!(first("a", 5), Some(0));
+        assert_eq!(last("d", 17), None);
+        assert_eq!(first("d", 17), Some(0));
+        // A run may skip it in the `IF`, and still assign the variable after the `IF`.
+        assert_eq!(first("b", 11), None);
+        // An earlier run may take another branch of the `IF`, also one before it.
+        assert_eq!(last("e", 27), None);
+        assert_eq!(first("e", 27), None);
+    }
+
+    /// The line of the statement that assigns the variable `name` last before the statement on
+    /// `lineno` of the one function of `sql`, see [`PlpgsqlFlow::last_assignment`], or of
+    /// [`PlpgsqlFlow::last_assignment_on_first_visit`] if `first_visit`: 0 for its initial value,
+    /// `None` if not certain.
+    fn last_assignment_line(sql: &str, name: &str, lineno: i32, first_visit: bool) -> Option<i32> {
+        let function = pgls_query::parse_plpgsql(sql)
+            .unwrap()
+            .into_functions()
+            .remove(0);
+        let flow = PlpgsqlFlow::of(&function);
+        let statements: Vec<_> = function.statements().collect();
+        let lines: Vec<i32> = statements.iter().map(|stmt| stmt.lineno()).collect();
+        let at = lines.iter().position(|line| *line == lineno).unwrap();
+        let dno = function
+            .datums
+            .iter()
+            .position(|datum| datum.name() == Some(name))
+            .unwrap();
+        let assignments: Vec<usize> = statements
+            .iter()
+            .enumerate()
+            .filter(|(_, stmt)| {
+                stmt.targets()
+                    .into_iter()
+                    .any(|target| target == dno || function.datums[target].members().contains(&dno))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let last = if first_visit {
+            flow.last_assignment_on_first_visit(&statements, dno, &assignments, at)
+        } else {
+            flow.last_assignment(&statements, dno, &assignments, at)
+        };
+        match last {
+            LastAssignment::Statement(index) => Some(lines[index]),
+            LastAssignment::Initial => Some(0),
+            LastAssignment::Unknown => None,
+        }
     }
 
     #[test]
@@ -1170,8 +1283,8 @@ end$$",
         .assert();
     }
 
-    /// The last assignment before each of many statements of a list is found without walking
-    /// back through the statements between them.
+    /// The last assignment before each of many statements of a list, on every visit and on the
+    /// first, is found without walking back through the statements between them.
     #[test]
     fn last_assignments_are_found_in_linear_time() {
         LinearTime::new(
@@ -1199,6 +1312,10 @@ end$$",
                 for at in 1..statements.len() {
                     assert_eq!(
                         flow.last_assignment(&statements, 0, &[0], at),
+                        LastAssignment::Statement(0)
+                    );
+                    assert_eq!(
+                        flow.last_assignment_on_first_visit(&statements, 0, &[0], at),
                         LastAssignment::Statement(0)
                     );
                 }

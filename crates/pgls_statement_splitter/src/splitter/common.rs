@@ -432,6 +432,18 @@ impl Splitter<'_> {
                             within[1] = SyntaxKind::INSERT_KW;
                         }
                     }
+                    // The query after CTEs as `TABLE name` or `VALUES (...)`, e.g. `CREATE VIEW v
+                    // AS WITH c AS (...) TABLE c`, ends the CTEs like a query keyword. Between the
+                    // CTEs, `TABLE` is reserved and a column `values` of `SEARCH` or `CYCLE` isn't
+                    // followed by `(`.
+                    // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12969
+                    if cte_query
+                        && (kind == SyntaxKind::TABLE_KW
+                            || (kind == SyntaxKind::VALUES_KW
+                                && self.look_ahead() == SyntaxKind::L_PAREN))
+                    {
+                        cte_query = false;
+                    }
                     // The query of `INSERT INTO` starts at its first `SELECT`, `WITH`, `VALUES`,
                     // `DEFAULT VALUES` or `TABLE` before the relation, `TABLE [ONLY] name`, unless
                     // that keyword is a name after a `.`, e.g. `INSERT INTO s.table`. The rest is
