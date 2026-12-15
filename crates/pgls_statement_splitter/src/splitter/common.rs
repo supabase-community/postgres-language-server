@@ -371,12 +371,14 @@ impl Splitter<'_> {
                         within = within.map(Self::insert_query);
                     }
                 }
-                // Only `BEGIN ATOMIC` opens a block in SQL. Elsewhere `BEGIN` starts a
-                // transaction, or is a name, as `begin` is an unreserved keyword, e.g. the column
-                // in `SELECT begin i`.
+                // Only `BEGIN ATOMIC` opens a block in SQL, and only in a routine, see
+                // [`Splitter::in_create_routine`]. Elsewhere `BEGIN` starts a transaction, or is a
+                // name, as `begin` is an unreserved keyword, e.g. the column in `SELECT begin i`.
                 // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8859
                 // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11211
-                SyntaxKind::BEGIN_KW if self.look_ahead() == SyntaxKind::ATOMIC_KW => {
+                SyntaxKind::BEGIN_KW
+                    if self.look_ahead() == SyntaxKind::ATOMIC_KW && self.in_create_routine() =>
+                {
                     self.block()?;
                 }
                 kind => {

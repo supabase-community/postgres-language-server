@@ -2662,9 +2662,9 @@ VALUES
 
     /// psql reads the rest of a COPY's line after its data, so the `x` starts its next statement,
     /// and the second COPY, which the splitter starts at the data, is no `COPY … FROM STDIN` for
-    /// psql: no data follows its `;`. The `;` is in `BEGIN ATOMIC`, so the statement goes on to
-    /// the blank line and the string with a `\.` line in it, where the recovery cuts it. Lexed on
-    /// their own, its pieces mustn't read COPY data after the `;` either (fuzz round 112).
+    /// psql: no data follows its `;`. Outside a routine, `begin atomic` are names, so the `;` ends
+    /// the statement, and the string with a `\.` line in it is the next one. Lexed on their own,
+    /// the pieces mustn't read COPY data after the `;` either (fuzz round 112).
     #[test]
     fn no_copy_data_after_a_copy_that_is_no_statement_start_for_psql() {
         Tester::from("copy t from stdin; x\n\\.\ncopy t from stdin\n\nbegin atomic;\n) '\n\\.\n'")
@@ -2672,7 +2672,8 @@ VALUES
                 "copy t from stdin;",
                 "x",
                 "copy t from stdin",
-                "begin atomic;\n) '\n\\.\n'",
+                "begin atomic;",
+                ") '\n\\.\n'",
             ]);
     }
 
@@ -3569,6 +3570,30 @@ VALUES
         Tester::from("SELECT begin FROM t;\nSELECT 1;")
             .expect_statements(vec!["SELECT begin FROM t;", "SELECT 1;"])
             .assert_no_errors();
+    }
+
+    /// Outside `CREATE [OR REPLACE] FUNCTION | PROCEDURE`, `begin atomic` are names too, e.g. the
+    /// column `begin` and its label `atomic`, so they open no block up to an `END`. Found by the
+    /// name places of `tests/grammar_rules.rs`.
+    #[test]
+    fn begin_atomic_outside_a_routine() {
+        for first in [
+            "select begin atomic",
+            "select distinct begin atomic",
+            "select 1::begin atomic",
+        ] {
+            Tester::from(format!("{first}\nselect 1").as_str())
+                .expect_statements(vec![first, "select 1"])
+                .assert_no_errors();
+        }
+        for sql in [
+            "create or replace procedure p() begin atomic select 1; end",
+            "create function f() returns int begin atomic select 1;\nselect 2; end",
+        ] {
+            Tester::from(sql)
+                .expect_statements(vec![sql])
+                .assert_no_errors();
+        }
     }
 
     #[test]
