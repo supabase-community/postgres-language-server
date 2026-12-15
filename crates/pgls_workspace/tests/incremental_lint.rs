@@ -6,7 +6,11 @@
 //! migration sections, typed and deleted character by character or statement by statement.
 //!
 //! Hover and inlay hints, whose walk resumes from the checkpoints that the editor requests leave,
-//! are checked the same way.
+//! are checked the same way in one session in [`EDITOR_SESSIONS_EVERY`].
+//!
+//! The caches key their entries by offsets, so edits at the start of the file and edits that move
+//! the migration markers are more likely than the others: a statement and a section can start
+//! at zero, and a marker put before a statement changes the state before it.
 
 #![allow(
     clippy::unwrap_used,
@@ -40,7 +44,12 @@ use proptest::{prelude::*, test_runner::TestRunner};
 use sqlx::{Executor, PgPool};
 
 /// The number of sessions, without `PROPTEST_CASES`.
-const SESSIONS_DEFAULT: u32 = 48;
+const SESSIONS_DEFAULT: u32 = 192;
+
+/// Hover and inlay hints are requested at every line after every edit, which costs about 14
+/// times the diagnostics, so one session in this many checks them. The others check more
+/// sessions of diagnostics in the same time.
+const EDITOR_SESSIONS_EVERY: u32 = 4;
 
 /// The statements a session puts together. They create, change and drop the same few objects,
 /// so that an edit of one changes what the later ones see.
@@ -123,14 +132,27 @@ enum Edit {
     TypeAgain(usize),
 }
 
-fn edit() -> impl Strategy<Value = Edit> {
-    let statement = 0..STATEMENTS.len();
+/// An index of [`STATEMENTS`]: one in five is a migration marker, the last two.
+fn statement() -> impl Strategy<Value = usize> + Clone {
     prop_oneof![
-        (any::<usize>(), statement.clone()).prop_map(|(at, s)| Edit::InsertStatement(at, s)),
-        any::<usize>().prop_map(Edit::RemoveLine),
-        (any::<usize>(), statement).prop_map(|(at, s)| Edit::ReplaceLine(at, s)),
-        (any::<usize>(), 0..TYPED.len()).prop_map(|(at, c)| Edit::Type(at, c)),
-        (any::<usize>(), 1..12usize).prop_map(|(at, n)| Edit::Delete(at, n)),
+        1 => (STATEMENTS.len() - 2)..STATEMENTS.len(),
+        4 => 0..STATEMENTS.len(),
+    ]
+}
+
+/// Where an edit is, modulo the number of lines or the length of the text: one in four is at
+/// the start of the file.
+fn at() -> impl Strategy<Value = usize> {
+    prop_oneof![1 => Just(0), 3 => any::<usize>()]
+}
+
+fn edit() -> impl Strategy<Value = Edit> {
+    prop_oneof![
+        (at(), statement()).prop_map(|(at, s)| Edit::InsertStatement(at, s)),
+        at().prop_map(Edit::RemoveLine),
+        (at(), statement()).prop_map(|(at, s)| Edit::ReplaceLine(at, s)),
+        (at(), 0..TYPED.len()).prop_map(|(at, c)| Edit::Type(at, c)),
+        (at(), 1..12usize).prop_map(|(at, n)| Edit::Delete(at, n)),
         (0..TYPED.len()).prop_map(Edit::TypeAgain),
     ]
 }
@@ -248,12 +270,21 @@ impl Session {
             .collect()
     }
 
-    /// The diagnostics, and the hover and inlay hints of the document at `path` whose text is
-    /// `text`. Hover is requested where the last edit changed the text, `edited`, like after a
-    /// keystroke, then at two offsets of each line from the top, with the inlay hints of each
-    /// line after it, like an editor scrolling through the file.
-    fn features(&self, path: &PgLSPath, text: &str, edited: usize) -> (Vec<String>, Vec<String>) {
+    /// The diagnostics, and with `editor` the hover and inlay hints of the document at `path`
+    /// whose text is `text`. Hover is requested where the last edit changed the text, `edited`,
+    /// like after a keystroke, then at two offsets of each line from the top, with the inlay
+    /// hints of each line after it, like an editor scrolling through the file.
+    fn features(
+        &self,
+        path: &PgLSPath,
+        text: &str,
+        edited: usize,
+        editor: bool,
+    ) -> (Vec<String>, Vec<String>) {
         let diagnostics = self.pull(path);
+        if !editor {
+            return (diagnostics, Vec::new());
+        }
         let hover = |at: usize| {
             let hover = self
                 .workspace
@@ -294,7 +325,7 @@ impl Session {
 
     /// The diagnostics, hover and inlay hints of a document opened on `text`, see
     /// [`Self::features`].
-    fn fresh(&self, text: &str, edited: usize) -> (Vec<String>, Vec<String>) {
+    fn fresh(&self, text: &str, edited: usize, editor: bool) -> (Vec<String>, Vec<String>) {
         self.workspace
             .open_file(OpenFileParams {
                 project_key: self.project_key,
@@ -303,7 +334,7 @@ impl Session {
                 version: 1,
             })
             .unwrap();
-        let features = self.features(&self.fresh, text, edited);
+        let features = self.features(&self.fresh, text, edited, editor);
         self.workspace
             .close_file(CloseFileParams {
                 project_key: self.project_key,
@@ -313,8 +344,17 @@ impl Session {
         features
     }
 
-    /// Opens `text`, applies `edits` one by one and checks the diagnostics after each.
-    fn run(&self, text: String, edits: &[Edit]) -> Result<(), TestCaseError> {
+    /// The text of the statements of [`STATEMENTS`] at the indices, one per line.
+    fn text(statements: &[usize]) -> String {
+        statements
+            .iter()
+            .map(|statement| format!("{}\n", STATEMENTS[*statement]))
+            .collect()
+    }
+
+    /// Opens `text`, applies `edits` one by one and checks the diagnostics after each, and with
+    /// `editor` the hover and inlay hints, see [`Self::features`].
+    fn run(&self, text: String, edits: &[Edit], editor: bool) -> Result<(), TestCaseError> {
         self.workspace
             .open_file(OpenFileParams {
                 project_key: self.project_key,
@@ -325,7 +365,10 @@ impl Session {
             .unwrap();
         let mut text = text;
         let mut result = Ok(());
-        prop_assert_eq!(self.features(&self.edited, &text, 0), self.fresh(&text, 0));
+        prop_assert_eq!(
+            self.features(&self.edited, &text, 0, editor),
+            self.fresh(&text, 0, editor)
+        );
         // Where the last edit changed the text.
         let mut last = 0;
         for (version, edit) in (2..).zip(edits) {
@@ -344,8 +387,8 @@ impl Session {
                     content: text.clone(),
                 })
                 .unwrap();
-            let edited = self.features(&self.edited, &text, last);
-            let fresh = self.fresh(&text, last);
+            let edited = self.features(&self.edited, &text, last, editor);
+            let fresh = self.fresh(&text, last, editor);
             if edited != fresh {
                 result = Err(TestCaseError::fail(format!(
                     "after {edit:?} the diagnostics, hover or inlay hints of\n{text}\ndiffer from a fresh document's:\nedited: {edited:#?}\nfresh: {fresh:#?}"
@@ -374,17 +417,16 @@ fn sessions(folder: &Path, tool: Option<MigrationTool>) {
         failure_persistence: None,
         ..ProptestConfig::default()
     });
+    // Part of the input, so that shrinking a failure keeps checking what failed.
+    let editor = prop::bool::weighted(1.0 / f64::from(EDITOR_SESSIONS_EVERY));
     let strategy = (
-        prop::collection::vec(0..STATEMENTS.len(), 1..24),
+        prop::collection::vec(statement(), 1..24),
         prop::collection::vec(edit(), 1..12),
+        editor,
     );
     runner
-        .run(&strategy, |(statements, edits)| {
-            let text: String = statements
-                .iter()
-                .map(|statement| format!("{}\n", STATEMENTS[*statement]))
-                .collect();
-            session.run(text, &edits)
+        .run(&strategy, |(statements, edits, editor)| {
+            session.run(Session::text(&statements), &edits, editor)
         })
         .unwrap();
 }
@@ -419,4 +461,49 @@ async fn diagnostics_after_edits_of_a_migration_are_those_of_a_fresh_document(te
     tokio::task::spawn_blocking(move || sessions(folder.path(), Some(MigrationTool::Dbmate)))
         .await
         .unwrap();
+}
+
+/// A session that the property test found: the edit at the end resumed the analysis after the
+/// `VACUUM` of a dbmate section that runs in a transaction, and its diagnostic was lost.
+#[pgls_test_utils::db_test]
+async fn a_statement_in_a_migration_transaction_keeps_its_diagnostic_after_an_edit_below(
+    test_db: PgPool,
+) {
+    let folder = schema_folder(&test_db).await;
+    tokio::task::spawn_blocking(move || {
+        let session = Session::new(folder.path(), Some(MigrationTool::Dbmate));
+        let text = Session::text(&[29, 53, 5, 31, 3, 1, 14, 11, 28, 0, 48, 2, 0, 0, 0]);
+        let edits = [
+            Edit::TypeAgain(2),
+            Edit::InsertStatement(1059794735330723042, 1),
+            Edit::InsertStatement(11283746046819640534, 10),
+            Edit::RemoveLine(15704479005308964948),
+            Edit::InsertStatement(4658411314561918178, 35),
+        ];
+        session.run(text, &edits, true).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// A session that the property test found: a marker line in the body of a function whose
+/// `CREATE FUNCTION` is in a down section, which isn't analysed, started an up section. The
+/// statements of the body after it were analysed without their function, and the analysis
+/// that resumed after an edit reported them twice.
+#[pgls_test_utils::db_test]
+async fn the_body_of_a_function_in_a_down_section_is_skipped_with_it(test_db: PgPool) {
+    let folder = schema_folder(&test_db).await;
+    tokio::task::spawn_blocking(move || {
+        let session = Session::new(folder.path(), Some(MigrationTool::Dbmate));
+        let text = Session::text(&[
+            53, 54, 2, 53, 54, 27, 54, 5, 43, 53, 53, 53, 5, 53, 54, 53, 53, 53, 53, 53, 53,
+        ]);
+        let edits = [
+            Edit::InsertStatement(2805966909245323320, 54),
+            Edit::ReplaceLine(10962183567683434407, 53),
+        ];
+        session.run(text, &edits, true).unwrap();
+    })
+    .await
+    .unwrap();
 }

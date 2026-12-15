@@ -139,27 +139,39 @@ impl LintCache {
 
     /// Takes out the entries that `context` invalidates, and returns them: those of the
     /// statements from the first boundary where it differs from the context of the entries.
+    /// Unlike an edit, a boundary at the start of a statement changes the state before it: a
+    /// section marker there puts the statement in another section, like
+    /// [`super::WalkCache::set_context`].
     pub(crate) fn set_context(&mut self, context: &MigrationContext) -> LintCache {
         let Some(changed) = self.context.first_difference(context) else {
             return LintCache::default();
         };
         self.context = context.clone();
-        self.invalidate_from(changed)
+        self.invalidate_from(changed, |at| at < changed)
     }
 
     /// Takes out what `change` invalidates, and returns it: the checkpoints after the first
     /// statement that changed, and the last analysis if nothing of it is kept. A checkpoint stays
     /// valid while the text before its statement and the statements before it are the same.
     pub(crate) fn content_changed(&mut self, change: ContentChange) -> LintCache {
-        self.invalidate_from(change.unchanged.min(change.first_changed_statement))
+        let changed = change.unchanged.min(change.first_changed_statement);
+        self.invalidate_from(changed, |at| at <= changed)
     }
 
-    /// The content changed at `changed`: only what is before it is still valid.
-    fn invalidate_from(&mut self, changed: TextSize) -> LintCache {
+    /// The content changed at `changed`: only what is before it is still valid, and the
+    /// checkpoints at the offsets that `valid` accepts.
+    fn invalidate_from(
+        &mut self,
+        changed: TextSize,
+        valid: impl Fn(TextSize) -> bool,
+    ) -> LintCache {
         self.unchanged_before = self.unchanged_before.min(changed);
-        let (checkpoints, invalid) = std::mem::take(&mut self.checkpoints)
-            .into_iter()
-            .partition(|checkpoint| checkpoint.at() <= self.unchanged_before);
+        let (checkpoints, invalid) =
+            std::mem::take(&mut self.checkpoints)
+                .into_iter()
+                .partition(|checkpoint| {
+                    checkpoint.at() <= self.unchanged_before && valid(checkpoint.at())
+                });
         self.checkpoints = checkpoints;
         // An edit at the start keeps nothing of the last analysis. Otherwise it is kept even
         // without checkpoints: the next analysis records them where it says, see
