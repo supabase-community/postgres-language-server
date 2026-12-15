@@ -493,29 +493,27 @@ impl WorkspaceServer {
         })
     }
 
-    /// The references whose span contains `position`, in the innermost statement at `position`
-    /// (the body of a SQL function rather than its `CREATE FUNCTION`). Their spans are relative
-    /// to the start of that statement, which is returned with them. Empty if the statement's
-    /// text isn't the source text, like a function body with escaped quotes, since the spans
-    /// would then not point into the document.
-    pub(super) fn references_at(
+    /// `f` of each reference whose span contains `position`, in the innermost statement at
+    /// `position` (the body of a SQL function rather than its `CREATE FUNCTION`), with that
+    /// statement. Spans are in the statement text, which [`AnalysableStatement::document_range`]
+    /// maps to the document, also in a function body with escaped quotes.
+    pub(super) fn references_at<T>(
         &self,
         request: &EditorRequest,
         doc: &Document,
         position: TextSize,
-    ) -> (TextSize, Vec<Reference>) {
+        mut f: impl FnMut(&AnalysableStatement, &Reference) -> Option<T>,
+    ) -> Vec<T> {
         let resolved = self.resolved_statements(request, doc, TextRange::empty(position));
         let Some(innermost) = resolved
             .iter()
             .flat_map(|statements| statements.iter())
             .rfind(|resolved| resolved.stmt.range.contains(position))
-            .filter(|resolved| resolved.stmt.offsets.is_verbatim())
         else {
-            return (TextSize::default(), Vec::new());
+            return Vec::new();
         };
-        let start = innermost.stmt.range.start();
-        let position = position - start;
-        let references = innermost
+        let position = innermost.stmt.statement_offset(position);
+        innermost
             .references
             .iter()
             .filter(|reference| {
@@ -523,9 +521,8 @@ impl WorkspaceServer {
                     .span()
                     .is_some_and(|span| span.contains_inclusive(position))
             })
-            .cloned()
-            .collect();
-        (start, references)
+            .filter_map(|reference| f(&innermost.stmt, reference))
+            .collect()
     }
 
     /// The variable, parameter or label of the PL/pgSQL function at `position` that the name at

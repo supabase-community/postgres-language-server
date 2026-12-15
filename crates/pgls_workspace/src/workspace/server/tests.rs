@@ -1187,6 +1187,71 @@ async fn format_preserves_named_parameters() {
     assert!(!result.formatted.contains("$1"));
 }
 
+/// A statement holds no COPY data. After a `select (` that isn't closed, the `;` after
+/// `select 1` ends no statement for psql, so the COPY reads none, also before a `\.` line in a
+/// string: the function parses with its psql variable, and is formatted with it.
+#[tokio::test]
+async fn a_statement_after_an_unclosed_parenthesis_holds_no_copy_data() {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        format: Some(PartialFormatConfiguration {
+            enabled: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("copy-in-function-body.sql");
+    let content = "select (\n\ncreate function f() returns void language sql begin atomic select 1; copy t from stdin;\nselect :x, '\n\\.\n'; end;\n";
+
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+
+    let diagnostics = workspace
+        .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+            project_key,
+            path: path.clone(),
+            categories: RuleCategories::all(),
+            max_diagnostics: 100,
+            only: vec![],
+            skip: vec![],
+        })
+        .expect("Unable to pull diagnostics")
+        .diagnostics;
+    let syntax_errors = diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic
+                .category()
+                .is_some_and(|category| category.name() == "syntax")
+        })
+        .map(|diagnostic| diagnostic.location().span)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        syntax_errors,
+        vec![Some(TextRange::new(0.into(), 8.into()))]
+    );
+
+    let result = workspace
+        .pull_file_formatting(PullFileFormattingParams {
+            generation: None,
+            project_key,
+            path,
+            range: None,
+        })
+        .expect("Unable to format file");
+    assert_eq!(result.statements.len(), 1, "{:?}", result.diagnostics);
+    assert!(result.statements[0].formatted.contains(":x"));
+}
+
 #[tokio::test]
 async fn format_restores_psql_string_variables_and_defined_tests() {
     let mut conf = PartialConfiguration::init();
@@ -6874,6 +6939,115 @@ async fn test_code_actions_expand_star(test_db: PgPool) {
     assert!(expand_actions("where id").is_empty());
     assert!(expand_actions("*) /*").is_empty());
     assert!(expand_actions("* */").is_empty());
+}
+
+/// In `'...'` and `E'...'` bodies, whose text isn't the source text, the `*` is replaced at its
+/// place in the file, also after escaped quotes, and the columns are written as the body quotes
+/// them. A `$$` body takes them as they are.
+#[pgls_test_utils::db_test]
+async fn test_code_actions_expand_star_in_quoted_bodies(test_db: PgPool) {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+
+    let path = PgLSPath::new("test.sql");
+    let content = r#"create table star_quoted (id int, "Mixed Case" text, "it's" text, "a\b" text);
+create function quoted_sql() returns setof record language sql
+as 'select ''x'' as tag, * from star_quoted';
+create function quoted_plpgsql() returns void language plpgsql as '
+declare
+  label text := ''a'';
+begin
+  perform ''b'' || label, * from star_quoted;
+end';
+create function escaped_plpgsql() returns void language plpgsql as E'
+begin
+  perform \'c\', * from star_quoted;
+end';
+create function dollar_plpgsql() returns void language plpgsql as $$
+begin
+  perform 'd', * from star_quoted;
+end $$;
+"#;
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+
+    // The edits of the actions on the `*` after `before`.
+    let expand_edits = |before: &str| {
+        let star = content.find(before).expect("needle in content") + before.len();
+        assert_eq!(&content[star..star + 1], "*");
+        let edits = workspace
+            .pull_code_actions(crate::features::code_actions::CodeActionsParams {
+                generation: None,
+                project_key,
+                path: path.clone(),
+                cursor_position: u32::try_from(star).unwrap().into(),
+                only: vec![],
+                skip: vec![],
+            })
+            .expect("Unable to pull code actions")
+            .actions
+            .into_iter()
+            .filter_map(|action| match action.kind {
+                CodeActionKind::Edit(edit) if edit.rule.is_none() => Some(edit.edits),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let range = TextRange::at(u32::try_from(star).unwrap().into(), 1.into());
+        (edits, range)
+    };
+
+    let (edits, range) = expand_edits("''x'' as tag, ");
+    assert_eq!(
+        edits,
+        [vec![RangeEdit {
+            range,
+            new_text: r#"id, "Mixed Case", "it''s", "a\b""#.into(),
+        }]]
+    );
+    let (edits, range) = expand_edits("''b'' || label, ");
+    assert_eq!(
+        edits,
+        [vec![RangeEdit {
+            range,
+            new_text: r#"id, "Mixed Case", "it''s", "a\b""#.into(),
+        }]]
+    );
+    let (edits, range) = expand_edits(r"\'c\', ");
+    assert_eq!(
+        edits,
+        [vec![RangeEdit {
+            range,
+            new_text: r#"id, "Mixed Case", "it''s", "a\\b""#.into(),
+        }]]
+    );
+    let (edits, range) = expand_edits("'d', ");
+    assert_eq!(
+        edits,
+        [vec![RangeEdit {
+            range,
+            new_text: r#"id, "Mixed Case", "it's", "a\b""#.into(),
+        }]]
+    );
 }
 
 #[pgls_test_utils::db_test]

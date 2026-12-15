@@ -301,7 +301,8 @@ impl PlpgsqlSplit {
     ///
     /// [`pl_gram.y`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y
     pub fn new(body: &str) -> Self {
-        let lexed = Lexer::new(body).lex();
+        // A body is no psql input, so it holds no COPY data.
+        let lexed = Lexer::new(body).without_copy_data().lex();
         PlpgsqlSplitter::new(&lexed, body).split()
     }
 
@@ -705,6 +706,22 @@ mod tests {
         ] {
             assert_eq!(declaration(declaration_text), None, "{declaration_text}");
         }
+    }
+
+    /// A body is no psql input: a `COPY … FROM STDIN` in it reads no data up to the `\.` line in
+    /// the string after it, so the statement between them is one.
+    #[test]
+    fn reads_no_copy_data_in_a_body() {
+        let body = "\nbegin\n  perform 1;\n  copy t from stdin;\n  perform 2;\n  raise notice '\n\\.\n';\nend ";
+        let split = PlpgsqlSplit::new(body);
+        assert!(
+            split
+                .pieces
+                .iter()
+                .any(|piece| body[piece.range].starts_with("perform 2")),
+            "{}",
+            split.outline(body)
+        );
     }
 
     #[test]

@@ -301,6 +301,34 @@ mod tests {
         }
     }
 
+    /// The tokens of a text from each of its tokens on are those of a lex of the rest of the text
+    /// on its own: the splitter reuses them when it splits the rest of a range again.
+    #[test]
+    fn suffix_is_a_lex_of_the_rest() {
+        for sql in [
+            "select N'x', n'', n'a'\n'b', nn'x', U&'d\\0061t' UESCAPE '!', e'\\'', b'1', x'f'",
+            "select $$a$$, $q$ b $q$, $1, @@a, @a, :a, :'v', :\"w\", :{?x}, a::int, x := 1",
+            "select 1 -- c\n/* d /* e */ */ from t\n\n\nwhere a <> -1 and b !~~* 'x' || -2.5e-3",
+            "copy t from stdin;\n1\t2\n\\.\nselect 1 from stdin; \\copy t from stdin\n1\n\\.\n",
+            "select 1 \\gset\n\\echo 'a'\nselect 'unterminated\n\n\"also /* and $$ never",
+            "create function f() returns int language plpgsql as $f$ begin return 1; end $f$;\r\n\r\n",
+            "\tselect 1.2.3, 1..2, .5, 0x1g, 1e, 1_000; select\u{b}\u{c} ` ? # ~",
+        ] {
+            let lexed = Lexer::new(sql).without_copy_data().lex();
+            for idx in 0..lexed.len() {
+                let from = lexed.range(idx).start();
+                let suffix = lexed.suffix(from).unwrap();
+                let rest = Lexer::new(&sql[usize::from(from)..])
+                    .without_copy_data()
+                    .lex();
+                assert!(suffix.same_tokens(&rest), "{sql:?} from {from:?}");
+            }
+        }
+        // No token starts in the middle of one.
+        let lexed = Lexer::new("select 1").without_copy_data().lex();
+        assert!(lexed.suffix(1.into()).is_none());
+    }
+
     #[test]
     fn finds_lex_errors() {
         // Test with unterminated block comment

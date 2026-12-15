@@ -14,6 +14,18 @@ use crate::lookup::{
     TypeInfo,
 };
 
+/// The commutator or negator that [`Catalog::other_operator`] finds.
+pub(super) enum OtherOperator {
+    /// An operator that exists. It may be the new operator itself, as the shell it fills in.
+    Existing(OperatorInfo),
+    /// The shell operator it made.
+    Shell(OperatorInfo),
+    /// The new operator itself, which doesn't exist yet.
+    Itself,
+    /// We don't know whether it exists. The operators became incomplete.
+    Unknown,
+}
+
 impl Catalog {
     // ----- names of new objects -----
 
@@ -722,28 +734,156 @@ impl Catalog {
 
     // ----- operators -----
 
-    /// Adds an operator that the file creates. Postgres rejects an operator with the name and
-    /// argument types of one that exists, unless that one is a shell, which the snapshot doesn't
-    /// tell apart: the existing one stays.
-    pub(super) fn add_operator(&mut self, operator: OperatorInfo) {
-        let key = key(&operator.schema, &operator.name);
-        if self
-            .operators_in(&key.0, &key.1, None)
+    /// The operator with the schema, name and argument types of `operator`, which Postgres
+    /// rejects another of.
+    pub(super) fn existing_operator(&self, operator: &OperatorInfo) -> Option<&OperatorInfo> {
+        let right = operator.right.as_ref()?;
+        self.stored_operators(&operator.schema, &operator.name)
             .iter()
-            .any(|existing| {
-                existing.kind == operator.kind
-                    && existing.left == operator.left
-                    && existing.right == operator.right
-            })
+            .find(|existing| existing.has_arguments(operator.left.as_ref(), right))
+    }
+
+    /// Adds an operator that the file creates. It fills in a shell with its name and argument
+    /// types, and keeps the shell's oid, like [`OperatorCreate`]. Postgres rejects it if an
+    /// operator that isn't a shell has them: that one stays.
+    ///
+    /// [`OperatorCreate`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_operator.c#L321
+    pub(super) fn add_operator(&mut self, mut operator: OperatorInfo) {
+        if self
+            .existing_operator(&operator)
+            .is_some_and(|existing| existing.result.is_some())
         {
             return;
         }
-        let mut operators = match self.operators.get(&key) {
-            Some(Entry::Defined(operators)) => Vec::clone(operators),
-            _ => Vec::new(),
+        let key = key(&operator.schema, &operator.name);
+        self.change_operators(key, |operators| {
+            match operators
+                .iter_mut()
+                .find(|existing| existing.is_same_operator(&operator))
+            {
+                Some(shell) => {
+                    operator.oid = shell.oid;
+                    *shell = operator;
+                }
+                None => operators.push(operator),
+            }
+        });
+    }
+
+    /// Removes an operator, by its schema, name and argument types.
+    pub(super) fn remove_operator(&mut self, operator: &OperatorInfo) {
+        let key = key(&operator.schema, &operator.name);
+        self.change_operators(key, |operators| {
+            operators.retain(|existing| !existing.is_same_operator(operator));
+        });
+    }
+
+    /// Changes the operators with a schema and name in place, after copying those of the
+    /// database into the overlay the first time.
+    fn change_operators(&mut self, key: Key, change: impl FnOnce(&mut Vec<OperatorInfo>)) {
+        if !matches!(self.operators.get(&key), Some(Entry::Defined(_))) {
+            let operators = self.operators_in(&key.0, &key.1, None);
+            self.operators
+                .insert(key.clone(), Entry::defined(operators));
+        }
+        if let Some(entry) = self.operators.get_mut(&key) {
+            entry.change(change);
+        }
+    }
+
+    /// The operator that `DROP OPERATOR` or `ALTER OPERATOR` names. `None` if there is none,
+    /// which Postgres rejects, or skips with `IF EXISTS`. If we don't know which operator it is,
+    /// the operators become incomplete.
+    pub(super) fn named_operator(
+        &mut self,
+        object: &protobuf::ObjectWithArgs,
+        search_path: &[String],
+    ) -> Option<OperatorInfo> {
+        match self.operator_with_args(object, search_path) {
+            Lookup::Found(operator) => Some(operator),
+            Lookup::Missing => None,
+            Lookup::Unknown => {
+                self.operators_incomplete = true;
+                None
+            }
+        }
+    }
+
+    /// `ALTER OPERATOR ... SET SCHEMA`, like [`AlterObjectNamespace_internal`]. Postgres rejects
+    /// it if the schema doesn't exist or has an operator with the name and argument types, and
+    /// moves into or out of a temporary or the TOAST schema ([`CheckSetNamespace`]). It does
+    /// nothing if the operator is in the schema.
+    ///
+    /// [`AlterObjectNamespace_internal`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/alter.c#L692
+    /// [`CheckSetNamespace`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/namespace.c#L3462
+    pub(super) fn move_operator(
+        &mut self,
+        object: &protobuf::ObjectWithArgs,
+        new_schema: &str,
+        search_path: &[String],
+    ) {
+        let unmovable =
+            |schema: &str| schema.starts_with("pg_temp") || schema.starts_with("pg_toast");
+        if unmovable(new_schema) {
+            return;
+        }
+        match self.schema(new_schema) {
+            Lookup::Found(()) => {}
+            Lookup::Missing => return,
+            Lookup::Unknown => {
+                self.operators_incomplete = true;
+                return;
+            }
+        }
+        let Some(operator) = self.named_operator(object, search_path) else {
+            return;
         };
-        operators.push(operator);
-        self.operators.insert(key, Entry::defined(operators));
+        if unmovable(&operator.schema) {
+            return;
+        }
+        let moved = OperatorInfo {
+            schema: new_schema.to_owned(),
+            ..operator.clone()
+        };
+        if self.existing_operator(&moved).is_none() {
+            self.remove_operator(&operator);
+            self.add_operator(moved);
+        }
+    }
+
+    /// Finds the commutator or negator of `operator`, which `CREATE OPERATOR` creates, with the
+    /// argument types it must have. Makes a shell for it if it doesn't exist, unless it is
+    /// `operator` itself. Port of [`get_other_operator`].
+    ///
+    /// [`get_other_operator`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_operator.c#L622
+    pub(super) fn other_operator(
+        &mut self,
+        name: Option<QualifiedName>,
+        left: Option<crate::typing::TypeId>,
+        right: crate::typing::TypeId,
+        operator: &OperatorInfo,
+        search_path: &[String],
+    ) -> OtherOperator {
+        let lookup = match name {
+            Some(name) => self.operator(name, left.as_ref(), &right, search_path),
+            None => Lookup::Unknown,
+        };
+        match (lookup, name) {
+            (Lookup::Found(other), _) => OtherOperator::Existing(other),
+            (Lookup::Missing, Some(name)) => {
+                let (schema, name) = self.creation_key(name, search_path);
+                let shell = OperatorInfo::shell(schema, name, left, right);
+                if shell.is_same_operator(operator) {
+                    return OtherOperator::Itself;
+                }
+                self.add_operator(shell.clone());
+                OtherOperator::Shell(shell)
+            }
+            _ => {
+                self.operators_incomplete = true;
+                OtherOperator::Unknown
+            }
+        }
     }
 
     // ----- functions -----
