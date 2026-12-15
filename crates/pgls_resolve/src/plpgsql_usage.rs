@@ -53,6 +53,16 @@ pub struct PlpgsqlFieldRead {
     pub datum: usize,
 }
 
+/// The default of a variable of a PL/pgSQL function that may read a field of a variable, like
+/// `r.f` of `x int := r.f`, see [`PlpgsqlUsage::default_field_reads`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlpgsqlDefaultFieldRead {
+    /// The variable whose default it is, by its `dno`.
+    pub variable: usize,
+    /// The variable whose field it may read, by its `dno`.
+    pub datum: usize,
+}
+
 /// Which variables of a PL/pgSQL function its body may read and which it assigns, see the module
 /// documentation. Indexed by `dno`, like [`PLpgSqlFunction::datums`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +76,9 @@ pub struct PlpgsqlUsage {
     /// The variables whose fields the expressions of each statement may read, see
     /// [`Self::field_reads`].
     field_reads: Vec<PlpgsqlFieldRead>,
+    /// The variables whose fields the defaults of variables may read, see
+    /// [`Self::default_field_reads`].
+    default_field_reads: Vec<PlpgsqlDefaultFieldRead>,
     /// Whether the body may read variables that can't be told: by a name that an `ALIAS FOR`
     /// gives to a variable, or in an expression that doesn't scan or whose names in scope aren't
     /// known.
@@ -91,6 +104,7 @@ impl PlpgsqlUsage {
             assigned: vec![false; function.datums.len()],
             call_arguments: vec![false; function.datums.len()],
             field_reads: Vec::new(),
+            default_field_reads: Vec::new(),
             reads_unknown: false,
             complete: true,
         };
@@ -107,6 +121,16 @@ impl PlpgsqlUsage {
                 let target = default.is_some_and(|default| std::ptr::eq(default, expr));
                 let reads =
                     usage.expression_reads(expr, &scopes, target.then_some(dno), &mut fields);
+                if target {
+                    fields.sort_unstable();
+                    fields.dedup();
+                    usage
+                        .default_field_reads
+                        .extend(fields.iter().map(|&datum| PlpgsqlDefaultFieldRead {
+                            variable: dno,
+                            datum,
+                        }));
+                }
                 fields.clear();
                 for dno in reads {
                     usage.read(function, dno);
@@ -157,9 +181,16 @@ impl PlpgsqlUsage {
     /// unqualified name of a variable followed by a `.`, in the order of the statements. A
     /// superset of Postgres' reads, like [`Self::may_be_read`]: the name may also be the label of
     /// an inner block, or `r.f` a table or function of the schema `r`. Not the defaults of the
-    /// variables, and not where the names in scope aren't known.
+    /// variables, see [`Self::default_field_reads`], and not where the names in scope aren't
+    /// known.
     pub fn field_reads(&self) -> &[PlpgsqlFieldRead] {
         &self.field_reads
+    }
+
+    /// The defaults of variables that may read a field of a variable, like `r` of
+    /// `x int := r.f`, like [`Self::field_reads`], in the order of the variables.
+    pub fn default_field_reads(&self) -> &[PlpgsqlDefaultFieldRead] {
+        &self.default_field_reads
     }
 
     /// Whether the body may read the datum `dno`.
@@ -394,6 +425,34 @@ mod tests {
             .collect();
         // Not the whole record `s`, the string `'r.a'`, nor the target of `r.a := x`.
         assert_eq!(reads, [(0, "r"), (2, "r"), (2, "s")]);
+    }
+
+    #[test]
+    fn field_reads_by_default() {
+        let sql = "create function f() returns int language plpgsql as $$
+            declare
+              r record;
+              s record;
+              x int := r.a + s.b;
+              y int := r.a + 1;
+              z text := 's.b';
+            begin
+              return x + y;
+            end $$";
+        let stmt = pgls_query::parse(sql).unwrap().into_root().unwrap();
+        let body = PlpgsqlBody::of(&stmt, sql).unwrap();
+        let function = body.function().unwrap();
+        let expressions = FunctionContext::plpgsql(&stmt, &body, &[]).unwrap();
+        let usage = PlpgsqlUsage::of(function, &expressions);
+        let name = |dno: usize| function.datums[dno].name().unwrap();
+        let reads: Vec<_> = usage
+            .default_field_reads()
+            .iter()
+            .map(|read| (name(read.variable), name(read.datum)))
+            .collect();
+        // Not the string `'s.b'`, and none of the statements.
+        assert_eq!(reads, [("x", "r"), ("x", "s"), ("y", "r")]);
+        assert!(usage.field_reads().is_empty());
     }
 
     #[test]

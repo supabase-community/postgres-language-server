@@ -35,7 +35,12 @@ impl WorkspaceRuntime {
         R: Send + 'static,
     {
         let handle = self.get()?.handle();
-        futures::executor::block_on(async { handle.spawn(future).await.map_err(|e| e.into()) })
+        // Unconstrained: on a thread inside a tokio task, e.g. of a test, awaiting the join
+        // handle draws on that task's cooperative budget, which never refills while the thread
+        // blocks here, and after 128 calls the handle stays pending for good.
+        futures::executor::block_on(tokio::task::unconstrained(async {
+            handle.spawn(future).await.map_err(|e| e.into())
+        }))
     }
 
     /// Enters the runtime's context on this thread until the guard is dropped, so that what
@@ -124,6 +129,16 @@ mod tests {
 
     /// The futures get the stack of the language server's threads, not tokio's 2 MiB default,
     /// which this recursion would overflow, aborting the process.
+    /// A caller inside a tokio task, like a test, can run more futures than its task's
+    /// cooperative budget of 128 allows before it yields, which it never does while it blocks.
+    #[tokio::test]
+    async fn runs_more_futures_than_a_task_budget() {
+        let runtime = WorkspaceRuntime::default();
+        for i in 0..1000 {
+            assert_eq!(runtime.run(async move { i }).unwrap(), i);
+        }
+    }
+
     #[test]
     fn futures_run_with_the_worker_stack_size() {
         const TARGET: usize = 4 * 1024 * 1024;

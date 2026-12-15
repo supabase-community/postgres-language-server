@@ -1315,7 +1315,7 @@ fn type_copies_of_rows_have_their_row_type() {
     let items = catalog
         .type_(Some("public"), "items", &search_path)
         .found()
-        .and_then(|info| info.id)
+        .and_then(|info| info.id.clone())
         .map(Type::Named);
     let stmt = pgls_query::parse(sql)
         .expect("valid sql")
@@ -1373,7 +1373,7 @@ fn rowtypes_have_the_row_type_of_their_relation() {
     let items = catalog
         .type_(Some("public"), "items", &search_path)
         .found()
-        .and_then(|info| info.id)
+        .and_then(|info| info.id.clone())
         .map(Type::Named);
     let stmt = pgls_query::parse(sql)
         .expect("valid sql")
@@ -1486,11 +1486,10 @@ end $$";
 /// The types of `new.id, old.id, new.nope` in a trigger function whose `NEW` and `OLD` are
 /// `row`, resolved against `catalog`, with the findings.
 fn trigger_row_fields(
-    row: TypeInfo,
+    row: Arc<TypeInfo>,
     catalog: &Catalog,
     search_path: &[String],
 ) -> Vec<(Vec<Option<Type>>, Vec<FindingKind>)> {
-    let row = Arc::new(row);
     let sql = "create function tg() returns trigger language plpgsql as $$
         begin
           perform new.id, old.id, new.nope;
@@ -1565,7 +1564,7 @@ fn fields_of_trigger_rows_of_tables_the_catalog_doesnt_have_have_their_columns()
         .row_type();
     assert_eq!(row.id, None);
     assert_eq!(
-        trigger_row_fields(row, &catalog, &search_path),
+        trigger_row_fields(Arc::new(row), &catalog, &search_path),
         [(
             vec![int8(), int8(), None],
             vec![FindingKind::UnknownColumn {
@@ -1589,7 +1588,6 @@ fn dynamic_parameters_of_trigger_rows_have_the_types_of_the_table() {
     let row = catalog
         .type_(Some("public"), "orders", &search_path)
         .found()
-        .map(Arc::new)
         .expect("the row type of orders");
     let sql = "create function tg() returns trigger language plpgsql as $$
         begin

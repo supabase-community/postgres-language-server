@@ -176,6 +176,7 @@ impl FunctionHover {
             function: function.as_ref(),
             catalog: Some(&catalog),
             search_path: &Self::search_path(),
+            sizes: &pgls_hover::NoRelationSizes,
         })
         .unwrap_or_default();
 

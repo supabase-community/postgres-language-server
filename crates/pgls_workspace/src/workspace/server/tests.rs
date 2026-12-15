@@ -1187,6 +1187,71 @@ async fn format_preserves_named_parameters() {
     assert!(!result.formatted.contains("$1"));
 }
 
+/// A statement holds no COPY data. After a `select (` that isn't closed, the `;` after
+/// `select 1` ends no statement for psql, so the COPY reads none, also before a `\.` line in a
+/// string: the function parses with its psql variable, and is formatted with it.
+#[tokio::test]
+async fn a_statement_after_an_unclosed_parenthesis_holds_no_copy_data() {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        format: Some(PartialFormatConfiguration {
+            enabled: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("copy-in-function-body.sql");
+    let content = "select (\n\ncreate function f() returns void language sql begin atomic select 1; copy t from stdin;\nselect :x, '\n\\.\n'; end;\n";
+
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+
+    let diagnostics = workspace
+        .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+            project_key,
+            path: path.clone(),
+            categories: RuleCategories::all(),
+            max_diagnostics: 100,
+            only: vec![],
+            skip: vec![],
+        })
+        .expect("Unable to pull diagnostics")
+        .diagnostics;
+    let syntax_errors = diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic
+                .category()
+                .is_some_and(|category| category.name() == "syntax")
+        })
+        .map(|diagnostic| diagnostic.location().span)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        syntax_errors,
+        vec![Some(TextRange::new(0.into(), 8.into()))]
+    );
+
+    let result = workspace
+        .pull_file_formatting(PullFileFormattingParams {
+            generation: None,
+            project_key,
+            path,
+            range: None,
+        })
+        .expect("Unable to format file");
+    assert_eq!(result.statements.len(), 1, "{:?}", result.diagnostics);
+    assert!(result.statements[0].formatted.contains(":x"));
+}
+
 #[tokio::test]
 async fn format_restores_psql_string_variables_and_defined_tests() {
     let mut conf = PartialConfiguration::init();
@@ -2120,6 +2185,85 @@ async fn non_ascii_names_get_whole_spans(test_db: PgPool) {
         .markdown_blocks;
     assert_eq!(blocks.len(), 1, "{blocks:?}");
     assert!(blocks[0].contains("public.café.größe"), "{blocks:?}");
+}
+
+/// The snapshot has no sizes: hover looks up the size of the table or schema it shows in the
+/// database. A table that only the file creates has none.
+#[pgls_test_utils::db_test]
+async fn hover_looks_up_sizes(test_db: PgPool) {
+    test_db
+        .execute(
+            "create schema sized; create table sized.t (id int primary key, v text); \
+             insert into sized.t select i, repeat('x', 100) from generate_series(1, 1000) i;",
+        )
+        .await
+        .expect("setup");
+    let schema_size: String = sqlx::query_scalar(
+        "select pg_size_pretty(sum(pg_total_relation_size(c.oid))) from pg_class c \
+         where c.relnamespace = 'sized'::regnamespace and c.relkind in ('r', 'i', 'm')",
+    )
+    .fetch_one(&test_db)
+    .await
+    .expect("schema size");
+
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("test.sql");
+    let content =
+        "create table sized.new (id int);\nselect * from sized.t;\nselect * from sized.new;\n";
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    let hover = |needle: &str| {
+        let position = content.find(needle).unwrap();
+        workspace
+            .on_hover(OnHoverParams {
+                generation: None,
+                project_key,
+                path: path.clone(),
+                position: u32::try_from(position).unwrap().into(),
+            })
+            .expect("Unable to hover")
+            .markdown_blocks
+    };
+
+    let table = hover("t;");
+    assert_eq!(table.len(), 1, "{table:?}");
+    // The size of the table with its index and TOAST, about 200 kB.
+    assert!(table[0].contains(" dead rows, "), "{table:?}");
+    assert!(table[0].ends_with(" kB  \n```"), "{table:?}");
+    // Again from the cache.
+    assert_eq!(hover("t;"), table);
+
+    let schema = hover("sized.t");
+    assert_eq!(schema.len(), 1, "{schema:?}");
+    assert!(
+        schema[0].contains(&format!("~{schema_size}, 1 tables")),
+        "{schema:?}"
+    );
+
+    let created = hover("new;\n");
+    assert_eq!(created.len(), 1, "{created:?}");
+    assert!(created[0].ends_with("dead rows  \n```"), "{created:?}");
 }
 
 /// GitHub issue #835: `RETURNS TABLE` columns are not parameters of the body, and `r.received_at`
@@ -5062,6 +5206,59 @@ fn test_fix_file_keeps_the_caches_of_the_open_document() {
     assert_eq!(workspace.document_cache_stats(&path).unwrap(), before);
 }
 
+/// The first pass of `fix_file` analyses the open document, so the diagnostics pulled after a
+/// fix that changed nothing, like those of `check --fix`, reuse its analysis.
+#[test]
+fn test_fix_file_that_fixes_nothing_keeps_its_analysis() {
+    let (workspace, project_key) =
+        get_test_workspace(None).expect("Unable to create test workspace");
+    // `banDropColumn` has no fix.
+    let content = "alter table t drop column a;\n";
+    let path = PgLSPath::new("test.sql");
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    let cached = || workspace.document(&path).unwrap().cache().cached_analysis();
+    assert!(cached().is_none());
+
+    let result = workspace
+        .fix_file(FixFileParams {
+            generation: None,
+            project_key,
+            path: path.clone(),
+            fix_file_mode: FixFileMode::SafeAndUnsafeFixes,
+            only: vec![],
+            skip: vec![],
+        })
+        .expect("Unable to fix file");
+    assert_eq!(result.code, content);
+    assert_eq!(result.fixes_applied, 0);
+    let analysis = cached().expect("the first pass analysed the open document");
+
+    let diagnostics = workspace
+        .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+            project_key,
+            path: path.clone(),
+            categories: RuleCategories::all(),
+            max_diagnostics: 100,
+            only: vec![],
+            skip: vec![],
+        })
+        .expect("Unable to pull diagnostics")
+        .diagnostics;
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic
+            .category()
+            .is_some_and(|category| category.name() == "lint/banDropColumn")
+    }));
+    assert!(Arc::ptr_eq(&analysis, &cached().unwrap()));
+}
+
 #[test]
 fn test_no_concurrently_fix_in_a_dbmate_section_with_several_statements() {
     // dbmate sends a section to Postgres as one query, which runs in a transaction block if it
@@ -6742,6 +6939,115 @@ async fn test_code_actions_expand_star(test_db: PgPool) {
     assert!(expand_actions("where id").is_empty());
     assert!(expand_actions("*) /*").is_empty());
     assert!(expand_actions("* */").is_empty());
+}
+
+/// In `'...'` and `E'...'` bodies, whose text isn't the source text, the `*` is replaced at its
+/// place in the file, also after escaped quotes, and the columns are written as the body quotes
+/// them. A `$$` body takes them as they are.
+#[pgls_test_utils::db_test]
+async fn test_code_actions_expand_star_in_quoted_bodies(test_db: PgPool) {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+
+    let path = PgLSPath::new("test.sql");
+    let content = r#"create table star_quoted (id int, "Mixed Case" text, "it's" text, "a\b" text);
+create function quoted_sql() returns setof record language sql
+as 'select ''x'' as tag, * from star_quoted';
+create function quoted_plpgsql() returns void language plpgsql as '
+declare
+  label text := ''a'';
+begin
+  perform ''b'' || label, * from star_quoted;
+end';
+create function escaped_plpgsql() returns void language plpgsql as E'
+begin
+  perform \'c\', * from star_quoted;
+end';
+create function dollar_plpgsql() returns void language plpgsql as $$
+begin
+  perform 'd', * from star_quoted;
+end $$;
+"#;
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+
+    // The edits of the actions on the `*` after `before`.
+    let expand_edits = |before: &str| {
+        let star = content.find(before).expect("needle in content") + before.len();
+        assert_eq!(&content[star..star + 1], "*");
+        let edits = workspace
+            .pull_code_actions(crate::features::code_actions::CodeActionsParams {
+                generation: None,
+                project_key,
+                path: path.clone(),
+                cursor_position: u32::try_from(star).unwrap().into(),
+                only: vec![],
+                skip: vec![],
+            })
+            .expect("Unable to pull code actions")
+            .actions
+            .into_iter()
+            .filter_map(|action| match action.kind {
+                CodeActionKind::Edit(edit) if edit.rule.is_none() => Some(edit.edits),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let range = TextRange::at(u32::try_from(star).unwrap().into(), 1.into());
+        (edits, range)
+    };
+
+    let (edits, range) = expand_edits("''x'' as tag, ");
+    assert_eq!(
+        edits,
+        [vec![RangeEdit {
+            range,
+            new_text: r#"id, "Mixed Case", "it''s", "a\b""#.into(),
+        }]]
+    );
+    let (edits, range) = expand_edits("''b'' || label, ");
+    assert_eq!(
+        edits,
+        [vec![RangeEdit {
+            range,
+            new_text: r#"id, "Mixed Case", "it''s", "a\b""#.into(),
+        }]]
+    );
+    let (edits, range) = expand_edits(r"\'c\', ");
+    assert_eq!(
+        edits,
+        [vec![RangeEdit {
+            range,
+            new_text: r#"id, "Mixed Case", "it''s", "a\\b""#.into(),
+        }]]
+    );
+    let (edits, range) = expand_edits("'d', ");
+    assert_eq!(
+        edits,
+        [vec![RangeEdit {
+            range,
+            new_text: r#"id, "Mixed Case", "it's", "a\b""#.into(),
+        }]]
+    );
 }
 
 #[pgls_test_utils::db_test]
@@ -9056,6 +9362,267 @@ async fn walks_resume_from_checkpoints_before_the_edit(test_db: PgPool) {
             .unwrap()
             .walk_checkpoints
             <= 4
+    );
+}
+
+/// A walk that resumes from a checkpoint sees the whole file, like a walk from the start: hover
+/// in a trigger function after an edit in it knows `NEW` from the trigger created before the
+/// checkpoint, and from a trigger after the function, also after an edit of the trigger.
+#[pgls_test_utils::db_test]
+async fn resumed_walks_see_the_whole_file(test_db: PgPool) {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("test.sql");
+    let file = |value: &str| {
+        format!(
+            "create table resumed_items (id int, price int);
+create function resumed_touch() returns trigger language plpgsql as $$ begin return new; end $$;
+create trigger resumed_touch before update on resumed_items
+  for each row execute function resumed_touch();
+create or replace function resumed_touch() returns trigger language plpgsql as $$
+begin
+  new.price := {value};
+  return new;
+end $$;
+"
+        )
+    };
+    let hover = |content: &str| {
+        let offset = content.find("price :=").expect("needle in content");
+        workspace
+            .on_hover(OnHoverParams {
+                generation: None,
+                project_key,
+                path: path.clone(),
+                position: u32::try_from(offset).unwrap().into(),
+            })
+            .expect("Unable to hover")
+            .markdown_blocks
+    };
+
+    let content = file("1");
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.clone(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    let blocks = hover(&content);
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains("`public.resumed_items.price`")),
+        "{blocks:?}"
+    );
+
+    // The walk resumes from the checkpoint at the function, after the trigger.
+    let content = file("2");
+    workspace
+        .change_file(crate::workspace::ChangeFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.clone(),
+            version: 2,
+        })
+        .expect("Unable to change test file");
+    let blocks = hover(&content);
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains("`public.resumed_items.price`")),
+        "{blocks:?}"
+    );
+
+    // A trigger function also sees the triggers after it. What it resolved depends on them, so
+    // an edit of one after it takes it out of the cache.
+    let later = |table: &str| {
+        format!(
+            "create table resumed_items (id int, price int);
+create table resumed_others (id int, price text);
+create function resumed_later() returns trigger language plpgsql as $$
+begin
+  new.price := 1;
+  return new;
+end $$;
+create trigger resumed_later before update on {table}
+  for each row execute function resumed_later();
+"
+        )
+    };
+    let content = later("resumed_items");
+    workspace
+        .change_file(crate::workspace::ChangeFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.clone(),
+            version: 3,
+        })
+        .expect("Unable to change test file");
+    let blocks = hover(&content);
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains("`public.resumed_items.price`")),
+        "{blocks:?}"
+    );
+    let content = later("resumed_others");
+    workspace
+        .change_file(crate::workspace::ChangeFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.clone(),
+            version: 4,
+        })
+        .expect("Unable to change test file");
+    let blocks = hover(&content);
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains("`public.resumed_others.price`")),
+        "{blocks:?}"
+    );
+}
+
+/// After an edit, the analysis resumes at the statement of the edit and keeps the diagnostics
+/// of the statements before it, unless one of them looks at the statements after it, like a
+/// `BEGIN` that is never committed. The diagnostics are those of a document opened on the text.
+#[test]
+fn analyses_after_an_edit_resume_at_its_statement() {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            disable_connection: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("resume.sql");
+    let summary = |diagnostics: Vec<pgls_diagnostics::serde::Diagnostic>| -> Vec<String> {
+        diagnostics
+            .iter()
+            // The same for both documents, whose paths differ.
+            .map(|diagnostic| format!("{diagnostic:?}").replace("resume.sql", "test.sql"))
+            .collect()
+    };
+    let pull = |path: &PgLSPath| {
+        workspace
+            .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+                project_key,
+                path: path.clone(),
+                categories: RuleCategories::all(),
+                max_diagnostics: 1000,
+                only: vec![],
+                skip: vec![],
+            })
+            .expect("Unable to pull diagnostics")
+            .diagnostics
+    };
+    // The diagnostics of a document opened on `content`.
+    let fresh = |content: &str| {
+        let path = PgLSPath::new("test.sql");
+        workspace
+            .open_file(OpenFileParams {
+                project_key,
+                path: path.clone(),
+                content: content.into(),
+                version: 1,
+            })
+            .expect("Unable to open test file");
+        let diagnostics = pull(&path);
+        workspace
+            .close_file(crate::workspace::CloseFileParams { project_key, path })
+            .expect("Unable to close test file");
+        diagnostics
+    };
+    let version = std::cell::Cell::new(1);
+    // How many statements the analysis after changing the content to `content` visited, and
+    // its diagnostics.
+    let analysed = |content: &str| {
+        version.set(version.get() + 1);
+        workspace
+            .change_file(crate::workspace::ChangeFileParams {
+                project_key,
+                path: path.clone(),
+                content: content.into(),
+                version: version.get(),
+            })
+            .expect("Unable to change the file");
+        let before = workspace
+            .analysed_statements
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let diagnostics = pull(&path);
+        let count = workspace
+            .analysed_statements
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - before;
+        let diagnostics = summary(diagnostics);
+        assert_eq!(diagnostics, summary(fresh(content)), "{content}");
+        (count, diagnostics)
+    };
+
+    let tables: String = (0..100)
+        .map(|i| format!("create table t{i} (id int);\nalter table t{i} drop column id;\n"))
+        .collect();
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: tables.clone(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    // The first edit analyses the whole file, and keeps where it is for the next one.
+    let typed = tables.replace(
+        "create table t90 (id int)",
+        "create table t90 (id int, a int)",
+    );
+    let (count, diagnostics) = analysed(&typed);
+    assert_eq!(count, 200);
+    assert_eq!(diagnostics.len(), 100, "{diagnostics:?}");
+    let typed = typed.replace("a int", "ab int");
+    assert_eq!(analysed(&typed).0, 20);
+    // An edit after the statement of the last one resumes there too.
+    let typed = typed.replace(
+        "drop column id;\ncreate table t95",
+        "drop column id;\ncreate table t95_",
+    );
+    assert_eq!(analysed(&typed).0, 20);
+
+    // A transaction that the file doesn't commit is reported on its `BEGIN`, which looks at the
+    // statements after it. The analysis resumes before it, once an analysis recorded a
+    // checkpoint there.
+    let uncommitted = format!("select 1;\nbegin;\n{typed}");
+    analysed(&uncommitted);
+    let uncommitted = uncommitted.replace("ab int", "abc int");
+    assert_eq!(analysed(&uncommitted).0, 202);
+    let uncommitted = uncommitted.replace("abc int", "abcd int");
+    assert_eq!(analysed(&uncommitted).0, 201);
+    let committed = format!("{uncommitted}commit;\n");
+    let (count, diagnostics) = analysed(&committed);
+    assert_eq!(count, 202);
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.contains("banUncommittedTransaction")),
+        "{diagnostics:?}"
     );
 }
 

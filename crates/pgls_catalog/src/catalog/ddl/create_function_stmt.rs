@@ -108,7 +108,7 @@ pub(super) fn apply_create_function_stmt(
         return_type
             .and_then(QualifiedName::of_type_name)
             .and_then(|name| c.type_(name.schema, name.name, search_path).found())
-            .and_then(|type_info| type_info.attributes)
+            .and_then(|type_info| type_info.attributes.clone())
     } else {
         Some(outputs)
     };
@@ -136,7 +136,7 @@ pub(super) fn apply_create_function_stmt(
         let name = if has_outputs { "record" } else { "void" };
         c.type_(Some("pg_catalog"), name, search_path)
             .found()
-            .and_then(|type_info| type_info.id)
+            .and_then(|type_info| type_info.id.clone())
     } else if !has_outputs {
         n.return_type
             .as_ref()
@@ -266,7 +266,7 @@ fn variadic_element(c: &Catalog, id: &crate::typing::TypeId) -> Option<crate::ty
         Some(Polymorphic::AnyArray) => Polymorphic::AnyElement,
         Some(Polymorphic::AnyCompatibleArray) => Polymorphic::AnyCompatible,
         Some(Polymorphic::Any) => Polymorphic::Any,
-        _ => return info.element,
+        _ => return info.element.clone(),
     };
     element.type_id(c)
 }

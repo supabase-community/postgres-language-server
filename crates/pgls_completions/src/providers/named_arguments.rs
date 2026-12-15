@@ -4,7 +4,8 @@ use pgls_treesitter::TreesitterContext;
 
 use crate::{
     CompletionItemKind, CompletionText,
-    builder::{CompletionBuilder, PossibleCompletionItem},
+    builder::{CompletionBuilder, Description, PossibleCompletionItem},
+    providers::ItemText,
     providers::helper::{get_range_to_replace, with_schema_or_alias},
     relevance::{CompletionRelevanceData, filtering::CompletionFilter, scoring::CompletionScore},
 };
@@ -48,12 +49,12 @@ pub(crate) fn complete_named_arguments<'a>(
 
         let relevance = CompletionRelevanceData::NamedArgument(arg);
         builder.add_item(PossibleCompletionItem {
-            label: arg.name.clone(),
+            label: arg.name.clone().into(),
             score: CompletionScore::from(relevance.clone()),
             filter: CompletionFilter::from(relevance),
-            description: first.name.clone(),
+            description: Description::new(first.name.clone()),
             kind: CompletionItemKind::Parameter,
-            completion_text: Some(CompletionText {
+            completion_text: ItemText::Ready(CompletionText {
                 is_snippet: false,
                 range: get_range_to_replace(ctx),
                 // `param_name` in `func_arg_expr`:
@@ -63,7 +64,7 @@ pub(crate) fn complete_named_arguments<'a>(
             detail: same_type
                 .then(|| snapshot.find_type_by_id(arg.type_id))
                 .flatten()
-                .map(|t| t.format.clone()),
+                .map(|t| t.format.as_str().into()),
         });
     }
 }

@@ -70,7 +70,7 @@ use super::{
 
 pub use statement_identifier::StatementId;
 
-mod analyser;
+pub(crate) mod analyser;
 mod analysis;
 #[cfg(feature = "db")]
 mod backoff;
@@ -94,6 +94,8 @@ mod explore;
 mod formatting;
 #[cfg(feature = "db")]
 mod pgpass;
+#[cfg(feature = "db")]
+mod relation_sizes;
 #[cfg(feature = "db")]
 mod runtime;
 #[cfg(all(feature = "db", feature = "testing"))]
@@ -146,10 +148,18 @@ pub struct WorkspaceServer {
     #[cfg(feature = "db")]
     running_statements: RunningStatements,
 
+    /// The sizes of tables and schemas that hover looked up recently
+    #[cfg(feature = "db")]
+    relation_sizes: relation_sizes::RelationSizeCache,
+
     /// The statements that the editor walks visited, to test that they resume from
     /// checkpoints.
     #[cfg(test)]
     walked_statements: std::sync::atomic::AtomicUsize,
+
+    /// The statements that the analyses visited, to test that they resume from checkpoints.
+    #[cfg(test)]
+    analysed_statements: std::sync::atomic::AtomicUsize,
 }
 
 /// The time of a [`WorkspaceServer::with_clock`], shared with the test that advances it.
@@ -216,8 +226,11 @@ impl WorkspaceServer {
             #[cfg(feature = "testing")]
             clock: None,
             running_statements: RunningStatements::default(),
+            relation_sizes: Default::default(),
             #[cfg(test)]
             walked_statements: Default::default(),
+            #[cfg(test)]
+            analysed_statements: Default::default(),
         }
     }
 
@@ -250,6 +263,8 @@ impl WorkspaceServer {
             document_caches: CacheBudget::new(DOCUMENT_CACHE_ENTRIES_MAX),
             #[cfg(test)]
             walked_statements: Default::default(),
+            #[cfg(test)]
+            analysed_statements: Default::default(),
         }
     }
 
@@ -781,13 +796,9 @@ impl WorkspaceServer {
             return Vec::new();
         };
         let request = self.editor_request(project_key, path, settings, snapshot, doc);
-        let (stmt_start, references) = self.references_at(&request, doc, position);
-        references
-            .iter()
-            .filter_map(|reference| {
-                code_actions::expand_star::expand_star_action(reference, content, stmt_start)
-            })
-            .collect()
+        self.references_at(&request, doc, position, |stmt, reference| {
+            code_actions::expand_star::expand_star_action(reference, stmt, content)
+        })
     }
 
     /// Check whether a file is a configuration file
@@ -880,12 +891,18 @@ impl Workspace for WorkspaceServer {
     #[ignored_path(project=params.project_key, path=&params.path)]
     #[tracing::instrument(level = "info", skip_all, fields(path = params.path.as_path().as_os_str().to_str()), err)]
     fn open_file(&self, params: OpenFileParams) -> Result<OpenFileResult, WorkspaceError> {
-        let (generation, replaced) = self.state.lock().open(
-            params.project_key,
-            params.path.clone(),
-            params.content,
-            params.version,
-        );
+        // The content is split without the lock, which every request waits for: O(content), as
+        // long as the splitter takes on the file. A change of the settings in between makes
+        // `open_read` read it again under the lock.
+        let settings = self
+            .state
+            .lock()
+            .document_settings(params.project_key, &params.path);
+        let document = Document::read_content(settings, params.content, params.version);
+        let (generation, replaced) =
+            self.state
+                .lock()
+                .open_read(params.project_key, params.path.clone(), document);
         self.document_caches.remove(&params.path);
         drop(replaced);
 
@@ -1049,7 +1066,7 @@ impl Workspace for WorkspaceServer {
             });
         };
 
-        Ok(code_actions::lint::fix_file(
+        let result = code_actions::lint::fix_file(
             &params.path,
             document,
             code,
@@ -1060,11 +1077,15 @@ impl Workspace for WorkspaceServer {
                     &settings,
                     &params.path,
                     doc,
-                    // `fix_file` analyses documents of its own, which nobody else changes.
+                    // Each pass works on a version of its own, the open document of the
+                    // snapshot or a copy, which a change doesn't make outdated.
                     &AnalysisRequest::all(&params.only, &params.skip, &|| false, now),
                 )
             },
-        ))
+        );
+        // The first pass analysed the open document.
+        self.charge_document_caches(&params.path, document);
+        Ok(result)
     }
 
     #[cfg(feature = "db")]
@@ -1741,6 +1762,21 @@ impl Workspace for WorkspaceServer {
                 let search_path = settings
                     .map(|settings| settings.db.search_path.as_slice())
                     .unwrap_or_default();
+                // The sizes come from the database, if hover can reach it: one small query for
+                // each table or schema it shows that isn't cached, see `relation_sizes`.
+                #[cfg(feature = "db")]
+                let database_sizes = settings.map(|settings| relation_sizes::DatabaseSizes {
+                    workspace: self,
+                    settings: &settings.db,
+                    now: self.now(),
+                });
+                #[cfg(feature = "db")]
+                let sizes: &dyn pgls_hover::RelationSizes = match &database_sizes {
+                    Some(sizes) => sizes,
+                    None => &pgls_hover::NoRelationSizes,
+                };
+                #[cfg(not(feature = "db"))]
+                let sizes = &pgls_hover::NoRelationSizes;
 
                 let markdown_blocks = pgls_hover::on_hover(pgls_hover::OnHoverParams {
                     ts_tree: &ts_tree,
@@ -1751,6 +1787,7 @@ impl Workspace for WorkspaceServer {
                     function: function.as_ref(),
                     catalog: catalog.as_deref(),
                     search_path,
+                    sizes,
                 })
                 .unwrap_or_default();
 

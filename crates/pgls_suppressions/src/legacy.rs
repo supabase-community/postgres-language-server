@@ -1,6 +1,6 @@
 //! Suppression comments in the forms that 1.0 removed, for `postgres-language-server migrate`.
 
-use pgls_lexer::SyntaxKind;
+use pgls_lexer::{Lexer, SyntaxKind};
 use pgls_line_index::LineIndex;
 use pgls_text_edit::RangeEdit;
 use pgls_text_size::{TextRange, TextSize};
@@ -53,7 +53,8 @@ impl LegacySuppression {
                         continue;
                     };
                     let body_start = range.start() + delimiter_size;
-                    let body_lexed = pgls_lexer::lex(body);
+                    // A string holds no COPY data.
+                    let body_lexed = Lexer::new(body).without_copy_data().lex();
                     for body_index in 0..body_lexed.len() {
                         if body_lexed.kind(body_index) == SyntaxKind::COMMENT {
                             let comment = body_lexed.range(body_index) + body_start;
@@ -156,6 +157,17 @@ mod tests {
         assert_eq!(
             migrate(sql),
             "create function f() returns void as $body$\nbegin\n  -- pgls-ignore lint\n  perform 1;\nend;\n$body$ language plpgsql;\n"
+        );
+    }
+
+    /// A body holds no COPY data, so its comments after a `COPY … FROM STDIN` are found, also
+    /// before a `\.` line in a string.
+    #[test]
+    fn rewrites_comments_after_a_copy_in_function_bodies() {
+        let sql = "create function f() returns void as $$\nbegin\n  null;\n  copy t from stdin;\n  -- pgt-ignore lint/safety\n  perform '\n\\.\n';\nend;\n$$ language plpgsql;\n";
+        assert_eq!(
+            migrate(sql),
+            "create function f() returns void as $$\nbegin\n  null;\n  copy t from stdin;\n  -- pgls-ignore lint\n  perform '\n\\.\n';\nend;\n$$ language plpgsql;\n"
         );
     }
 

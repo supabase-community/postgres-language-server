@@ -895,7 +895,7 @@ impl Rewrite {
                 if info.kind == Some(TypeKind::Pseudo) {
                     return None;
                 }
-                let names = [info.schema, info.name]
+                let names = [info.schema.clone(), info.name.clone()]
                     .into_iter()
                     .map(|sval| node(NodeEnum::String(protobuf::String { sval })))
                     .collect();

@@ -356,6 +356,132 @@ mod tests {
         );
     }
 
+    /// The `lineno`s of a function, in the order of its parse tree.
+    fn linenos(sql: &str) -> Vec<u32> {
+        let function = parse_plpgsql(sql).unwrap().into_functions().remove(0);
+        let tree = format!("{:?}", function.action.unwrap());
+        tree.split("lineno: ")
+            .skip(1)
+            .map(|rest| {
+                let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap();
+                rest[..digits].parse().unwrap()
+            })
+            .collect()
+    }
+
+    /// A body with statements nested in `IF`, `ELSIF`, `ELSE`, `LOOP`, `WHILE`, `FOR`, `CASE`
+    /// and blocks, which PL/pgSQL locates after the statements inside them. Each line on which
+    /// PL/pgSQL locates something ends with `--@`.
+    const NESTED_BODY: &str = "begin --@
+  if a > 0 then --@
+    x := 1; --@
+    if a > 1 then --@
+      loop --@
+        exit when a > 2; --@
+        while a < 3 loop --@
+          a := a + 1; --@
+        end loop;
+      end loop;
+    elsif a > 4 then --@
+      case a --@
+        when 5 then --@
+          x := 5; --@
+        when 6 then --@
+          for i in 1..2 loop --@
+            x := i; --@
+          end loop;
+        else
+          x := 7; --@
+      end case;
+    else
+      begin --@
+        x := 8; --@
+      exception
+        when others then --@
+          x := 9; --@
+      end;
+    end if;
+  end if;
+  return x; --@
+end
+";
+
+    /// The lines of `body` that end with `--@`, in the function of [`function`]: PL/pgSQL counts
+    /// from the `$$`, so the first line of `body` is the third.
+    fn marked_lines(body: &str) -> Vec<u32> {
+        body.split('\n')
+            .zip(3..)
+            .filter(|(line, _)| line.trim_end_matches('\r').ends_with("--@"))
+            .map(|(_, lineno)| lineno)
+            .collect()
+    }
+
+    fn function(body: &str, newline: &str) -> String {
+        format!(
+            "create function f(a int) returns int language plpgsql as $${newline}declare x int;{newline}{body}$$",
+            body = body.replace('\n', newline)
+        )
+    }
+
+    #[test]
+    fn locates_nested_statements_on_their_lines() {
+        for newline in ["\n", "\r\n"] {
+            assert_eq!(
+                linenos(&function(NESTED_BODY, newline)),
+                marked_lines(NESTED_BODY),
+                "{newline:?}"
+            );
+        }
+    }
+
+    /// Thousands of nested and sequential statements, each located after its inner ones, which
+    /// takes the line of a location before the current one from a table of line starts that
+    /// `build.rs` patches into libpg_query.
+    #[test]
+    fn locates_statements_of_long_bodies_on_their_lines() {
+        let mut body = String::new();
+        for _ in 0..1000 {
+            body.push_str(
+                NESTED_BODY
+                    .trim_start_matches("begin --@\n")
+                    .trim_end_matches("end\n"),
+            );
+        }
+        // prost decodes 100 levels of messages at most, two per `IF`.
+        let nested = 40;
+        for i in 0..nested {
+            body.push_str(&format!("if a > {i} then --@\n"));
+        }
+        body.push_str("x := 0; --@\n");
+        body.push_str(&"end if;\n".repeat(nested));
+        let statements = body;
+        let body = format!("begin --@\n{statements}end\n");
+        for newline in ["\n", "\r\n"] {
+            assert_eq!(
+                linenos(&function(&body, newline)),
+                marked_lines(&body),
+                "{newline:?}"
+            );
+        }
+
+        // The line of an error is that of the statement located last, here the outer `IF`,
+        // located after the statements inside it.
+        let body = format!("begin\n{statements}select from from;\nend\n");
+        let outer_if = body
+            .split('\n')
+            .zip(3..)
+            .filter(|(line, _)| line.starts_with("if a > 0 then"))
+            .last()
+            .map(|(_, lineno)| lineno);
+        for newline in ["\n", "\r\n"] {
+            let err = parse_plpgsql(&function(&body, newline)).unwrap_err();
+            let Error::Plpgsql { lineno, .. } = err else {
+                panic!("{err:?}");
+            };
+            assert_eq!(lineno, outer_if, "{newline:?}");
+        }
+    }
+
     #[test]
     fn parses_one_function_per_statement() {
         let result = parse_plpgsql(

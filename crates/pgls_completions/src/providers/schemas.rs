@@ -1,7 +1,8 @@
 use super::helper::{get_range_to_replace, with_schema_or_alias};
 use crate::{
     CompletionText,
-    builder::{CompletionBuilder, PossibleCompletionItem},
+    builder::{CompletionBuilder, Description, PossibleCompletionItem},
+    providers::ItemText,
     relevance::{CompletionRelevanceData, filtering::CompletionFilter, scoring::CompletionScore},
 };
 use pgls_catalog::Snapshot;
@@ -19,13 +20,13 @@ pub(crate) fn complete_schemas<'a>(
         let relevance = CompletionRelevanceData::Schema(schema);
 
         let item = PossibleCompletionItem {
-            label: schema.name.clone(),
-            description: "Schema".into(),
+            label: schema.name.clone().into(),
+            description: Description::new("Schema"),
             kind: crate::CompletionItemKind::Schema,
             score: CompletionScore::from(relevance.clone()),
             filter: CompletionFilter::from(relevance),
             detail: None,
-            completion_text: Some(CompletionText {
+            completion_text: ItemText::Ready(CompletionText {
                 is_snippet: false,
                 range: get_range_to_replace(ctx),
                 text: with_schema_or_alias(ctx, schema.name.as_str(), None, NamePosition::ColId),

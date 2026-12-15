@@ -19,6 +19,7 @@ schema = ["dep:schemars"]
 [dependencies]
 futures-util = { version = "0.3.31", optional = true }
 globset      = "0.4.16"
+indexmap     = { workspace = true }
 pgls_query   = { workspace = true }
 rustc-hash   = { workspace = true }
 schemars     = { workspace = true, optional = true }

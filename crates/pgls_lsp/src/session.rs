@@ -48,12 +48,16 @@ use tracing::{debug, error, info, warn};
 /// tests set them short.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DebounceDurations {
-    /// Debounce delay for `textDocument/didChange` diagnostics.
+    /// The shortest debounce of `textDocument/didChange` diagnostics.
     ///
-    /// After each keystroke the server waits this long before running analysis.
-    /// If another change arrives within the window the previous task is cancelled
-    /// and the timer resets, so only one analysis run fires per burst.
-    pub diagnostics: Duration,
+    /// After each change of a document the server waits before it analyses it: twice as long as
+    /// the last analysis of the document took, at least this and at most
+    /// [`DebounceDurations::diagnostics_max`]. A change within the wait starts it again, so only
+    /// the last text of a burst is analysed.
+    pub diagnostics_min: Duration,
+    /// The longest debounce of `textDocument/didChange` diagnostics, also the one of a document
+    /// that wasn't analysed yet. See [`DebounceDurations::diagnostics_min`].
+    pub diagnostics_max: Duration,
     /// How long the server waits after a configuration file changed before it reloads the
     /// configuration, so that a burst of changes causes one reload.
     pub configuration_reload: Duration,
@@ -62,7 +66,8 @@ pub struct DebounceDurations {
 impl Default for DebounceDurations {
     fn default() -> Self {
         Self {
-            diagnostics: Duration::from_millis(300),
+            diagnostics_min: Duration::from_millis(50),
+            diagnostics_max: Duration::from_millis(300),
             configuration_reload: Duration::from_millis(200),
         }
     }

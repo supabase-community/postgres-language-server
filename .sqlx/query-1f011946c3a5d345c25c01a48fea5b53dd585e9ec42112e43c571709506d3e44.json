@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The size of one relation with its indexes and TOAST, see `sizes.rs`. No row if the relation\n-- with this oid has another name or doesn't exist.\nselect\n  pg_total_relation_size(c.oid) :: int8 as \"bytes!\"\nfrom\n  pg_class c\n  join pg_namespace n on n.oid = c.relnamespace\nwhere\n  c.oid = $1 :: int8 :: oid\n  and n.nspname = $2\n  and c.relname = $3\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "bytes!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Name",
+        "Name"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1f011946c3a5d345c25c01a48fea5b53dd585e9ec42112e43c571709506d3e44"
+}

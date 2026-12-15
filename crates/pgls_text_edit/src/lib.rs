@@ -10,13 +10,13 @@
 )]
 
 mod range_edit;
+mod words_diff;
 
 use std::{cmp::Ordering, num::NonZeroU32, ops::Range};
 
 use pgls_text_size::{TextRange, TextSize};
 pub use range_edit::RangeEdit;
 pub use similar::ChangeTag;
-use similar::{TextDiff, utils::TextDiffRemapper};
 
 #[derive(Default, Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -314,26 +314,11 @@ impl TextEditBuilder {
     /// A higher level utility function for the text edit builder to generate
     /// mutiple text edit steps (equal, delete and insert) to represent the
     /// diff from the old string to the new string.
+    ///
+    /// The words are aligned ignoring their whitespace and ASCII case (see `words_diff.rs`): the
+    /// cost is linear in the length of the texts plus quadratic in the words that differ.
     pub fn with_unicode_words_diff(&mut self, old: &str, new: &str) {
-        let diff = TextDiff::configure()
-            .newline_terminated(true)
-            .diff_unicode_words(old, new);
-
-        let remapper = TextDiffRemapper::from_text_diff(&diff, old, new);
-
-        for (tag, text) in diff.ops().iter().flat_map(|op| remapper.iter_slices(op)) {
-            match tag {
-                ChangeTag::Equal => {
-                    self.equal(text);
-                }
-                ChangeTag::Delete => {
-                    self.delete(text);
-                }
-                ChangeTag::Insert => {
-                    self.insert(text);
-                }
-            }
-        }
+        words_diff::unicode_words_diff(self, old, new);
     }
 }
 

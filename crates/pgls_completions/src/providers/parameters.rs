@@ -4,7 +4,8 @@ use pgls_treesitter::TreesitterContext;
 
 use crate::{
     CompletionItemKind, CompletionText,
-    builder::{CompletionBuilder, PossibleCompletionItem},
+    builder::{CompletionBuilder, Description, PossibleCompletionItem},
+    providers::ItemText,
     providers::helper::get_range_to_replace,
     relevance::{CompletionRelevanceData, filtering::CompletionFilter, scoring::CompletionScore},
 };
@@ -44,17 +45,17 @@ pub(crate) fn complete_parameters<'a>(
         let relevance = CompletionRelevanceData::Variable(&variable.name);
 
         builder.add_item(PossibleCompletionItem {
-            label: variable.name.clone(),
+            label: variable.name.clone().into(),
             score: CompletionScore::from(relevance.clone()),
             filter: CompletionFilter::from(relevance),
-            description: function.function_name.clone(),
+            description: Description::new(function.function_name.clone()),
             kind: CompletionItemKind::Variable,
-            completion_text: Some(CompletionText {
+            completion_text: ItemText::Ready(CompletionText {
                 is_snippet: false,
                 range: get_range_to_replace(ctx),
                 text: with_schema_or_alias(ctx, &variable.name, None, NamePosition::ColId),
             }),
-            detail: variable.type_name.clone(),
+            detail: variable.type_name.as_deref().map(Into::into),
         });
     }
 
@@ -81,17 +82,17 @@ pub(crate) fn complete_parameters<'a>(
         });
 
         builder.add_item(PossibleCompletionItem {
-            label: alias.name.clone(),
+            label: alias.name.clone().into(),
             score: CompletionScore::from(relevance.clone()),
             filter: CompletionFilter::from(relevance),
-            description: function.function_name.clone(),
+            description: Description::new(function.function_name.clone()),
             kind: CompletionItemKind::Variable,
-            completion_text: Some(CompletionText {
+            completion_text: ItemText::Ready(CompletionText {
                 is_snippet: false,
                 range: get_range_to_replace(ctx),
                 text: with_schema_or_alias(ctx, &alias.name, None, NamePosition::ColId),
             }),
-            detail,
+            detail: detail.map(Into::into),
         });
     }
 
@@ -107,17 +108,17 @@ pub(crate) fn complete_parameters<'a>(
         let relevance = CompletionRelevanceData::Parameter { function, param };
 
         builder.add_item(PossibleCompletionItem {
-            label: name.to_owned(),
+            label: name.to_owned().into(),
             score: CompletionScore::from(relevance.clone()),
             filter: CompletionFilter::from(relevance),
-            description: function.function_name.clone(),
+            description: Description::new(function.function_name.clone()),
             kind: CompletionItemKind::Parameter,
-            completion_text: Some(CompletionText {
+            completion_text: ItemText::Ready(CompletionText {
                 is_snippet: false,
                 range: get_range_to_replace(ctx),
                 text: with_schema_or_alias(ctx, name, None, NamePosition::ColId),
             }),
-            detail: Some(param.type_label()),
+            detail: Some(param.type_label().into()),
         });
     }
 }

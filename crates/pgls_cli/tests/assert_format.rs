@@ -14,6 +14,7 @@ const CONFIG_PATH: &str = "tests/fixtures/postgres-language-server.jsonc";
 const FORMATTED_PATH: &str = "tests/fixtures/format/formatted.sql";
 const UNFORMATTED_PATH: &str = "tests/fixtures/format/unformatted.sql";
 const BLANK_LINES_PATH: &str = "tests/fixtures/format/blank_lines.sql";
+const THREE_UNFORMATTED_PATH: &str = "tests/fixtures/format/three_unformatted.sql";
 const PLPGSQL_LEFT_AS_WRITTEN_PATH: &str = "tests/fixtures/format/plpgsql_left_as_written.sql";
 
 #[test]
@@ -234,6 +235,55 @@ fn format_without_write_succeeds_on_formatted_files_snapshot() {
 )]
 fn format_without_write_reports_extra_blank_lines_snapshot() {
     assert_snapshot!(run_format(&[BLANK_LINES_PATH]));
+}
+
+/// Like `check`, `format` prints at most `--max-diagnostics` diffs and says how many it didn't
+/// print; the summary and the exit code count all of them.
+#[test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "snapshot expectations only validated on unix-like platforms"
+)]
+fn format_without_write_prints_at_most_max_diagnostics_diffs_snapshot() {
+    assert_snapshot!(run_format(&[
+        THREE_UNFORMATTED_PATH,
+        "--max-diagnostics",
+        "1"
+    ]));
+}
+
+/// `--max-diagnostics=none` prints every diff.
+#[test]
+fn format_without_write_prints_every_diff_with_max_diagnostics_none() {
+    let output = run_format(&[THREE_UNFORMATTED_PATH, "--max-diagnostics=none"]);
+    assert_eq!(output.matches("could be formatted").count(), 3, "{output}");
+    assert!(output.contains("Found 3 errors."), "{output}");
+    assert!(!output.contains("not shown"), "{output}");
+}
+
+/// The default limit of 20 diffs applies to `format` too.
+#[test]
+fn format_without_write_prints_20_diffs_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = "SELECT a,b FROM t;\n".repeat(25);
+    std::fs::write(dir.path().join("many.sql"), content).unwrap();
+    let output = run_format(&[dir.path().to_str().unwrap()]);
+    assert_eq!(output.matches("could be formatted").count(), 20, "{output}");
+    assert!(output.contains("Found 25 errors."), "{output}");
+    assert!(output.contains("5 diagnostics not shown."), "{output}");
+}
+
+/// The summary counts the information diagnostics that aren't printed too.
+#[test]
+fn format_counts_the_infos_that_are_not_printed() {
+    let output = run_format(&[
+        PLPGSQL_LEFT_AS_WRITTEN_PATH,
+        UNFORMATTED_PATH,
+        "--max-diagnostics",
+        "0",
+    ]);
+    assert!(output.contains("Found 1 error."), "{output}");
+    assert!(output.contains("Found 1 info."), "{output}");
 }
 
 /// A PL/pgSQL body that the formatter leaves as written is reported with an information, which

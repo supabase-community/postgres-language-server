@@ -28,7 +28,7 @@ use crate::lookup::{
     ClassKind, ColumnInfo, FunctionInfo, FunctionKind, IndexInfo, Lookup, RelationInfo,
     RelationKind, TypeInfo, TypeKind,
 };
-use crate::typing::TypeId;
+use crate::typing::{Polymorphic, TypeId};
 use crate::{CastInfo, OperatorInfo, OperatorKind};
 
 pub use base::CatalogBase;
@@ -82,9 +82,9 @@ pub struct Catalog {
     relations: JournaledMap<Key, Entry<RelationInfo>>,
     types: JournaledMap<Key, Entry<TypeInfo>>,
     /// All overloads with a given name.
-    functions: JournaledMap<Key, Entry<Vec<FunctionInfo>>>,
-    /// The operators created by the file, by schema and name. Those of the database stay in the
-    /// snapshot.
+    functions: JournaledMap<Key, Entry<Vec<Arc<FunctionInfo>>>>,
+    /// The operators with a schema and name that the file changed: those of the database it kept,
+    /// then those it created. The database's operators of the other names stay in the snapshot.
     operators: JournaledMap<Key, Entry<Vec<OperatorInfo>>>,
     /// Inheritance children and partitions created or attached by the file, by parent.
     children: JournaledChildren,
@@ -317,7 +317,7 @@ impl Catalog {
     }
 
     fn relation_in(&self, schema: &str, name: &str) -> Lookup<RelationInfo> {
-        if let Some(entry) = self.relations.get(&key(schema, name)) {
+        if let Some(entry) = self.relations.get(&(schema, name) as &dyn KeyRef) {
             return self.entry_lookup(entry);
         }
         match self.base_for(schema) {
@@ -349,7 +349,7 @@ impl Catalog {
                 self.not_found()
             }
         };
-        if let Some(entry) = self.indexes.get(&key(schema, name)) {
+        if let Some(entry) = self.indexes.get(&(schema, name) as &dyn KeyRef) {
             return match entry {
                 Entry::Dropped => not_found(),
                 entry => self.entry_lookup(entry),
@@ -382,11 +382,9 @@ impl Catalog {
             index => index,
         };
         // The row type of a relation has its name, so no sequence can.
-        if let Lookup::Found(TypeInfo {
-            kind: Some(TypeKind::Composite),
-            attributes: Some(_),
-            ..
-        }) = self.type_in(schema, name)
+        if let Lookup::Found(type_info) = self.type_in(schema, name)
+            && type_info.kind == Some(TypeKind::Composite)
+            && type_info.attributes.is_some()
         {
             return Lookup::Found(ClassKind::CompositeType);
         }
@@ -396,25 +394,28 @@ impl Catalog {
         }
     }
 
-    fn type_in(&self, schema: &str, name: &str) -> Lookup<TypeInfo> {
-        if let Some(entry) = self.types.get(&key(schema, name)) {
-            return self.entry_lookup(entry);
+    fn type_in(&self, schema: &str, name: &str) -> Lookup<Arc<TypeInfo>> {
+        if let Some(entry) = self.types.get(&(schema, name) as &dyn KeyRef) {
+            return match entry {
+                Entry::Defined(info) => Lookup::Found(Arc::clone(info)),
+                Entry::Dropped => self.not_found(),
+                Entry::Unknown => Lookup::Unknown,
+            };
         }
         match self
             .base_for(schema)
             .and_then(|(base, database_schema)| base.type_(database_schema, name))
         {
-            Some(type_info) => {
-                let mut type_info = type_info.clone();
-                schema.clone_into(&mut type_info.schema);
-                Lookup::Found(type_info)
-            }
+            Some(type_info) => Lookup::Found(in_schema(type_info, schema)),
             None => self.not_found(),
         }
     }
 
-    fn functions_in(&self, schema: &str, name: &str) -> Lookup<Vec<FunctionInfo>> {
-        if let Some(entry) = self.functions.get(&key(schema, name)) {
+    /// The overloads with this name in a schema. They are shared with the catalog; a database
+    /// function is copied only when the file renamed its schema, so that `schema` is the new
+    /// name.
+    fn functions_in(&self, schema: &str, name: &str) -> Lookup<Vec<Arc<FunctionInfo>>> {
+        if let Some(entry) = self.functions.get(&(schema, name) as &dyn KeyRef) {
             return match self.entry_lookup(entry) {
                 Lookup::Found(overloads) if overloads.is_empty() => self.not_found(),
                 lookup => lookup,
@@ -424,33 +425,60 @@ impl Catalog {
             .base_for(schema)
             .and_then(|(base, database_schema)| base.functions(database_schema, name))
         {
-            Some(overloads) => {
-                let mut overloads = overloads.to_vec();
-                for overload in &mut overloads {
-                    schema.clone_into(&mut overload.schema);
-                }
-                Lookup::Found(overloads)
-            }
+            Some(overloads) => Lookup::Found(
+                overloads
+                    .iter()
+                    .map(|overload| {
+                        if overload.schema == schema {
+                            Arc::clone(overload)
+                        } else {
+                            let mut overload = FunctionInfo::clone(overload);
+                            schema.clone_into(&mut overload.schema);
+                            Arc::new(overload)
+                        }
+                    })
+                    .collect(),
+            ),
             None => self.not_found(),
         }
     }
 
-    /// The operators with this name in a schema: those of the database, then those of the file.
-    fn operators_in(&self, schema: &str, name: &str) -> Vec<OperatorInfo> {
-        let mut operators = self
-            .base_for(schema)
-            .and_then(|(base, database_schema)| base.operators(database_schema, name))
-            .unwrap_or_default()
-            .to_vec();
-        for operator in &mut operators {
-            schema.clone_into(&mut operator.schema);
-        }
+    /// The operators with this name in a schema, of `kind` if given: those of the database,
+    /// then those of the file. Only those of the kind are copied.
+    fn operators_in(
+        &self,
+        schema: &str,
+        name: &str,
+        kind: Option<OperatorKind>,
+    ) -> Vec<OperatorInfo> {
+        self.stored_operators(schema, name)
+            .iter()
+            .filter(|operator| kind.is_none_or(|kind| operator.kind == kind))
+            .map(|operator| {
+                let mut operator = operator.clone();
+                if operator.schema != schema {
+                    schema.clone_into(&mut operator.schema);
+                }
+                operator
+            })
+            .collect()
+    }
+
+    /// [`Catalog::operators_in`] without copying them. Those of the database have the schema
+    /// they have in the database, which a rename may have changed.
+    fn stored_operators(&self, schema: &str, name: &str) -> &[OperatorInfo] {
         if !self.operators.is_empty()
-            && let Some(Entry::Defined(created)) = self.operators.get(&key(schema, name))
+            && let Some(Entry::Defined(operators)) =
+                self.operators.get(&(schema, name) as &dyn KeyRef)
         {
-            operators.extend(created.iter().cloned());
+            return operators;
         }
-        operators
+        let Some(base) = self.base.as_deref() else {
+            return &[];
+        };
+        self.base_for(schema)
+            .and_then(|(_, database_schema)| base.operators(database_schema, name))
+            .unwrap_or_default()
     }
 
     /// Looks `name` up in the schemas of the search path, in order.
@@ -621,7 +649,7 @@ impl Catalog {
     fn type_key(&self, schema: Option<&str>, name: &str, search_path: &[String]) -> Option<Key> {
         self.type_(schema, name, search_path)
             .found()
-            .map(|type_info| (type_info.schema, type_info.name))
+            .map(|type_info| (type_info.schema.clone(), type_info.name.clone()))
     }
 
     /// Finds the schema that holds the functions with this name, if any.
@@ -640,9 +668,64 @@ impl Catalog {
     }
 }
 
+/// The schemas searched for an operator: its own, or those of the search path.
+fn operator_schemas(schema: Option<&str>, search_path: &[String]) -> Vec<String> {
+    match schema {
+        Some(schema) => vec![schema.to_owned()],
+        None => function_search_path(search_path).collect(),
+    }
+}
+
 fn key(schema: &str, name: &str) -> Key {
     (schema.to_owned(), name.to_owned())
 }
+
+/// The type of the database, seen in `schema`: the schema it was renamed to, if the file renamed
+/// it. Copies it only then.
+fn in_schema(info: &Arc<TypeInfo>, schema: &str) -> Arc<TypeInfo> {
+    if info.schema == schema {
+        return Arc::clone(info);
+    }
+    let mut info = TypeInfo::clone(info);
+    schema.clone_into(&mut info.schema);
+    Arc::new(info)
+}
+
+/// A [`Key`], owned or borrowed. Maps keyed by [`Key`] can be read with a borrowed
+/// `&(schema, name) as &dyn KeyRef`, without allocating the key: lookups run several times per
+/// name of every statement.
+pub(super) trait KeyRef {
+    fn parts(&self) -> (&str, &str);
+}
+
+impl<A: AsRef<str>, B: AsRef<str>> KeyRef for (A, B) {
+    fn parts(&self) -> (&str, &str) {
+        (self.0.as_ref(), self.1.as_ref())
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn KeyRef + 'a> for Key {
+    fn borrow(&self) -> &(dyn KeyRef + 'a) {
+        self
+    }
+}
+
+/// Hashes like [`Key`]: a tuple hashes its fields in order, and `String` hashes like `str`.
+impl std::hash::Hash for dyn KeyRef + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (schema, name) = self.parts();
+        schema.hash(state);
+        name.hash(state);
+    }
+}
+
+impl PartialEq for dyn KeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn KeyRef + '_ {}
 
 /// Schemas searched for relations and types: `pg_temp` and `pg_catalog` come first unless the
 /// search path lists them explicitly. Port of [`finalNamespacePath`].
@@ -752,7 +835,7 @@ impl Catalog {
         schema: Option<&str>,
         name: &str,
         search_path: &[String],
-    ) -> Lookup<Vec<FunctionInfo>> {
+    ) -> Lookup<Vec<Arc<FunctionInfo>>> {
         if let Some(schema) = schema {
             return self.functions_in(schema, name);
         }
@@ -819,7 +902,7 @@ impl Catalog {
         schema: Option<&str>,
         name: &str,
         search_path: &[String],
-    ) -> Lookup<TypeInfo> {
+    ) -> Lookup<Arc<TypeInfo>> {
         match schema {
             Some(schema) => self.type_in(schema, name),
             None => self.search(relation_search_path(search_path), |schema| {
@@ -829,18 +912,15 @@ impl Catalog {
     }
 
     /// Looks up a type by identity.
-    pub fn type_by_id(&self, id: &TypeId) -> Lookup<TypeInfo> {
+    pub fn type_by_id(&self, id: &TypeId) -> Lookup<Arc<TypeInfo>> {
         match id {
             TypeId::Snapshot(_) => self
                 .base
                 .as_ref()
                 .and_then(|b| b.type_by_id(id))
-                .map(|info| {
-                    let mut info = info.clone();
-                    if let Some(schema) = self.file_schema(&info.schema) {
-                        info.schema = schema.to_owned();
-                    }
-                    info
+                .map(|info| match self.file_schema(&info.schema) {
+                    Some(schema) => in_schema(info, schema),
+                    None => Arc::clone(info),
                 })
                 .map(Lookup::Found)
                 .unwrap_or_else(|| self.not_found()),
@@ -849,7 +929,7 @@ impl Catalog {
                 .values()
                 .find_map(|entry| match entry {
                     Entry::Defined(info) if info.id == Some(TypeId::File(*id)) => {
-                        Some(TypeInfo::clone(info))
+                        Some(Arc::clone(info))
                     }
                     _ => None,
                 })
@@ -875,7 +955,7 @@ impl Catalog {
         schema: Option<&str>,
         name: &str,
         search_path: &[String],
-    ) -> Candidates<FunctionInfo> {
+    ) -> Candidates<Arc<FunctionInfo>> {
         let schemas: Vec<String> = match schema {
             Some(schema) => vec![schema.to_owned()],
             None => function_search_path(search_path).collect(),
@@ -919,25 +999,94 @@ impl Catalog {
                 complete: false,
             };
         };
-        let schemas: Vec<String> = match schema {
-            Some(s) => vec![s.to_owned()],
-            None => function_search_path(search_path).collect(),
-        };
+        let schemas = operator_schemas(schema, search_path);
         let items = schemas
             .iter()
-            .flat_map(|s| self.operators_in(s, name))
-            .filter(|op| op.kind == kind)
+            .flat_map(|s| self.operators_in(s, name, Some(kind)))
             .collect();
         Candidates {
             items,
-            complete: !self.lookups_tainted()
-                && !self.operators_incomplete
-                && base.snapshot().typing_metadata
-                && !schemas.iter().any(|s| {
-                    self.base_for(s).is_some_and(|(base, database_schema)| {
-                        base.has_operator_of_unknown_kind(database_schema, name)
-                    })
-                }),
+            complete: self.operators_complete(base, &schemas, name),
+        }
+    }
+
+    /// Whether the catalog knows all operators with this name in these schemas.
+    fn operators_complete(&self, base: &CatalogBase, schemas: &[String], name: &str) -> bool {
+        !self.lookups_tainted()
+            && !self.operators_incomplete
+            && base.snapshot().typing_metadata
+            && !schemas.iter().any(|s| {
+                self.base_for(s).is_some_and(|(base, database_schema)| {
+                    base.has_operator_of_unknown_kind(database_schema, name)
+                })
+            })
+    }
+
+    /// The operator with this name and exactly these argument types: in `name`'s schema, or in the
+    /// first schema of the search path that has one. Shell operators too. Port of
+    /// [`OpernameGetOprid`].
+    ///
+    /// [`OpernameGetOprid`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/namespace.c#L1785
+    fn operator(
+        &self,
+        name: QualifiedName,
+        left: Option<&TypeId>,
+        right: &TypeId,
+        search_path: &[String],
+    ) -> Lookup<OperatorInfo> {
+        let schemas = operator_schemas(name.schema, search_path);
+        if !self
+            .base
+            .as_deref()
+            .is_some_and(|base| self.operators_complete(base, &schemas, name.name))
+        {
+            return Lookup::Unknown;
+        }
+        for schema in schemas {
+            if let Some(operator) = self
+                .stored_operators(&schema, name.name)
+                .iter()
+                .find(|operator| operator.has_arguments(left, right))
+            {
+                return Lookup::Found(OperatorInfo {
+                    schema,
+                    ..operator.clone()
+                });
+            }
+        }
+        Lookup::Missing
+    }
+
+    /// The operator that `DROP OPERATOR` or `ALTER OPERATOR` names with its argument types, like
+    /// [`LookupOperWithArgs`]. Unknown if we don't know an argument type.
+    ///
+    /// [`LookupOperWithArgs`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_oper.c#L133
+    fn operator_with_args(
+        &self,
+        object: &pgls_query::protobuf::ObjectWithArgs,
+        search_path: &[String],
+    ) -> Lookup<OperatorInfo> {
+        let Some(name) = QualifiedName::of(&object.objname) else {
+            return Lookup::Unknown;
+        };
+        // `NONE` is an argument without a node.
+        let argument = |node: &pgls_query::protobuf::Node| match node.node.as_ref() {
+            None => Some(None),
+            Some(pgls_query::NodeEnum::TypeName(type_name)) => {
+                crate::typing::normalize_type_name(self, type_name, search_path)
+                    .0
+                    .map(Some)
+            }
+            Some(_) => None,
+        };
+        let [left, right] = object.objargs.as_slice() else {
+            return Lookup::Unknown;
+        };
+        match (argument(left), argument(right)) {
+            (Some(left), Some(Some(right))) => {
+                self.operator(name, left.as_ref(), &right, search_path)
+            }
+            _ => Lookup::Unknown,
         }
     }
 
@@ -959,9 +1108,39 @@ impl Catalog {
             .as_deref()
     }
 
+    /// What a lookup of each type of [`Polymorphic::ALL`] in `pg_catalog` finds, in its order,
+    /// like `type_(Some("pg_catalog"), name, &[])` with its identity. Uses the identities the
+    /// database snapshot looked up once, and looks up only the types the file changed.
+    pub(crate) fn polymorphic_types(&self) -> [Lookup<Option<TypeId>>; 12] {
+        let lookup = |name| self.type_in("pg_catalog", name).map(|info| info.id.clone());
+        // When the file renamed or dropped `pg_catalog`, or renamed another schema to it, its
+        // types aren't those of the snapshot's `pg_catalog`.
+        let Some(base) = self.base.as_deref().filter(|_| {
+            !self.renamed_schemas.contains_key("pg_catalog")
+                && !self.dropped_schemas.contains("pg_catalog")
+        }) else {
+            return Polymorphic::ALL.map(|polymorphic| lookup(polymorphic.name()));
+        };
+        let mut in_base = base.polymorphic_types().iter();
+        Polymorphic::ALL.map(|polymorphic| {
+            let in_base = in_base.next();
+            if !self.types.is_empty()
+                && self
+                    .types
+                    .contains_key(&("pg_catalog", polymorphic.name()) as &dyn KeyRef)
+            {
+                return lookup(polymorphic.name());
+            }
+            match in_base {
+                Some(Some(id)) => Lookup::Found(id.clone()),
+                _ => self.not_found(),
+            }
+        })
+    }
+
     /// The identity of the builtin type `pg_catalog.<name>`, if it is known.
     pub fn builtin_type(&self, name: &str) -> Option<TypeId> {
-        self.type_(Some("pg_catalog"), name, &[]).found()?.id
+        self.type_in("pg_catalog", name).found()?.id.clone()
     }
 
     /// Whether the server runs Postgres `major` or later, like `server_version_at_least(12)`.

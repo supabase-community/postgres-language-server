@@ -1034,11 +1034,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
     /// Cost: [`AnalysedFileContext::trigger_row`], once.
     fn trigger_row(&self, file_context: &AnalysedFileContext) -> Option<&Arc<TypeInfo>> {
         self.trigger_row
-            .get_or_init(|| {
-                file_context
-                    .trigger_row(self.dml_trigger_name()?, self.relid())
-                    .map(Arc::new)
-            })
+            .get_or_init(|| file_context.trigger_row(self.dml_trigger_name()?, self.relid()))
             .as_ref()
     }
 
@@ -1146,8 +1142,10 @@ impl<'a> PlpgsqlFunctionContext<'a> {
                 let Some(Type::Named(record)) = types.get(parent)? else {
                     return None;
                 };
-                let attributes = catalog.type_by_id(record).found()?.attributes?;
-                let attribute = attributes
+                let info = catalog.type_by_id(record).found()?;
+                let attribute = info
+                    .attributes
+                    .as_ref()?
                     .iter()
                     .find(|attribute| attribute.name == field.fieldname)?;
                 return match &attribute.ty {

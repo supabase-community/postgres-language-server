@@ -10,6 +10,27 @@ mod where_columns;
 
 use std::slice::Iter;
 
+/// Compiles all the queries, which otherwise compile on their first use: the first completion
+/// would pay for it, about 170 ms in all. The LSP calls it on a blocking thread at startup. A
+/// use of a query while it compiles waits for it, as on a first use. Returns whether all of them
+/// compiled: a query that doesn't finds nothing.
+pub fn compile_queries() -> bool {
+    // Not short-circuiting: each is compiled.
+    [
+        derived_relations::compile(),
+        insert_columns::compile(),
+        object_references::compile(),
+        parameters::compile(),
+        relations::compile(),
+        returning_aliases::compile(),
+        select_columns::compile(),
+        table_aliases::compile(),
+        where_columns::compile(),
+    ]
+    .iter()
+    .all(|compiled| *compiled)
+}
+
 pub use derived_relations::*;
 pub use insert_columns::*;
 pub use object_references::*;
@@ -173,6 +194,11 @@ mod tests {
     use crate::queries::{
         ParameterMatch, RelationMatch, TableAliasMatch, TreeSitterQueriesExecutor,
     };
+
+    #[test]
+    fn all_queries_compile() {
+        assert!(super::compile_queries());
+    }
 
     #[test]
     fn finds_all_table_aliases() {

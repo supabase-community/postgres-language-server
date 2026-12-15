@@ -1,4 +1,4 @@
-use pgls_catalog::{Catalog, Snapshot};
+use pgls_catalog::{Catalog, Schema, Snapshot, Table};
 use pgls_resolve::{FunctionContext, Reference};
 use pgls_text_size::TextSize;
 use pgls_treesitter::TreeSitterContextParams;
@@ -16,6 +16,34 @@ mod hoverables;
 mod hovered_node;
 mod resolved;
 mod to_markdown;
+
+/// The most sizes that one hover looks up in [`RelationSizes`]: an ambiguous name can show
+/// several tables, and each lookup can wait for the database.
+pub const HOVER_SIZE_LOOKUPS_MAX: usize = 4;
+
+/// The sizes of tables and schemas, which the [`Snapshot`] doesn't have: computing them for every
+/// relation made it several times slower to load. Hover asks only for the objects it shows, at
+/// most [`HOVER_SIZE_LOOKUPS_MAX`], and leaves the size out where the answer is `None`.
+pub trait RelationSizes {
+    /// The size of `table` with its indexes and TOAST, in bytes.
+    fn table_bytes(&self, table: &Table) -> Option<i64>;
+    /// The size of the tables, indexes and materialized views of `schema`, as `pg_size_pretty`
+    /// writes it.
+    fn schema_size(&self, schema: &Schema) -> Option<String>;
+}
+
+/// No sizes, e.g. without a database.
+pub struct NoRelationSizes;
+
+impl RelationSizes for NoRelationSizes {
+    fn table_bytes(&self, _table: &Table) -> Option<i64> {
+        None
+    }
+
+    fn schema_size(&self, _schema: &Schema) -> Option<String> {
+        None
+    }
+}
 
 pub struct OnHoverParams<'a> {
     pub position: TextSize,
@@ -36,6 +64,8 @@ pub struct OnHoverParams<'a> {
     pub catalog: Option<&'a Catalog>,
     /// The search path that `catalog` resolves names with.
     pub search_path: &'a [String],
+    /// Where the sizes of the tables and schemas come from.
+    pub sizes: &'a dyn RelationSizes,
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(
@@ -43,6 +73,7 @@ pub struct OnHoverParams<'a> {
     position = params.position.to_string()
 ))]
 pub fn on_hover(params: OnHoverParams) -> Option<Vec<String>> {
+    let mut lookups_left = HOVER_SIZE_LOOKUPS_MAX;
     // A name that references a parameter or variable is nothing else, whatever the grammar
     // makes of it, like `$1` or a name in a function body.
     if let Some(item) = resolved_variable(
@@ -84,6 +115,7 @@ pub fn on_hover(params: OnHoverParams) -> Option<Vec<String>> {
             params.stmt_sql,
             params.position,
         ) {
+            let item = item.with_size(params.sizes, &mut lookups_left);
             return format_hover_markdown(&item, params.snapshot)
                 .ok()
                 .map(|markdown| vec![markdown]);
@@ -167,7 +199,10 @@ pub fn on_hover(params: OnHoverParams) -> Option<Vec<String>> {
 
         let markdown_blocks: Vec<String> = prioritize_by_context(items, &ctx)
             .into_iter()
-            .map(|item| format_hover_markdown(&item, params.snapshot))
+            .map(|item| {
+                let item = item.with_size(params.sizes, &mut lookups_left);
+                format_hover_markdown(&item, params.snapshot)
+            })
             .filter_map(Result::ok)
             .collect();
 
@@ -179,7 +214,8 @@ pub fn on_hover(params: OnHoverParams) -> Option<Vec<String>> {
             params.snapshot,
             params.stmt_sql,
             params.position,
-        )?;
+        )?
+        .with_size(params.sizes, &mut lookups_left);
         format_hover_markdown(&item, params.snapshot)
             .ok()
             .map(|markdown| vec![markdown])
@@ -213,6 +249,7 @@ mod tests {
             function: None,
             catalog: None,
             search_path: &[],
+            sizes: &NoRelationSizes,
         });
 
         assert!(hover.is_none());
@@ -260,6 +297,7 @@ mod tests {
             function: None,
             catalog: None,
             search_path: &[],
+            sizes: &NoRelationSizes,
         })
     }
 

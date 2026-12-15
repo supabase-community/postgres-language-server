@@ -1039,7 +1039,7 @@ fn natural_joins_merge_the_columns_both_sides_have() {
         catalog
             .type_(Some("pg_catalog"), name, &[])
             .found()
-            .and_then(|info| info.id)
+            .and_then(|info| info.id.clone())
             .map(pgls_catalog::typing::Type::Named)
     };
     assert_eq!(types, [builtin("int8"), builtin("text")]);

@@ -1,0 +1,21 @@
+---
+source: crates/pgls_cli/tests/assert_format.rs
+expression: "run_format(&[THREE_UNFORMATTED_PATH, \"--max-diagnostics\", \"1\"])"
+---
+status: failure
+stdout:
+Processed 1 file in <duration>.
+Found 3 errors.
+2 diagnostics not shown. Rerun with --max-diagnostics=none to show all of them.
+stderr:
+tests/fixtures/format/three_unformatted.sql format ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Statement at line 1 could be formatted using `--write`
+  
+  - SELECT·a,b·FROM·t;
+  + select·a,·b·from·t;
+  
+
+format ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Some errors were emitted while running checks.

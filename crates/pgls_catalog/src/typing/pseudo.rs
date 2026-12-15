@@ -2,7 +2,6 @@
 
 use crate::Catalog;
 use crate::TypeInfo;
-use crate::typing::types::lookup_builtin;
 use crate::typing::{Decision, TypeId};
 
 /// `"any"` and the polymorphic pseudo-types of [`IsPolymorphicType`]. `"any"` accepts every type
@@ -144,16 +143,16 @@ pub(crate) struct PolymorphicIds([Option<TypeId>; 12]);
 impl PolymorphicIds {
     /// Looks up every type. A type that is missing or unknown has no identity.
     pub(crate) fn load(c: &Catalog) -> Self {
-        Self(Polymorphic::ALL.map(|p| p.type_id(c)))
+        Self(c.polymorphic_types().map(|lookup| lookup.found().flatten()))
     }
 
     /// Looks up every type, and is unknown if any of the lookups is. A missing type has no
     /// identity.
     pub(crate) fn try_load(c: &Catalog) -> Decision<Self> {
         let mut ids: [Option<TypeId>; 12] = Default::default();
-        for (id, p) in ids.iter_mut().zip(Polymorphic::ALL) {
-            match lookup_builtin(c, p.name()) {
-                Decision::Known(found) => *id = found,
+        for (id, lookup) in ids.iter_mut().zip(c.polymorphic_types()) {
+            match lookup.into_decision() {
+                Decision::Known(found) => *id = found.flatten(),
                 Decision::Unknown => return Decision::Unknown,
             }
         }

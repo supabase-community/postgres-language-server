@@ -116,3 +116,75 @@ begin
   return 0;
 end
 $$;
+
+-- Defaults that read a field of a record, which the block resets before them, or which no
+-- statement assigns before their block.
+create function default_reads_field() returns int language plpgsql as $$
+declare
+  r record;
+  -- expect_lint/noUnassignedRecord
+  x int := r.id;
+begin
+  select 1 as id into r;
+  return x + r.id;
+end
+$$;
+
+create function default_reads_outer_field() returns int language plpgsql as $$
+declare
+  r record;
+begin
+  declare
+    -- expect_lint/noUnassignedRecord
+    x int := r.id;
+  begin
+    select x as id into r;
+  end;
+  return r.id;
+end
+$$;
+
+-- `RETURN NEXT` of a record that isn't assigned yet.
+create function return_next_before_assignment() returns setof record language plpgsql as $$
+declare
+  r record;
+begin
+  -- expect_lint/noUnassignedRecord
+  return next r;
+  select 1 as id into r;
+  return next r;
+end
+$$;
+
+create function return_next_never_assigned() returns setof record language plpgsql as $$
+declare
+  r record;
+begin
+  -- expect_lint/noUnassignedRecord
+  return next r;
+end
+$$;
+
+-- `NULL` assigned to a record leaves it unassigned.
+create function read_after_null() returns int language plpgsql as $$
+declare
+  r record;
+begin
+  select 1 as id into r;
+  r := null;
+  -- expect_lint/noUnassignedRecord
+  return r.id;
+end
+$$;
+
+create function return_next_after_null() returns setof record language plpgsql as $$
+declare
+  r record;
+begin
+  select 1 as id into r;
+  return next r;
+  r := NULL;
+  -- expect_lint/noUnassignedRecord
+  return next r;
+end
+$$;

@@ -47,9 +47,10 @@ use crate::function_body::{
 use crate::plpgsql_compile::PlpgsqlCompiled;
 use crate::plpgsql_flow::PlpgsqlFlow;
 
-/// The most statements of a tree that [`PlpgsqlBody::locate`] pairs with the body. Postgres
-/// stores the number of a statement in 32 bits, and a body of millions of statements takes it
-/// minutes to compile, so a tree this large is broken.
+/// The most statements of a tree that [`PlpgsqlBody::locate`] and
+/// [`PlpgsqlBody::cursor_arguments`] pair with the body. Postgres stores the number of a
+/// statement in 32 bits, and a body of millions of statements takes it minutes to compile, so a
+/// tree this large is broken.
 const STATEMENTS_MAX: usize = 10_000_000;
 
 /// How many statements and expressions [`PlpgsqlBody::error_range`] parses to find a syntax error
@@ -253,6 +254,21 @@ impl StatementLocation<'_> {
             .statement
             .as_ref()
     }
+}
+
+/// An argument that an `OPEN` or a `FOR` loop over a cursor passes to the cursor, as written,
+/// like `1` and `x := 2` of `OPEN c(1, x := 2)`, see [`PlpgsqlBody::cursor_arguments`]. Ranges
+/// are offsets in the body's value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorArgument {
+    /// The name of the parameter and the `:=` or `=>` after it, of a named argument.
+    pub name: Option<(TextRange, TextRange)>,
+    /// From the first token of the value to its last, which PL/pgSQL copies into the query that
+    /// it builds.
+    pub value: TextRange,
+    /// The index of the parameter among the cursor's parameters, which is the position of the
+    /// value in the query that PL/pgSQL builds.
+    pub parameter: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1425,16 +1441,61 @@ impl PlpgsqlBody {
         for (at, piece) in with_arguments {
             if let Some(location) = statements.get_mut(at) {
                 location.arguments = self
-                    .cursor_arguments(location.stmt, function, piece)
-                    .unwrap_or_default();
+                    .arguments_of(location.stmt, function, piece)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|argument| {
+                        let text = self.text(argument.value);
+                        let found = Found {
+                            range: argument.value,
+                            replaced: Vec::new(),
+                        };
+                        self.embedded(text, found, EmbeddedKind::PlpgsqlExpression)
+                            .into_select(text)
+                    })
+                    .collect();
             }
         }
         PlpgsqlLocations::new(statements, variables)
     }
 
+    /// The arguments that each `OPEN` and `FOR` loop over a cursor of `function`, the parse tree
+    /// of this body, passes to its cursor, with the query that PL/pgSQL builds of them
+    /// ([`PLpgSqlStmt::cursor_arguments`]), in the order of [`PLpgSqlFunction::statements`]: as
+    /// written, in source order, see [`CursorArgument`]. A statement is left out where they
+    /// weren't found.
+    ///
+    /// Takes O(statements), and O(statement) for each statement that passes arguments.
+    pub fn cursor_arguments<'f>(
+        &self,
+        function: &'f PLpgSqlFunction,
+    ) -> Vec<(&'f PLpgSqlExpr, Vec<CursorArgument>)> {
+        let body_statements: Vec<(usize, TextSize)> =
+            self.split.tree_statements(function).collect();
+        let mut next = 0;
+        let mut arguments = Vec::new();
+        for (index, stmt) in function.statements().enumerate() {
+            if index == STATEMENTS_MAX {
+                tracing::warn!(
+                    "stopped locating the cursor arguments of a PL/pgSQL body after \
+                     {STATEMENTS_MAX} statements"
+                );
+                break;
+            }
+            // Every statement moves `next` past its piece.
+            let piece = self.statement_piece(stmt, &body_statements, &mut next);
+            if let (Some(query), Some(piece)) = (stmt.cursor_arguments(), piece)
+                && let Some(written) = self.arguments_of(stmt, function, piece)
+            {
+                arguments.push((query, written));
+            }
+        }
+        arguments
+    }
+
     /// The arguments of the cursor that `stmt`, an `OPEN` or a `FOR` loop over a cursor at
-    /// `piece` of the split, passes, each a `SELECT` of its value, which PL/pgSQL checks like any
-    /// other expression ([`read_cursor_args`]), in source order. An argument is a value or
+    /// `piece` of the split, passes, in source order, see [`CursorArgument`]. PL/pgSQL checks the
+    /// value of each like any other expression ([`read_cursor_args`]). An argument is a value or
     /// `name := value`, up to a `,` or the `)` outside of parentheses, and its value runs from its
     /// first token to its last. `None` if `stmt` passes no arguments, and if the values aren't
     /// those of the query that PL/pgSQL builds of them: the text of each value, in the order of
@@ -1444,12 +1505,12 @@ impl PlpgsqlBody {
     /// Takes O(statement).
     ///
     /// [`read_cursor_args`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y#L3908
-    fn cursor_arguments(
+    fn arguments_of(
         &self,
         stmt: &PLpgSqlStmt,
         function: &PLpgSqlFunction,
         piece: usize,
-    ) -> Option<Vec<EmbeddedStatement>> {
+    ) -> Option<Vec<CursorArgument>> {
         let query = stmt.cursor_arguments()?;
         let parameters = function.cursor_parameters(stmt)?;
         let range = self.split.pieces.get(piece)?.range;
@@ -1478,14 +1539,19 @@ impl PlpgsqlBody {
             })?;
             let mut first = self.skip_comments(start, terminator)?;
             let mut position = position;
+            let mut name = None;
             if kind(first) == Some(SyntaxKind::IDENT)
                 && let Some(operator) = self.skip_comments(first + 1, terminator)
                 && matches!(self.token_text(operator), ":=" | "=>")
             {
-                let name = Identifier::new(self.token_text(first)).name();
+                let parameter = Identifier::new(self.token_text(first)).name();
                 position = parameters
                     .iter()
-                    .position(|parameter| parameter.name == name)?;
+                    .position(|candidate| candidate.name == parameter)?;
+                name = Some((
+                    self.split.tokens.get(first)?.range,
+                    self.split.tokens.get(operator)?.range,
+                ));
                 first = self.skip_comments(operator + 1, terminator)?;
                 any_named = true;
             }
@@ -1499,7 +1565,11 @@ impl PlpgsqlBody {
                 return None;
             }
             *slot = Some(value);
-            written.push(value);
+            written.push(CursorArgument {
+                name,
+                value,
+                parameter: position,
+            });
             start = terminator + 1;
         }
 
@@ -1523,19 +1593,7 @@ impl PlpgsqlBody {
         if !rest.is_empty() {
             return None;
         }
-        let arguments = written
-            .into_iter()
-            .map(|value| {
-                let text = self.text(value);
-                let found = Found {
-                    range: value,
-                    replaced: Vec::new(),
-                };
-                self.embedded(text, found, EmbeddedKind::PlpgsqlExpression)
-                    .into_select(text)
-            })
-            .collect();
-        Some(arguments)
+        Some(written)
     }
 
     /// The statement of the body that `stmt`, a statement of the tree, is: the first of
