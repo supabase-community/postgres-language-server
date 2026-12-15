@@ -312,10 +312,20 @@ impl WorkspaceServer {
         let analysable_stmts: Arc<[AnalysableStatement]> = if skipped_sections.is_empty() {
             Arc::clone(&input.stmts)
         } else {
+            // The statements of a function body, which follow the statement that creates the
+            // function, are skipped with it. A marker line in the body starts a section, since
+            // migration tools don't look at quotes, but it doesn't take them out of their
+            // function: the analysis would see them without it.
+            let mut top_level_skipped = false;
             input
                 .stmts
                 .iter()
-                .filter(|stmt| !is_skipped(stmt.range))
+                .filter(|stmt| {
+                    if stmt.function.is_none() {
+                        top_level_skipped = is_skipped(stmt.range);
+                    }
+                    !top_level_skipped
+                })
                 .cloned()
                 .collect()
         };

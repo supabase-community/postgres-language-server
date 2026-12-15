@@ -485,3 +485,25 @@ async fn a_statement_in_a_migration_transaction_keeps_its_diagnostic_after_an_ed
     .await
     .unwrap();
 }
+
+/// A session that the property test found: a marker line in the body of a function whose
+/// `CREATE FUNCTION` is in a down section, which isn't analysed, started an up section. The
+/// statements of the body after it were analysed without their function, and the analysis
+/// that resumed after an edit reported them twice.
+#[pgls_test_utils::db_test]
+async fn the_body_of_a_function_in_a_down_section_is_skipped_with_it(test_db: PgPool) {
+    let folder = schema_folder(&test_db).await;
+    tokio::task::spawn_blocking(move || {
+        let session = Session::new(folder.path(), Some(MigrationTool::Dbmate));
+        let text = Session::text(&[
+            53, 54, 2, 53, 54, 27, 54, 5, 43, 53, 53, 53, 5, 53, 54, 53, 53, 53, 53, 53, 53,
+        ]);
+        let edits = [
+            Edit::InsertStatement(2805966909245323320, 54),
+            Edit::ReplaceLine(10962183567683434407, 53),
+        ];
+        session.run(text, &edits, true).unwrap();
+    })
+    .await
+    .unwrap();
+}
