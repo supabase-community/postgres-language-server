@@ -80,6 +80,8 @@ declare
 begin
   -- expect_lint/noUnassignedRecord
   while r.id < n loop
+    -- The body too, although the condition fails before control gets there.
+    -- expect_lint/noUnassignedRecord
     select r.id + 1 as id into r;
   end loop;
   return r.id;

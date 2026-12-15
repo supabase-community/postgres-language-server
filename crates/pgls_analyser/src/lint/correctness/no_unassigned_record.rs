@@ -23,16 +23,17 @@ declare_lint_rule! {
     /// `record "r" is not assigned yet` ([`instantiate_empty_record_variable`]). The rule
     /// reports records that nothing assigns, so that every use of their fields fails, at their
     /// declaration, and the statements and defaults that use a record that no statement assigns
-    /// a row on any path to them, see [`PlpgsqlFlow::last_assignment`]. A record assigned on only
-    /// some of the paths, like in an `IF`, or later in a loop, may be assigned there, and isn't
-    /// reported. A variable of a composite type isn't reported: its fields are `NULL` until it is
-    /// assigned.
+    /// a row on any path to their first run, see [`PlpgsqlFlow::last_assignment_on_first_visit`],
+    /// like a read in a loop before the statement of the loop that assigns the record. A record
+    /// assigned on only some of the paths, like in an `IF` before, or after an `IF` in a loop that
+    /// the use is in, may be assigned there, and isn't reported. A variable of a composite type
+    /// isn't reported: its fields are `NULL` until it is assigned.
     ///
     /// [`exec_stmt_block`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L1729
     /// [`exec_move_row`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L6922
     /// [`exec_stmt_return_next`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L3405
     /// [`instantiate_empty_record_variable`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L7810
-    /// [`PlpgsqlFlow::last_assignment`]: pgls_query_ext::plpgsql_flow::PlpgsqlFlow::last_assignment
+    /// [`PlpgsqlFlow::last_assignment_on_first_visit`]: pgls_query_ext::plpgsql_flow::PlpgsqlFlow::last_assignment_on_first_visit
     ///
     /// ## Examples
     ///
@@ -367,14 +368,14 @@ enum RecordUse {
 }
 
 impl NoUnassignedRecord {
-    /// Whether the record `dno` has no row when control reaches the statement `at`, which it can
-    /// reach: no statement assigns it on any path to `at` since the function or its block
+    /// Whether the record `dno` has no row when control first reaches the statement `at`, which
+    /// it can reach: no statement assigns it on any path to `at` since the function or its block
     /// started, or the last one assigns it `NULL`, which leaves a `record` without a row
     /// ([`exec_assign_value`] moves no row into it, [`exec_move_row`]). `assignments` are the
     /// statements that may assign the record, sorted, and `nulls` those that assign `NULL` to a
     /// record, sorted.
     ///
-    /// Cost: [`PlpgsqlFlow::last_assignment`].
+    /// Cost: [`PlpgsqlFlow::last_assignment_on_first_visit`].
     ///
     /// [`exec_assign_value`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L5171
     /// [`exec_move_row`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L6922
@@ -389,7 +390,7 @@ impl NoUnassignedRecord {
         flow.statements
             .get(at)
             .is_some_and(|statement| statement.reachable)
-            && match flow.last_assignment(statements, dno, assignments, at) {
+            && match flow.last_assignment_on_first_visit(statements, dno, assignments, at) {
                 LastAssignment::Initial => true,
                 LastAssignment::Statement(index) => nulls.binary_search(&index).is_ok(),
                 LastAssignment::Unknown => false,

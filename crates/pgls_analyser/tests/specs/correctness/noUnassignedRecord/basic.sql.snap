@@ -86,6 +86,8 @@ declare
 begin
   -- expect_lint/noUnassignedRecord
   while r.id < n loop
+    -- The body too, although the condition fails before control gets there.
+    -- expect_lint/noUnassignedRecord
     select r.id + 1 as id into r;
   end loop;
   return r.id;
@@ -235,6 +237,16 @@ lint/noUnassignedRecord ━━━━━━━━━━━━━━━━━━�
   i A record has no fields until a row is assigned to it, so PL/pgSQL fails where a field is used.
   
   i Assign a row to the record before using its fields, or remove it.
+  
+
+
+lint/noUnassignedRecord ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The record r is not assigned yet where its field is used.
+  
+  i A record has no fields until a row is assigned to it, and no statement before this one assigns it a row, so PL/pgSQL fails here.
+  
+  i Assign a row to the record before using its fields.
   
 
 
