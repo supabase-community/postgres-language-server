@@ -635,7 +635,7 @@ impl PlpgsqlFlow {
 mod tests {
     use pgls_test_utils::scaling::{CpuTime, LinearTime};
 
-    use super::{LastAssignment, PlpgsqlFlow};
+    use super::{FLOW_STEPS_MAX, LastAssignment, PlpgsqlFlow};
 
     impl PlpgsqlFlow {
         /// The first statement of each piece of unreachable code: the statements that control
@@ -1322,6 +1322,9 @@ end$$",
                 start.elapsed()
             },
         )
+        // A repeat takes one step of the flow, and above `FLOW_STEPS_MAX` the flow gives up, so
+        // that no assignment is certain.
+        .repeats_at_most(FLOW_STEPS_MAX)
         .assert();
     }
 }
