@@ -82,3 +82,42 @@ begin
   return total + d.id;
 end
 $$;
+
+-- Defaults that read a field of a record assigned before their block, `RETURN NEXT` of an
+-- assigned record or of a composite variable, and `NULL` assigned to a composite variable, or
+-- on some paths, or before a new row.
+create function unassigned_returned(p unassigned_items) returns setof unassigned_items language plpgsql as $$
+declare
+  r record;
+  typed unassigned_items;
+  n int := p.id;
+  t text := typed.name;
+begin
+  select n as id, t as name into r;
+  declare
+    x int := r.id;
+  begin
+    return next r;
+  end;
+  -- The default reads the outer `r`: the inner one is declared after it.
+  declare
+    y int := r.id;
+    r record;
+  begin
+    select y as id into r;
+  end;
+  for r in select * from unassigned_items loop
+    return next r;
+  end loop;
+  typed := null;
+  return next typed;
+  typed.id := 1;
+  if p.id > 0 then
+    r := null;
+  end if;
+  return next r;
+  r := null;
+  select 2 as id, 'y' as name into r;
+  return next r;
+end
+$$;
