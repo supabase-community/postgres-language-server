@@ -2919,6 +2919,44 @@ VALUES
         }
     }
 
+    /// An `as` that is a name itself, the label of `x AS as` or the column of `x.as`, comes before
+    /// no query, so an INSERT, UPDATE or DELETE after it starts a statement where it can't be a
+    /// column label. Found by the cut check after synthesised prefixes.
+    #[test]
+    fn statement_after_an_as_that_is_a_name() {
+        for (first, next) in [
+            ("select x as as", "update t set a = 1"),
+            ("select x as as", "delete from t where a = 1"),
+            ("analyse x . as", "insert into t values (1)"),
+        ] {
+            Tester::from(format!("{first}\n{next}").as_str())
+                .expect_statements(vec![first, next])
+                .assert_no_errors();
+        }
+    }
+
+    /// A statement keyword after a statement that doesn't parse can be a name that finishes it,
+    /// when it's followed by another statement keyword: the table `update` of `LOCK update`, rather
+    /// than the start of `UPDATE update t SET a = 1`, which left `LOCK` alone. Found by the cut
+    /// check after synthesised prefixes.
+    #[test]
+    fn statement_keyword_that_finishes_the_statement_before_it() {
+        for first in [
+            "lock update",
+            "alter type x owner to update",
+            "select x ilike x escape update",
+            "fetch backward 1 update",
+        ] {
+            let next = "update t set a = 1";
+            Tester::from(format!("{first}\n{next}").as_str())
+                .expect_statements(vec![first, next])
+                .assert_no_errors();
+        }
+        // Where the statement doesn't parse with the keyword, it starts the next one.
+        Tester::from("lock\nupdate t set a = 1")
+            .expect_statements(vec!["lock", "update t set a = 1"]);
+    }
+
     /// Once a keyword after an operand starts a statement, a later one can be an operand of a
     /// statement after it: the `with` after `.` starts a statement, but the `insert` after `%`
     /// is a column of the `SELECT INTO`. Found by the `splitter_vs_parser` fuzz target.
