@@ -1,7 +1,8 @@
 //! libpg_query's PL/pgSQL parser on any function body, as the body of a `DO` block and of a
 //! `CREATE FUNCTION` statement in a dollar quote whose tag the body doesn't contain. Neither the
-//! parser nor the walks over its tree panic (AddressSanitizer covers the C code), and on a body
-//! that parses:
+//! parser nor the walks over its tree panic (AddressSanitizer covers the C code). On any body,
+//! `PlpgsqlSplit` reads the tokens of the body lexed without COPY data
+//! (`PlpgsqlSplit::lexer_difference`). On a body that parses:
 //!
 //! - `statements()` and `expressions()` visit at most `NODES_MAX` nodes;
 //! - the tree fits the body (`PLpgSqlFunction::tree_problem`): every statement and variable is on
@@ -18,6 +19,7 @@ use libfuzzer_sys::fuzz_target;
 use pgls_fuzz::{Skip, Skips};
 use pgls_query::protobuf::{PLpgSqlFunction, PLpgSqlStmt};
 use pgls_query_ext::plpgsql_body::PlpgsqlBody;
+use pgls_statement_splitter::plpgsql::PlpgsqlSplit;
 
 /// Longer inputs mostly cost time; PL/pgSQL's grammar is local.
 const INPUT_LEN_MAX: usize = 3000;
@@ -37,6 +39,11 @@ fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
     if body.len() > INPUT_LEN_MAX || body.contains('\0') {
         return;
     }
+    assert_eq!(
+        PlpgsqlSplit::new(body).lexer_difference(body),
+        None,
+        "plpgsql_parse: the split's tokens differ from the body's\ninput: {body:?}"
+    );
     let Some(tag) = Body::tag(body) else {
         TAG_IN_INPUT.count();
         return;

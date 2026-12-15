@@ -8,7 +8,7 @@ use pgls_lexer::{KeywordCategory, Lexed, Lexer, SyntaxKind};
 use pgls_query::Identifier;
 use pgls_query::protobuf::{PLpgSqlFunction, Token, p_lpg_sql_datum, p_lpg_sql_stmt::Node};
 use pgls_query::{LrParser, NodeEnum};
-use pgls_text_size::TextSize;
+use pgls_text_size::{TextRange, TextSize};
 
 use crate::SplitResult;
 use crate::plpgsql::{
@@ -101,6 +101,47 @@ impl ParseCost {
     }
 }
 
+/// The tokens of a text by kind and range, without whitespace, which the lexer oracles compare:
+/// [`SplitResult::lexer_difference`] and [`PlpgsqlSplit::lexer_difference`].
+struct Tokens(Vec<(SyntaxKind, TextRange)>);
+
+impl Tokens {
+    /// The tokens of `lexed`, shifted by `offset`.
+    fn of(lexed: &Lexed, offset: TextSize) -> Self {
+        Tokens(
+            (0..lexed.len())
+                .map(|index| (lexed.kind(index), lexed.range(index) + offset))
+                .filter(|(kind, _)| {
+                    *kind == SyntaxKind::COMMENT || !(kind.is_trivia() || *kind == SyntaxKind::EOF)
+                })
+                .collect(),
+        )
+    }
+
+    /// Where `other` first differs from the tokens of `self` that start in `range`, in a token's
+    /// kind or range, or `None` if they agree.
+    fn difference(&self, range: TextRange, other: &Tokens) -> Option<TextSize> {
+        let first = self
+            .0
+            .partition_point(|(_, token)| token.start() < range.start());
+        let in_range = self
+            .0
+            .get(first..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|(_, token)| token.start() < range.end());
+        let mut other = other.0.iter();
+        for token in in_range {
+            match other.next() {
+                Some(other) if other == token => {}
+                Some((_, other)) => return Some(other.start().min(token.1.start())),
+                None => return Some(token.1.start()),
+            }
+        }
+        other.next().map(|(_, other)| other.start())
+    }
+}
+
 impl SplitResult {
     /// Where the statements, each parsed on its own, first differ from the statements the parser
     /// reads from the whole of `sql`, or `None` if they agree, or why they aren't compared. A
@@ -162,43 +203,19 @@ impl SplitResult {
 
     /// Where a statement lexed on its own without COPY data, as the crates that take a statement
     /// lex it (`Lexer::without_copy_data`), first differs from the tokens of the whole of `sql` in
-    /// its range, in a token's kind or range, or `None` if every statement agrees. A statement
+    /// its range, see [`Tokens::difference`], or `None` if every statement agrees. A statement
     /// holds no COPY data, but a lex of its text that looks for some can find it: after a
     /// `COPY … FROM STDIN;` that psql doesn't start in the whole text, e.g. after an unclosed
     /// `(`. Cost: a lex of `sql` and one of each statement.
     pub fn lexer_difference(&self, sql: &str) -> Option<TextSize> {
-        let whole = Lexer::file(sql).lex();
-        let tokens = |lexed: &Lexed, offset: TextSize| {
-            (0..lexed.len())
-                .map(|index| (lexed.kind(index), lexed.range(index) + offset))
-                .filter(|(kind, _)| *kind != SyntaxKind::EOF)
-                .collect::<Vec<_>>()
-        };
-        let whole = tokens(&whole, 0.into());
-        for &range in &self.ranges {
+        let whole = Tokens::of(&Lexer::file(sql).lex(), 0.into());
+        self.ranges.iter().find_map(|&range| {
             let Some(text) = sql.get(std::ops::Range::<usize>::from(range)) else {
                 return Some(range.start());
             };
-            let first = whole.partition_point(|(_, token)| token.start() < range.start());
-            let in_range = whole
-                .get(first..)
-                .unwrap_or_default()
-                .iter()
-                .take_while(|(_, token)| token.start() < range.end());
-            let alone = tokens(&Lexer::without_copy_data(text).lex(), range.start());
-            let mut alone = alone.iter();
-            for whole in in_range {
-                match alone.next() {
-                    Some(alone) if alone == whole => {}
-                    Some((_, alone)) => return Some(alone.start().min(whole.1.start())),
-                    None => return Some(whole.1.start()),
-                }
-            }
-            if let Some((_, alone)) = alone.next() {
-                return Some(alone.start());
-            }
-        }
-        None
+            let alone = Tokens::of(&Lexer::without_copy_data(text).lex(), range.start());
+            whole.difference(range, &alone)
+        })
     }
 
     /// Whether the splitter cut `sql` without a `;` where a complete statement is followed by one
@@ -383,6 +400,22 @@ impl SplitResult {
 }
 
 impl PlpgsqlSplit {
+    /// Where the tokens of the split, which its pieces are read from, first differ from those of
+    /// `body` lexed like PL/pgSQL's scanner reads it, without COPY data
+    /// (`Lexer::without_copy_data`), see [`Tokens::difference`], or `None` if they agree. A lex
+    /// that looks for COPY data reads the lines after a `COPY … FROM STDIN;` in the body as one
+    /// token, up to a `\.` line (#1827). Cost: a lex of `body`.
+    pub fn lexer_difference(&self, body: &str) -> Option<TextSize> {
+        let split = Tokens(
+            self.tokens
+                .iter()
+                .map(|token| (token.kind, token.range))
+                .collect(),
+        );
+        Tokens::of(&Lexer::without_copy_data(body).lex(), 0.into())
+            .difference(TextRange::up_to(TextSize::of(body)), &split)
+    }
+
     /// Where the statements and declarations differ from `function`, the tree libpg_query
     /// compiled from `body`, one line each: the statements of [`PLpgSqlFunction::statements`]
     /// with a line, by kind and line, and the variables that the `DECLARE` section of each block
