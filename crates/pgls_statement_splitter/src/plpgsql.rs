@@ -576,6 +576,14 @@ mod tests {
     use super::{PlpgsqlSlot, PlpgsqlSplit};
 
     impl PlpgsqlSplit {
+        /// Splits `body`, and checks that the split has the tokens of `body` lexed without COPY
+        /// data, see [`PlpgsqlSplit::lexer_difference`].
+        fn checked(body: &str) -> Self {
+            let split = PlpgsqlSplit::new(body);
+            assert_eq!(split.lexer_difference(body), None, "{body:?}");
+            split
+        }
+
         /// The pieces of `body`, one per line, indented by how deep they are, and then the
         /// declarations.
         fn outline(&self, body: &str) -> String {
@@ -627,7 +635,7 @@ mod tests {
         fn at_cursor(body: &str) -> Option<String> {
             let at = TextSize::try_from(body.find('|')?).ok()?;
             let body = body.replace('|', "");
-            let split = PlpgsqlSplit::new(&body);
+            let split = PlpgsqlSplit::checked(&body);
             let piece = split.pieces.get(split.piece_at(at)?)?;
             Some(format!(
                 "{:?} {:?}",
@@ -640,7 +648,7 @@ mod tests {
         fn slot_at_cursor(body: &str) -> Option<(PlpgsqlSlot, String)> {
             let at = TextSize::try_from(body.find('|')?).ok()?;
             let body = body.replace('|', "");
-            let (slot, word) = PlpgsqlSplit::new(&body).slot_at(at)?;
+            let (slot, word) = PlpgsqlSplit::checked(&body).slot_at(at)?;
             Some((
                 slot,
                 body.get(std::ops::Range::<usize>::from(word))?.to_owned(),
@@ -713,7 +721,7 @@ mod tests {
     #[test]
     fn reads_no_copy_data_in_a_body() {
         let body = "\nbegin\n  perform 1;\n  copy t from stdin;\n  perform 2;\n  raise notice '\n\\.\n';\nend ";
-        let split = PlpgsqlSplit::new(body);
+        let split = PlpgsqlSplit::checked(body);
         assert!(
             split
                 .pieces
@@ -769,7 +777,7 @@ begin
   end;
   return total;
 end outer;";
-        insta::assert_snapshot!(PlpgsqlSplit::new(body).outline(body));
+        insta::assert_snapshot!(PlpgsqlSplit::checked(body).outline(body));
     }
 
     #[test]
@@ -794,7 +802,7 @@ begin
   case x when 1 then
   raise notice 'x', 
 end";
-        insta::assert_snapshot!(PlpgsqlSplit::new(body).outline(body));
+        insta::assert_snapshot!(PlpgsqlSplit::checked(body).outline(body));
     }
 
     #[test]
@@ -823,7 +831,7 @@ begin
     select 1;
   end;
 end";
-        insta::assert_snapshot!(PlpgsqlSplit::new(body).outline(body));
+        insta::assert_snapshot!(PlpgsqlSplit::checked(body).outline(body));
     }
 
     #[test]
@@ -837,7 +845,7 @@ BEGIN
     close.t;
   Return 1;
 End";
-        insta::assert_snapshot!(PlpgsqlSplit::new(body).outline(body), @r#"
+        insta::assert_snapshot!(PlpgsqlSplit::checked(body).outline(body), @r#"
         Statement(Block) "BEGIN\n  IF x THEN NULL; ELSEIF y THEN NULL; END IF;\n  analyze\n    close.t;\n  Return 1;\nEnd"
           Keyword(Begin) "BEGIN"
           Statement(If) "IF x THEN NULL; ELSEIF y THEN NULL; END IF;"
@@ -905,7 +913,7 @@ begin
   get diagnostics n = row_count;
   insert into t values (1);
 end";
-        let split = PlpgsqlSplit::new(body);
+        let split = PlpgsqlSplit::checked(body);
         let text = |range: TextRange| &body[std::ops::Range::<usize>::from(range)];
         let targets: Vec<_> = split
             .targets
@@ -949,7 +957,7 @@ end";
     #[test]
     fn nests_deeply_without_recursion() {
         let body = format!("begin {} end", "if x then ".repeat(20_000));
-        let split = PlpgsqlSplit::new(&body);
+        let split = PlpgsqlSplit::checked(&body);
         // The block, `BEGIN`, each `IF` with its condition and `THEN`, and `END`.
         assert_eq!(split.pieces.len(), 2 + 20_000 * 3 + 1);
     }
