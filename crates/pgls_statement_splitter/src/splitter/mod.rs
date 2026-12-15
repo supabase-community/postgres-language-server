@@ -282,7 +282,7 @@ impl<'a> Splitter<'a> {
     /// one statement, see [`crate::split`]. Beyond the limits of
     /// [`Splitter::statement_parses`], the keyword starts a statement.
     pub(crate) fn after_unfinished_statement(&mut self) -> bool {
-        self.statement_parses() == Some(false)
+        self.statement_parses(self.current_pos) == Some(false)
     }
 
     /// Whether the statement before the statement keyword at the current token parses, so the
@@ -290,7 +290,17 @@ impl<'a> Splitter<'a> {
     /// `ALSO` of a rule's `DO ALSO`. Beyond the limits of [`Splitter::statement_parses`], it
     /// doesn't.
     pub(crate) fn after_finished_statement(&mut self) -> bool {
-        self.statement_parses() == Some(true)
+        self.statement_parses(self.current_pos) == Some(true)
+    }
+
+    /// Whether the statement keyword at the current token, after a statement that doesn't parse,
+    /// is a name that finishes it before another statement keyword, e.g. the table `update` of
+    /// `LOCK update` before `UPDATE t SET a = 1`, rather than the start of `UPDATE update t SET
+    /// a = 1` after `LOCK`: only the cut after it leaves statements that parse. Beyond the limits
+    /// of [`Splitter::statement_parses`], it isn't.
+    pub(crate) fn finishes_unfinished_statement(&mut self) -> bool {
+        start::StatementStart::of(self.look_ahead()).is_some()
+            && self.statement_parses(self.current_pos + 1) == Some(true)
     }
 
     /// Whether the token before the current one is a keyword that can end a statement as a name
@@ -343,14 +353,43 @@ impl<'a> Splitter<'a> {
             .is_some_and(|idx| self.kind(idx) == SyntaxKind::DATABASE_KW)
     }
 
-    /// Whether the statement up to the current token parses, or `None` beyond the limits.
+    /// Whether the current statement creates a routine, `CREATE [OR REPLACE] FUNCTION |
+    /// PROCEDURE`, the only statement with a `BEGIN ATOMIC` body. Like psql, which tracks `BEGIN`
+    /// only there. Elsewhere `begin atomic` are names, e.g. the column `begin` and its label
+    /// `atomic` in `SELECT begin atomic`. Looks at its first four tokens.
     ///
-    /// Cost: a parse of the statement up to the current token, unless the verdicts have it, at
-    /// most [`UNFINISHED_STATEMENT_PARSES_MAX`] times per statement and only if it's at most
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8859
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/fe_utils/psqlscan.l#L1079
+    fn in_create_routine(&self) -> bool {
+        let Some(start) = self.current_stmt_start else {
+            return false;
+        };
+        let mut kinds = (start..self.current_pos)
+            .filter(|&idx| !self.is_trivia(idx))
+            .map(|idx| self.kind(idx));
+        let routine = |kind| {
+            matches!(
+                kind,
+                Some(SyntaxKind::FUNCTION_KW | SyntaxKind::PROCEDURE_KW)
+            )
+        };
+        kinds.next() == Some(SyntaxKind::CREATE_KW)
+            && match kinds.next() {
+                Some(SyntaxKind::OR_KW) => {
+                    kinds.next() == Some(SyntaxKind::REPLACE_KW) && routine(kinds.next())
+                }
+                kind => routine(kind),
+            }
+    }
+
+    /// Whether the statement up to the token at `end` parses, or `None` beyond the limits.
+    ///
+    /// Cost: a parse of the statement up to that token, unless the verdicts have it, at most
+    /// [`UNFINISHED_STATEMENT_PARSES_MAX`] times per statement and only if it's at most
     /// [`UNFINISHED_STATEMENT_LEN_MAX`] bytes long.
-    fn statement_parses(&mut self) -> Option<bool> {
+    fn statement_parses(&mut self, end: usize) -> Option<bool> {
         let start = self.current_stmt_start?;
-        let statement = self.lexed.text_between(start, self.current_pos);
+        let statement = self.lexed.text_between(start, end);
         if statement.len() > UNFINISHED_STATEMENT_LEN_MAX
             || self.unfinished_statement_parses == UNFINISHED_STATEMENT_PARSES_MAX
         {
@@ -367,7 +406,7 @@ impl<'a> Splitter<'a> {
             Some((verdicts, offset)) => {
                 let range = TextRange::new(
                     self.lexed.range(start).start(),
-                    self.lexed.range(self.current_pos).start(),
+                    self.lexed.range(end).start(),
                 );
                 verdicts.parses(range + *offset, statement)
             }

@@ -66,12 +66,14 @@ jobs:
       code: ${{ github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' }}
       docs: ${{ github.event_name != 'pull_request' || steps.filter.outputs.docs == 'true' }}
       formatter: ${{ github.event_name != 'pull_request' || steps.filter.outputs.formatter == 'true' }}
+      scaling: ${{ steps.scaling.outputs.args }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
         id: filter
         if: github.event_name == 'pull_request'
         with:
+          list-files: json
           filters: |
             code:
               - "crates/**"
@@ -119,6 +121,26 @@ jobs:
               - "crates/pgls_postgres_regress/**"
               - "Cargo.lock"
               - ".github/workflows/pull_request.yml"
+            rust:
+              - "crates/**/*.rs"
+      # The packages and targets of the changed files that hold a `linear_time` test, or of all of
+      # them when the harness changed, for "Build Release". Empty when there is none.
+      - name: Find the changed scaling tests
+        id: scaling
+        if: github.event_name == 'pull_request'
+        env:
+          FILES: ${{ steps.filter.outputs.rust_files }}
+        run: |
+          if jq -e 'any(.[]; . == "crates/pgls_test_utils/src/scaling.rs")' <<<"$FILES" >/dev/null; then
+            files=$(grep -rl --include='*.rs' 'LinearTime::new' crates)
+          else
+            files=$(jq -r '.[]' <<<"$FILES" | xargs -r -d '\n' grep -ls 'LinearTime::new' || true)
+          fi
+          files=$(grep -E '^crates/[^/]+/(src/.+|tests/[^/]+\.rs)$' <<<"$files" || true)
+          packages=$(sed -E 's#^crates/([^/]+)/.*#-p \1#' <<<"$files" | sort -u)
+          targets=$(sed -E -e 's#^crates/[^/]+/src/.*#--lib#' -e 's#^crates/[^/]+/tests/([^/]+)\.rs$#--test \1#' <<<"$files" | sort -u)
+          args=$(printf '%s\n' "$packages" "$targets" | xargs)
+          echo "args=$args" | tee -a "$GITHUB_OUTPUT"
 
   format:
     name: Format
@@ -366,6 +388,17 @@ jobs:
           name: cli-release
           path: target/release/postgres-language-server
           retention-days: 1
+      # Runs the `linear_time` tests of the changed files once at the calibration of Nightly's
+      # "Scaling", 30 times the one of the tests here, so that a test whose input outgrows a limit
+      # of the work it times fails before the merge (#1837). One test at a time, as in Nightly.
+      - name: Check the changed scaling tests
+        if: needs.changes.outputs.scaling != ''
+        env:
+          ARGS: ${{ needs.changes.outputs.scaling }}
+          SCALING_CALIBRATION_FACTOR: 30
+        run: |
+          read -ra args <<<"$ARGS"
+          cargo test --release "${args[@]}" --no-fail-fast -- linear_time --nocapture --test-threads 1
 
   # The fuzz targets are a workspace of their own (fuzz/), so the other jobs don't build them. Nightly
   # runs them (nightly.yml); here they only have to build and pass clippy.

@@ -4,7 +4,8 @@
 //!
 //! An expression found where its text isn't its query fails the test (`PlpgsqlBody::misplaced`).
 //! The statements and expressions that aren't found, and the statements and declarations that the
-//! splitter doesn't split like the tree has them (`PlpgsqlSplit::tree_differences`), are
+//! splitter doesn't split like the tree has them (`PlpgsqlSplit::tree_differences`) or whose
+//! tokens differ from the body lexed without COPY data (`PlpgsqlSplit::lexer_difference`), are
 //! snapshotted per version, so that a change shows up in review, and so are the bodies that
 //! libpg_query can't parse without a catalog.
 
@@ -178,6 +179,12 @@ impl SplitReport {
         for difference in split.tree_differences(body.value(), function) {
             self.differences
                 .push(format!("{}:{line}: {difference}", file.name));
+        }
+        if let Some(at) = split.lexer_difference(body.value()) {
+            self.differences.push(format!(
+                "{}:{line}: the tokens differ at {at:?} of the body",
+                file.name
+            ));
         }
     }
 }

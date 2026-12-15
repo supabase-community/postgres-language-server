@@ -498,11 +498,13 @@ impl PlpgsqlNames {
     }
 
     /// The variable named `name` in `block` whose `dno` is below `declared_before`.
+    ///
+    /// Cost: [`Block::named`].
     fn variable_in(&self, block: &Block, name: &str, declared_before: usize) -> Option<usize> {
-        block.variables.iter().copied().find(|&index| {
+        block.named(&self.variables, name).find(|&index| {
             self.variables
                 .get(index)
-                .is_some_and(|variable| variable.name == name && variable.dno < declared_before)
+                .is_some_and(|variable| variable.dno < declared_before)
         })
     }
 
@@ -512,7 +514,7 @@ impl PlpgsqlNames {
     /// Otherwise the name may be an alias whose block isn't known, and any name may be one
     /// without the body's text.
     ///
-    /// Cost: O(variables of the blocks around `block` × aliases).
+    /// Cost: O(blocks around `block` × (log variables of a block + aliases)).
     ///
     /// [`plpgsql_ns_lookup`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_funcs.c#L130
     fn lookup_at(&self, block: usize, declared_before: usize, name: &str) -> Option<PlpgsqlName> {
@@ -554,7 +556,7 @@ impl PlpgsqlNames {
     /// [`PlpgsqlName::Alias`] if an alias whose target or block isn't known may be the name, like
     /// [`Self::lookup_at`].
     ///
-    /// Cost: O(depth of the blocks × (variables of a block + aliases + parameters)), and with
+    /// Cost: O(depth of the blocks × (log variables of a block + aliases + parameters)), and with
     /// `catalog` a type lookup per variable of the name whose type libpg_query doesn't know.
     ///
     /// [`plpgsql_ns_lookup`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_funcs.c#L130
@@ -984,10 +986,59 @@ struct Block {
     declared_label: Option<usize>,
     /// Indices into [`PlpgsqlNames::variables`].
     variables: Vec<usize>,
+    /// `variables` sorted by name, those of a name in the order of `variables`, see
+    /// [`Self::named`].
+    by_name: Vec<usize>,
     /// Whether PL/pgSQL declares the variables itself: those of the function, like `FOUND`, of
     /// an exception section and of a `CASE` with a test expression. The others are declared by
     /// the body, in a block, as the variable of a loop or as the arguments of a cursor.
     implicit: bool,
+}
+
+impl Block {
+    /// A block of names whose variables are `variables`, indices into `all`, the variables of
+    /// the function, in the order they are declared.
+    ///
+    /// Cost: O(variables × log variables).
+    fn new(
+        parent: Option<usize>,
+        label: Option<String>,
+        variables: Vec<usize>,
+        implicit: bool,
+        all: &[PlpgsqlVariable],
+    ) -> Self {
+        let mut by_name = variables.clone();
+        by_name.sort_by_key(|&index| all.get(index).map(|variable| variable.name.as_str()));
+        Self {
+            parent,
+            label,
+            declared_label: None,
+            variables,
+            by_name,
+            implicit,
+        }
+    }
+
+    /// The variables of the block named `name`, as indices into `all`, the variables of the
+    /// function, in the order they are declared.
+    ///
+    /// Cost: O(log variables of the block + variables named `name`).
+    fn named<'s>(
+        &'s self,
+        all: &'s [PlpgsqlVariable],
+        name: &'s str,
+    ) -> impl Iterator<Item = usize> + 's {
+        let name_of = |index: usize| all.get(index).map(|variable| variable.name.as_str());
+        let start = self
+            .by_name
+            .partition_point(|&index| name_of(index) < Some(name));
+        self.by_name
+            .get(start..)
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .take_while(move |&index| name_of(index) == Some(name))
+    }
 }
 
 /// The names in scope at one expression of a PL/pgSQL function.
@@ -1266,9 +1317,9 @@ impl PlpgsqlScope {
         name: &'s str,
     ) -> impl Iterator<Item = &'s PlpgsqlVariable> + 's {
         self.blocks()
-            .flat_map(|block| &block.variables)
-            .filter_map(|&index| self.names.variables.get(index))
-            .filter(move |variable| variable.name == name && variable.dno < self.declared_before)
+            .flat_map(move |block| block.named(&self.names.variables, name))
+            .filter_map(|index| self.names.variables.get(index))
+            .filter(move |variable| variable.dno < self.declared_before)
     }
 
     pub(crate) fn variable(&self, index: usize) -> Option<&PlpgsqlVariable> {
@@ -1711,13 +1762,13 @@ impl FunctionContext {
             declaration: None,
             row_type_name: None,
         }];
-        let mut scopes = vec![Block {
-            parent: None,
-            label: Some(function_name.clone()),
-            declared_label: None,
-            variables: vec![0],
-            implicit: true,
-        }];
+        let mut scopes = vec![Block::new(
+            None,
+            Some(function_name.clone()),
+            vec![0],
+            true,
+            &variables,
+        )];
         for (block, label) in blocks.into_iter().zip(labels) {
             let parent = scopes.len() - 1;
             let mut indices = Vec::with_capacity(block.len());
@@ -1750,13 +1801,7 @@ impl FunctionContext {
                 variable.type_name = variable.declared_type.clone();
                 variables.push(variable);
             }
-            scopes.push(Block {
-                parent: Some(parent),
-                label,
-                declared_label: None,
-                variables: indices,
-                implicit: false,
-            });
+            scopes.push(Block::new(Some(parent), label, indices, false, &variables));
         }
         let block = scopes.len() - 1;
         let names = PlpgsqlNames {
@@ -2161,13 +2206,13 @@ impl<'f> PlpgsqlNamesBuilder<'f> {
                 self.variable_of_dno.get(dno).copied().flatten()
             })
             .collect();
-        self.blocks.push(Block {
+        self.blocks.push(Block::new(
             parent,
-            label: (!label.is_empty()).then(|| label.to_owned()),
-            declared_label: None,
+            (!label.is_empty()).then(|| label.to_owned()),
             variables,
             implicit,
-        });
+            &self.variables,
+        ));
         index
     }
 
