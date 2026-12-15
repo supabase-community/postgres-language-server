@@ -2,7 +2,7 @@
 //! `:name`. Postgres receives it as written and rejects it.
 
 use pgls_diagnostics::{Diagnostic, MessageAndDescription};
-use pgls_lexer::SyntaxKind;
+use pgls_lexer::{NamedParameterConversion, SyntaxKind};
 use pgls_text_size::TextRange;
 
 /// psql syntax in a migration of a tool that runs it without psql.
@@ -36,7 +36,8 @@ impl PsqlSyntaxDiagnostic {
                     "{tool} runs migrations without psql, so Postgres receives this psql meta-command and rejects it."
                 )),
             });
-        let variables = pgls_lexer::convert_to_positional_params_with_metadata(text)
+        // The text is the whole file, whose COPY data holds no variables.
+        let variables = NamedParameterConversion::of(&lexed)
             .psql_variables
             .into_iter()
             .map(|span| Self {

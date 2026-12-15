@@ -1187,6 +1187,71 @@ async fn format_preserves_named_parameters() {
     assert!(!result.formatted.contains("$1"));
 }
 
+/// A statement holds no COPY data. After a `select (` that isn't closed, the `;` after
+/// `select 1` ends no statement for psql, so the COPY reads none, also before a `\.` line in a
+/// string: the function parses with its psql variable, and is formatted with it.
+#[tokio::test]
+async fn a_statement_after_an_unclosed_parenthesis_holds_no_copy_data() {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        format: Some(PartialFormatConfiguration {
+            enabled: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("copy-in-function-body.sql");
+    let content = "select (\n\ncreate function f() returns void language sql begin atomic select 1; copy t from stdin;\nselect :x, '\n\\.\n'; end;\n";
+
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+
+    let diagnostics = workspace
+        .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+            project_key,
+            path: path.clone(),
+            categories: RuleCategories::all(),
+            max_diagnostics: 100,
+            only: vec![],
+            skip: vec![],
+        })
+        .expect("Unable to pull diagnostics")
+        .diagnostics;
+    let syntax_errors = diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic
+                .category()
+                .is_some_and(|category| category.name() == "syntax")
+        })
+        .map(|diagnostic| diagnostic.location().span)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        syntax_errors,
+        vec![Some(TextRange::new(0.into(), 8.into()))]
+    );
+
+    let result = workspace
+        .pull_file_formatting(PullFileFormattingParams {
+            generation: None,
+            project_key,
+            path,
+            range: None,
+        })
+        .expect("Unable to format file");
+    assert_eq!(result.statements.len(), 1, "{:?}", result.diagnostics);
+    assert!(result.statements[0].formatted.contains(":x"));
+}
+
 #[tokio::test]
 async fn format_restores_psql_string_variables_and_defined_tests() {
     let mut conf = PartialConfiguration::init();
