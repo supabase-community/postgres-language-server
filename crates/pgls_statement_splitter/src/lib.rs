@@ -272,6 +272,37 @@ impl SplitResult {
         self.recovered_starts.binary_search(&start).is_ok()
     }
 
+    /// The first statement of `old`, split into `self`, that a change at `change_start` touches:
+    /// the first one that doesn't end before it. A statement that ends right where the change
+    /// starts, or only whitespace and comments before it, counts as touched, because typing at
+    /// its end can extend it: typing after `select ` extends `select`, and so does typing after
+    /// `select /* c */`. Cost: a scan of the whitespace before the change, a binary search, and
+    /// a lex of the text between the statement before and the change, which is in the region.
+    fn touched(&self, old: &str, change_start: usize) -> Option<usize> {
+        let touched_from = TextSize::try_from(
+            old.get(..change_start)?
+                .trim_end_matches(|c: char| c.is_ascii_whitespace())
+                .len(),
+        )
+        .ok()?;
+        let touched = self
+            .ranges
+            .partition_point(|range| range.end() < touched_from);
+        let Some(before) = touched.checked_sub(1) else {
+            return Some(touched);
+        };
+        let gap = old.get(usize::from(self.ranges.get(before)?.end())..change_start)?;
+        let only_comments = Lexer::new(gap)
+            .without_copy_data()
+            .lex()
+            .tokens()
+            .all(|kind| {
+                TRIVIA_TOKENS.contains(&kind)
+                    || matches!(kind, SyntaxKind::LINE_ENDING | SyntaxKind::EOF)
+            });
+        Some(if only_comments { before } else { touched })
+    }
+
     /// Sets [`SplitResult::paren_signatures`] and [`SplitResult::after_psql_input`] from the
     /// tokens of `lexed`, the text of the statements. Every parenthesis is in a statement, so the
     /// signatures of the statements fold into that of the text, and psql input is in none. Cost:
@@ -585,7 +616,8 @@ const EDIT_CONTEXT_STATEMENTS: usize = 2;
 const EDIT_CONTEXT_GROWTHS_MAX: usize = 2;
 
 /// Bytes that can open or close a string, a quoted identifier, a comment or a psql command. A
-/// change that touches one can change how everything after it is lexed.
+/// change that touches one can change how the text after it is lexed, so [`split_edited`] widens
+/// it to the tokens it changes, see [`TextChange::resync`].
 const LEXER_STATE_BYTES: &[u8] = b"$'\"/*-\\";
 
 /// Splits `new` like [`split`], reusing `previous`, the split of `old`.
@@ -594,8 +626,9 @@ const LEXER_STATE_BYTES: &[u8] = b"$'\"/*-\\";
 /// [`EDIT_CONTEXT_STATEMENTS`] statements before it to as many after it, or a few more. The rest
 /// is taken from `previous`, shifted by the change in length. The result is the same as
 /// `split(new)`. It falls back to splitting all of `new` when the change can affect statements
-/// far from it: when it touches a quote, a comment or a psql command, when the region holds COPY
-/// data, or when the statements at the edges of the region don't come out as before.
+/// far from it: when it opens or closes a quote or a comment whose tokens don't line up with the
+/// old ones again soon after it, when the region holds COPY data, or when the statements at the
+/// edges of the region don't come out as before.
 pub fn split_edited(old: &str, previous: &SplitResult, new: &str) -> SplitResult {
     split_region(old, previous, new).unwrap_or_else(|| split(new))
 }
@@ -605,7 +638,9 @@ pub fn split_edited(old: &str, previous: &SplitResult, new: &str) -> SplitResult
 ///
 /// It works in four steps:
 /// 1. Find the change: the text between the common prefix and the common suffix of `old` and
-///    `new`. Give up if it touches a quote, a comment, a psql command or the end of COPY data.
+///    `new`. Give up if it touches the end of COPY data. If it touches a quote, a comment or a
+///    psql command, widen it to the tokens it changes, and give up if they don't line up with
+///    the old ones within [`RESYNC_BYTES_MAX`](change::RESYNC_BYTES_MAX) after it.
 /// 2. Pick the region: the statements of `previous` that the change touches, plus
 ///    [`EDIT_CONTEXT_STATEMENTS`] on each side and the rest of the ranges of the first pass they
 ///    were cut out of, and split that part of `new` alone.
@@ -630,26 +665,47 @@ fn split_region(old: &str, previous: &SplitResult, new: &str) -> Option<SplitRes
     } = change;
     let (old_bytes, new_bytes) = (old.as_bytes(), new.as_bytes());
 
-    // The change, with a byte of context on each side, because two bytes can form a token like
-    // `/*` or `--` together.
-    let touches_lexer_state = |text: &[u8], end: usize| {
-        text.get(prefix.saturating_sub(1)..(end + 1).min(text.len()))
-            .is_none_or(|change| change.iter().any(|byte| LEXER_STATE_BYTES.contains(byte)))
-    };
-    if touches_lexer_state(old_bytes, old_end) || touches_lexer_state(new_bytes, new_end) {
-        return None;
-    }
     // A line that is exactly `\.` ends the COPY data of a COPY statement anywhere before it, so
-    // a change on a line that starts with `\.` can start or end COPY data far from it without
-    // touching the `\`: `\.x` → `\.`, or `\.select 1;` → `\.\nselect 1;`. The text before the
-    // change is the same in `old` and `new`.
+    // a change on a line that starts with `\.`, or that makes one, can start or end COPY data far
+    // from it: `\.x` → `\.`, `\.select 1;` → `\.\nselect 1;`, or `x\.` → `\.`. So none of the
+    // lines of the change may start with `\.`, in `old` or `new`, nor the line right after it.
+    // The text before the change is the same in both. Cost: a scan of the lines of the change.
     let line_start = old
         .get(..prefix)?
         .rfind('\n')
         .map_or(0, |line_break| line_break + 1);
-    if old_bytes.get(line_start..)?.starts_with(b"\\.") {
+    let ends_copy_data = |text: &[u8], end: usize| {
+        text.get(line_start..(end + 2).min(text.len()))
+            .is_none_or(|lines| {
+                lines.starts_with(b"\\.") || lines.windows(3).any(|line| line == b"\n\\.")
+            })
+    };
+    if ends_copy_data(old_bytes, old_end) || ends_copy_data(new_bytes, new_end) {
         return None;
     }
+    // The change, with a byte of context on each side, because two bytes can form a token like
+    // `/*` or `--` together. If it touches a byte that can open or close a quote, a comment or a
+    // psql command, the tokens after it can change too, so the change is widened to the tokens
+    // it changes, see [`TextChange::resync`]. It's lexed from the start of the statement where
+    // the region starts, which is a token start before the change in both texts.
+    let touches_lexer_state = |text: &[u8], end: usize| {
+        text.get(prefix.saturating_sub(1)..(end + 1).min(text.len()))
+            .is_none_or(|change| change.iter().any(|byte| LEXER_STATE_BYTES.contains(byte)))
+    };
+    let change =
+        if touches_lexer_state(old_bytes, old_end) || touches_lexer_state(new_bytes, new_end) {
+            let first = previous
+                .touched(old, prefix)?
+                .saturating_sub(EDIT_CONTEXT_STATEMENTS);
+            let from = if first == 0 {
+                0
+            } else {
+                usize::from(previous.ranges.get(first)?.start())
+            };
+            change.resync(old, new, from)?
+        } else {
+            change
+        };
 
     for growths in 0..=EDIT_CONTEXT_GROWTHS_MAX {
         if let Some(result) = split_around(
@@ -689,19 +745,12 @@ fn split_around(
     let ranges = &previous.ranges;
     let to_size = |offset: usize| TextSize::try_from(offset).ok();
     let old_end_size = to_size(old_end)?;
-    // The statements from `touched` to `after` (exclusive) are the ones that the change touches:
-    // `touched` is the first one that doesn't end before the change, `after` the first one that
-    // starts at or after its end. A statement that ends right where the change starts, or only
-    // whitespace before it, counts as touched, because typing at its end can extend it: typing
-    // after `select ` extends `select`. The statements from `first` to `last` (exclusive) are
-    // split again: the touched ones, `EDIT_CONTEXT_STATEMENTS` before them and `after_context`
-    // after them, fewer at the start or the end of the file.
-    let touched_from = to_size(
-        old.get(..prefix)?
-            .trim_end_matches(|c: char| c.is_ascii_whitespace())
-            .len(),
-    )?;
-    let touched = ranges.partition_point(|range| range.end() < touched_from);
+    // The statements from `touched` to `after` (exclusive) are the ones that the change touches,
+    // see [`SplitResult::touched`]: `after` is the first one that starts at or after its end.
+    // The statements from `first` to `last` (exclusive) are split again: the touched ones,
+    // `EDIT_CONTEXT_STATEMENTS` before them and `after_context` after them, fewer at the start or
+    // the end of the file.
+    let touched = previous.touched(old, prefix)?;
     let after = ranges.partition_point(|range| range.start() < old_end_size);
     let mut first = touched.saturating_sub(EDIT_CONTEXT_STATEMENTS);
     let mut last = (after + after_context).min(ranges.len());
@@ -3875,24 +3924,88 @@ VALUES
     }
 
     /// The first letter of a word typed after `select ` extends the statement `select`, which
-    /// ends before the space, as typing right after `select` does.
+    /// ends before the space, as typing right after `select` does, and so does typing after a
+    /// comment after it.
     #[test]
     fn split_edited_new_word() {
-        let old = "select 1;\n\nselect 2;\n\nselect \n\nselect 3;\n\nselect 4;\n";
+        let document =
+            |typed: &str| format!("select 1;\n\nselect 2;\n\n{typed}\n\nselect 3;\n\nselect 4;\n");
+        for (before, after) in [
+            ("select ", "select a"),
+            ("select /* c */ ", "select /* c */ a"),
+            ("select -- c\n", "select -- c\na"),
+            ("select /* c */", "select /* c */;"),
+        ] {
+            let old = document(before);
+            let previous = split(&old);
+            let new = document(after);
+            let expected = split(&new);
+            assert_eq!(
+                split_region(&old, &previous, &new).as_ref(),
+                Some(&expected),
+                "{new:?}"
+            );
+        }
+    }
+
+    /// A change that opens or closes a quote, a comment or a psql command changes the tokens
+    /// after it up to where they line up with the old ones again, and only the statements up to
+    /// there are split again. If they don't line up within [`change::RESYNC_BYTES_MAX`], all of
+    /// the text is split.
+    #[test]
+    fn split_edited_resyncs_the_lexer() {
+        let old = "select 1;\n\nselect a from t where b = 'x';\n\nselect 2; -- note\n\n\
+                   create function f() returns int language sql as $$ select 1 $$;\n\n\
+                   select 3; select 4; select 5;\n\nselect \"Name\" from t;\n\nselect 6;\n\n\
+                   select 7;\n\nselect 8;\n";
         let previous = split(old);
-        let new = old.replace("select \n", "select a\n");
-        let expected = split(&new);
-        assert_eq!(
-            split_region(old, &previous, &new).as_ref(),
-            Some(&expected),
-            "{new:?}"
-        );
+        for new in [
+            old.replace("select a from", "select * from"),
+            old.replace("select a from", "select a * 2 - 1 / 3 from"),
+            old.replace("b = 'x'", "b = 'xy'"),
+            old.replace("b = 'x'", "b = ''"),
+            old.replace("b = 'x'", "b = 'x' || 'it''s'"),
+            old.replace("b = 'x'", "b = $1"),
+            old.replace("-- note", "- note"),
+            old.replace("-- note", "--- note"),
+            old.replace("-- note", "/* note */"),
+            old.replace("select 2;", "select 2 /* x */;"),
+            old.replace("$$ select 1 $$", "$$ select 1; $$"),
+            old.replace("$$ select 1 $$", "$f$ select 1 $f$"),
+            old.replace("select 3; select 4;", "-- select 3; select 4;"),
+            old.replace("select 3; select 4;", "/* select 3; */ select 4;"),
+            old.replace("\"Name\"", "\"Na\"\"me\""),
+            old.replace("select 6;", "\\echo 'x'\nselect 6;"),
+            old.replace("select 6;", "select 6 \\gset"),
+            // The tokens don't line up before the end of the text, which the region then
+            // reaches.
+            old.replace("b = 'x'", "b = 'x"),
+            old.replace("$$ select 1 $$", "$$ select 1 $"),
+            old.replace("select 7;", "/*select 7;"),
+            old.replace("select 7;", "select 7 \"x;"),
+        ] {
+            let expected = split(&new);
+            assert_eq!(
+                split_region(old, &previous, &new).as_ref(),
+                Some(&expected),
+                "{new:?}"
+            );
+        }
+
+        // A quote opened above the strings of the rest of the text pairs with each one after it,
+        // so the tokens never line up again, and the text is split in full.
+        let old = "select 'a';\n".repeat(change::RESYNC_BYTES_MAX / 8);
+        let previous = split(&old);
+        let new = old.replacen("select 'a';", "select 'a';'", 1);
+        assert_eq!(split_region(&old, &previous, &new), None);
+        assert_eq!(split_edited(&old, &previous, &new), split(&new));
     }
 
     /// Typing each of [`STATEMENTS`] character by character into a document splits only the
-    /// statements around it, but for the keystrokes that touch a quote, a comment or psql input,
-    /// and those of a COPY, whose region holds one. [`split_edited_is_split`]'s random edits fall
-    /// back for those, and for unmatched parentheses, so they don't show how often typing does.
+    /// statements around it, but for the keystrokes of a COPY, whose region holds one. The
+    /// keystrokes that touch a quote, a comment or psql input are counted apart: they split the
+    /// tokens up to where they line up again. [`split_edited_is_split`]'s random edits fall back
+    /// for unmatched parentheses too, so they don't show how often typing does.
     #[test]
     fn split_edited_typing_statements() {
         let document: Vec<&str> = STATEMENTS
@@ -3904,6 +4017,7 @@ VALUES
         let (before, after) = document.split_at(5);
         let mut keystrokes = 0;
         let mut incremental = 0;
+        let (mut lexer_keystrokes, mut lexer_incremental) = (0, 0);
         for typed in STATEMENTS {
             for separator in ["\n\n", "\n"] {
                 let before = format!("{}\n\n", before.join("\n\n"));
@@ -3923,7 +4037,11 @@ VALUES
                         .rev()
                         .take(2)
                         .any(|byte| LEXER_STATE_BYTES.contains(&byte));
-                    if !touches_lexer_state && !typed.starts_with("copy") {
+                    if typed.starts_with("copy") {
+                    } else if touches_lexer_state {
+                        lexer_keystrokes += 1;
+                        lexer_incremental += usize::from(region.is_some());
+                    } else {
                         keystrokes += 1;
                         incremental += usize::from(region.is_some());
                     }
@@ -3931,11 +4049,54 @@ VALUES
                 }
             }
         }
-        println!("{incremental} of {keystrokes} keystrokes split incrementally");
+        println!(
+            "{incremental} of {keystrokes} keystrokes split incrementally, and \
+             {lexer_incremental} of {lexer_keystrokes} that touch a quote, a comment or psql input"
+        );
         assert!(
             incremental * 100 >= keystrokes * 95,
             "{incremental} of {keystrokes}"
         );
+        assert!(
+            lexer_incremental * 100 >= lexer_keystrokes * 95,
+            "{lexer_incremental} of {lexer_keystrokes}"
+        );
+    }
+
+    /// Pasting each of [`STATEMENTS`] into a document, and pasting it over a statement, splits
+    /// only the statements around it, quotes, comments and psql input included, but for a COPY,
+    /// whose region holds one.
+    #[test]
+    fn split_edited_pasting_statements() {
+        let document: Vec<&str> = STATEMENTS
+            .iter()
+            .filter(|statement| !statement.contains('\\'))
+            .take(10)
+            .copied()
+            .collect();
+        let old = format!("{}\n", document.join("\n\n"));
+        let previous = split(&old);
+        let (mut pastes, mut incremental) = (0, 0);
+        for pasted in STATEMENTS
+            .iter()
+            .filter(|pasted| !pasted.starts_with("copy"))
+        {
+            for (at, replaced) in [(0, ""), (5, ""), (8, ""), (3, document[4])] {
+                let at = old
+                    .match_indices("\n\n")
+                    .nth(at)
+                    .map_or(0, |(at, _)| at + 2);
+                let new = format!("{}{pasted}{}", &old[..at], &old[at + replaced.len()..]);
+                let region = split_region(&old, &previous, &new);
+                if let Some(region) = &region {
+                    assert_eq!(region, &split(&new), "{new:?}");
+                }
+                pastes += 1;
+                incremental += usize::from(region.is_some());
+            }
+        }
+        println!("{incremental} of {pastes} pastes split incrementally");
+        assert_eq!(incremental, pastes);
     }
 
     #[test]

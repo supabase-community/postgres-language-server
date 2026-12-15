@@ -57,6 +57,8 @@ pub struct Lexer<'a> {
     /// text holds none, see [`Lexer::without_copy_data`].
     copy_end_missing: bool,
     copy_data: Vec<u32>,
+    /// The offset at which the lexer stops, see [`Lexer::up_to`].
+    end: usize,
 }
 
 impl<'a> Lexer<'a> {
@@ -77,6 +79,7 @@ impl<'a> Lexer<'a> {
             copy_data_next: false,
             copy_end_missing: false,
             copy_data: Vec::new(),
+            end: text.len(),
         }
     }
 
@@ -90,10 +93,22 @@ impl<'a> Lexer<'a> {
         self
     }
 
+    /// Lexes only the tokens that start before `end`, as a lex of the whole text gives them: each
+    /// token is read to its end, past `end` too, with the text after it, so a token is never
+    /// cut. The [`Lexed`] is of the text up to where the first token left out starts, or all of
+    /// it. For a part of a long text whose length isn't known up front: a lex from a token start
+    /// to the first token that two texts share.
+    pub fn up_to(mut self, end: usize) -> Self {
+        self.end = end;
+        self
+    }
+
     /// Lex the input text and return the result
     pub fn lex(mut self) -> Lexed<'a> {
         let mut tokens = tokenize(self.text);
-        while let Some(token) = tokens.next() {
+        while self.offset < self.end
+            && let Some(token) = tokens.next()
+        {
             let token_text = &self.text[self.offset..][..token.len as usize];
             if self.copy_data_next && matches!(token.kind, TokenKind::LineEnding { .. }) {
                 self.copy_data_next = false;
@@ -110,7 +125,7 @@ impl<'a> Lexer<'a> {
         self.push(SyntaxKind::EOF, 0, None, None);
 
         Lexed {
-            text: self.text,
+            text: self.text.get(..self.offset).unwrap_or(self.text),
             kind: self.kind,
             start: self.start,
             error: self.error,
