@@ -11,7 +11,8 @@
 //! Next to the CLI, the test checks every file with the fuzzers' oracles, which live in their crates
 //! behind the `testing` features, and counts where they fail: `format_statement` doesn't refuse a
 //! statement for a failed round trip and its output formats to itself, the splitter's statements
-//! of a file that parses parse to the file's statements, and the lexer's tokens are the scanner's.
+//! of a file that parses parse to the file's statements, and the lexer's tokens are the scanner's
+//! and, of each statement lexed on its own, the file's.
 //! It also parses every PL/pgSQL function and `DO` block with `parse_plpgsql` and counts how it
 //! reads them, see `PlpgsqlOutcome`.
 //!
@@ -181,7 +182,8 @@ struct Oracles {
     /// Files that parse, but whose splitter's statements don't parse to the file's statements. At
     /// the first statement that differs.
     split: Vec<String>,
-    /// Files where the lexer's tokens differ from the scanner's. At the first token that differs.
+    /// Files where the lexer's tokens differ from the scanner's, or a statement lexed on its own
+    /// differs from the file's tokens in its range. At the first token that differs.
     lex: Vec<String>,
     /// PL/pgSQL functions and `DO` blocks that parse.
     plpgsql_parsed: usize,
@@ -646,6 +648,10 @@ impl Summary {
                     }
                 }
             }
+            let lexed = catch_unwind(AssertUnwindSafe(|| split.lexer_difference(&sql)));
+            if let Some(offset) = lexed.unwrap_or(Some(TextSize::from(0))) {
+                self.oracles.lex.push(at(offset));
+            }
             let split = catch_unwind(AssertUnwindSafe(|| {
                 split.parser_difference(&sql, pgls_pretty_print::normalize_ast)
             }));
@@ -661,7 +667,7 @@ impl Summary {
                     | Uncompared::TooManyReadings,
                 ) => {}
             }
-            let lex = catch_unwind(|| pgls_lexer::lex(&sql).scanner_difference());
+            let lex = catch_unwind(|| pgls_lexer::Lexer::file(&sql).lex().scanner_difference());
             if let Ok(Some(offset)) = lex.unwrap_or(Ok(Some(TextSize::from(0)))) {
                 self.oracles.lex.push(at(offset));
             }

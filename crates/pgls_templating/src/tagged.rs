@@ -54,7 +54,7 @@ impl Tagged {
     ///
     /// Cost: one lex of `printed`.
     pub fn restore(&self, printed: &str) -> Option<String> {
-        let lexed = Lexer::new(printed).without_copy_data().lex();
+        let lexed = Lexer::without_copy_data(printed).lex();
         let mut restored = String::with_capacity(printed.len());
         let mut next = 0;
         for (index, kind) in lexed.tokens().enumerate() {
@@ -162,7 +162,7 @@ impl Preprocessed {
             .map(|placeholder| placeholder.checked_sub(range.start()))
             .collect::<Option<Vec<_>>>()?;
 
-        let lexed = Lexer::new(analysed).without_copy_data().lex();
+        let lexed = Lexer::without_copy_data(analysed).lex();
         let mut tagged = Tagged {
             text: String::with_capacity(analysed.len() + placeholders.len() * Tagged::TAG.len()),
             named: Vec::new(),
