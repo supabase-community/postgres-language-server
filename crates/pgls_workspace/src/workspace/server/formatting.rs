@@ -359,7 +359,7 @@ pub(super) fn format_document(
 /// the formatter writes its output with `\n`. The lines of a block comment stay as written, also
 /// one that runs to the end of the text.
 fn collapse_blank_lines(text: &str) -> String {
-    let lexed = pgls_lexer::lex(text);
+    let lexed = pgls_lexer::Lexer::without_copy_data(text).lex();
     let block_comments: Vec<TextRange> = lexed
         .tokens()
         .enumerate()
@@ -446,7 +446,7 @@ fn restore_named_parameters(
     }
 
     // A statement holds no COPY data, see [`Lexer::without_copy_data`].
-    let lexed = Lexer::new(formatted).without_copy_data().lex();
+    let lexed = Lexer::without_copy_data(formatted).lex();
     let mut restored = String::with_capacity(formatted.len());
 
     for (idx, kind) in lexed.tokens().enumerate() {
@@ -490,7 +490,7 @@ fn restore_named_parameters(
         .map(String::as_str)
         .collect();
     let parameters = |text: &str| {
-        let lexed = Lexer::new(text).without_copy_data().lex();
+        let lexed = Lexer::without_copy_data(text).lex();
         let mut parameters: Vec<String> = lexed
             .tokens()
             .enumerate()

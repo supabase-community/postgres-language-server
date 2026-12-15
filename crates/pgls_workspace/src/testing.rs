@@ -125,7 +125,7 @@ impl TemplateFormat {
             return Ok(None);
         };
         if converted {
-            let lexed = pgls_lexer::lex(&rendered);
+            let lexed = pgls_lexer::Lexer::file(&rendered).lex();
             let after_dollar = (0..lexed.len()).any(|index| {
                 lexed.kind(index) == pgls_lexer::SyntaxKind::NAMED_PARAM
                     && rendered

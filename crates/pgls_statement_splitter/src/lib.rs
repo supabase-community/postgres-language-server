@@ -92,7 +92,7 @@ impl ParenSignature {
 /// That keeps error recovery working while typing, without cutting valid SQL in
 /// two just because it is formatted across a blank line.
 pub fn split(sql: &str) -> SplitResult {
-    let lexed = Lexer::new(sql).lex();
+    let lexed = Lexer::file(sql).lex();
     let coarse = split_pass(&lexed, false, HoldBack::All, None);
 
     // Resolved to text ranges up front so each one can be attributed to the
@@ -144,7 +144,7 @@ pub fn split(sql: &str) -> SplitResult {
             if holds_back {
                 // The recovery of the range asks the parser about the same pieces of it again and
                 // again.
-                let lexed = Lexer::new(&sql[range]).without_copy_data().lex();
+                let lexed = Lexer::without_copy_data(&sql[range]).lex();
                 let mut verdicts = ParseVerdicts::new(range, &lexed);
                 if !verdicts.parses(range, &sql[range])
                     && result.push_split_at_operand_keywords(
@@ -172,7 +172,7 @@ pub fn split(sql: &str) -> SplitResult {
         // blank lines as statement boundaries. Its lexing errors are ignored;
         // the whole-source lex above already reported them.
         let offset = range.start();
-        let fragment = Lexer::new(&sql[range]).without_copy_data().lex();
+        let fragment = Lexer::without_copy_data(&sql[range]).lex();
         let mut verdicts = ParseVerdicts::new(range, &fragment);
         let recovered = split_pass(
             &fragment,
@@ -229,7 +229,7 @@ pub fn split(sql: &str) -> SplitResult {
                 && result.push_split_at_operand_keywords(
                     sql,
                     piece + offset,
-                    &Lexer::new(&sql[piece + offset]).without_copy_data().lex(),
+                    &Lexer::without_copy_data(&sql[piece + offset]).lex(),
                     true,
                     &mut verdicts,
                 )
@@ -292,14 +292,10 @@ impl SplitResult {
             return Some(touched);
         };
         let gap = old.get(usize::from(self.ranges.get(before)?.end())..change_start)?;
-        let only_comments = Lexer::new(gap)
-            .without_copy_data()
-            .lex()
-            .tokens()
-            .all(|kind| {
-                TRIVIA_TOKENS.contains(&kind)
-                    || matches!(kind, SyntaxKind::LINE_ENDING | SyntaxKind::EOF)
-            });
+        let only_comments = Lexer::without_copy_data(gap).lex().tokens().all(|kind| {
+            TRIVIA_TOKENS.contains(&kind)
+                || matches!(kind, SyntaxKind::LINE_ENDING | SyntaxKind::EOF)
+        });
         Some(if only_comments { before } else { touched })
     }
 
@@ -426,9 +422,9 @@ impl SplitResult {
             } else {
                 let sliced = lexed.suffix(from - range.start());
                 debug_assert!(sliced.is_some(), "no token of the range starts at {from:?}");
-                suffix = sliced.unwrap_or_else(|| Lexer::new(&sql[rest]).without_copy_data().lex());
+                suffix = sliced.unwrap_or_else(|| Lexer::without_copy_data(&sql[rest]).lex());
                 debug_assert!(
-                    suffix.same_tokens(&Lexer::new(&sql[rest]).without_copy_data().lex()),
+                    suffix.same_tokens(&Lexer::without_copy_data(&sql[rest]).lex()),
                     "the tokens of the range from {from:?} on differ from a lex of the rest"
                 );
                 &suffix
@@ -795,7 +791,7 @@ fn split_around(
     let old_region_end = (new_region_end + old.len()).checked_sub(new.len())?;
     let has_copy = |text: &str, end: usize| {
         text.get(start..end)
-            .is_none_or(|region| Lexer::new(region).lex().has_copy())
+            .is_none_or(|region| Lexer::without_copy_data(region).lex().has_copy())
     };
     if previous
         .copy_data
@@ -1310,8 +1306,10 @@ mod tests {
 
     impl From<&str> for Tester {
         fn from(input: &str) -> Self {
+            let result = split(input);
+            assert_eq!(result.lexer_difference(input), None, "{input:?}");
             Tester {
-                result: split(input),
+                result,
                 input: input.to_string(),
             }
         }
@@ -2770,7 +2768,7 @@ VALUES
                     matches!(tokens[..], [(token, _)] if pgls_query::LrParser::new().can_shift(token))
                 })
             })
-            .map(|keyword| Lexer::new(keyword.name).lex().kind(0))
+            .map(|keyword| Lexer::without_copy_data(keyword.name).lex().kind(0))
             .collect();
         assert_eq!(first, Splitter::FIRST_KEYWORDS);
     }
@@ -2925,6 +2923,44 @@ VALUES
         ] {
             Tester::from(format!("{before}\n{first}\n{next}").as_str())
                 .expect_statements(before.lines().chain([first, next]).collect());
+        }
+    }
+
+    /// An `insert` after `AS` is a column label, which makes the statement a SELECT INTO, so the
+    /// `select` after it starts a statement, also in a view or a prepared statement. Only the
+    /// `AS` of `PREPARE p AS` comes before an INSERT. Found by the `splitter_vs_parser` fuzz
+    /// target.
+    #[test]
+    fn select_after_an_insert_that_is_a_column_label() {
+        for (first, next) in [
+            (
+                "SELECT unistr('wrong: \\db99\\0061')as\nINSERT INTO combocidtest",
+                "SELECT 1 LIMIT 0;",
+            ),
+            ("select 1 as insert into t", "with x as (select 1) select 2"),
+            ("create view v as select 1 as insert into t", "select"),
+            ("prepare p as select 1 as insert into t", "select"),
+            (
+                "prepare p as with x as (select 1) select 1 as insert into t",
+                "select",
+            ),
+            (
+                "prepare p as insert into t select 1 as insert into u",
+                "select",
+            ),
+            ("select t.as insert into u", "select"),
+        ] {
+            Tester::from(format!("{first}\n{next}").as_str())
+                .expect_statements(vec![first, next])
+                .assert_no_errors();
+        }
+        for sql in [
+            "prepare p as insert into t\nselect 1",
+            "prepare p (int) as\n  insert into t select $1",
+        ] {
+            Tester::from(sql)
+                .expect_statements(vec![sql])
+                .assert_no_errors();
         }
     }
 

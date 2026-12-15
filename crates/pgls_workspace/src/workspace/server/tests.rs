@@ -6941,9 +6941,9 @@ async fn test_code_actions_expand_star(test_db: PgPool) {
     assert!(expand_actions("* */").is_empty());
 }
 
-/// In `'...'` and `E'...'` bodies, whose text isn't the source text, the `*` is replaced at its
-/// place in the file, also after escaped quotes, and the columns are written as the body quotes
-/// them. A `$$` body takes them as they are.
+/// In `'...'`, `E'...'` and `U&'...'` bodies, whose text isn't the source text, the `*` is
+/// replaced at its place in the file, also after escapes, and the columns are written as the body
+/// quotes them. A `$$` body takes them as they are.
 #[pgls_test_utils::db_test]
 async fn test_code_actions_expand_star_in_quoted_bodies(test_db: PgPool) {
     let mut conf = PartialConfiguration::init();
@@ -6964,7 +6964,7 @@ async fn test_code_actions_expand_star_in_quoted_bodies(test_db: PgPool) {
         get_test_workspace(Some(conf)).expect("Unable to create test workspace");
 
     let path = PgLSPath::new("test.sql");
-    let content = r#"create table star_quoted (id int, "Mixed Case" text, "it's" text, "a\b" text);
+    let content = r#"create table star_quoted (id int, "Mixed Case" text, "it's" text, "a\b" text, "c!d" text);
 create function quoted_sql() returns setof record language sql
 as 'select ''x'' as tag, * from star_quoted';
 create function quoted_plpgsql() returns void language plpgsql as '
@@ -6977,6 +6977,14 @@ create function escaped_plpgsql() returns void language plpgsql as E'
 begin
   perform \'c\', * from star_quoted;
 end';
+create function unicode_plpgsql() returns void language plpgsql as U&'
+begin
+  perform ''\00e9'', * from star_quoted;
+end';
+create function uescape_plpgsql() returns void language plpgsql as U&'
+begin
+  perform ''!00e9'', * from star_quoted;
+end' uescape '!';
 create function dollar_plpgsql() returns void language plpgsql as $$
 begin
   perform 'd', * from star_quoted;
@@ -7021,7 +7029,7 @@ end $$;
         edits,
         [vec![RangeEdit {
             range,
-            new_text: r#"id, "Mixed Case", "it''s", "a\b""#.into(),
+            new_text: r#"id, "Mixed Case", "it''s", "a\b", "c!d""#.into(),
         }]]
     );
     let (edits, range) = expand_edits("''b'' || label, ");
@@ -7029,7 +7037,7 @@ end $$;
         edits,
         [vec![RangeEdit {
             range,
-            new_text: r#"id, "Mixed Case", "it''s", "a\b""#.into(),
+            new_text: r#"id, "Mixed Case", "it''s", "a\b", "c!d""#.into(),
         }]]
     );
     let (edits, range) = expand_edits(r"\'c\', ");
@@ -7037,7 +7045,23 @@ end $$;
         edits,
         [vec![RangeEdit {
             range,
-            new_text: r#"id, "Mixed Case", "it''s", "a\\b""#.into(),
+            new_text: r#"id, "Mixed Case", "it''s", "a\\b", "c!d""#.into(),
+        }]]
+    );
+    let (edits, range) = expand_edits(r"''\00e9'', ");
+    assert_eq!(
+        edits,
+        [vec![RangeEdit {
+            range,
+            new_text: r#"id, "Mixed Case", "it''s", "a\\b", "c!d""#.into(),
+        }]]
+    );
+    let (edits, range) = expand_edits("''!00e9'', ");
+    assert_eq!(
+        edits,
+        [vec![RangeEdit {
+            range,
+            new_text: r#"id, "Mixed Case", "it''s", "a\b", "c!!d""#.into(),
         }]]
     );
     let (edits, range) = expand_edits("'d', ");
@@ -7045,7 +7069,7 @@ end $$;
         edits,
         [vec![RangeEdit {
             range,
-            new_text: r#"id, "Mixed Case", "it's", "a\b""#.into(),
+            new_text: r#"id, "Mixed Case", "it's", "a\b", "c!d""#.into(),
         }]]
     );
 }
@@ -9497,6 +9521,84 @@ create trigger resumed_later before update on {table}
             .any(|block| block.contains("`public.resumed_others.price`")),
         "{blocks:?}"
     );
+}
+
+/// The analysis and the editor walks of a content share what they take of its statements: it
+/// is built once per edit, by whichever request comes first.
+#[pgls_test_utils::db_test]
+async fn diagnostics_and_hover_share_the_walk_input(test_db: PgPool) {
+    let (workspace, project_key) = get_test_workspace_with_database(&test_db);
+    let path = PgLSPath::new("test.sql");
+    let file = |value: &str| {
+        format!(
+            "create table shared_items (id int, price int);
+update shared_items set price = {value} where id = 1;
+"
+        )
+    };
+    let builds = || {
+        workspace
+            .document(&path)
+            .expect("the document is open")
+            .cache()
+            .walk_input_builds()
+    };
+    let diagnostics = || {
+        workspace
+            .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+                project_key,
+                path: path.clone(),
+                categories: RuleCategories::all(),
+                max_diagnostics: u32::MAX,
+                only: vec![],
+                skip: vec![],
+            })
+            .expect("Unable to pull diagnostics");
+    };
+    let hover = |content: &str| {
+        let offset = content.rfind("price =").expect("needle in content");
+        let blocks = workspace
+            .on_hover(OnHoverParams {
+                generation: None,
+                project_key,
+                path: path.clone(),
+                position: u32::try_from(offset).unwrap().into(),
+            })
+            .expect("Unable to hover")
+            .markdown_blocks;
+        assert!(
+            blocks
+                .iter()
+                .any(|block| block.contains("`public.shared_items.price`")),
+            "{blocks:?}"
+        );
+    };
+
+    let content = file("1");
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.clone(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    diagnostics();
+    hover(&content);
+    assert_eq!(builds(), 1, "hover takes the input of the diagnostics");
+
+    let content = file("2");
+    workspace
+        .change_file(crate::workspace::ChangeFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.clone(),
+            version: 2,
+        })
+        .expect("Unable to change test file");
+    hover(&content);
+    diagnostics();
+    assert_eq!(builds(), 2, "the diagnostics take the input of hover");
 }
 
 /// After an edit, the analysis resumes at the statement of the edit and keeps the diagnostics

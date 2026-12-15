@@ -255,7 +255,7 @@ fn analyse(
     // Like the workspace, the fixes that don't keep the SQL valid are not used.
     analyser
         .analyse(AnalyserParams {
-            stmts,
+            stmts: stmts.into(),
             unparsable,
             catalog_base: catalog,
             search_path: vec!["public".into()],

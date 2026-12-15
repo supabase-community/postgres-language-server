@@ -541,7 +541,7 @@ fn print_diagnostics(
     let is_typecheck = group == pgls_analyser::TYPECHECK_GROUP;
     let diagnostics = analyser
         .analyse(pgls_analyser::AnalyserParams {
-            stmts,
+            stmts: stmts.into(),
             catalog_base: (!test.no_catalog).then(|| Arc::clone(catalog)),
             search_path: vec!["public".into()],
             typecheck: is_typecheck,

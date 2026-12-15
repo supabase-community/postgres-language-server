@@ -291,6 +291,17 @@ impl Splitter<'_> {
             || match (kind, self.look_ahead()) {
                 // A keyword before a `.` qualifies a name, e.g. the schema in `alter.c`.
                 (_, SyntaxKind::DOT) => true,
+                // Only the `AS` of `PREPARE p AS` comes before an INSERT, UPDATE or DELETE, and
+                // `within` holds `PREPARE` up to it, see [`Splitter::unknown`]. After any other
+                // `AS`, the keyword is a column label, e.g. in `SELECT 1 AS insert INTO t`, a
+                // SELECT INTO, whose `INTO` doesn't make the `SELECT` after it a query of the
+                // statement.
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12107
+                (SyntaxKind::INSERT_KW | SyntaxKind::UPDATE_KW | SyntaxKind::DELETE_KW, _)
+                    if self.look_back() == Some(SyntaxKind::AS_KW) =>
+                {
+                    !within.contains(&SyntaxKind::PREPARE_KW)
+                }
                 // The unreserved statement keywords are names too, e.g. the type in `CREATE TYPE
                 // insert AS ...`, a table alias, hstore's delete() function, or in `ON COMMIT
                 // DELETE ROWS`. They start a statement only before the token that has to follow

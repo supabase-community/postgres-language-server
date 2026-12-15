@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 
-use pgls_lexer::KeywordCategory;
+use pgls_lexer::{KeywordCategory, Lexed, Lexer, SyntaxKind};
 use pgls_query::Identifier;
 use pgls_query::protobuf::{PLpgSqlFunction, Token, p_lpg_sql_datum, p_lpg_sql_stmt::Node};
 use pgls_query::{LrParser, NodeEnum};
@@ -158,6 +158,47 @@ impl SplitResult {
             }
         }
         Ok(whole.next().map(|_| TextSize::of(sql)))
+    }
+
+    /// Where a statement lexed on its own without COPY data, as the crates that take a statement
+    /// lex it (`Lexer::without_copy_data`), first differs from the tokens of the whole of `sql` in
+    /// its range, in a token's kind or range, or `None` if every statement agrees. A statement
+    /// holds no COPY data, but a lex of its text that looks for some can find it: after a
+    /// `COPY … FROM STDIN;` that psql doesn't start in the whole text, e.g. after an unclosed
+    /// `(`. Cost: a lex of `sql` and one of each statement.
+    pub fn lexer_difference(&self, sql: &str) -> Option<TextSize> {
+        let whole = Lexer::file(sql).lex();
+        let tokens = |lexed: &Lexed, offset: TextSize| {
+            (0..lexed.len())
+                .map(|index| (lexed.kind(index), lexed.range(index) + offset))
+                .filter(|(kind, _)| *kind != SyntaxKind::EOF)
+                .collect::<Vec<_>>()
+        };
+        let whole = tokens(&whole, 0.into());
+        for &range in &self.ranges {
+            let Some(text) = sql.get(std::ops::Range::<usize>::from(range)) else {
+                return Some(range.start());
+            };
+            let first = whole.partition_point(|(_, token)| token.start() < range.start());
+            let in_range = whole
+                .get(first..)
+                .unwrap_or_default()
+                .iter()
+                .take_while(|(_, token)| token.start() < range.end());
+            let alone = tokens(&Lexer::without_copy_data(text).lex(), range.start());
+            let mut alone = alone.iter();
+            for whole in in_range {
+                match alone.next() {
+                    Some(alone) if alone == whole => {}
+                    Some((_, alone)) => return Some(alone.start().min(whole.1.start())),
+                    None => return Some(whole.1.start()),
+                }
+            }
+            if let Some((_, alone)) = alone.next() {
+                return Some(alone.start());
+            }
+        }
+        None
     }
 
     /// Whether the splitter cut `sql` without a `;` where a complete statement is followed by one
@@ -526,6 +567,22 @@ mod tests {
             TextRange::new(9.into(), TextSize::of(sql)),
         ];
         assert_eq!(result.missed_cut(sql), Ok(Some(TextSize::from(25))));
+    }
+
+    /// After a `select (` that isn't closed, psql starts no statement at the `COPY`, so the whole
+    /// text has no COPY data; a lex of the function alone that looks for COPY data reads its
+    /// tokens after `copy t from stdin;` as data (#1821).
+    #[test]
+    fn statements_lex_to_the_tokens_of_the_whole_text() {
+        let sql = "select (\n\ncreate function f() returns void language sql begin atomic \
+                   select 1; copy t from stdin;\nselect :x, '\n\\.\n'; end;\n";
+        let result = split(sql);
+        assert_eq!(result.ranges.len(), 2);
+        assert_eq!(result.lexer_difference(sql), None);
+        // A statement that starts in the middle of a token differs at its start.
+        let mut result = split(sql);
+        result.ranges = vec![TextRange::new(1.into(), 8.into())];
+        assert_eq!(result.lexer_difference(sql), Some(TextSize::from(1)));
     }
 
     /// psql sends the rows after `COPY … FROM STDIN` as data, so Postgres never reads them as

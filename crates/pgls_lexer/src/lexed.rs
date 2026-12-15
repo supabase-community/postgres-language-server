@@ -130,8 +130,8 @@ impl<'a> Lexed<'a> {
             .collect()
     }
 
-    /// The tokens from the one that starts at `from` on, as `Lexer::new(&text[from..])
-    /// .without_copy_data().lex()` gives them, if this is a lex without COPY data. The tokenizer
+    /// The tokens from the one that starts at `from` on, as `Lexer::without_copy_data(&text[from..])
+    /// .lex()` gives them, if this is a lex without COPY data. The tokenizer
     /// reads each token from its first character on, so the tokens after `from` don't depend on
     /// the text before it. Only [`Lexed::has_copy`] does: it is false here, since this doesn't
     /// follow the statements. `None` if no token starts at `from`. Cost: a copy of the tokens

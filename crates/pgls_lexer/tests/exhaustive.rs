@@ -42,7 +42,7 @@ fn check_every_text(alphabet: &[&str], len_max: usize) {
     let mut uncompared: BTreeMap<Uncompared, usize> = BTreeMap::new();
     for text in Texts::new(alphabet, len_max) {
         texts += 1;
-        let lexed = pgls_lexer::lex(&text);
+        let lexed = pgls_lexer::Lexer::file(&text).lex();
         let tokens = lexed.len() - 1;
         assert!(
             (0..tokens).all(|index| !lexed.range(index).is_empty())

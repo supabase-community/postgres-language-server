@@ -164,7 +164,7 @@ impl Sweep {
     fn check(&mut self, variant: &Variant) {
         self.variants += 1;
         let sql = variant.sql.as_str();
-        match catch_unwind(|| pgls_lexer::lex(sql).scanner_difference()) {
+        match catch_unwind(|| pgls_lexer::Lexer::file(sql).lex().scanner_difference()) {
             Ok(Ok(None)) => {}
             Ok(Err(uncompared)) => *self.lexer_uncompared.entry(uncompared).or_default() += 1,
             Ok(Ok(Some(_))) | Err(_) => self.find("lexer", sql),
