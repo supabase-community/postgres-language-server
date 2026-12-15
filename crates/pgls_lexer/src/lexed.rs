@@ -2,6 +2,7 @@ use pgls_diagnostics::{Diagnostic, MessageAndDescription};
 use pgls_text_size::{TextRange, TextSize};
 
 use crate::SyntaxKind;
+use crate::lexer::LexerState;
 
 /// Internal error type used during lexing
 #[derive(Debug, Clone)]
@@ -34,6 +35,7 @@ pub struct Lexed<'a> {
     pub(crate) has_copy: bool,
     /// The indices of the `COPY_DATA` tokens.
     pub(crate) copy_data: Vec<u32>,
+    pub(crate) end_state: LexerState,
 }
 
 impl<'a> Lexed<'a> {
@@ -74,6 +76,12 @@ impl<'a> Lexed<'a> {
     /// statement and the lines after it.
     pub fn has_copy(&self) -> bool {
         self.has_copy
+    }
+
+    /// The lexer's state after the last token, from which a lex of the text after it goes on,
+    /// see [`crate::Lexer::with_state`]. That of the whole lex for a [`Lexed::suffix`].
+    pub fn end_state(&self) -> LexerState {
+        self.end_state
     }
 
     /// Returns the text ranges of the COPY data blocks.
@@ -173,11 +181,12 @@ impl<'a> Lexed<'a> {
             has_blank_line,
             has_copy: false,
             copy_data: Vec::new(),
+            end_state: self.end_state,
         })
     }
 
     /// Whether `other` has the same tokens, text, errors and blank lines as `self`: all but
-    /// [`Lexed::has_copy`], see [`Lexed::suffix`].
+    /// [`Lexed::has_copy`] and [`Lexed::end_state`], see [`Lexed::suffix`].
     pub fn same_tokens(&self, other: &Lexed) -> bool {
         self.text == other.text
             && self.kind == other.kind

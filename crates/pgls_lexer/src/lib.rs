@@ -7,7 +7,7 @@ mod testing;
 
 pub use crate::codegen::syntax_kind::SyntaxKind;
 pub use crate::lexed::{LexDiagnostic, Lexed};
-pub use crate::lexer::Lexer;
+pub use crate::lexer::{Lexer, LexerState};
 pub use crate::params::{
     NamedParameterConversion, convert_to_positional_params,
     convert_to_positional_params_with_metadata,
@@ -327,6 +327,74 @@ mod tests {
         // No token starts in the middle of one.
         let lexed = Lexer::new("select 1").without_copy_data().lex();
         assert!(lexed.suffix(1.into()).is_none());
+    }
+
+    /// A lex of the rest of a text from the state the lex of the text before it ends in has the
+    /// tokens of the whole lex, COPY data included, unless that lex missed the end of COPY data
+    /// in the rest.
+    #[test]
+    fn with_state_lexes_the_rest() {
+        for sql in [
+            "copy t from stdin;\n1\t2\n\\.\nselect 1 from stdin; \\copy t from stdin\n1\n\\.\n",
+            "copy t (a, b) from stdin; select (1;\nx\n\\.\ncopy u from stdout\n;\ny\n\\.\r\nselect 2;",
+            "select (1; copy t from stdin;\n\\set x 1\n) copy t from stdin;\nz\n\\.\n",
+            "copy t from stdin\nselect 1\nselect 2;\nx\n\\.\n",
+        ] {
+            let lexed = Lexer::new(sql).lex();
+            for idx in 0..lexed.len() {
+                let from = usize::from(lexed.range(idx).start());
+                let before = Lexer::new(&sql[..from]).lex().end_state();
+                if before.copy_end_missing() && sql[from..].contains("\\.") {
+                    continue;
+                }
+                let rest = Lexer::new(&sql[from..]).with_state(before).lex();
+                for (offset, rest_idx) in (idx..lexed.len()).zip(0..) {
+                    assert_eq!(
+                        rest.kind(rest_idx),
+                        lexed.kind(offset),
+                        "{sql:?} from {from}"
+                    );
+                    assert_eq!(
+                        usize::from(rest.range(rest_idx).start()) + from,
+                        usize::from(lexed.range(offset).start()),
+                        "{sql:?} from {from}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn has_copy_end_finds_a_line_that_is_backslash_dot() {
+        for (text, has) in [
+            ("\\.", true),
+            ("1\n\\.\nselect 1;", true),
+            ("1\r\n\\.\r\n", true),
+            ("select '\\.';\n\\.x\n \\.\n", false),
+            ("x\\.\n", false),
+            ("", false),
+        ] {
+            assert_eq!(Lexer::has_copy_end(text), has, "{text:?}");
+        }
+    }
+
+    /// Two states lex a text alike up to where they're the same again: after a meta-command,
+    /// unless COPY data runs over it.
+    #[test]
+    fn lexes_alike_up_to_the_same_state() {
+        let fresh = Lexer::new("").lex().end_state();
+        let in_parens = Lexer::new("select (").lex().end_state();
+        assert_ne!(fresh, in_parens);
+        for (text, alike) in [
+            ("1;\n\\set x 1\ncopy t from stdin;\n1\n\\.\n", Some(true)),
+            ("1;\ncopy t from stdin;\n1\n\\.\n", Some(false)),
+            ("1;\ncopy t from stdin;\n\\set x 1\n\\.\n", Some(false)),
+            ("1;\nselect 2;\n", Some(true)),
+        ] {
+            assert_eq!(fresh.lexes_alike(in_parens, text, 1024), alike, "{text:?}");
+        }
+        let long = format!("{}\\set x 1\n", "select 1;\n".repeat(100));
+        assert_eq!(fresh.lexes_alike(in_parens, &long, 100), None);
     }
 
     /// A lex up to an offset has the tokens of the whole lex that start before it, whole, and
