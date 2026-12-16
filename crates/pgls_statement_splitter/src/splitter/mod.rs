@@ -346,11 +346,15 @@ impl<'a> Splitter<'a> {
     }
 
     /// Whether the current statement is `CREATE DATABASE` or `ALTER DATABASE`: its second token
-    /// is `DATABASE`.
+    /// is `DATABASE`. Where blank lines cut, the statement can start before the blank line it
+    /// follows, e.g. the options after `CREATE` and a blank line, so it can be one whatever its
+    /// tokens.
     fn in_database_statement(&self) -> bool {
-        self.current_stmt_start
-            .and_then(|start| (start + 1..self.current_pos).find(|&idx| !self.is_trivia(idx)))
-            .is_some_and(|idx| self.kind(idx) == SyntaxKind::DATABASE_KW)
+        self.blank_line_is_boundary
+            || self
+                .current_stmt_start
+                .and_then(|start| (start + 1..self.current_pos).find(|&idx| !self.is_trivia(idx)))
+                .is_some_and(|idx| self.kind(idx) == SyntaxKind::DATABASE_KW)
     }
 
     /// Whether the current statement creates a routine, `CREATE [OR REPLACE] FUNCTION |

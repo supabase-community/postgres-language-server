@@ -400,10 +400,25 @@ impl Splitter<'_> {
                         // A keyword of the `after` lists can also be a name that ends a finished
                         // statement, like the cursor in `MOVE also`, the column in `... ORDER BY
                         // after` or the setting's value in `SET geqo = on`, so the keyword after
-                        // it starts a statement. A `,` or the `)` of CTEs never ends one.
-                        if continues && self.after_name_keyword() && self.after_finished_statement()
-                        {
-                            break;
+                        // it starts a statement. A `,` or the `)` of CTEs never ends one. Where
+                        // blank lines cut, a statement can start before the blank line it follows,
+                        // so the name can end a statement even if the text before it doesn't
+                        // parse, like the column label `do` of `f do` after `select` and a blank
+                        // line: the keyword after it is held back like one after an unfinished
+                        // statement, and [`crate::split`] decides with Postgres' parser whether it
+                        // starts a statement. Elsewhere such a statement is one, as psql sends
+                        // it, e.g. a MERGE with an `INSERT INTO` after its `THEN`.
+                        if continues && self.after_name_keyword() {
+                            match self.statement_parses(self.current_pos) {
+                                Some(true) => break,
+                                Some(false) if self.blank_line_is_boundary => {
+                                    self.unfinished_keywords.push(self.current_pos);
+                                    if !self.hold_back.holds(false) {
+                                        break;
+                                    }
+                                }
+                                Some(false) | None => {}
+                            }
                         }
                         if !continues {
                             // Noted either way: [`crate::split`] decides with Postgres' parser
