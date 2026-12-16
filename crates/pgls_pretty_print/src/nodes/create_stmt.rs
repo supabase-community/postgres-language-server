@@ -22,6 +22,13 @@ fn emit_typed_table_column_override(e: &mut EventEmitter, item: &pgls_query::pro
         e.token(TokenKind::OPTIONS_KW);
         e.take_trailing_comments_at(col.location);
 
+        // `COLLATE` is in the constraint list of columnOptions, which SplitColQualList moves here:
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3852
+        if let Some(ref coll_clause) = col.coll_clause {
+            e.line(LineType::SoftOrSpace);
+            super::emit_collate_clause(e, coll_clause);
+        }
+
         // Emit constraints (e.g., GENERATED ALWAYS AS ... STORED)
         for constraint in &col.constraints {
             e.line(LineType::SoftOrSpace);
