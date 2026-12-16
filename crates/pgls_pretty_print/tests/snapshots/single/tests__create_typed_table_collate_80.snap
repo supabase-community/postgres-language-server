@@ -1,0 +1,12 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/single/create_typed_table_collate.sql
+---
+create table summary of summary_type
+(
+  a with options
+  collate "C"
+  not null,
+  b with options
+  collate "C"
+);

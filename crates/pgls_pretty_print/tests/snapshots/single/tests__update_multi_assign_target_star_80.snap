@@ -1,0 +1,16 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/single/update_multi_assign_target_star.sql
+---
+update summary as s
+set (sum_x, sum.*, avg_x, avg_y) = (
+  select
+    sum(x),
+    sum(y),
+    avg(x),
+    avg(y)
+  from
+    data as d
+  where
+    d.group_id = s.group_id
+);

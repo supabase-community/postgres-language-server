@@ -2,8 +2,8 @@
 //! nonterminal on its right side (`LrParser::rule_sentences`, `LrParser::rule_pair_sentences`),
 //! those of lists of keyword options (`LrParser::keyword_list_sentences`), the pairs of a
 //! statement inside each statement that takes it (`LrParser::nested_pair_sentences`), and the
-//! chains of three rules through a unit rule (`LrParser::rule_chain_sentences`), on its own
-//! and with a statement after it where a `;` is missing, and compares the cuts with the parser
+//! chains of three rules through a unit rule or a list (`LrParser::rule_chain_sentences`), on its
+//! own and with a statement after it where a `;` is missing, and compares the cuts with the parser
 //! (`SplitResult::parser_difference`) and the grammar (`SplitResult::missed_cut`). The
 //! regression statements don't use every rule, and the cut checks of `pgls_postgres_regress` only
 //! put statements after their prefixes, not after a statement that ends in each rule. A pair in a

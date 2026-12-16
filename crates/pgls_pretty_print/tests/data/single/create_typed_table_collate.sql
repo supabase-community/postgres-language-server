@@ -1,0 +1,1 @@
+CREATE TABLE summary OF summary_type (a WITH OPTIONS COLLATE "C" NOT NULL, b COLLATE "C");

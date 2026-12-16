@@ -1,0 +1,5 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/single/update_multi_assign_row_target_star.sql
+---
+update summary set (a, b.*, c[1].*) = row(1, 2, 3);

@@ -1,0 +1,7 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/single/on_conflict_set_target_star.sql
+---
+insert into summary as s (a)
+values (1)
+on conflict (a) do update set b.* = row(1), (c, d.*) = (select 1, 2);
