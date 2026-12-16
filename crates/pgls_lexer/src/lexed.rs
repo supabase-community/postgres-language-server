@@ -35,6 +35,9 @@ pub struct Lexed<'a> {
     pub(crate) has_copy: bool,
     /// The indices of the `COPY_DATA` tokens.
     pub(crate) copy_data: Vec<u32>,
+    /// The indices of the `;` tokens that don't end psql's statement, see
+    /// [`Lexed::block_semicolons`].
+    pub(crate) block_semicolons: Vec<u32>,
     pub(crate) end_state: LexerState,
 }
 
@@ -82,6 +85,17 @@ impl<'a> Lexed<'a> {
     /// see [`crate::Lexer::with_state`]. That of the whole lex for a [`Lexed::suffix`].
     pub fn end_state(&self) -> LexerState {
         self.end_state
+    }
+
+    /// The offsets of the `;` outside parentheses that don't end psql's statement, since they
+    /// are in a `BEGIN … END` block of `CREATE [OR REPLACE] FUNCTION|PROCEDURE`, as in `create
+    /// function f() begin atomic select 1; end;`. A statement starts after the others, and with
+    /// it psql's search for `COPY … FROM STDIN`. Like [`Lexed::has_copy`], they depend on the
+    /// statements, so a [`Lexed::suffix`] has none.
+    pub fn block_semicolons(&self) -> impl Iterator<Item = TextSize> + '_ {
+        self.block_semicolons
+            .iter()
+            .map(|&token| self.text_range(token as usize).start())
     }
 
     /// Returns the text ranges of the COPY data blocks.
@@ -141,9 +155,9 @@ impl<'a> Lexed<'a> {
     /// The tokens from the one that starts at `from` on, as `Lexer::without_copy_data(&text[from..])
     /// .lex()` gives them, if this is a lex without COPY data. The tokenizer
     /// reads each token from its first character on, so the tokens after `from` don't depend on
-    /// the text before it. Only [`Lexed::has_copy`] does: it is false here, since this doesn't
-    /// follow the statements. `None` if no token starts at `from`. Cost: a copy of the tokens
-    /// from `from` on, no lexing.
+    /// the text before it. Only [`Lexed::has_copy`] and [`Lexed::block_semicolons`] do: they
+    /// are false and empty here, since this doesn't follow the statements. `None` if no token
+    /// starts at `from`. Cost: a copy of the tokens from `from` on, no lexing.
     pub fn suffix(&self, from: TextSize) -> Option<Lexed<'a>> {
         debug_assert!(
             self.copy_data.is_empty(),
@@ -181,12 +195,14 @@ impl<'a> Lexed<'a> {
             has_blank_line,
             has_copy: false,
             copy_data: Vec::new(),
+            block_semicolons: Vec::new(),
             end_state: self.end_state,
         })
     }
 
     /// Whether `other` has the same tokens, text, errors and blank lines as `self`: all but
-    /// [`Lexed::has_copy`] and [`Lexed::end_state`], see [`Lexed::suffix`].
+    /// [`Lexed::has_copy`], [`Lexed::block_semicolons`] and [`Lexed::end_state`], see
+    /// [`Lexed::suffix`].
     pub fn same_tokens(&self, other: &Lexed) -> bool {
         self.text == other.text
             && self.kind == other.kind

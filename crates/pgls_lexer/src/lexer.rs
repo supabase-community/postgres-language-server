@@ -22,6 +22,23 @@ enum CopyFromStdin {
     Stdin,
 }
 
+/// How far the first words of the current statement match `CREATE [OR REPLACE] FUNCTION` or
+/// `PROCEDURE`, in which psql counts `BEGIN … END` blocks, see [`Lexer::track_copy`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CreateRoutine {
+    #[default]
+    /// The statement isn't `CREATE [OR REPLACE] FUNCTION|PROCEDURE`.
+    No,
+    /// `CREATE`.
+    Create,
+    /// `CREATE OR`.
+    CreateOr,
+    /// `CREATE OR REPLACE`.
+    CreateOrReplace,
+    /// `CREATE [OR REPLACE] FUNCTION|PROCEDURE`.
+    Routine,
+}
+
 /// What the lexer keeps of the text it lexed to tell COPY data, see [`Lexer::track_copy`]: the
 /// tokens after it depend on the text before only through this. The default is a lexer at the
 /// start of a text. Two states are equal if the lexer goes on alike from them: the words of a
@@ -33,6 +50,10 @@ pub struct LexerState {
     words: usize,
     paren_depth: usize,
     copy: CopyFromStdin,
+    /// How far the statement is `CREATE [OR REPLACE] FUNCTION|PROCEDURE`, and the depth of its
+    /// `BEGIN … END` blocks outside parentheses, in which a `;` doesn't end it.
+    routine: CreateRoutine,
+    begin_depth: usize,
     /// Whether COPY data starts after the next line break.
     copy_data_next: bool,
     /// Whether no COPY data follows any more: no line after the current offset is `\.`, or the
@@ -51,6 +72,8 @@ impl PartialEq for LexerState {
         words(self) == words(other)
             && self.paren_depth == other.paren_depth
             && self.copy == other.copy
+            && self.routine == other.routine
+            && self.begin_depth == other.begin_depth
             && self.copy_data_next == other.copy_data_next
     }
 }
@@ -58,6 +81,12 @@ impl PartialEq for LexerState {
 impl Eq for LexerState {}
 
 impl LexerState {
+    /// Whether the lexer is in a `BEGIN … END` block, in which a `;` doesn't end the statement,
+    /// see [`Lexer::track_copy`].
+    pub fn in_block(&self) -> bool {
+        self.begin_depth > 0
+    }
+
     /// Whether the lexer found that no line after it is `\.`, after a `COPY … FROM STDIN` whose
     /// data it looked for: then the text holds none after it.
     pub fn copy_end_missing(&self) -> bool {
@@ -65,11 +94,11 @@ impl LexerState {
     }
 
     /// Whether `text` lexes to the same tokens from `self` and from `other` up to where the
-    /// two states are equal again, or to its end. The tokens differ only in COPY data: a `;`
-    /// that ends a `COPY … FROM STDIN` for one state may be in parentheses for the other. A
-    /// meta-command ends the statement for both, so the states are equal after it, unless COPY
-    /// data runs over it. `None` if they aren't equal within `len_max` bytes. Cost: a lex of
-    /// the text up to there, twice, a token at a time.
+    /// two states are equal again, or to its end, with the same [`Lexed::block_semicolons`].
+    /// The tokens differ only in COPY data: a `;` that ends a `COPY … FROM STDIN` for one state
+    /// may be in parentheses for the other. A meta-command ends the statement for both, so the
+    /// states are equal after it, unless COPY data runs over it. `None` if they aren't equal
+    /// within `len_max` bytes. Cost: a lex of the text up to there, twice, a token at a time.
     pub fn lexes_alike(self, other: Self, text: &str, len_max: usize) -> Option<bool> {
         let (mut this, mut that) = (
             Lexer::file(text).with_state(self),
@@ -83,7 +112,10 @@ impl LexerState {
             if !stepped_this && !stepped_that {
                 return Some(true);
             }
-            if this.offset != that.offset || this.kind.last() != that.kind.last() {
+            if this.offset != that.offset
+                || this.kind.last() != that.kind.last()
+                || this.block_semicolons.len() != that.block_semicolons.len()
+            {
                 return Some(false);
             }
         }
@@ -121,6 +153,8 @@ pub struct Lexer<'a> {
     /// Whether the first word of a statement was `COPY`.
     has_copy: bool,
     copy_data: Vec<u32>,
+    /// The indices of the `;` tokens in a `BEGIN … END` block, see [`Lexer::track_copy`].
+    block_semicolons: Vec<u32>,
     /// The offset at which the lexer stops, see [`Lexer::up_to`].
     end: usize,
 }
@@ -157,6 +191,7 @@ impl<'a> Lexer<'a> {
             },
             has_copy: false,
             copy_data: Vec::new(),
+            block_semicolons: Vec::new(),
             end: text.len(),
         }
     }
@@ -201,6 +236,7 @@ impl<'a> Lexer<'a> {
             has_blank_line: self.has_blank_line,
             has_copy: self.has_copy,
             copy_data: self.copy_data,
+            block_semicolons: self.block_semicolons,
             end_state: self.state,
         }
     }
@@ -268,7 +304,14 @@ impl<'a> Lexer<'a> {
     /// since the splitter ends the statement there. `\copy … from stdin` reads its data the same
     /// way, and takes the arguments of `COPY`.
     ///
-    /// https://github.com/postgres/postgres/blob/REL_18_6/src/fe_utils/psqlscan.l#L960-L1046
+    /// In a statement that starts with `CREATE [OR REPLACE] FUNCTION|PROCEDURE`, psql counts
+    /// the words `BEGIN` and `END` outside parentheses, and `CASE` inside a `BEGIN`, and a `;`
+    /// inside such a block doesn't end the statement: the `copy` in `create function f() begin
+    /// atomic select 1; copy t from stdin; end;` starts no statement, and the lines after it are
+    /// SQL. The lexer records such a `;` ([`Lexed::block_semicolons`]).
+    ///
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/fe_utils/psqlscan.l#L676-L689
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/fe_utils/psqlscan.l#L960-L1097
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/bin/psql/copy.c#L224-L228
     fn track_copy(&mut self, kind: &TokenKind, text: &str) {
         match kind {
@@ -276,25 +319,49 @@ impl<'a> Lexer<'a> {
             TokenKind::CloseParen => {
                 self.state.paren_depth = self.state.paren_depth.saturating_sub(1)
             }
-            TokenKind::Ident
-                if self.state.paren_depth == 0 && self.state.words < COPY_WORDS_MAX =>
-            {
+            TokenKind::Ident if self.state.paren_depth == 0 => {
                 let is = |word: &str| text.eq_ignore_ascii_case(word);
-                self.state.copy = match self.state.copy {
-                    _ if self.state.words == 0 && is("copy") => {
-                        self.has_copy = true;
+                if self.state.words < COPY_WORDS_MAX {
+                    self.state.copy = match self.state.copy {
+                        _ if self.state.words == 0 && is("copy") => {
+                            self.has_copy = true;
+                            CopyFromStdin::Copy
+                        }
+                        _ if self.state.words == 0 => CopyFromStdin::No,
+                        // The word after `FROM` has to be among the first words too.
                         CopyFromStdin::Copy
+                            if is("from") && self.state.words < COPY_WORDS_MAX - 1 =>
+                        {
+                            CopyFromStdin::From
+                        }
+                        CopyFromStdin::From if is("stdin") || is("stdout") => CopyFromStdin::Stdin,
+                        CopyFromStdin::From => CopyFromStdin::No,
+                        copy => copy,
+                    };
+                    let routine = is("function") || is("procedure");
+                    self.state.routine = match self.state.routine {
+                        _ if self.state.words == 0 && is("create") => CreateRoutine::Create,
+                        _ if self.state.words == 0 => CreateRoutine::No,
+                        CreateRoutine::Create if routine => CreateRoutine::Routine,
+                        CreateRoutine::Create if is("or") => CreateRoutine::CreateOr,
+                        CreateRoutine::CreateOr if is("replace") => CreateRoutine::CreateOrReplace,
+                        CreateRoutine::CreateOrReplace if routine => CreateRoutine::Routine,
+                        CreateRoutine::Routine => CreateRoutine::Routine,
+                        _ => CreateRoutine::No,
+                    };
+                    self.state.words += 1;
+                }
+                if self.state.routine == CreateRoutine::Routine {
+                    if is("begin") || (is("case") && self.state.begin_depth > 0) {
+                        self.state.begin_depth += 1;
+                    } else if is("end") {
+                        self.state.begin_depth = self.state.begin_depth.saturating_sub(1);
                     }
-                    _ if self.state.words == 0 => CopyFromStdin::No,
-                    // The word after `FROM` has to be among the first words too.
-                    CopyFromStdin::Copy if is("from") && self.state.words < COPY_WORDS_MAX - 1 => {
-                        CopyFromStdin::From
-                    }
-                    CopyFromStdin::From if is("stdin") || is("stdout") => CopyFromStdin::Stdin,
-                    CopyFromStdin::From => CopyFromStdin::No,
-                    copy => copy,
-                };
-                self.state.words += 1;
+                }
+            }
+            // The `;` is the next token.
+            TokenKind::Semi if self.state.paren_depth == 0 && self.state.begin_depth > 0 => {
+                self.block_semicolons.push(self.kind.len() as u32)
             }
             TokenKind::Semi if self.state.paren_depth == 0 => self.end_statement(),
             TokenKind::MetaCommand => {
@@ -330,6 +397,8 @@ impl<'a> Lexer<'a> {
         self.state.words = 0;
         self.state.paren_depth = 0;
         self.state.copy = CopyFromStdin::No;
+        self.state.routine = CreateRoutine::No;
+        self.state.begin_depth = 0;
     }
 
     /// Pushes the first line break of `line_ending`, and the COPY data rows after it as one
@@ -369,6 +438,15 @@ impl<'a> Lexer<'a> {
         }
         self.state.copy_end_missing = true;
         false
+    }
+
+    /// Whether a word of `text` can be `BEGIN`, which opens a block in which a `;` doesn't end
+    /// the statement, see [`Lexer::track_copy`]: whether it holds `begin` in any case. Cost: a
+    /// search of the text.
+    pub fn may_open_block(text: &str) -> bool {
+        text.as_bytes()
+            .windows(5)
+            .any(|word| word.eq_ignore_ascii_case(b"begin"))
     }
 
     /// Whether `line`, with its line break, is the line `\.` that ends COPY data.
