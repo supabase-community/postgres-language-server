@@ -230,6 +230,33 @@ mod tests {
             ("\\copy t from pstdin\n1\n", vec![]),
             ("\\copyright\nselect 1 from stdin;\n1\n", vec![]),
             ("select 1; copy t from stdin\n1\n", vec![]),
+            // A `;` in a `BEGIN … END` block of a function or procedure doesn't end it for psql,
+            // so a COPY in one is no statement start, unless the BEGIN is in parentheses.
+            (
+                "create function f() begin atomic select 1; copy t from stdin;\n1\n\\.\nend;",
+                vec![],
+            ),
+            (
+                "create or replace procedure p() begin atomic select case when x then 1 end;\ncopy t from stdin;\n1\n\\.\nend;",
+                vec![],
+            ),
+            (
+                "create function begin() return 1; copy t from stdin;\n1\n\\.\n",
+                vec![],
+            ),
+            (
+                "create function f() begin atomic select 1; end; copy t from stdin;\n1\n\\.\n",
+                vec!["1\n\\."],
+            ),
+            (
+                "create function f(begin int) return 1; copy t from stdin;\n1\n\\.\n",
+                vec!["1\n\\."],
+            ),
+            ("begin; copy t from stdin;\n1\n\\.\n", vec!["1\n\\."]),
+            (
+                "create table f (a int) begin; copy t from stdin;\n1\n\\.\n",
+                vec!["1\n\\."],
+            ),
         ] {
             let lexed = Lexer::file(sql).lex();
             let found: Vec<_> = (0..lexed.len())
@@ -238,6 +265,32 @@ mod tests {
                 .collect();
             assert_eq!(found, data, "{sql:?}");
         }
+    }
+
+    /// The `;` in a `BEGIN … END` block of a function or procedure, `CASE … END` in it included,
+    /// don't end psql's statement; the one after the block does.
+    #[test]
+    fn block_semicolons() {
+        let sql = "create function f() begin atomic select 1; select case when x then 1 end; end; \
+                   select 2; create function g() return 1; begin;";
+        let semicolons: Vec<_> = sql.match_indices(';').map(|(at, _)| at).collect();
+        let lexed = Lexer::file(sql).lex();
+        assert_eq!(
+            lexed
+                .block_semicolons()
+                .map(usize::from)
+                .collect::<Vec<_>>(),
+            semicolons[..2]
+        );
+        assert!(!lexed.end_state().in_block());
+        assert!(
+            Lexer::file("create function f() begin atomic")
+                .lex()
+                .end_state()
+                .in_block()
+        );
+        assert!(Lexer::may_open_block("x BeGiN"));
+        assert!(!Lexer::may_open_block("beg in"));
     }
 
     /// The scanner reads meta-commands, psql variables and COPY data as SQL, so a text with them
@@ -348,6 +401,7 @@ mod tests {
             "copy t (a, b) from stdin; select (1;\nx\n\\.\ncopy u from stdout\n;\ny\n\\.\r\nselect 2;",
             "select (1; copy t from stdin;\n\\set x 1\n) copy t from stdin;\nz\n\\.\n",
             "copy t from stdin\nselect 1\nselect 2;\nx\n\\.\n",
+            "create function f() begin atomic select 1; copy t from stdin;\n1\n\\.\nend; copy u from stdin;\n2\n\\.\n",
         ] {
             let lexed = Lexer::file(sql).lex();
             for idx in 0..lexed.len() {
@@ -404,6 +458,14 @@ mod tests {
         }
         let long = format!("{}\\set x 1\n", "select 1;\n".repeat(100));
         assert_eq!(fresh.lexes_alike(in_parens, &long, 100), None);
+        // The same tokens, but the `;` ends the statement only for the fresh lexer.
+        let in_block = Lexer::file("create function f() begin atomic")
+            .lex()
+            .end_state();
+        assert_eq!(
+            fresh.lexes_alike(in_block, "select 1;\nend;\n", 1024),
+            Some(false)
+        );
     }
 
     /// A lex up to an offset has the tokens of the whole lex that start before it, whole, and

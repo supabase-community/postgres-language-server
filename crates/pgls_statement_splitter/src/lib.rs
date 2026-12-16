@@ -27,6 +27,11 @@ pub struct SplitResult {
     lex_errors: usize,
     /// The ranges of the COPY data blocks.
     copy_data: Vec<TextRange>,
+    /// The offsets of the `;` that don't end psql's statement, in a `BEGIN … END` block of a
+    /// function or procedure, ordered, see [`Lexed::block_semicolons`]. The lexer isn't fresh
+    /// after one, see [`SplitResult::fresh_lexer_start`]. Empty if the text holds no COPY data,
+    /// see [`SplitResult::has_copy_end`], since then they don't change how it lexes.
+    block_semicolons: Vec<TextSize>,
     /// The starts of the statements that the recovery cut out of a longer range of the first
     /// pass, at a blank line or a statement keyword, ordered. Whether and where the recovery cuts
     /// depends on the whole range, so [`split_edited`] doesn't split a part of it on its own.
@@ -116,12 +121,18 @@ pub fn split(sql: &str) -> SplitResult {
     });
 
     let errors: Vec<SplitDiagnostic> = lexed.errors().into_iter().map(Into::into).collect();
+    let has_copy_end = Lexer::has_copy_end(sql);
     let mut result = SplitResult {
         ranges: Vec::with_capacity(coarse.ranges.len()),
         lex_errors: errors.len(),
         errors,
         copy_data: lexed.copy_data().collect(),
-        has_copy_end: Lexer::has_copy_end(sql),
+        block_semicolons: if has_copy_end {
+            lexed.block_semicolons().collect()
+        } else {
+            Vec::new()
+        },
+        has_copy_end,
         recovered_starts: Vec::new(),
         paren_signatures: Vec::new(),
         after_psql_input: Vec::new(),
@@ -378,9 +389,10 @@ impl SplitResult {
     /// cut out of a longer range of the first pass, see [`SplitResult::recovered_starts`]. From
     /// there, the text lexes alone as in the whole text, see
     /// [`LexerState`](pgls_lexer::LexerState). The lexer is fresh at the start of the text, and
-    /// on a new line after a statement that ends with a `;` outside parentheses: the `;` ends
-    /// the statement for the lexer, a meta-command after it too, and a line break reads the COPY
-    /// data of a `COPY ... FROM STDIN` before it. Not after COPY data alone: in `copy t from
+    /// on a new line after a statement that ends with a `;` outside parentheses and outside a
+    /// `BEGIN … END` block, see [`SplitResult::block_semicolons`]: the `;` ends the statement for
+    /// the lexer, a meta-command after it too, and a line break reads the COPY data of a `COPY
+    /// ... FROM STDIN` before it. Not after COPY data alone: in `copy t from
     /// stdin; select 1`, the statement `select 1` goes on after the data. `None` if `first` is
     /// out of bounds, `Some(None)` if there is no such statement. Cost: a fold of the signatures
     /// of the statements before it.
@@ -396,6 +408,10 @@ impl SplitResult {
                 && old
                     .get(usize::from(before.start())..usize::from(before.end()))?
                     .ends_with(';')
+                && self
+                    .block_semicolons
+                    .binary_search(&before.end().checked_sub(TextSize::from(1))?)
+                    .is_err()
                 && old
                     .get(usize::from(before.end())..usize::from(statement.start()))?
                     .contains('\n')
@@ -926,29 +942,37 @@ fn split_around(
     // If the text can hold COPY data, the region starts with a fresh lexer, so it lexes as in the
     // whole text, COPY data and all, up to where a `COPY ... FROM STDIN` in it looks for its data
     // past its end: if no line in the rest of the region is `\.`, one after the region may be.
-    // After the region, the text lexes as before if the lexer leaves the region in the same state
-    // as before, see [`LexerState`](pgls_lexer::LexerState). If it doesn't, like after a `(`
-    // typed above a COPY, the text after the region has to lex alike from both states until
-    // they're the same again, as after a meta-command. Either way, there's no COPY data after the
-    // region if no line after it is `\.`. Cost: two lexes of the region, and if they end in
-    // different states or miss the end of COPY data, a search of the text after the region and a
-    // lex of it from both states up to where they're the same again, at most
+    // Its `;` in a `BEGIN … END` block are those of the whole text too. After the region, the
+    // text lexes as before if the lexer leaves the region in the same state as before, see
+    // [`LexerState`](pgls_lexer::LexerState). If it doesn't, like after a `(` typed above a COPY,
+    // the text after the region has to lex alike from both states until they're the same again,
+    // as after a meta-command. There's no COPY data after the region if no line after it is
+    // `\.`, and no `;` in a block if neither state is in one and no word after it can be
+    // `BEGIN`. Cost: a lex of the region, two if it ends before the last statement, and if they
+    // end in different states or miss the end of COPY data, two searches of the text after the
+    // region and a lex of it from both states up to where they're the same again, at most
     // [`RESYNC_BYTES_MAX`](change::RESYNC_BYTES_MAX).
-    if previous.has_copy_end && last < ranges.len() {
-        let old_state = Lexer::file(old.get(start..old_region_end)?)
-            .lex()
-            .end_state();
-        let new_state = Lexer::file(new.get(start..new_region_end)?)
-            .lex()
-            .end_state();
-        if new_state.copy_end_missing() || old_state != new_state {
-            let after = old.get(old_region_end..)?;
-            if Lexer::has_copy_end(after)
-                && (new_state.copy_end_missing()
-                    || old_state.lexes_alike(new_state, after, change::RESYNC_BYTES_MAX)
-                        != Some(true))
-            {
-                return None;
+    let mut region_block_semicolons = Vec::new();
+    if previous.has_copy_end {
+        let new_lexed = Lexer::file(new.get(start..new_region_end)?).lex();
+        region_block_semicolons = new_lexed.block_semicolons().map(|at| at + offset).collect();
+        let new_state = new_lexed.end_state();
+        if last < ranges.len() {
+            let old_state = Lexer::file(old.get(start..old_region_end)?)
+                .lex()
+                .end_state();
+            if new_state.copy_end_missing() || old_state != new_state {
+                let after = old.get(old_region_end..)?;
+                let copy_end_after = Lexer::has_copy_end(after);
+                let block_after =
+                    old_state.in_block() || new_state.in_block() || Lexer::may_open_block(after);
+                if (copy_end_after && new_state.copy_end_missing())
+                    || ((copy_end_after || block_after)
+                        && old_state.lexes_alike(new_state, after, change::RESYNC_BYTES_MAX)
+                            != Some(true))
+                {
+                    return None;
+                }
             }
         }
     }
@@ -1122,11 +1146,31 @@ fn split_around(
         }
     }
 
+    // The same for the `;` in a `BEGIN … END` block, which the text holds only if it can hold
+    // COPY data: the region's are those of its lex from a fresh lexer above, and after the
+    // region, the lexer reads them as before.
+    let mut block_semicolons =
+        Vec::with_capacity(previous.block_semicolons.len() + region_block_semicolons.len());
+    block_semicolons.extend(
+        previous
+            .block_semicolons
+            .iter()
+            .copied()
+            .take_while(|&semicolon| usize::from(semicolon) < start),
+    );
+    block_semicolons.extend(region_block_semicolons);
+    for &semicolon in &previous.block_semicolons {
+        if usize::from(semicolon) >= old_region_end {
+            block_semicolons.push(shift(TextRange::empty(semicolon))?.start());
+        }
+    }
+
     Some(Some(SplitResult {
         ranges: result_ranges,
         errors,
         lex_errors,
         copy_data,
+        block_semicolons,
         recovered_starts,
         paren_signatures,
         after_psql_input,
@@ -2639,6 +2683,29 @@ VALUES
         Tester::from("\\echo 'a \\\\ b' select 1;\nselect 2;").expect_statements(vec!["select 2;"]);
     }
 
+    /// psql doesn't end a statement at a `;` in a `BEGIN … END` block of a function or
+    /// procedure, so a `COPY … FROM STDIN` in one starts no statement, and the lines after it are
+    /// SQL up to the meta-command `\.`. After the block, a COPY starts a statement again. Found
+    /// by the Nightly's `splitter_vs_parser` on 2026-12-15.
+    #[test]
+    fn no_copy_data_after_a_copy_in_a_begin_atomic_block() {
+        Tester::from(
+            "create function f() returns int language sql begin atomic select 1;\ncopy t from stdin;\nselect 2;\n\\.\nend;",
+        )
+        .expect_statements(vec![
+            "create function f() returns int language sql begin atomic select 1;\ncopy t from stdin;\nselect 2;",
+            "end;",
+        ]);
+        Tester::from(
+            "create procedure p() begin atomic select case when x then 1 end; end;\ncopy t from stdin;\n1\n\\.\nselect 1;",
+        )
+        .expect_statements(vec![
+            "create procedure p() begin atomic select case when x then 1 end; end;",
+            "copy t from stdin;",
+            "select 1;",
+        ]);
+    }
+
     /// The data after `COPY … FROM STDIN` belongs to no statement, even where a row looks like
     /// SQL.
     #[test]
@@ -3863,6 +3930,26 @@ VALUES
         ] {
             let previous = split(&old);
             assert_eq!(split_edited(&old, &previous, &new), split(&new), "{new}");
+        }
+    }
+
+    /// After `create function begin()`, psql's statement goes on to the end of the text, so the
+    /// lexer is fresh at none of the statements after it, and the COPY after them has no data.
+    /// A region that starts at one of them would read some.
+    #[test]
+    fn split_edited_in_a_begin_block_with_copy_data() {
+        let old = "copy a from stdin;\n1\n\\.\ncreate function begin() returns int return 1;\n\
+                   select 1;\nselect 2;\ncopy t from stdin;\nselect 3;\n\\.\nselect 4;\nselect 5;\n\
+                   select 6;\n";
+        let previous = split(old);
+        assert_eq!(previous.copy_data.len(), 1);
+        for new in [
+            old.replace("select 3", "select 33"),
+            old.replace("begin()", "f()"),
+            old.replace("select 1;", "select (1;"),
+            old.replace("select 6;", "create function f() begin atomic select 6;"),
+        ] {
+            assert_eq!(split_edited(old, &previous, &new), split(&new), "{new}");
         }
     }
 

@@ -19,7 +19,8 @@
 //! The sentences put a keyword only in the shortest context of its rule, never the splitter's
 //! statement keywords as a name before the token that makes one a statement start, like the
 //! column label in `select 1 as insert into a`, a SELECT INTO, or the column `begin` before its
-//! label `atomic`: those are put in too, in the places of a name of [`NAME_PLACES`].
+//! label `atomic`: those are put in too, in the places of a name of [`NAME_PLACES`]. A COPY with
+//! data goes after each `;` inside a sentence, see [`COPY_WITH_DATA`].
 
 use std::collections::HashSet;
 
@@ -29,6 +30,13 @@ use pgls_statement_splitter::{SplitResult, split};
 
 /// The statement put after each sentence without a `;`.
 const STATEMENT_AFTER: &str = "select 1";
+
+/// A COPY with data, put after each `;` inside a sentence, like those between the statements of
+/// `BEGIN ATOMIC` and of a rule's actions in parentheses. psql's statement goes on after such a
+/// `;`, so the COPY starts none and its lines are SQL, which the parser rejects: only a lexer
+/// that reads them as data makes the text parse, with the splitter's statements cut at it.
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/fe_utils/psqlscan.l#L676-L689
+const COPY_WITH_DATA: &str = " copy a from stdin;\n1\n\\.\n";
 
 /// The places of a query in parentheses where a `(` can also open a list, the options of
 /// `EXPLAIN`, the columns of `INSERT INTO` and a CTE, in which the sentence of each rule that is a
@@ -190,6 +198,16 @@ fn the_splitter_cuts_sentences_of_every_rule_like_the_parser() {
                 && !split.has_bare_label_cut(sql)
             {
                 cut.push(format!("{sql:?} ({rule})"));
+            }
+        }
+        for (at, _) in sql.match_indices(';') {
+            let (before, after) = sql.split_at(at + 1);
+            let sql = format!("{before}{COPY_WITH_DATA}{after}");
+            let split = split(&sql);
+            if matches!(split.parser_difference(&sql, normalize_ast), Ok(Some(_)))
+                && !split.has_bare_label_cut(&sql)
+            {
+                cut.push(format!("{sql:?} ({rule}, COPY data after a `;`)"));
             }
         }
         let sql = format!("{sql}\n{STATEMENT_AFTER}");
