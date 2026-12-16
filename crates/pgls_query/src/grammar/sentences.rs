@@ -84,8 +84,9 @@ const VARIANTS_PER_SYMBOL_MAX: usize = 3;
 /// [`Edit`] puts it in.
 const CONTEXTS_PER_STEP_MAX: usize = 4;
 
-/// The lists whose rules [`LrParser::keyword_list_sentences`] skips: an expression is a list of
-/// operators, and its sentences would be 1,098 of the 1,141.
+/// The lists whose rules [`LrParser::keyword_list_sentences`] and the chains of
+/// [`LrParser::rule_chain_sentences`] through a list skip: an expression is a list of operators,
+/// and its sentences would be 1,098 of the 1,141 keyword lists.
 const KEYWORD_LISTS_AVOIDED: &[&str] = &["a_expr", "b_expr"];
 
 /// The most rules of a nonterminal whose rules are only keywords, in the order of the rules, that
@@ -254,13 +255,14 @@ impl LrParser {
     }
 
     /// One sentence per chain of three rules: a pair of [`LrParser::rule_pair_sentences`] whose
-    /// second rule is a unit rule `A: B`, with `B` derived by each of its other rules than the
-    /// shortest, at most [`VARIANTS_PER_SYMBOL_MAX`], in its shortest context and in the places of
-    /// [`LrParser::nested_pair_sentences`]: `TABLE a` as the SELECT in parentheses after
-    /// `EXPLAIN`, or after CTEs in a view, which no pair reaches, as their nonterminal in between
-    /// is derived to its shortest string, a `SELECT`. About 8,500 sentences.
+    /// second rule is a unit rule `A: B` or a rule of a left-recursive list `A: A ',' B`, with `B`
+    /// derived by each of its other rules than the shortest, at most [`VARIANTS_PER_SYMBOL_MAX`],
+    /// in its shortest context and in the places of [`LrParser::nested_pair_sentences`]: `TABLE
+    /// a` as the SELECT in parentheses after `EXPLAIN`, or after CTEs in a view, and `b.*` as the
+    /// target of `UPDATE a SET`, which no pair reaches, as their nonterminal in between is derived
+    /// to its shortest string, a `SELECT` and `b.c`. About 9,700 sentences.
     ///
-    /// Cost: about 2 s in debug, most of it parsing each sentence.
+    /// Cost: about 3 s in debug, most of it parsing each sentence.
     pub fn rule_chain_sentences() -> Vec<RuleSentence> {
         let derivations = Derivations::new();
         let chains = derivations.chains().collect::<Vec<_>>();
@@ -784,24 +786,39 @@ impl Derivations {
             })
     }
 
-    /// Each pair of [`Derivations::pairs`] whose second rule is a unit rule, with the symbol of
-    /// its right side derived by each of its [`Derivations::variants`], those of
-    /// [`LrParser::rule_chain_sentences`], with the positions and the rules put in of
-    /// [`Derivations::sentence`].
+    /// Each pair of [`Derivations::pairs`] whose second rule is a unit rule `A: B` or a rule of a
+    /// left-recursive list `A: A ',' B`, not one of [`KEYWORD_LISTS_AVOIDED`], with `B` derived by
+    /// each of its [`Derivations::variants`], those of [`LrParser::rule_chain_sentences`], with the
+    /// positions and the rules put in of [`Derivations::sentence`].
     fn chains(&self) -> impl Iterator<Item = (usize, Vec<(usize, usize)>)> + '_ {
         self.pairs()
-            .filter_map(
-                |(rule, at, inner)| match self.rules.rhs.get(inner)?.as_slice() {
-                    &[symbol] => Some((rule, at, inner, symbol)),
-                    _ => None,
-                },
-            )
-            .flat_map(move |(rule, at, inner, symbol)| {
-                self.variants
-                    .get(symbol)
-                    .into_iter()
-                    .flatten()
-                    .map(move |&variant| (rule, vec![(at, inner), (at, variant)]))
+            .filter_map(|(rule, at, inner)| {
+                let list = *self.rules.lhs.get(inner)?;
+                let rhs = self.rules.rhs.get(inner)?;
+                let avoided = YYTNAME
+                    .get(list)
+                    .is_some_and(|name| KEYWORD_LISTS_AVOIDED.contains(name));
+                // The position of `B`, or of the symbols after `A` in a list.
+                let first = match rhs.as_slice() {
+                    [_] => 0,
+                    [head, rest @ ..] if *head == list && !rest.contains(&list) && !avoided => 1,
+                    _ => return None,
+                };
+                Some((rule, at, inner, rhs, first))
+            })
+            .flat_map(move |(rule, at, inner, rhs, first)| {
+                rhs.iter()
+                    .enumerate()
+                    .skip(first)
+                    .flat_map(move |(position, &symbol)| {
+                        self.variants
+                            .get(symbol)
+                            .into_iter()
+                            .flatten()
+                            .map(move |&variant| {
+                                (rule, vec![(at, inner), (at + position, variant)])
+                            })
+                    })
             })
     }
 
@@ -1300,6 +1317,22 @@ mod tests {
             .find(|sentence| sentence.rule == rule)
             .map(|sentence| sentence.sql);
         assert_eq!(sentence.as_deref(), Some("EXPLAIN ( TABLE a )"));
+    }
+
+    /// `.*` after the target of `UPDATE a SET`, which the printer dropped the `.` of: the pairs
+    /// derive the item of `opt_indirection` to its shortest string, a field.
+    #[test]
+    fn a_chain_of_three_rules_through_a_list() {
+        let rule = "indirection_el: '.' '*' at 2 of opt_indirection: opt_indirection \
+                    indirection_el at 1 of set_target: ColId opt_indirection";
+        let sentence = LrParser::rule_chain_sentences()
+            .into_iter()
+            .find(|sentence| sentence.rule == rule)
+            .map(|sentence| sentence.sql);
+        assert_eq!(
+            sentence.as_deref(),
+            Some("UPDATE a SET \"MixedCase\" . * = $1")
+        );
     }
 
     /// A SELECT where `PreparableStmt: SelectStmt` puts it, in `COPY (...) TO`, which the pairs
