@@ -1,0 +1,9 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/single/merge_target_star.sql
+---
+merge into summary as s
+using data as d
+on s.id = d.id
+when matched then update set a.* = row(1)
+when not matched by target then insert (a.*, b[1].*) values (1, 2);

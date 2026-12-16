@@ -164,6 +164,12 @@ pub(crate) fn emit_column_name_with_indirection(e: &mut EventEmitter, n: &ResTar
                 e.token(TokenKind::DOT);
                 emit_string_identifier(e, s);
             }
+            // `col.*` and `col[1].*`, which set_target and insert_column_item accept:
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12549
+            Some(n @ pgls_query::NodeEnum::AStar(_)) => {
+                e.token(TokenKind::DOT);
+                emit_node_enum(e, n);
+            }
             Some(n) => emit_node_enum(e, n),
             None => {}
         }
