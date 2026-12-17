@@ -40,10 +40,10 @@ pub struct SplitResult {
     /// depends on all the text after it, see [`Splitter::parenthesis`], so [`split_edited`]
     /// checks with them that the region matches parentheses with the text around it as before.
     paren_signatures: Vec<ParenSignature>,
-    /// Per statement of `ranges`, whether psql input, a meta-command or COPY data, comes between
-    /// it and the statement before it. The lexer counts parentheses up to it to tell COPY data,
-    /// like psql, see [`SplitResult::lexer_parens`].
-    after_psql_input: Vec<bool>,
+    /// Per statement of `ranges`, whether a meta-command comes between it and the statement
+    /// before it. The lexer counts parentheses up to it to tell COPY data, like psql, see
+    /// [`SplitResult::lexer_parens`].
+    after_meta_command: Vec<bool>,
     /// Whether a line of the text is `\.`, without which there's no COPY data in it, see
     /// [`Lexer::has_copy_end`]. A change that [`split_edited`] splits incrementally keeps such
     /// lines, see [`split_region`], so it takes this from `previous`.
@@ -60,9 +60,9 @@ struct ParenSignature {
 }
 
 impl ParenSignature {
-    /// What psql input does to the parentheses that the lexer counts: it closes all of them, see
-    /// [`SplitResult::lexer_parens`].
-    const PSQL_INPUT: Self = Self {
+    /// What a meta-command does to the parentheses that the lexer counts: it closes all of them,
+    /// see [`SplitResult::lexer_parens`].
+    const META_COMMAND: Self = Self {
         close: u32::MAX,
         open: 0,
     };
@@ -134,7 +134,7 @@ pub fn split(sql: &str) -> SplitResult {
         has_copy_end,
         recovered_starts: Vec::new(),
         paren_signatures: Vec::new(),
-        after_psql_input: Vec::new(),
+        after_meta_command: Vec::new(),
     };
     let coarse_starts: Vec<TextSize> = coarse.ranges.iter().map(|range| range.start()).collect();
 
@@ -311,20 +311,21 @@ impl SplitResult {
         Some(if only_comments { before } else { touched })
     }
 
-    /// Sets [`SplitResult::paren_signatures`] and [`SplitResult::after_psql_input`] from the
+    /// Sets [`SplitResult::paren_signatures`] and [`SplitResult::after_meta_command`] from the
     /// tokens of `lexed`, the text of the statements. Every parenthesis is in a statement, so the
-    /// signatures of the statements fold into that of the text, and psql input is in none. Cost:
-    /// one walk over the tokens.
+    /// signatures of the statements fold into that of the text, and psql input is in none. COPY
+    /// data leaves the parentheses as they are, see [`SplitResult::lexer_parens`]. Cost: one walk
+    /// over the tokens.
     fn count_parentheses(&mut self, lexed: &Lexed) {
         self.paren_signatures = vec![ParenSignature::default(); self.ranges.len()];
-        self.after_psql_input = vec![false; self.ranges.len()];
+        self.after_meta_command = vec![false; self.ranges.len()];
         let mut at = 0;
         for idx in 0..lexed.len() {
-            // `None` for psql input.
+            // `None` for a meta-command.
             let paren = match lexed.kind(idx) {
                 SyntaxKind::L_PAREN => Some(ParenSignature { close: 0, open: 1 }),
                 SyntaxKind::R_PAREN => Some(ParenSignature { close: 1, open: 0 }),
-                SyntaxKind::META_COMMAND | SyntaxKind::COPY_DATA => None,
+                SyntaxKind::META_COMMAND => None,
                 _ => continue,
             };
             let start = lexed.range(idx).start();
@@ -340,10 +341,10 @@ impl SplitResult {
                     self.ranges
                         .get(at)
                         .is_none_or(|range| range.start() > start),
-                    "psql input in a statement at {start:?}"
+                    "a meta-command in a statement at {start:?}"
                 );
-                if let Some(after_psql_input) = self.after_psql_input.get_mut(at) {
-                    *after_psql_input = true;
+                if let Some(after_meta_command) = self.after_meta_command.get_mut(at) {
+                    *after_meta_command = true;
                 }
                 continue;
             };
@@ -361,17 +362,19 @@ impl SplitResult {
 
     /// The parentheses that the lexer counts from the end of the statement before
     /// `statements.start` to the end of `statements.end - 1`. Like psql, it reads COPY data only
-    /// after a COPY outside parentheses, and counts them to the end of the text, but psql input
-    /// closes all of them. So `open` of those from the first statement is how many are open at
-    /// the end of the last one. `None` if `statements` is out of bounds.
+    /// after a COPY outside parentheses, and counts them to the end of the text, but a
+    /// meta-command closes all of them. COPY data closes none: it follows the line of the COPY,
+    /// and in `copy t from stdin;(`, the `(` after the COPY stays open after it. So `open` of
+    /// those from the first statement is how many are open at the end of the last one. `None` if
+    /// `statements` is out of bounds.
     fn lexer_parens(&self, statements: std::ops::Range<usize>) -> Option<ParenSignature> {
         let signatures = self.paren_signatures.get(statements.clone())?;
-        let after_psql_input = self.after_psql_input.get(statements)?;
-        Some(signatures.iter().zip(after_psql_input).fold(
+        let after_meta_command = self.after_meta_command.get(statements)?;
+        Some(signatures.iter().zip(after_meta_command).fold(
             ParenSignature::default(),
-            |folded, (&signature, &after_psql_input)| {
-                let folded = if after_psql_input {
-                    folded.then(ParenSignature::PSQL_INPUT)
+            |folded, (&signature, &after_meta_command)| {
+                let folded = if after_meta_command {
+                    folded.then(ParenSignature::META_COMMAND)
                 } else {
                     folded
                 };
@@ -1284,19 +1287,19 @@ fn split_around(
             .map(|(_, signature)| *signature),
     );
     paren_signatures.extend_from_slice(previous.paren_signatures.get(kept_after..)?);
-    // The same for the psql input before each statement. That before the region's first and
-    // last statements, which come from `previous`, is outside the change, as there are
+    // The same for the meta-commands before each statement. Those before the region's first and
+    // last statements, which come from `previous`, are outside the change, as there are
     // `EDIT_CONTEXT_STATEMENTS` statements between them and the change.
-    let mut after_psql_input = Vec::with_capacity(ranges.len() + region_ranges.len());
-    after_psql_input.extend_from_slice(previous.after_psql_input.get(..kept_before)?);
-    after_psql_input.extend(
+    let mut after_meta_command = Vec::with_capacity(ranges.len() + region_ranges.len());
+    after_meta_command.extend_from_slice(previous.after_meta_command.get(..kept_before)?);
+    after_meta_command.extend(
         region_ranges
             .iter()
-            .zip(&region.after_psql_input)
+            .zip(&region.after_meta_command)
             .filter(|&(range, _)| in_region(range))
-            .map(|(_, after_psql_input)| *after_psql_input),
+            .map(|(_, after_meta_command)| *after_meta_command),
     );
-    after_psql_input.extend_from_slice(previous.after_psql_input.get(kept_after..)?);
+    after_meta_command.extend_from_slice(previous.after_meta_command.get(kept_after..)?);
 
     let mut result_ranges = Vec::with_capacity(ranges.len() + region_ranges.len());
     result_ranges.extend_from_slice(ranges.get(..kept_before)?);
@@ -1402,7 +1405,7 @@ fn split_around(
         block_semicolons,
         recovered_starts,
         paren_signatures,
-        after_psql_input,
+        after_meta_command,
         has_copy_end: previous.has_copy_end,
     }))
 }
@@ -4622,6 +4625,31 @@ VALUES
             let previous = split(&old);
             let new = old.replacen("where", "(where", 1);
             assert_eq!(split_edited(&old, &previous, &new), split(&new), "{new:?}");
+        }
+    }
+
+    /// COPY data doesn't close the parentheses before it: in `copy t from stdin;(`, the `(`
+    /// starts the next statement and stays open after the data, so the lexer is fresh at none
+    /// of the statements after it. The `;` of the BEGIN ATOMIC block below is in parentheses,
+    /// and so is the COPY below, which has no data. A region that starts at one of them would
+    /// read a block and data. So with a `(` at each place above, an edit of each statement
+    /// below splits as the whole text.
+    #[test]
+    fn split_edited_below_a_parenthesis_before_copy_data() {
+        let above = "copy t from stdin;\n1\n\\.\nselect 1;\n";
+        let below = "select 2;\nselect 3;\nselect 4;\nselect 5;\nselect 6;\n";
+        for after in [
+            "create function g() returns int language sql begin atomic select 1; end;\n",
+            "copy u from stdin;\n2\n\\.\n",
+        ] {
+            for at in (0..=above.len()).filter(|&at| above.is_char_boundary(at)) {
+                let old = format!("{}({}{below}{after}", &above[..at], &above[at..]);
+                let previous = split(&old);
+                for edited in ["select 2", "select 3", "select 4", "select 5", "select 6"] {
+                    let new = old.replacen(edited, &edited[1..], 1);
+                    assert_eq!(split_edited(&old, &previous, &new), split(&new), "{new:?}");
+                }
+            }
         }
     }
 
