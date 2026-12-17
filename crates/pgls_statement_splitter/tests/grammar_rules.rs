@@ -23,9 +23,11 @@
 //! data goes after each `;` inside a sentence, see [`COPY_WITH_DATA`]. A sentence that ends in a
 //! keyword, which can be a name that ends it or let the statement after it continue it, like
 //! `do` in `SELECT $1 DO`, goes with the statement after it in a range the splitter recovers too,
-//! with a blank line after its first token and with one before its last, see
-//! [`RECOVERED_BEFORE`]: the piece after the blank line starts inside the sentence, which none of
-//! the other checks puts the statement after.
+//! with a blank line after its first token, with one before its last, and in a sentence of three
+//! tokens with both, see [`RECOVERED_BEFORE`]: the piece after the blank line starts inside the
+//! sentence, which none of the other checks puts the statement after, and with both, the piece
+//! between them is read as the rest of the sentence's first token and leaves it open for the
+//! last. Longer sentences with both would take about 8 s more.
 
 use std::collections::HashSet;
 
@@ -234,6 +236,15 @@ fn the_splitter_cuts_sentences_of_every_rule_like_the_parser() {
                 }
                 if first == init {
                     break;
+                }
+            }
+            if let Some((middle, _)) = rest.rsplit_once(' ')
+                && !middle.contains(' ')
+            {
+                let sql =
+                    format!("{RECOVERED_BEFORE}{first}\n\n{middle}\n\n{last}\n{STATEMENT_AFTER}");
+                if matches!(split(&sql).missed_cut(&sql), Ok(Some(_))) {
+                    missed.push(format!("{sql:?} ({rule}, recovered after two blank lines)"));
                 }
             }
         }
