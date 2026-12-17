@@ -26,6 +26,13 @@ pub(crate) struct SplitResult {
     pub unfinished_keywords: OperandKeywords,
 }
 
+impl SplitResult {
+    /// Whether the pass held back a statement keyword in `range`, see [`HoldBack`].
+    pub(crate) fn holds_back(&self, range: TextRange) -> bool {
+        self.operand_keywords.any_in(range) || self.unfinished_keywords.any_in(range)
+    }
+}
+
 /// The offsets of the statement keywords after a token that needs an operand, in order, see
 /// [`Splitter::at_operand`].
 #[derive(Debug, Default)]
