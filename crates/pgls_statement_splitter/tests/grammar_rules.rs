@@ -20,13 +20,18 @@
 //! statement keywords as a name before the token that makes one a statement start, like the
 //! column label in `select 1 as insert into a`, a SELECT INTO, or the column `begin` before its
 //! label `atomic`: those are put in too, in the places of a name of [`NAME_PLACES`]. A COPY with
-//! data goes after each `;` inside a sentence, see [`COPY_WITH_DATA`].
+//! data goes after each `;` inside a sentence, see [`COPY_WITH_DATA`]. A sentence that ends in a
+//! keyword, which can be a name that ends it or let the statement after it continue it, like
+//! `do` in `SELECT $1 DO`, goes with the statement after it in a range the splitter recovers too,
+//! with a blank line after its first token, see [`RECOVERED_BEFORE`]: the piece after the blank
+//! line starts inside the sentence, which none of the other checks puts the statement after.
 
 use std::collections::HashSet;
 
 use pgls_pretty_print::normalize_ast;
 use pgls_query::{LrParser, NodeEnum, RuleSentence};
 use pgls_statement_splitter::{SplitResult, split};
+use pgls_tokenizer::KeywordCategory;
 
 /// The statement put after each sentence without a `;`.
 const STATEMENT_AFTER: &str = "select 1";
@@ -37,6 +42,13 @@ const STATEMENT_AFTER: &str = "select 1";
 /// that reads them as data makes the text parse, with the splitter's statements cut at it.
 /// https://github.com/postgres/postgres/blob/REL_18_6/src/fe_utils/psqlscan.l#L676-L689
 const COPY_WITH_DATA: &str = " copy a from stdin;\n1\n\\.\n";
+
+/// The text put before a sentence and the statement after it to make their range one that the
+/// splitter recovers: the `select` after the operator is held back, so it's one range with the
+/// sentence, which doesn't parse, and the recovery cuts it at the blank line put after the
+/// sentence's first token. The splitter cuts the `select` off at the sentence's first keyword, so
+/// [`SplitResult::missed_cut`] reads the sentence as before.
+const RECOVERED_BEFORE: &str = "%select\n";
 
 /// The places of a query in parentheses where a `(` can also open a list, the options of
 /// `EXPLAIN`, the columns of `INSERT INTO` and a CTE, in which the sentence of each rule that is a
@@ -208,6 +220,17 @@ fn the_splitter_cuts_sentences_of_every_rule_like_the_parser() {
                 && !split.has_bare_label_cut(&sql)
             {
                 cut.push(format!("{sql:?} ({rule}, COPY data after a `;`)"));
+            }
+        }
+        if let Some((first, rest)) = sql.split_once(' ')
+            && sql
+                .rsplit(' ')
+                .next()
+                .is_some_and(|last| KeywordCategory::of(&last.to_ascii_lowercase()).is_some())
+        {
+            let sql = format!("{RECOVERED_BEFORE}{first}\n\n{rest}\n{STATEMENT_AFTER}");
+            if matches!(split(&sql).missed_cut(&sql), Ok(Some(_))) {
+                missed.push(format!("{sql:?} ({rule}, recovered after a blank line)"));
             }
         }
         let sql = format!("{sql}\n{STATEMENT_AFTER}");

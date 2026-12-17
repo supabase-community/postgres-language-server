@@ -3321,6 +3321,50 @@ VALUES
             .assert_no_errors();
     }
 
+    /// A keyword after which a statement keyword continues the statement, like the `DO` of a
+    /// rule's `DO SELECT`, can be a column label that ends a finished statement, like `do` in
+    /// `select f do`. In a piece of the recovery pass that starts after the blank line in that
+    /// statement, the start of the statement before the keyword doesn't parse, so the statement
+    /// keyword after it is held back like one after an unfinished statement, and the piece is cut
+    /// at it. So is one after `on`, which can be the value of an option of a `CREATE DATABASE`
+    /// before the blank line. Found by the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn statement_keyword_after_a_label_in_a_piece_of_the_recovery() {
+        Tester::from("%seleCT\nselect\n\nf do\nselect")
+            .expect_statements(vec!["%", "seleCT", "select", "f do", "select"]);
+        for (label, statement) in [
+            ("do", "select 1"),
+            ("also", "delete from t"),
+            ("all", "select 1"),
+            ("atomic", "select 1"),
+            ("before", "update t set a = 1"),
+            ("revoke", "select 1"),
+        ] {
+            let sql = format!("%select\nselect\n\nf {label}\n{statement}");
+            Tester::from(sql.as_str()).expect_statements(vec![
+                "%",
+                "select",
+                "select",
+                &format!("f {label}"),
+                statement,
+            ]);
+        }
+        Tester::from("%select\ncreate\n\ndatabase d x on\nselect 1").expect_statements(vec![
+            "%",
+            "select",
+            "create",
+            "database d x on",
+            "select 1",
+        ]);
+        // Where the statement before the keyword parses on its own, nothing changes.
+        Tester::from("create rule r as on insert to t do also select 1;")
+            .assert_single_statement()
+            .assert_no_errors();
+        Tester::from("insert into t values (1) on conflict do update set a = 1;")
+            .assert_single_statement()
+            .assert_no_errors();
+    }
+
     /// A keyword that needs an operand elsewhere can be a column label that ends a finished
     /// statement, like `when` in `select d when`, so a statement keyword after it starts a
     /// statement, also before a blank line. The `SELECT` after it is the query of the `INSERT`, as
