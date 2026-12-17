@@ -23,8 +23,9 @@
 //! data goes after each `;` inside a sentence, see [`COPY_WITH_DATA`]. A sentence that ends in a
 //! keyword, which can be a name that ends it or let the statement after it continue it, like
 //! `do` in `SELECT $1 DO`, goes with the statement after it in a range the splitter recovers too,
-//! with a blank line after its first token, see [`RECOVERED_BEFORE`]: the piece after the blank
-//! line starts inside the sentence, which none of the other checks puts the statement after.
+//! with a blank line after its first token and with one before its last, see
+//! [`RECOVERED_BEFORE`]: the piece after the blank line starts inside the sentence, which none of
+//! the other checks puts the statement after.
 
 use std::collections::HashSet;
 
@@ -46,8 +47,8 @@ const COPY_WITH_DATA: &str = " copy a from stdin;\n1\n\\.\n";
 /// The text put before a sentence and the statement after it to make their range one that the
 /// splitter recovers: the `select` after the operator is held back, so it's one range with the
 /// sentence, which doesn't parse, and the recovery cuts it at the blank line put after the
-/// sentence's first token. The splitter cuts the `select` off at the sentence's first keyword, so
-/// [`SplitResult::missed_cut`] reads the sentence as before.
+/// sentence's first token or before its last. The splitter cuts the `select` off at the
+/// sentence's first keyword, so [`SplitResult::missed_cut`] reads the sentence as before.
 const RECOVERED_BEFORE: &str = "%select\n";
 
 /// The places of a query in parentheses where a `(` can also open a list, the options of
@@ -222,15 +223,18 @@ fn the_splitter_cuts_sentences_of_every_rule_like_the_parser() {
                 cut.push(format!("{sql:?} ({rule}, COPY data after a `;`)"));
             }
         }
-        if let Some((first, rest)) = sql.split_once(' ')
-            && sql
-                .rsplit(' ')
-                .next()
-                .is_some_and(|last| KeywordCategory::of(&last.to_ascii_lowercase()).is_some())
+        if let (Some((first, rest)), Some((init, last))) =
+            (sql.split_once(' '), sql.rsplit_once(' '))
+            && KeywordCategory::of(&last.to_ascii_lowercase()).is_some()
         {
-            let sql = format!("{RECOVERED_BEFORE}{first}\n\n{rest}\n{STATEMENT_AFTER}");
-            if matches!(split(&sql).missed_cut(&sql), Ok(Some(_))) {
-                missed.push(format!("{sql:?} ({rule}, recovered after a blank line)"));
+            for (before, after) in [(first, rest), (init, last)] {
+                let sql = format!("{RECOVERED_BEFORE}{before}\n\n{after}\n{STATEMENT_AFTER}");
+                if matches!(split(&sql).missed_cut(&sql), Ok(Some(_))) {
+                    missed.push(format!("{sql:?} ({rule}, recovered after a blank line)"));
+                }
+                if first == init {
+                    break;
+                }
             }
         }
         let sql = format!("{sql}\n{STATEMENT_AFTER}");

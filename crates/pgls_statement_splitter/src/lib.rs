@@ -102,12 +102,11 @@ impl ParenSignature {
 /// two just because it is formatted across a blank line.
 pub fn split(sql: &str) -> SplitResult {
     let lexed = Lexer::file(sql).lex();
-    let coarse = split_pass(&lexed, false, HoldBack::All, None);
+    let mut coarse = split_pass(&lexed, false, HoldBack::All, None);
 
     // Resolved to text ranges up front so each one can be attributed to the
     // fragment that contains it. There is normally none at all.
-    let coarse_errors: Vec<(TextRange, String)> = coarse
-        .errors
+    let coarse_errors: Vec<(TextRange, String)> = std::mem::take(&mut coarse.errors)
         .into_iter()
         .map(|err| (lexed.range(err.token), err.msg))
         .collect();
@@ -139,7 +138,7 @@ pub fn split(sql: &str) -> SplitResult {
     };
     let coarse_starts: Vec<TextSize> = coarse.ranges.iter().map(|range| range.start()).collect();
 
-    for range in coarse.ranges {
+    for range in std::mem::take(&mut coarse.ranges) {
         let contains_blank_line = blank_lines.as_mut().is_some_and(|blank_lines| {
             while blank_lines
                 .next_if(|blank_line| blank_line.end() <= range.start())
@@ -150,8 +149,7 @@ pub fn split(sql: &str) -> SplitResult {
                 .peek()
                 .is_some_and(|blank_line| range.contains_range(*blank_line))
         });
-        let holds_back =
-            coarse.operand_keywords.any_in(range) || coarse.unfinished_keywords.any_in(range);
+        let holds_back = coarse.holds_back(range);
 
         // The two passes differ only in how they treat a blank line, so a
         // fragment without one would come back from the recovery pass
@@ -190,7 +188,7 @@ pub fn split(sql: &str) -> SplitResult {
         let offset = range.start();
         let fragment = Lexer::without_copy_data(&sql[range]).lex();
         let mut verdicts = ParseVerdicts::new(range, &fragment);
-        let recovered = split_pass(
+        let mut recovered = split_pass(
             &fragment,
             true,
             HoldBack::All,
@@ -235,24 +233,20 @@ pub fn split(sql: &str) -> SplitResult {
             result.errors.truncate(errors_len);
         }
 
-        // A piece that holds back a statement start may be split again at it,
-        // replacing the errors of the recovery pass in it.
+        // A piece after a blank line in a statement is read as the rest of it, and a piece that
+        // holds back a statement start may be split again at it, replacing the errors of the
+        // recovery pass in it.
         let mut split_again = Vec::new();
-        for piece in recovered.ranges {
-            if (recovered.operand_keywords.any_in(piece)
-                || recovered.unfinished_keywords.any_in(piece))
-                && !verdicts.parses(piece + offset, &sql[piece + offset])
-                && result.push_split_at_operand_keywords(
+        for piece in std::mem::take(&mut recovered.ranges) {
+            if result.push_continuation(sql, piece + offset, ranges_len, &mut verdicts)
+                || result.push_piece(
                     sql,
                     piece + offset,
-                    &Lexer::without_copy_data(&sql[piece + offset]).lex(),
-                    true,
+                    recovered.holds_back(piece),
                     &mut verdicts,
                 )
             {
                 split_again.push(piece);
-            } else {
-                result.ranges.push(piece + offset);
             }
         }
         result.errors.extend(
@@ -421,6 +415,132 @@ impl SplitResult {
             }
         }
         Some(None)
+    }
+
+    /// Pushes `piece` of `sql`, a statement of a pass, split again at the statement keywords it
+    /// holds back if `holds_back` and it doesn't parse, see
+    /// [`SplitResult::push_split_at_operand_keywords`], and returns whether it was. Then its
+    /// statements and errors replace the pass's.
+    fn push_piece(
+        &mut self,
+        sql: &str,
+        piece: TextRange,
+        holds_back: bool,
+        verdicts: &mut ParseVerdicts,
+    ) -> bool {
+        let split_again = holds_back
+            && !verdicts.parses(piece, &sql[piece])
+            && self.push_split_at_operand_keywords(
+                sql,
+                piece,
+                &Lexer::without_copy_data(&sql[piece]).lex(),
+                true,
+                verdicts,
+            );
+        if !split_again {
+            self.ranges.push(piece);
+        }
+        split_again
+    }
+
+    /// Pushes the statements of `piece` of `sql`, a piece of the recovery pass after a blank line
+    /// in a statement, read as the rest of that statement, and returns whether it did. The
+    /// statement starts at the start of the last of the statements from `first` on, those of the
+    /// range so far, unless that one ends with a `;`. The recovery pass splits the piece on its
+    /// own, so it reads a name or a type at its start as what starts a statement, like the label
+    /// `case` in `select 1 as`, a blank line and `case select 1` as a `CASE` that holds the
+    /// `SELECT`, or the type `insert` of `select`, a blank line and `1::insert into a select 1`
+    /// as an operand, and misses the cut that Postgres' grammar forces before `select 1`. The
+    /// statement before the blank line is only known once the piece before it is split again,
+    /// see [`SplitResult::push_piece`], since it can start at a statement keyword held back in
+    /// the recovery pass, like the `select` after `%select` and a line break.
+    ///
+    /// The statement and the piece are split as one text, with the blank line as whitespace, and
+    /// the statement over the blank line is cut at it. The piece is read so only if that
+    /// statement parses; otherwise the blank line is where the text resynchronises, e.g. after a
+    /// `BEGIN ATOMIC` without its `END`. Each statement after it is pushed like a piece, see
+    /// [`SplitResult::push_piece`], with its errors of the split.
+    ///
+    /// Cost: a lex and a split pass of the statement and the piece, and a parse of the statement
+    /// over the blank line, through `verdicts`. The statement before is the last of the piece
+    /// before, so each piece is split at most twice.
+    fn push_continuation(
+        &mut self,
+        sql: &str,
+        piece: TextRange,
+        first: usize,
+        verdicts: &mut ParseVerdicts,
+    ) -> bool {
+        let Some(&before) = self.ranges.get(first..).and_then(<[TextRange]>::last) else {
+            return false;
+        };
+        debug_assert!(
+            before.end() <= piece.start(),
+            "{before:?} overlaps {piece:?}"
+        );
+        if sql[before].ends_with(';') {
+            return false;
+        }
+        let text = TextRange::new(before.start(), piece.end());
+        let lexed = Lexer::without_copy_data(&sql[text]).lex();
+        let gap = TextRange::new(before.end(), piece.start()) - text.start();
+        if !(0..lexed.len()).any(|idx| {
+            lexed.kind(idx) == SyntaxKind::LINE_ENDING
+                && lexed.line_ending_count(idx) >= 2
+                && gap.contains_range(lexed.range(idx))
+        }) {
+            return false;
+        }
+        let pass = split_pass(
+            &lexed,
+            false,
+            HoldBack::All,
+            Some((&mut *verdicts, text.start())),
+        );
+        let piece_start = piece.start() - text.start();
+        let Some(over) = pass
+            .ranges
+            .iter()
+            .position(|statement| statement.end() > piece_start)
+        else {
+            return false;
+        };
+        let Some(&statement) = pass.ranges.get(over) else {
+            return false;
+        };
+        if statement.start() >= piece_start
+            || !verdicts.parses(statement + text.start(), &sql[statement + text.start()])
+        {
+            return false;
+        }
+        self.ranges.push(TextRange::new(
+            piece.start(),
+            statement.end() + text.start(),
+        ));
+        let mut split_again = Vec::new();
+        for &statement in pass.ranges.get(over + 1..).unwrap_or_default() {
+            if self.push_piece(
+                sql,
+                statement + text.start(),
+                pass.holds_back(statement),
+                verdicts,
+            ) {
+                split_again.push(statement);
+            }
+        }
+        self.errors.extend(
+            pass.errors
+                .into_iter()
+                .map(|err| (lexed.range(err.token), err.msg))
+                .filter(|(span, _)| {
+                    span.start() >= piece_start
+                        && !split_again
+                            .iter()
+                            .any(|statement| statement.contains_range(*span))
+                })
+                .map(|(span, msg)| SplitDiagnostic::new(msg, span + text.start())),
+        );
+        true
     }
 
     /// Splits `range` of `sql` at the statement keywords it holds back, e.g. the `update` after
@@ -3363,6 +3483,63 @@ VALUES
         Tester::from("insert into t values (1) on conflict do update set a = 1;")
             .assert_single_statement()
             .assert_no_errors();
+    }
+
+    /// A piece of the recovery pass after a blank line in a statement is read as the rest of the
+    /// statement before the blank line, so a name or a type at its start isn't read as the start
+    /// of a statement or an operand: the statement keyword after it starts a statement, as
+    /// Postgres' grammar forces. Found by the grammar-rule sweep with the blank line before a
+    /// sentence's last token.
+    #[test]
+    fn piece_after_a_blank_line_continues_the_statement_before_it() {
+        for (before, after) in [
+            ("select 1 as", "case"),
+            ("select 1 as", "with"),
+            ("select 1 as", "insert"),
+            ("SELECT $1 AS", "UNION"),
+            ("SELECT $1 AS", "FOR"),
+            ("select a() over", "insert"),
+            ("select distinct", "insert"),
+            ("select from a as", "insert"),
+            ("alter table a drop", "insert"),
+            ("delete from a returning 1 as", "case"),
+            ("create view a as select 1 as", "with"),
+            ("CREATE POLICY a ON t FOR", "INSERT"),
+        ] {
+            let sql = format!("%select\n{before}\n\n{after}\nselect 1");
+            Tester::from(sql.as_str())
+                .expect_statements(vec!["%", "select", before, after, "select 1"]);
+        }
+        // The type `insert` of the `select` before the blank line, with `into a` its SELECT INTO.
+        Tester::from("%select\nselect\n\n1::insert into a\nselect 1").expect_statements(vec![
+            "%",
+            "select",
+            "select",
+            "1::insert into a",
+            "select 1",
+        ]);
+        // A rule's `DO ALSO SELECT` after the blank line stays whole: the statement after the
+        // blank line starts at `create`, not at `b`, so `also` doesn't end it.
+        Tester::from(
+            "%select\nselect a from t order by\n\nb\ncreate rule r as on insert to t do also select 1",
+        )
+        .expect_statements(vec![
+            "%",
+            "select",
+            "select a from t order by",
+            "b",
+            "create rule r as on insert to t do also select 1",
+        ]);
+        // Where the statement over the blank line doesn't parse, the piece is split on its own:
+        // a `BEGIN ATOMIC` without its `END` doesn't hold the statements after the blank line.
+        Tester::from("%select\ncreate function f() begin atomic\n\nselect 1;\nselect 2")
+            .expect_statements(vec![
+                "%",
+                "select",
+                "create function f() begin atomic",
+                "select 1;",
+                "select 2",
+            ]);
     }
 
     /// A keyword that needs an operand elsewhere can be a column label that ends a finished
