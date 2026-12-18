@@ -392,9 +392,11 @@ impl SplitResult {
     /// `BEGIN … END` block, see [`SplitResult::block_semicolons`]: the `;` ends the statement for
     /// the lexer, a meta-command after it too, and a line break reads the COPY data of a `COPY
     /// ... FROM STDIN` before it. Not after COPY data alone: in `copy t from
-    /// stdin; select 1`, the statement `select 1` goes on after the data. `None` if `first` is
-    /// out of bounds, `Some(None)` if there is no such statement. Cost: a fold of the signatures
-    /// of the statements before it.
+    /// stdin; select 1`, the statement `select 1` goes on after the data. Nor after a line break
+    /// in a block comment: in `copy t from stdin; /* a` and `b */ select 1` on the next line,
+    /// the data starts after `select 1`. `None` if `first` is out of bounds, `Some(None)` if
+    /// there is no such statement. Cost: a fold of the signatures of the statements before it,
+    /// and a lex of the text between the statements it checks.
     fn fresh_lexer_start(&self, old: &str, first: usize) -> Option<Option<usize>> {
         let low = first.saturating_sub(LEXER_FRESH_STATEMENTS_MAX);
         let before_low = self.lexer_parens(0..low)?;
@@ -411,10 +413,18 @@ impl SplitResult {
                     .block_semicolons
                     .binary_search(&before.end().checked_sub(TextSize::from(1))?)
                     .is_err()
-                && old
-                    .get(usize::from(before.end())..usize::from(statement.start()))?
-                    .contains('\n')
                 && before_low.then(self.lexer_parens(low..index)?).open == 0
+                // A line break token, not one in a block comment.
+                && {
+                    let between = Lexer::without_copy_data(
+                        old.get(usize::from(before.end())..usize::from(statement.start()))?,
+                    )
+                    .lex();
+                    (0..between.len()).any(|idx| {
+                        between.kind(idx) == SyntaxKind::LINE_ENDING
+                            && between.text(idx).contains('\n')
+                    })
+                }
             {
                 return Some(Some(index));
             }
@@ -4186,6 +4196,7 @@ VALUES
         "\\set x 1 \\\\ select :x;",
         "\\if :x\n",
         "copy t from stdin;\n1\tx\n\\N\tselect 1;\n\\.\n",
+        "copy t from stdin; /* a\nb */ select 1\n1\tx\n\\.\n",
     ];
 
     /// Text inserted by the edits: whole statements, and fragments that can merge, cut or quote
@@ -4651,6 +4662,21 @@ VALUES
                 }
             }
         }
+    }
+
+    /// A line break in a block comment after the `;` of a COPY doesn't start its data: in
+    /// `copy t from stdin;/* a`, a line break and `b */-select with`, the data starts after
+    /// `with`, so the lexer isn't fresh at `-select`. A region that starts there would read the
+    /// data as statements. Found by the `lsp_steps` fuzz target in round 144.
+    #[test]
+    fn split_edited_after_a_block_comment_over_lines_after_copy() {
+        let old = "copy t from stdin;/* a block\n comment */-select with\n\nselect 1;\n\\.\ndrop table t;\n";
+        let previous = split(old);
+        assert_eq!(previous.copy_data.len(), 1);
+        let new = old.replacen("with", "with x", 1);
+        let expected = split(&new);
+        assert_eq!(expected.copy_data.len(), 1);
+        assert_eq!(split_edited(old, &previous, &new), expected);
     }
 
     /// Typing a statement above another one: while the typed one doesn't parse, the first pass
