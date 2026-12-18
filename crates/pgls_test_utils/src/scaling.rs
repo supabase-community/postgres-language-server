@@ -13,8 +13,12 @@
 //! A quadratic part much cheaper than the work per repeat only shows on far larger inputs than
 //! the pull requests can afford, so the nightly run multiplies the calibrated minimum by
 //! `SCALING_CALIBRATION_FACTOR`.
+//!
+//! A check that takes longer than `WALL_TIME_MAX` by the wall clock fails with the time it spent
+//! building inputs, so that setup work that grows faster than the timed work fails its check
+//! instead of running into the timeout of the job.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How many times larger the second input is.
 const SCALE: usize = 8;
@@ -45,6 +49,15 @@ const TIMED_RUNS: usize = 3;
 /// passing check measures each input once, so only a failing one takes longer.
 const REMEASURES_MAX: usize = 2;
 
+/// How long a check may take by the wall clock, input building and runs outside the timing
+/// included, at the default calibration factor. The checks of the pull requests take up to 5 s.
+const WALL_TIME_MAX: Duration = Duration::from_secs(60);
+
+/// How long a check may take by the wall clock per unit of the calibration factor, where it
+/// allows more than `WALL_TIME_MAX`. At the nightly 30, that is 300 s, while the slowest check
+/// took 100 s: the 45 minutes of the job fit all the checks and a few that hit the limit.
+const WALL_TIME_PER_FACTOR_MAX: Duration = Duration::from_secs(10);
+
 /// Work that grows with a number of repeats, on the input that `input` builds and timed by `run`.
 pub struct LinearTime<I, R> {
     name: String,
@@ -57,6 +70,16 @@ pub struct LinearTime<I, R> {
     calibrated_time_min: Duration,
     /// The most repeats of the larger input.
     large_repeats_max: usize,
+    /// How long the check may take by the wall clock.
+    wall_time_max: Duration,
+    started: Instant,
+    /// The wall time spent in `input`.
+    building: Duration,
+    /// The wall time spent in `run`, which includes the work it doesn't time.
+    running: Duration,
+    /// The sum of the times that `run` returned.
+    timed: Duration,
+    remeasures: usize,
 }
 
 impl<T, I: FnMut(usize) -> T, R: FnMut(&T) -> Duration> LinearTime<I, R> {
@@ -67,6 +90,12 @@ impl<T, I: FnMut(usize) -> T, R: FnMut(&T) -> Duration> LinearTime<I, R> {
             run,
             calibrated_time_min: CALIBRATED_TIME_MIN,
             large_repeats_max: REPEATS_MAX * SCALE,
+            wall_time_max: WALL_TIME_MAX.max(WALL_TIME_PER_FACTOR_MAX * Self::calibration_factor()),
+            started: Instant::now(),
+            building: Duration::ZERO,
+            running: Duration::ZERO,
+            timed: Duration::ZERO,
+            remeasures: 0,
         }
     }
 
@@ -88,6 +117,7 @@ impl<T, I: FnMut(usize) -> T, R: FnMut(&T) -> Duration> LinearTime<I, R> {
     /// Asserts that the work takes at most `RATIO_MAX` times as long on `SCALE` times the
     /// repeats.
     pub fn assert(mut self) {
+        self.started = Instant::now();
         let calibrated_time_min = self.calibrated_time_min * Self::calibration_factor();
         // The fastest of the timed runs calibrates: a single slow run would stop at an input so
         // small that the overhead and the noise dominate.
@@ -113,16 +143,14 @@ impl<T, I: FnMut(usize) -> T, R: FnMut(&T) -> Duration> LinearTime<I, R> {
         );
         // A neighbour that slows down the runs of one input passes by the next measure, while a
         // quadratic loop is as slow in each.
-        let mut remeasures = 0;
-        while ratio > RATIO_MAX && remeasures < REMEASURES_MAX {
-            remeasures += 1;
+        while ratio > RATIO_MAX && self.remeasures < REMEASURES_MAX {
+            self.remeasures += 1;
             small = small.min(self.fastest(repeats));
             large = large.min(self.fastest(repeats * SCALE));
             ratio = Self::ratio(small, large);
             println!(
-                "{}: measured again ({remeasures} of {REMEASURES_MAX}), {ratio:.1}× \
-                 ({small:?} → {large:?})",
-                self.name
+                "{}: measured again ({} of {REMEASURES_MAX}), {ratio:.1}× ({small:?} → {large:?})",
+                self.name, self.remeasures
             );
         }
         assert!(
@@ -150,11 +178,39 @@ impl<T, I: FnMut(usize) -> T, R: FnMut(&T) -> Duration> LinearTime<I, R> {
 
     /// The fastest of `TIMED_RUNS` runs on the input of `repeats`.
     fn fastest(&mut self, repeats: usize) -> Duration {
+        let building = Instant::now();
         let input = (self.input)(repeats);
+        self.building += building.elapsed();
+        self.assert_within_wall_time(repeats);
         (0..TIMED_RUNS)
-            .map(|_| (self.run)(&input))
+            .map(|_| {
+                let running = Instant::now();
+                let time = (self.run)(&input);
+                self.running += running.elapsed();
+                self.timed += time;
+                self.assert_within_wall_time(repeats);
+                time
+            })
             .min()
             .unwrap_or_default()
+    }
+
+    /// Asserts that the check took at most `wall_time_max` so far. It can't stop an input that is
+    /// still being built, or a run, so it fails after the one that crossed the limit.
+    fn assert_within_wall_time(&self, repeats: usize) {
+        let elapsed = self.started.elapsed();
+        assert!(
+            elapsed <= self.wall_time_max,
+            "{}: the check took {elapsed:?} by the wall clock at {repeats} repeats, more than \
+             {:?}: {:?} building inputs, {:?} in runs of which {:?} timed, measured again {} of \
+             {REMEASURES_MAX} times",
+            self.name,
+            self.wall_time_max,
+            self.building,
+            self.running,
+            self.timed,
+            self.remeasures
+        );
     }
 }
 
@@ -237,6 +293,21 @@ mod tests {
             },
         )
         .assert();
+    }
+
+    #[test]
+    #[should_panic(expected = "building inputs")]
+    fn slow_input_building_fails() {
+        let mut check = LinearTime::new(
+            "slow input building",
+            |repeats| {
+                std::thread::sleep(Duration::from_millis(10));
+                repeats
+            },
+            |&repeats: &usize| Duration::from_micros(u64::try_from(repeats).unwrap_or(u64::MAX)),
+        );
+        check.wall_time_max = Duration::from_millis(50);
+        check.assert();
     }
 
     #[test]
