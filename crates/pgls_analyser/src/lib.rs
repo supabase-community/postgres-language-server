@@ -1118,7 +1118,10 @@ end $$",
 
     /// `noUnassignedRecord` checks each default that reads a field of a record and each
     /// `RETURN NEXT` of a record like a read of its field: a `NULL` assigned last is found by a
-    /// binary search.
+    /// binary search. Each default is in a block of its own: libpg_query's compile looks each
+    /// declared name up in a list of the names before it in its block (`plpgsql_ns_lookup`),
+    /// which is quadratic in the declarations of a block. With all of them in one block, the
+    /// nightly run spent 20 minutes compiling up to 131,072 of them, and the analyser 1.2 s.
     #[test]
     fn defaults_and_returned_records_are_checked_in_linear_time() {
         use pgls_text_size::TextSize;
@@ -1130,21 +1133,17 @@ end $$",
                     "create function f() returns setof record language plpgsql as $$
 declare
   r record;
-{}begin
-  select 1 as id into r;
+begin
+{}  select 1 as id into r;
 {}end $$",
-                    (0..uses)
-                        .map(|i| format!("  x{i} int := r.id;\n"))
-                        .collect::<String>(),
+                    "  declare x int := r.id; begin end;\n".repeat(uses),
                     "  r := null;\n  return next r;\n".repeat(uses)
                 );
                 (uses, sql)
             },
             |(uses, sql)| {
                 // The analyser takes the statements, so each run parses them again. The body is
-                // compiled before the timing, as the workspace passes it: libpg_query's compile
-                // looks each declared name up in a list of the names before it
-                // (`plpgsql_ns_lookup`), which is quadratic in the declarations of a block.
+                // compiled before the timing, as the workspace passes it.
                 let range = TextRange::at(TextSize::from(0), TextSize::of(sql.as_str()));
                 let root = pgls_query::parse(sql).unwrap().into_root().unwrap();
                 let body = AnalysableStatement::function_body(&root, sql, range);
