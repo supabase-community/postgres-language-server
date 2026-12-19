@@ -1,9 +1,9 @@
 name: Source Tarball
 
 # Homebrew builds the CLI from source without network access and links its own libpg_query. The
-# build scripts of pgls_query_macros, pgls_pretty_print_codegen and pgls_tokenizer read the
-# libpg_query submodule, which GitHub's tag archives leave out, so the release attaches this
-# tarball. This workflow builds and checks it the way Homebrew's formula does
+# macros of pgls_query_macros and pgls_pretty_print_codegen embed the libpg_query submodule's
+# pg_query.proto and pgls_tokenizer's build script reads it, but GitHub's tag archives leave the
+# submodule out, so the release attaches this tarball. This workflow builds and checks it the way Homebrew's formula does
 # (https://github.com/Homebrew/homebrew-core/blob/main/Formula/p/postgres-language-server.rb).
 
 on:
@@ -18,8 +18,8 @@ on:
       - ".gitmodules"
       - "crates/pgls_query/vendor/libpg_query"
       - "crates/pgls_query/build.rs"
-      - "crates/pgls_query_macros/build.rs"
-      - "crates/pgls_pretty_print_codegen/build.rs"
+      - "crates/pgls_query_macros/src/proto_analyser.rs"
+      - "crates/pgls_pretty_print_codegen/src/proto_analyser.rs"
       - "crates/pgls_tokenizer/build.rs"
       - ".github/workflows/source_tarball.yml"
 

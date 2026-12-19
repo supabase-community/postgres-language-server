@@ -1,5 +1,5 @@
 name: Cargo Cache
-description: Keep a Cargo target directory and the crates it was built from on a Blacksmith sticky disk
+description: Keep a Cargo target directory, the crates it was built from and mbx's store on a Blacksmith sticky disk
 
 inputs:
   name:
@@ -66,6 +66,38 @@ runs:
         ln -s "$(realpath "$TARGET")/.cargo-home/registry" ~/.cargo/registry
         ln -s "$(realpath "$TARGET")/.cargo-home/git" ~/.cargo/git
         df -h "$TARGET"
+
+    # mbx (mr boxington) caches every compilation, build-script run and link by its inputs, so a build that Cargo
+    # thinks is stale, e.g. after a lockfile or toolchain-key change or a touched build script, restores what it
+    # built before instead of compiling it again. Its store goes on the same disk, so restores hard link instead of
+    # copying and the store is committed with the target directory. The disk is the cache already: `local` backend,
+    # and no GitHub Actions cache for an empty disk. CI leaves an existing target directory where it is.
+    - name: Keep mbx's store on the disk
+      shell: bash
+      env:
+        TARGET: ${{ inputs.path }}
+      run: echo "MBX_CACHE_DIR=$(realpath "$TARGET")/.mbx" >> "$GITHUB_ENV"
+
+    - name: Install mbx
+      uses: jdx/mr-boxington-action@v1
+      with:
+        backend: local
+        # The version of flake.lock, which the jobs that build in the Nix shell run instead.
+        version: 2.4.0
+        empty-volume-fallback: "false"
+
+    # The action leaves `cargo` alone; the shim on the PATH runs every `cargo` of the job, `just`'s included, through
+    # mbx. The Nix shell puts its own mbx's shim first (flake.nix).
+    - name: Run Cargo through mbx
+      shell: bash
+      run: |
+        shim=$(mbx setup </dev/null 2>&1 | sed -n -E 's/^(installed|refreshed) the Cargo shim at //p' | head -n 1)
+        if [ -z "$shim" ]; then
+          echo "::error::mbx setup reported no Cargo shim"
+          exit 1
+        fi
+        dirname "$shim" >> "$GITHUB_PATH"
+        PATH="$(dirname "$shim"):$PATH" mbx doctor || true
 
     - name: Restore the source mtimes
       uses: ./.github/actions/source-mtimes

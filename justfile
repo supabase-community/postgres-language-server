@@ -80,9 +80,10 @@ record-regress major *args:
 db:
 	docker compose up -d --build --wait
 
-# Removes target/, which takes about 6 GB per checkout or worktree once every test is built
+# Removes the target directory of this checkout (a link into mbx's cache) and its incremental state; the
+# compilations stay in mbx's store for the other checkouts
 clean:
-	cargo clean
+	mbx clean
 
 # Run tests of all crates
 test:

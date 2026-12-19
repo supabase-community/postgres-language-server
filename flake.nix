@@ -8,6 +8,11 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # mbx (mr boxington), a build cache for Cargo: the shell runs `cargo` through it (shellHook below).
+    mbx = {
+      url = "github:jdx/mr-boxington/v2.4.0";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -16,6 +21,7 @@
       nixpkgs,
       flake-utils,
       rust-overlay,
+      mbx,
     }:
     flake-utils.lib.eachDefaultSystem (
       system:
@@ -27,6 +33,8 @@
 
         # Read rust-toolchain.toml to get the exact Rust version
         rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+
+        mbxPackage = mbx.packages.${system}.mbx;
 
         # Nightly toolchain for rustfmt (used by codegen)
         rustNightly = pkgs.rust-bin.nightly.latest.minimal.override {
@@ -77,8 +85,8 @@
           git
           taplo
 
-          # Compiler cache, opt-in with RUSTC_WRAPPER=sccache (see AGENTS.md)
-          sccache
+          # Build cache shared by every checkout and worktree; `cargo` runs through it (shellHook)
+          mbxPackage
 
           # Lints the GitHub Actions workflows; actionlint checks `run:` scripts with shellcheck
           actionlint
@@ -124,6 +132,14 @@
           hardeningDisable = [ "fortify" ];
           shellHook = ''
             echo "Postgres Language Server Development Environment"
+
+            # mbx's Cargo wrapper first, so plain `cargo` (and `just`) builds through mbx. It runs the
+            # toolchain's cargo after it on the PATH. MBX_DISABLE=1 builds without it.
+            export PATH="${mbxPackage}/libexec/mbx:$PATH"
+            # mkShell sets CC=gcc and CXX=g++, and mbx leaves a compiler in them alone, so libpg_query and the
+            # tree-sitter grammar would compile outside its cache, with the checkout's path in every object. Without
+            # them the `cc` crate takes mbx's shims, which run the same gcc wrapper (`cc` on the PATH).
+            unset CC CXX
 
             # Set environment variables
             ${pkgs.lib.concatStringsSep "\n" (
