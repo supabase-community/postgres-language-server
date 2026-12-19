@@ -1664,6 +1664,12 @@ select * from missing_c;";
         assert_eq!(tainted, [false, false, false, true]);
     }
 
+    /// The most functions of [`plpgsql_functions_are_looked_at_in_linear_time`]: each takes
+    /// about 20 KB of parse tree, compiled body and text, so 2^18 take 5.5 GB. The nightly
+    /// calibration doubled to 2^20 once, 20.8 GB on a runner with 16 GB, and the walk took 25.7
+    /// times as long on 8 times the functions.
+    const PLPGSQL_FUNCTIONS_MAX: usize = 1 << 18;
+
     #[test]
     fn plpgsql_functions_are_looked_at_in_linear_time() {
         LinearTime::new(
@@ -1690,6 +1696,7 @@ select * from missing_c;";
             },
         )
         .calibrated_to(CALIBRATED_TIME_MIN)
+        .repeats_at_most(PLPGSQL_FUNCTIONS_MAX)
         .assert();
     }
 
