@@ -791,6 +791,17 @@ impl SplitResult {
                     .get(held_start..held_end)
                     .is_some_and(|stretch| stretch.iter().all(|&parses| parses))
                 {
+                    // The statement at the keyword after an operand that the rest is split from
+                    // parses with the keywords after an operand in it held back, like `INSERT INTO
+                    // update VALUES (1)` after `DELETE FROM a *`, though cut at them it doesn't:
+                    // the keyword starts it.
+                    starts_statement = starts_statement
+                        || (held_start == 0
+                            && from != range.start()
+                            && held
+                                .ranges
+                                .first()
+                                .is_some_and(|first| held.operand_keywords.any_in(*first)));
                     let held_stretch = held.ranges.get(held_start..held_end).unwrap_or_default();
                     ranges.extend(held_stretch.iter().map(|&r| r + offset));
                 } else {
@@ -3391,6 +3402,26 @@ VALUES
                 "select",
             ]);
         }
+    }
+
+    /// A keyword after an operand starts a statement that holds back a keyword after an operand
+    /// itself, like the table `update` after `INTO`, if that statement parses: cut at both
+    /// keywords, neither piece does. The `*` after a name is read as a multiplication, though
+    /// here it's that of `RETURNING WITH (...) *`, of `DELETE FROM a *` or of `LOCK a *`. Found by
+    /// the `splitter_vs_parser` fuzz target.
+    #[test]
+    fn operand_keyword_starting_a_statement_that_holds_back_one() {
+        for first in [
+            "INSERT INTO foo DEFAULT VALUES RETURNING WITH (old AS o, new AS n, old AS o) *",
+            "DELETE FROM a *",
+            "lock a *",
+            "select * from a *",
+        ] {
+            let next = "INSERT INTO update VALUES (1),(2);";
+            Tester::from(format!("{first}\n{next}").as_str()).expect_statements(vec![first, next]);
+        }
+        // Where the statement at the keyword doesn't parse, the range stays one statement.
+        Tester::from("DELETE FROM a *\nINSERT INTO update VALUES (1),(").assert_single_statement();
     }
 
     /// Past [`OPERAND_KEYWORD_PARSES_MAX`] parses in a range, the rest is cut at every keyword

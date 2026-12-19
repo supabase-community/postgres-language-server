@@ -20,14 +20,16 @@
 //! statement keywords as a name before the token that makes one a statement start, like the
 //! column label in `select 1 as insert into a`, a SELECT INTO, or the column `begin` before its
 //! label `atomic`: those are put in too, in the places of a name of [`NAME_PLACES`]. A COPY with
-//! data goes after each `;` inside a sentence, see [`COPY_WITH_DATA`]. A sentence that ends in a
-//! keyword, which can be a name that ends it or let the statement after it continue it, like
-//! `do` in `SELECT $1 DO`, goes with the statement after it in a range the splitter recovers too,
-//! with a blank line after its first token, with one before its last, and in a sentence of three
-//! tokens with both, see [`RECOVERED_BEFORE`]: the piece after the blank line starts inside the
-//! sentence, which none of the other checks puts the statement after, and with both, the piece
-//! between them is read as the rest of the sentence's first token and leaves it open for the
-//! last. Longer sentences with both would take about 8 s more.
+//! data goes after each `;` inside a sentence, see [`COPY_WITH_DATA`]. A sentence that ends in `*`
+//! goes with a statement after it that holds back a keyword itself too, see
+//! [`HELD_STATEMENT_AFTER`]. A sentence that ends in a keyword, which can be a name that ends it or
+//! let the statement after it continue it, like `do` in `SELECT $1 DO`, goes with the statement
+//! after it in a range the splitter recovers too, with a blank line after its first token, with one
+//! before its last, and in a sentence of three tokens with both, see [`RECOVERED_BEFORE`]: the
+//! piece after the blank line starts inside the sentence, which none of the other checks puts the
+//! statement after, and with both, the piece between them is read as the rest of the sentence's
+//! first token and leaves it open for the last. Longer sentences with both would take about 8 s
+//! more.
 
 use std::collections::HashSet;
 
@@ -38,6 +40,13 @@ use pgls_tokenizer::KeywordCategory;
 
 /// The statement put after each sentence without a `;`.
 const STATEMENT_AFTER: &str = "select 1";
+
+/// The statement put after each sentence that ends in `*`, which the splitter can read as a
+/// multiplication that needs an operand, like the `*` of `DELETE FROM a *`. Unlike
+/// [`STATEMENT_AFTER`], it starts with an unreserved keyword, which is held back there, and it
+/// holds back one itself, the table `update` after `INTO`, so only Postgres' parser finds that it
+/// starts a statement.
+const HELD_STATEMENT_AFTER: &str = "insert into update values (1)";
 
 /// A COPY with data, put after each `;` inside a sentence, like those between the statements of
 /// `BEGIN ATOMIC` and of a rule's actions in parentheses. psql's statement goes on after such a
@@ -246,6 +255,14 @@ fn the_splitter_cuts_sentences_of_every_rule_like_the_parser() {
                 if matches!(split(&sql).missed_cut(&sql), Ok(Some(_))) {
                     missed.push(format!("{sql:?} ({rule}, recovered after two blank lines)"));
                 }
+            }
+        }
+        if sql.ends_with('*') {
+            let sql = format!("{sql}\n{HELD_STATEMENT_AFTER}");
+            if matches!(split(&sql).missed_cut(&sql), Ok(Some(_))) {
+                missed.push(format!(
+                    "{sql:?} ({rule}, {HELD_STATEMENT_AFTER:?} after it)"
+                ));
             }
         }
         let sql = format!("{sql}\n{STATEMENT_AFTER}");
