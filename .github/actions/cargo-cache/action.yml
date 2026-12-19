@@ -21,8 +21,13 @@ inputs:
   max-gb:
     description: >-
       The most the disk may hold before a run on main starts it again from empty. Builds of older lockfiles stay on
-      the disk until then.
-    default: "30"
+      the disk until then. It holds the target directory and mbx's store (`mbx-gb`), so keep it above their sum.
+    default: "40"
+  mbx-gb:
+    description: >-
+      The budget of mbx's store on the disk. mbx collects the results used least recently down to it after a build;
+      its default, a share of the disk's 590 GB, would take the disk past `max-gb` and empty it on every run on main.
+    default: "10"
 
 runs:
   using: composite
@@ -76,7 +81,10 @@ runs:
       shell: bash
       env:
         TARGET: ${{ inputs.path }}
-      run: echo "MBX_CACHE_DIR=$(realpath "$TARGET")/.mbx" >> "$GITHUB_ENV"
+        MBX_GB: ${{ inputs.mbx-gb }}
+      run: |
+        echo "MBX_CACHE_DIR=$(realpath "$TARGET")/.mbx" >> "$GITHUB_ENV"
+        echo "MBX_GC_MAX_TOTAL_SIZE=${MBX_GB}GiB" >> "$GITHUB_ENV"
 
     - name: Install mbx
       uses: jdx/mr-boxington-action@v1
