@@ -378,6 +378,18 @@ fn compile_c_if_needed(
     }
     cc.warnings(false);
 
+    // The objects name their sources by these absolute paths, in the debug information and in
+    // `__FILE__` of Postgres' `elog`. Relative to the workspace root instead, they are the same in
+    // every checkout, so mbx restores them in another checkout or worktree instead of compiling
+    // libpg_query again.
+    // `build_root` is `<workspace>/crates/pgls_query/vendor/libpg_query` here.
+    let compiler = cc.get_compiler();
+    if (compiler.is_like_gnu() || compiler.is_like_clang())
+        && let Some(workspace_root) = layout.build_root.ancestors().nth(4)
+    {
+        cc.flag(format!("-ffile-prefix-map={}=.", workspace_root.display()));
+    }
+
     let is_debug = env::var("PROFILE").ok().as_deref() == Some("debug")
         || env::var("DEBUG").ok().as_deref() == Some("1");
     if is_debug {

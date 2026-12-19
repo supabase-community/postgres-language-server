@@ -68,7 +68,8 @@ mod bindings {
     reason = "prost's output for libpg_query's protobuf definitions"
 )]
 pub mod protobuf {
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/protobuf.rs"));
+    // Relative to this file, not `CARGO_MANIFEST_DIR`, which would tie the build to the checkout's path.
+    include!("protobuf.rs");
 }
 
 #[cfg(test)]
