@@ -107,8 +107,10 @@ impl<T, I: FnMut(usize) -> T, R: FnMut(&T) -> Duration> LinearTime<I, R> {
     }
 
     /// Keeps the larger input at most `repeats` instead of `SCALE` times `REPEATS_MAX`, for work
-    /// that gives up above a limit of its own. A nightly calibration of cheap work reaches that
-    /// limit, and the larger input then tests the work that gives up instead.
+    /// that gives up above a limit of its own, or whose input takes too much memory above it. A
+    /// nightly calibration of cheap work reaches that limit, and the larger input then tests the
+    /// work that gives up instead. An input larger than the memory of the runner swaps, which
+    /// slows down the runs of the larger input far more than those of the first.
     pub fn repeats_at_most(mut self, repeats: usize) -> Self {
         self.large_repeats_max = repeats;
         self
