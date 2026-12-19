@@ -95,9 +95,13 @@ runs:
         empty-volume-fallback: "false"
 
     # The action leaves `cargo` alone; the shim on the PATH runs every `cargo` of the job, `just`'s included, through
-    # mbx. The Nix shell puts its own mbx's shim first (flake.nix).
+    # mbx. The Nix shell puts its own mbx's shim first (flake.nix). mbx collects on its own only once an hour, in the
+    # background after a build, which a job rarely outlives, so the runs that commit the disk collect first: what they
+    # commit stays within `mbx-gb` plus one run's results.
     - name: Run Cargo through mbx
       shell: bash
+      env:
+        COMMIT: ${{ steps.disk.outputs.commit }}
       run: |
         shim=$(mbx setup </dev/null 2>&1 | sed -n -E 's/^(installed|refreshed) the Cargo shim at //p' | head -n 1)
         if [ -z "$shim" ]; then
@@ -106,6 +110,9 @@ runs:
         fi
         dirname "$shim" >> "$GITHUB_PATH"
         PATH="$(dirname "$shim"):$PATH" mbx doctor || true
+        if [ "$COMMIT" != false ]; then
+          mbx gc
+        fi
 
     - name: Restore the source mtimes
       uses: ./.github/actions/source-mtimes
