@@ -29,7 +29,10 @@
 //! piece after the blank line starts inside the sentence, which none of the other checks puts the
 //! statement after, and with both, the piece between them is read as the rest of the sentence's
 //! first token and leaves it open for the last. Longer sentences with both would take about 8 s
-//! more.
+//! more. A sentence that parses and ends in a statement keyword also goes [`REPEATED`] times
+//! before [`REPEATED_STATEMENT_AFTER`]: the statement keyword at the start of each copy is held
+//! back after that keyword, which can be a name, so one statement goes on over the copies and uses
+//! up its parses.
 
 use std::collections::HashSet;
 
@@ -40,6 +43,19 @@ use pgls_tokenizer::KeywordCategory;
 
 /// The statement put after each sentence without a `;`.
 const STATEMENT_AFTER: &str = "select 1";
+
+/// How often a sentence that parses and ends in a statement keyword is put before
+/// [`REPEATED_STATEMENT_AFTER`], like `ALTER EXTENSION x UPDATE` three times without a `;`, where
+/// the splitter cut before the last `UPDATE` once the statement from the first `ALTER` was past
+/// `UNFINISHED_STATEMENT_PARSES_MAX`.
+const REPEATED: usize = 3;
+
+/// The statement put after the copies of a sentence, see [`REPEATED`]. It starts with an
+/// unreserved keyword that a statement keyword cut off at the end of the last copy takes as a
+/// name, like the table of `UPDATE update a SET a = 1`, so that cut misses the one before it.
+/// After [`STATEMENT_AFTER`], the cut off keyword would be a statement of its own, and the
+/// grammar forces no cut that the splitter misses.
+const REPEATED_STATEMENT_AFTER: &str = "update a set a = 1";
 
 /// The statement put after each sentence that ends in `*`, which the splitter can read as a
 /// multiplication that needs an operand, like the `*` of `DELETE FROM a *`. Unlike
@@ -213,10 +229,14 @@ fn the_splitter_cuts_sentences_of_every_rule_like_the_parser() {
     // A quarter of the sentences come again, e.g. a pair that is the sentence of its rule.
     let mut seen = HashSet::new();
     sentences.retain(|RuleSentence { sql, .. }| seen.insert(sql.clone()));
+    let statement_keywords: HashSet<String> = SplitResult::statement_keywords()
+        .map(|keyword| keyword.description().trim_matches('"').to_ascii_lowercase())
+        .collect();
     let mut cut = Vec::new();
     let mut missed = Vec::new();
     for RuleSentence { rule, sql } in &sentences {
-        if pgls_query::parse(sql).is_ok() {
+        let parses = pgls_query::parse(sql).is_ok();
+        if parses {
             let split = split(sql);
             if matches!(split.parser_difference(sql, normalize_ast), Ok(Some(_)))
                 && !split.has_bare_label_cut(sql)
@@ -254,6 +274,15 @@ fn the_splitter_cuts_sentences_of_every_rule_like_the_parser() {
                     format!("{RECOVERED_BEFORE}{first}\n\n{middle}\n\n{last}\n{STATEMENT_AFTER}");
                 if matches!(split(&sql).missed_cut(&sql), Ok(Some(_))) {
                     missed.push(format!("{sql:?} ({rule}, recovered after two blank lines)"));
+                }
+            }
+            if parses && statement_keywords.contains(&last.to_ascii_lowercase()) {
+                let sql = format!(
+                    "{}{REPEATED_STATEMENT_AFTER}",
+                    format!("{sql}\n").repeat(REPEATED)
+                );
+                if matches!(split(&sql).missed_cut(&sql), Ok(Some(_))) {
+                    missed.push(format!("{sql:?} ({rule}, {REPEATED} times)"));
                 }
             }
         }

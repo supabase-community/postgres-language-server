@@ -151,7 +151,9 @@ const UNFINISHED_STATEMENT_LEN_MAX: usize = 8 * 1024;
 
 /// The most times [`Splitter::statement_parses`] parses the start of one statement. A
 /// statement rarely has more than one statement keyword as a name; the limit bounds the parses of
-/// a long run of them without a `;`, after which a keyword starts a statement.
+/// a long run of them without a `;`. After it, a keyword after a statement that doesn't parse is
+/// held back, unless the statement goes over a blank line, see
+/// [`Splitter::after_unfinished_statement`].
 const UNFINISHED_STATEMENT_PARSES_MAX: usize = 4;
 
 /// The statement keywords that [`Splitter::unknown`] holds back: it notes them, and
@@ -210,6 +212,8 @@ pub(crate) struct Splitter<'a> {
     verdicts: Option<(&'a mut ParseVerdicts, TextSize)>,
     /// The `(` tokens that no `)` closes, see [`Splitter::unclosed_parens`].
     unclosed_parens: OnceCell<Vec<usize>>,
+    /// The blank line tokens, see [`Splitter::blank_line_between`].
+    blank_lines: OnceCell<Vec<usize>>,
 }
 
 impl<'a> Splitter<'a> {
@@ -237,6 +241,7 @@ impl<'a> Splitter<'a> {
             unfinished_statement_parses: 0,
             verdicts,
             unclosed_parens: OnceCell::new(),
+            blank_lines: OnceCell::new(),
         }
     }
 
@@ -286,10 +291,44 @@ impl<'a> Splitter<'a> {
     /// name in it, like the cursor in `DECLARE update CURSOR ...`, the table in `COPY delete
     /// FROM stdin` or the type in `ADD COLUMN c update`. Wherever the grammar takes a name, the
     /// tokens before it don't make a statement. If the statement with the keyword parses, it's
-    /// one statement, see [`crate::split`]. Beyond the limits of
-    /// [`Splitter::statement_parses`], the keyword starts a statement.
+    /// one statement, see [`crate::split`]. Beyond [`UNFINISHED_STATEMENT_LEN_MAX`], the keyword
+    /// starts a statement. Past [`UNFINISHED_STATEMENT_PARSES_MAX`], the statement already goes on
+    /// over keywords that may start one, like each `ALTER` after the name `UPDATE` in `ALTER
+    /// EXTENSION x UPDATE` lines without a `;`, so the keyword is held back too: a cut here is
+    /// final, and [`crate::split`] cuts the statement where it doesn't parse. A statement over a
+    /// blank line is cut there by the recovery pass, which splits the rest with parses of its own
+    /// but keeps a statement over the blank line only if it parses, so there the keyword starts a
+    /// statement as before.
     pub(crate) fn after_unfinished_statement(&mut self) -> bool {
-        self.statement_parses(self.current_pos) == Some(false)
+        match self.statement_parses(self.current_pos) {
+            Some(parses) => !parses,
+            None => {
+                self.unfinished_statement_parses == UNFINISHED_STATEMENT_PARSES_MAX
+                    && self.current_stmt_start.is_some_and(|start| {
+                        self.lexed.text_between(start, self.current_pos).len()
+                            <= UNFINISHED_STATEMENT_LEN_MAX
+                            && !self.blank_line_between(start, self.current_pos)
+                    })
+            }
+        }
+    }
+
+    /// Whether a blank line is between the tokens at `start` and `end`. A blank line is trivia in
+    /// the first pass and ends the statement in the recovery pass, see [`Splitter::is_trivia`].
+    ///
+    /// Cost: on first use, one walk over the tokens and a token index per blank line, then a
+    /// binary search.
+    fn blank_line_between(&self, start: usize, end: usize) -> bool {
+        let blank_lines = self.blank_lines.get_or_init(|| {
+            (0..self.lexed.len())
+                .filter(|&idx| {
+                    self.kind(idx) == SyntaxKind::LINE_ENDING
+                        && self.lexed.line_ending_count(idx) >= 2
+                })
+                .collect()
+        });
+        let first = blank_lines.partition_point(|&idx| idx <= start);
+        blank_lines.get(first).is_some_and(|&idx| idx < end)
     }
 
     /// Whether the statement before the statement keyword at the current token parses, so the
