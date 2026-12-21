@@ -64,6 +64,8 @@ runs:
         used_gb=$(( $(df --block-size=1 --output=used "$TARGET" | tail -n 1) / 1024 / 1024 / 1024 ))
         if [ "$COMMIT" != false ] && [ "$used_gb" -gt "$MAX_GB" ]; then
           echo "::notice::The $TARGET disk holds ${used_gb} GB, over its limit of ${MAX_GB} GB: building from empty"
+          # mbx's store keeps its outputs in directories without write permission, which `rm` can't empty.
+          find "$TARGET" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w {} +
           find "$TARGET" -mindepth 1 -maxdepth 1 ! -name lost+found -exec rm -rf {} +
         fi
         mkdir -p "$TARGET/.cargo-home/registry" "$TARGET/.cargo-home/git" ~/.cargo
