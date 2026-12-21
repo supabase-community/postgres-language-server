@@ -413,6 +413,7 @@ impl Splitter<'_> {
                                 Some(true) => break,
                                 Some(false) if self.blank_line_is_boundary => {
                                     self.unfinished_keywords.push(self.current_pos);
+                                    self.held_start = Some(self.current_pos);
                                     if !self.hold_back.holds(false) {
                                         break;
                                     }
@@ -424,11 +425,13 @@ impl Splitter<'_> {
                             // Noted either way: [`crate::split`] decides with Postgres' parser
                             // whether it starts a statement after all. A keyword that needs an
                             // operand can also be a name that ends a finished statement, like the
-                            // column label `when` in `select d when`.
-                            let operand = if self.at_operand() {
-                                !(self.after_name_keyword() && self.after_finished_statement())
+                            // column label `when` in `select d when`, so it may start a statement.
+                            let (operand, may_start) = if self.at_operand() {
+                                let after_name = self.after_name_keyword();
+                                (!(after_name && self.after_finished_statement()), after_name)
                             } else if self.after_unfinished_statement() {
-                                self.finishes_unfinished_statement()
+                                let finishes = self.finishes_unfinished_statement();
+                                (finishes, !finishes)
                             } else {
                                 break;
                             };
@@ -436,6 +439,9 @@ impl Splitter<'_> {
                                 self.operand_keywords.push(self.current_pos);
                             } else {
                                 self.unfinished_keywords.push(self.current_pos);
+                            }
+                            if may_start {
+                                self.held_start = Some(self.current_pos);
                             }
                             if !self.hold_back.holds(operand) {
                                 break;

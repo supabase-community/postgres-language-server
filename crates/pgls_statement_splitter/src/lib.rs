@@ -3624,6 +3624,61 @@ VALUES
         }
     }
 
+    /// Beyond the length [`Splitter::statement_parses`] parses, the statement is cut at the last
+    /// keyword it holds back where the statement from there doesn't parse up to the keyword, see
+    /// [`Splitter::cut_back`]: at the `ALTER` before the `UPDATE` of an `ALTER EXTENSION x UPDATE`
+    /// line. A cut before the `UPDATE` left it on its own, or in the statement after it, which
+    /// then parses as `UPDATE update pp SET ...`. The run of lines is one statement in the first
+    /// pass up to about 330 lines.
+    #[test]
+    fn statement_keyword_after_an_unfinished_statement_beyond_the_length() {
+        for statement in ["ALTER EXTENSION x UPDATE", "alter table a drop update"] {
+            for lines in 320..=340 {
+                let mut statements = vec![statement; lines];
+                statements.push("update pp set f1=f1+1;");
+                Tester::from(statements.join("\n").as_str()).expect_statements(statements);
+            }
+        }
+    }
+
+    /// Beyond the length [`Splitter::statement_parses`] parses, a statement keyword after a
+    /// statement that parses starts a statement, though the statement from the last keyword it
+    /// holds back, the column `update` after `order by`, doesn't parse up to it, see
+    /// [`Splitter::cut_back`].
+    #[test]
+    fn statement_keyword_after_a_finished_statement_beyond_the_length() {
+        let select = format!(
+            "select {}a from t order by update nulls first",
+            "a, ".repeat(3000)
+        );
+        for statement in [
+            "update t set a = 1",
+            "alter table t add c int",
+            "delete from t",
+            "select 1",
+        ] {
+            Tester::from(format!("{select}\n{statement}").as_str())
+                .expect_statements(vec![&select, statement]);
+        }
+    }
+
+    /// Past the parses of a statement over a blank line, the statement is cut at the last keyword
+    /// it holds back as beyond the length, see [`Splitter::cut_back`]. The `x` before the blank
+    /// line takes the parses, and the recovery pass splits the statement before the cut at the
+    /// blank line.
+    #[test]
+    fn statement_keyword_after_an_unfinished_statement_over_a_blank_line_past_the_parses() {
+        for statement in ["ALTER EXTENSION x UPDATE", "alter table a drop update"] {
+            for lines in 1..=6 {
+                let mut statements = vec!["x"];
+                statements.extend(vec![statement; lines]);
+                statements.push("update pp set f1=f1+1;");
+                let input = format!("x\n\n{}", statements[1..].join("\n"));
+                Tester::from(input.as_str()).expect_statements(statements);
+            }
+        }
+    }
+
     /// A keyword after which a statement keyword continues the statement, like the `DO` of a
     /// rule's `DO SELECT`, can be a column label that ends a finished statement, like `do` in
     /// `select f do`. In a piece of the recovery pass that starts after the blank line in that
