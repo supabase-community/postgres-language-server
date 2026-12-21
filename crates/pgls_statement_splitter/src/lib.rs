@@ -3594,6 +3594,24 @@ VALUES
             .assert_no_errors();
     }
 
+    /// Past the parses [`Splitter::statement_parses`] makes for one statement, a statement keyword
+    /// after a statement that doesn't parse is held back, and [`crate::split`] decides where the
+    /// statements start. Each `ALTER EXTENSION x UPDATE` ends in an `UPDATE` that can be a name,
+    /// so the next `ALTER` is held back and the statement goes on. A cut in the first pass is
+    /// final, and `UPDATE\nupdate pp set f1=f1+1;` parses. Found by the `splitter_vs_parser` fuzz
+    /// target.
+    #[test]
+    fn statement_keyword_after_an_unfinished_statement_past_the_parses() {
+        for statement in ["ALTER EXTENSION x UPDATE", "alter table a drop update"] {
+            for lines in 1..=6 {
+                let mut statements = vec![statement; lines];
+                statements.push("update pp set f1=f1+1;");
+                Tester::from(format!("\n{}", statements.join("\n")).as_str())
+                    .expect_statements(statements);
+            }
+        }
+    }
+
     /// A keyword after which a statement keyword continues the statement, like the `DO` of a
     /// rule's `DO SELECT`, can be a column label that ends a finished statement, like `do` in
     /// `select f do`. In a piece of the recovery pass that starts after the blank line in that
