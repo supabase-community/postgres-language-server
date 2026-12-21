@@ -146,14 +146,15 @@ static OPERATOR_CHARS: &[SyntaxKind] = &[
 ];
 
 /// The longest statement before a statement keyword that [`Splitter::statement_parses`]
-/// parses, in bytes. A statement is rarely longer; beyond it, the keyword starts a statement.
+/// parses, in bytes. A statement is rarely longer; beyond it, the keyword starts a statement, or
+/// the last keyword the statement holds back does, see [`Splitter::cut_back`].
 const UNFINISHED_STATEMENT_LEN_MAX: usize = 8 * 1024;
 
 /// The most times [`Splitter::statement_parses`] parses the start of one statement. A
 /// statement rarely has more than one statement keyword as a name; the limit bounds the parses of
 /// a long run of them without a `;`. After it, a keyword after a statement that doesn't parse is
 /// held back, unless the statement goes over a blank line, see
-/// [`Splitter::after_unfinished_statement`].
+/// [`Splitter::after_unfinished_statement`] and [`Splitter::cut_back`].
 const UNFINISHED_STATEMENT_PARSES_MAX: usize = 4;
 
 /// The statement keywords that [`Splitter::unknown`] holds back: it notes them, and
@@ -214,6 +215,10 @@ pub(crate) struct Splitter<'a> {
     unclosed_parens: OnceCell<Vec<usize>>,
     /// The blank line tokens, see [`Splitter::blank_line_between`].
     blank_lines: OnceCell<Vec<usize>>,
+    /// The last statement keyword held back that may start a statement: one after a statement
+    /// that doesn't parse, or after a keyword that can end one as a name, see
+    /// [`Splitter::cut_back`].
+    held_start: Option<usize>,
 }
 
 impl<'a> Splitter<'a> {
@@ -242,6 +247,7 @@ impl<'a> Splitter<'a> {
             verdicts,
             unclosed_parens: OnceCell::new(),
             blank_lines: OnceCell::new(),
+            held_start: None,
         }
     }
 
@@ -292,25 +298,81 @@ impl<'a> Splitter<'a> {
     /// FROM stdin` or the type in `ADD COLUMN c update`. Wherever the grammar takes a name, the
     /// tokens before it don't make a statement. If the statement with the keyword parses, it's
     /// one statement, see [`crate::split`]. Beyond [`UNFINISHED_STATEMENT_LEN_MAX`], the keyword
-    /// starts a statement. Past [`UNFINISHED_STATEMENT_PARSES_MAX`], the statement already goes on
-    /// over keywords that may start one, like each `ALTER` after the name `UPDATE` in `ALTER
-    /// EXTENSION x UPDATE` lines without a `;`, so the keyword is held back too: a cut here is
-    /// final, and [`crate::split`] cuts the statement where it doesn't parse. A statement over a
-    /// blank line is cut there by the recovery pass, which splits the rest with parses of its own
-    /// but keeps a statement over the blank line only if it parses, so there the keyword starts a
-    /// statement as before.
+    /// starts a statement, see [`Splitter::cut_back`]. Past [`UNFINISHED_STATEMENT_PARSES_MAX`],
+    /// the statement already goes on over keywords that may start one, like each `ALTER` after
+    /// the name `UPDATE` in `ALTER EXTENSION x UPDATE` lines without a `;`, so the keyword is held
+    /// back too: a cut here is final, and [`crate::split`] cuts the statement where it doesn't
+    /// parse. A statement over a blank line is cut there by the recovery pass, which splits the
+    /// rest with parses of its own but keeps a statement over the blank line only if it parses, so
+    /// there the keyword starts a statement, see [`Splitter::cut_back`].
     pub(crate) fn after_unfinished_statement(&mut self) -> bool {
         match self.statement_parses(self.current_pos) {
             Some(parses) => !parses,
             None => {
-                self.unfinished_statement_parses == UNFINISHED_STATEMENT_PARSES_MAX
-                    && self.current_stmt_start.is_some_and(|start| {
-                        self.lexed.text_between(start, self.current_pos).len()
-                            <= UNFINISHED_STATEMENT_LEN_MAX
-                            && !self.blank_line_between(start, self.current_pos)
-                    })
+                let Some(start) = self.current_stmt_start else {
+                    return false;
+                };
+                if self.unfinished_statement_parses == UNFINISHED_STATEMENT_PARSES_MAX
+                    && self.lexed.text_between(start, self.current_pos).len()
+                        <= UNFINISHED_STATEMENT_LEN_MAX
+                    && !self.blank_line_between(start, self.current_pos)
+                {
+                    return true;
+                }
+                self.cut_back(start)
             }
         }
+    }
+
+    /// Whether the statement keyword at the current token, beyond the limits of
+    /// [`Splitter::statement_parses`], is in a statement that starts at the last keyword that the
+    /// statement from `start` holds back and that may start one, see [`Splitter::held_start`].
+    /// Then the statement is cut before that keyword, and the next one goes on from there. A cut
+    /// in a pass is final, so a cut before the current keyword where it's a name leaves it on
+    /// its own, like the `UPDATE` of an `ALTER EXTENSION x UPDATE` line without a `;` after
+    /// hundreds of them. The statement from the `ALTER` after the name `UPDATE` of the line before
+    /// doesn't parse up to it, and the `UPDATE` belongs to it. [`crate::split`] cuts the statement
+    /// before the cut where it doesn't parse, as for any statement that holds back a keyword.
+    ///
+    /// Where neither the statement nor the one from the held-back keyword parses up to the
+    /// keyword, it cuts there. Where one of them parses, the keyword can start a statement after
+    /// it, like the `select` after a long `select ... order by update nulls first`, so it doesn't.
+    /// The statement from the held-back keyword is at most [`UNFINISHED_STATEMENT_LEN_MAX`] bytes
+    /// long. The walk goes on at the keyword, so the tokens after the held-back keyword are read
+    /// as in the statement before.
+    ///
+    /// Cost: two parses, once per statement: one of at most [`UNFINISHED_STATEMENT_LEN_MAX`]
+    /// bytes, which counts as a parse of the statement after the cut, and one of the statement.
+    /// The statements cut so overlap by at most [`UNFINISHED_STATEMENT_LEN_MAX`] bytes, so each
+    /// byte is parsed here at most three times.
+    fn cut_back(&mut self, start: usize) -> bool {
+        let keyword = self.current_pos;
+        let Some(held) = self.held_start.filter(|&held| held > start) else {
+            return false;
+        };
+        debug_assert!(held < keyword, "a keyword held back after the current one");
+        if self.lexed.text_between(held, keyword).len() > UNFINISHED_STATEMENT_LEN_MAX
+            || self.parses_between(held, keyword)
+            || self.parses_between(start, keyword)
+        {
+            return false;
+        }
+        tracing::debug!(
+            "splitter: cutting a statement of {} bytes at the last keyword it holds back, \
+             beyond {UNFINISHED_STATEMENT_PARSES_MAX} parses or {UNFINISHED_STATEMENT_LEN_MAX} \
+             bytes",
+            self.lexed.text_between(start, held).len()
+        );
+        // The start token isn't trivia, so this finds it at the latest.
+        let end = self.prev_non_trivia(held).unwrap_or(start);
+        debug_assert!(
+            start <= end && end < held,
+            "the statement before the cut is empty"
+        );
+        self.stmt_ranges.push((start, end));
+        self.current_stmt_start = Some(held);
+        self.unfinished_statement_parses = 1;
+        true
     }
 
     /// Whether a blank line is between the tokens at `start` and `end`. A blank line is trivia in
@@ -452,7 +514,16 @@ impl<'a> Splitter<'a> {
             return None;
         }
         self.unfinished_statement_parses += 1;
-        Some(match &mut self.verdicts {
+        Some(self.parses_between(start, end))
+    }
+
+    /// Whether the text from the token at `start` up to the token at `end` parses, through the
+    /// verdicts if there are any.
+    ///
+    /// Cost: a parse of the text, unless the verdicts have it.
+    fn parses_between(&mut self, start: usize, end: usize) -> bool {
+        let statement = self.lexed.text_between(start, end);
+        match &mut self.verdicts {
             Some((verdicts, offset)) => {
                 let range = TextRange::new(
                     self.lexed.range(start).start(),
@@ -461,7 +532,7 @@ impl<'a> Splitter<'a> {
                 verdicts.parses(range + *offset, statement)
             }
             None => crate::parses(statement),
-        })
+        }
     }
 
     /// Whether the token at `idx` needs an operand after it, see [`NEEDS_OPERAND`] and
