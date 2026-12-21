@@ -1308,19 +1308,31 @@ fn split_around(
             .map(|(_, signature)| *signature),
     );
     paren_signatures.extend_from_slice(previous.paren_signatures.get(kept_after..)?);
-    // The same for the meta-commands before each statement. Those before the region's first and
-    // last statements, which come from `previous`, are outside the change, as there are
-    // `EDIT_CONTEXT_STATEMENTS` statements between them and the change.
+    // The same for the meta-commands before each statement, except that the region's last
+    // statement takes the region's. The meta-command before the region's first statement is
+    // outside the change, as there are `EDIT_CONTEXT_STATEMENTS` statements between them and
+    // the change. The one before its last statement is too, but whether it is one can depend on
+    // the change: a line that is `\.` ends the COPY data of a COPY statement anywhere before it,
+    // and is a meta-command where there's none, as after `copy` → `opy`. If the text holds such a
+    // line, the region starts where the lexer is fresh and lexes as the whole text up to its end,
+    // so its value is the whole text's.
+    let ends_region = |range: &TextRange| last < ranges.len() && range.start() == new_high;
     let mut after_meta_command = Vec::with_capacity(ranges.len() + region_ranges.len());
     after_meta_command.extend_from_slice(previous.after_meta_command.get(..kept_before)?);
     after_meta_command.extend(
         region_ranges
             .iter()
             .zip(&region.after_meta_command)
-            .filter(|&(range, _)| in_region(range))
+            .filter(|&(range, _)| in_region(range) || ends_region(range))
             .map(|(_, after_meta_command)| *after_meta_command),
     );
-    after_meta_command.extend_from_slice(previous.after_meta_command.get(kept_after..)?);
+    let meta_kept_after = if last < ranges.len() {
+        kept_after + 1
+    } else {
+        kept_after
+    };
+    after_meta_command.extend_from_slice(previous.after_meta_command.get(meta_kept_after..)?);
+    debug_assert_eq!(after_meta_command.len(), paren_signatures.len());
 
     let mut result_ranges = Vec::with_capacity(ranges.len() + region_ranges.len());
     result_ranges.extend_from_slice(ranges.get(..kept_before)?);
@@ -4246,6 +4258,7 @@ VALUES
         "\\if :x\n",
         "copy t from stdin;\n1\tx\n\\N\tselect 1;\n\\.\n",
         "copy t from stdin; /* a\nb */ select 1\n1\tx\n\\.\n",
+        "copy t from stdin;\nselect 1;\n\\.\n",
     ];
 
     /// Text inserted by the edits: whole statements, and fragments that can merge, cut or quote
@@ -4609,6 +4622,36 @@ VALUES
             let expected = split(&new);
             assert!(!expected.copy_data.is_empty(), "{new:?}");
             assert_eq!(split_edited(old, &previous, &new), expected, "{new:?}");
+        }
+    }
+
+    /// A line that is `\.` is a meta-command unless it ends the COPY data of a COPY statement
+    /// before it, so `copy` → `opy` far above it makes it one, and the statement after it, the
+    /// last of the region, follows a meta-command. The edits of the `pgls_workspace` proptest
+    /// seed `cc f8a4def6`, one after the other.
+    #[test]
+    fn split_edited_breaking_a_copy_above_its_end() {
+        let function =
+            "create function f() returns int language sql as $$ select 1; select 2 $$;\n";
+        let mut sql = format!(
+            "select 1;\nselect 1;\n{}copy t from stdin;\n1\n\\.\nselect 1;\n",
+            function.repeat(3)
+        );
+        let mut previous = split(&sql);
+        for new in [
+            sql.replace("stdin;\n1\n", &format!("stdin;{function}\n")),
+            format!(
+                "select 1;\nselect 1;\n{}copy t from stdin;{function}\n\\.\nselect select 1;\n;\n",
+                function.repeat(3)
+            ),
+            format!(
+                "select 1;\nselect 1;\n{function}opy t from stdin;{function}\n\\.\nselect select 1;\n;\n"
+            ),
+        ] {
+            let edited = split_edited(&sql, &previous, &new);
+            assert_eq!(edited, split(&new), "from\n{sql}\nto\n{new}");
+            sql = new;
+            previous = edited;
         }
     }
 
