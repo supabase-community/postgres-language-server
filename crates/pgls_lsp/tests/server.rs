@@ -599,6 +599,8 @@ async fn test_completions(test_db: PgPool) -> Result<()> {
     server
         .open_document("alter table appointment alter column end_time drop not null;\n")
         .await?;
+    // Requests don't wait for the catalog.
+    server.wait_until_idle(IDLE_TIMEOUT).await?;
 
     server
         .change_document(
@@ -743,7 +745,13 @@ async fn hover_reports_why_the_schema_could_not_be_loaded(test_db: PgPool) -> Re
     )
     .await?;
 
-    let text = hover_text(&mut server, Position::new(0, 7)).await?;
+    // Hover doesn't wait for the load that fails.
+    let mut text = hover_text(&mut server, Position::new(0, 7)).await?;
+    let start = std::time::Instant::now();
+    while text == "The database schema is still loading." && start.elapsed() < IDLE_TIMEOUT {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        text = hover_text(&mut server, Position::new(0, 7)).await?;
+    }
     assert!(
         text.starts_with("Cannot load the database schema: permission denied for table pg_proc"),
         "unexpected hover: {text}"
@@ -1245,6 +1253,8 @@ async fn test_completions_is_incomplete_when_truncated(test_db: PgPool) -> Resul
     server.load_configuration().await?;
 
     server.open_document("select * from t\n").await?;
+    // Requests don't wait for the catalog.
+    server.wait_until_idle(IDLE_TIMEOUT).await?;
 
     let res = server
         .get_completion(CompletionParams {
@@ -2101,6 +2111,8 @@ async fn test_expand_star_code_action(test_db: PgPool) -> Result<()> {
     server
         .open_named_document(doc_content.to_string(), doc_url.clone(), "sql")
         .await?;
+    // Requests don't wait for the catalog.
+    server.wait_until_idle(IDLE_TIMEOUT).await?;
 
     let code_actions_response = server
         .request::<CodeActionParams, CodeActionResponse>(
@@ -2282,6 +2294,8 @@ async fn test_invalidate_snapshot(test_db: PgPool) -> Result<()> {
     // Open a document to get completions from
     let doc_content = "select  from public.users;";
     server.open_document(doc_content).await?;
+    // Requests don't wait for the catalog.
+    server.wait_until_idle(IDLE_TIMEOUT).await?;
 
     // Get completions before adding the column - 'name' should NOT be present
     let completions_before = server
@@ -2340,6 +2354,9 @@ async fn test_invalidate_snapshot(test_db: PgPool) -> Result<()> {
             serde_json::json!({ "scope": "connections" }),
         )
         .await?;
+
+    // The documents are checked again, which loads the new catalog.
+    server.wait_until_idle(IDLE_TIMEOUT).await?;
 
     // Get completions after invalidating cache - 'name' should NOW be present
     let completions_after = server
@@ -2446,6 +2463,8 @@ async fn test_completion_edit_contains_cursor_after_closing_quote(test_db: PgPoo
         server
             .open_named_document(text.as_str(), uri.clone(), "sql")
             .await?;
+        // Requests don't wait for the catalog.
+        server.wait_until_idle(IDLE_TIMEOUT).await?;
 
         // The cursor follows `"na"`.
         let cursor = text.find(" from").unwrap();
@@ -2810,6 +2829,8 @@ async fn multiple_projects(test_db: PgPool) -> Result<()> {
             "sql",
         )
         .await?;
+    // Requests don't wait for the catalog.
+    server.wait_until_idle(IDLE_TIMEOUT).await?;
 
     server
         .change_named_document(
@@ -2857,6 +2878,8 @@ async fn multiple_projects(test_db: PgPool) -> Result<()> {
             "sql",
         )
         .await?;
+    // Requests don't wait for the catalog.
+    server.wait_until_idle(IDLE_TIMEOUT).await?;
 
     server
         .change_named_document(
@@ -3007,6 +3030,8 @@ async fn extends_config(test_db: PgPool) -> Result<()> {
             "sql",
         )
         .await?;
+    // Requests don't wait for the catalog.
+    server.wait_until_idle(IDLE_TIMEOUT).await?;
 
     server
         .change_named_document(
@@ -3054,6 +3079,8 @@ async fn extends_config(test_db: PgPool) -> Result<()> {
             "sql",
         )
         .await?;
+    // Requests don't wait for the catalog.
+    server.wait_until_idle(IDLE_TIMEOUT).await?;
 
     server
         .change_named_document(
@@ -3998,6 +4025,8 @@ async fn test_editor_features_refresh_and_settings(test_db: PgPool) -> Result<()
     server
         .open_document("select name, make_point(1, 2) from people;\n")
         .await?;
+    // Requests don't wait for the catalog.
+    server.wait_until_idle(IDLE_TIMEOUT).await?;
 
     assert_eq!(inlay_hint_count(&mut server).await?, 2);
     assert_eq!(semantic_token_count(&mut server).await?, 3);
@@ -4358,6 +4387,257 @@ async fn a_stopped_diagnostics_pull_publishes_nothing() -> Result<()> {
             .all(|params| !params.diagnostics.is_empty()),
         "{published:#?}"
     );
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// While the database doesn't answer, the document is checked without it at once, and requests
+/// answer without waiting: completions are those that need no database, and incomplete, so that
+/// the client asks again. The first diagnostics leave out what the database might refute, here that
+/// a suppression is unused. Once the connection timed out, one more publish adds it.
+#[tokio::test]
+async fn the_first_answers_do_not_wait_for_the_database() -> Result<()> {
+    const TIMEOUT_SECS: u16 = 5;
+    // Accepts connections, but never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            host: Some("127.0.0.1".to_string()),
+            port: Some(silent.local_addr()?.port()),
+            conn_timeout_secs: Some(TIMEOUT_SECS),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let mut fs = MemoryFileSystem::default();
+    fs.insert(
+        Server::uri("postgres-language-server.jsonc")
+            .to_file_path()
+            .unwrap()
+            .into_owned(),
+        serde_json::to_string_pretty(&conf).unwrap(),
+    );
+    let (service, client) = ServerFactory::default()
+        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    server.initialize().await?;
+    server.initialized().await?;
+    server.load_configuration().await?;
+
+    let codes = |params: &PublishDiagnosticsParams| -> Vec<String> {
+        let code = |diagnostic: &lsp::Diagnostic| match &diagnostic.code {
+            Some(lsp::NumberOrString::String(code)) => code.clone(),
+            _ => String::new(),
+        };
+        let mut codes: Vec<_> = params.diagnostics.iter().map(code).collect();
+        codes.sort();
+        codes
+    };
+    let start = std::time::Instant::now();
+    server
+        .open_document(
+            "drop table t;\n-- pgls-ignore unknownColumn: b has it\nselect a from b;\nsel\n",
+        )
+        .await?;
+    let first = receive_diagnostics(&mut receiver, 1).await?.remove(0);
+    let provisional = codes(&first);
+    assert!(
+        provisional.iter().any(|code| code.contains("banDropTable")),
+        "{first:#?}"
+    );
+    let unused = |params: &PublishDiagnosticsParams| {
+        params
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("suppression has no effect"))
+    };
+    assert!(!unused(&first), "{first:#?}");
+
+    let completions: Option<CompletionResponse> = server
+        .request(
+            "textDocument/completion",
+            "completion",
+            CompletionParams {
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier {
+                        uri: Server::uri("document.sql"),
+                    },
+                    position: Position::new(3, 3),
+                },
+                context: None,
+                partial_result_params: PartialResultParams::default(),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            },
+        )
+        .await?;
+    let Some(CompletionResponse::List(completions)) = completions else {
+        bail!("expected a list, got {completions:?}");
+    };
+    assert!(completions.is_incomplete);
+    assert!(!completions.items.is_empty());
+    let hover = hover_text(&mut server, Position::new(2, 7)).await?;
+    assert_eq!(hover, "The database schema is still loading.");
+    let timeout = Duration::from_secs(TIMEOUT_SECS.into());
+    assert!(start.elapsed() < timeout, "{:?}", start.elapsed());
+
+    let second = receive_diagnostics(&mut receiver, 1).await?.remove(0);
+    assert!(unused(&second), "{second:#?}");
+    let complete = codes(&second);
+    assert!(
+        provisional.iter().all(|code| complete.contains(code)),
+        "{provisional:?} {complete:?}"
+    );
+    // The probes go on, but publish nothing while the database stays down.
+    let third = tokio::time::timeout(
+        Duration::from_secs(1),
+        receive_diagnostics(&mut receiver, 1),
+    );
+    assert!(third.await.is_err());
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// While the catalog loads again after a schema change, the client keeps the findings that the
+/// database gave: every publish has them, and completions still know the tables.
+#[pgls_test_utils::db_test]
+async fn a_reload_of_the_catalog_takes_no_findings_away(test_db: PgPool) -> Result<()> {
+    test_db
+        .execute("create table public.users (id int, name text);")
+        .await?;
+    let (mut server, mut receiver, reader) = server_of_database(&test_db).await?;
+    server
+        .open_document("select  from public.users;\nselect unknown from public.users;\n")
+        .await?;
+    let loaded = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    receive_diagnostics(&mut receiver, loaded.diagnostics_published).await?;
+
+    assert!(offers_name(&mut server).await?);
+    // The columns that completions offer in the select list.
+    async fn offers_name(server: &mut Server) -> Result<bool> {
+        let completions = server
+            .get_completion(CompletionParams {
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+                context: None,
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier {
+                        uri: Server::uri("document.sql"),
+                    },
+                    position: Position::new(0, 7),
+                },
+            })
+            .await?;
+        let Some(CompletionResponse::List(completions)) = completions else {
+            bail!("expected a list, got {completions:?}");
+        };
+        Ok(completions.items.iter().any(|item| item.label == "name"))
+    }
+
+    for scope in ["connections", "all"] {
+        let before = server.wait_until_idle(IDLE_TIMEOUT).await?;
+        server
+            .request::<_, ()>(
+                "pgls/invalidate_snapshot",
+                "_invalidate",
+                serde_json::json!({ "scope": scope }),
+            )
+            .await?;
+        assert!(offers_name(&mut server).await?);
+
+        let after = server.wait_until_idle(IDLE_TIMEOUT).await?;
+        let count = after.diagnostics_published - before.diagnostics_published;
+        assert!((1..=2).contains(&count), "{count}");
+        for published in receive_diagnostics(&mut receiver, count).await? {
+            assert!(
+                published.diagnostics.iter().any(is_database_backed),
+                "{published:#?}"
+            );
+        }
+    }
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// A server of `test_db` with its notifications, initialized and configured.
+async fn server_of_database(
+    test_db: &PgPool,
+) -> Result<(
+    Server,
+    Receiver<ServerNotification>,
+    tokio::task::JoinHandle<Result<()>>,
+)> {
+    let database = test_db.connect_options().get_database().map(String::from);
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let mut fs = MemoryFileSystem::default();
+    fs.insert(
+        Server::uri("postgres-language-server.jsonc")
+            .to_file_path()
+            .unwrap()
+            .into_owned(),
+        serde_json::to_string_pretty(&conf).unwrap(),
+    );
+    let (service, client) = ServerFactory::default()
+        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    server.initialize().await?;
+    server.initialized().await?;
+    server.load_configuration().await?;
+    Ok((server, receiver, reader))
+}
+
+/// The first load of the catalog refreshes a document at most once: a publish without the catalog
+/// and one with it, or only that one if the load was as fast as the run.
+#[pgls_test_utils::db_test]
+async fn the_catalog_refreshes_an_open_document_once(test_db: PgPool) -> Result<()> {
+    test_db
+        .execute("create table public.users (id int, name text);")
+        .await?;
+    let (mut server, mut receiver, reader) = server_of_database(&test_db).await?;
+
+    const DOCUMENTS: usize = 3;
+    for index in 0..DOCUMENTS {
+        server
+            .open_named_document(
+                "select unknown from public.users;\n",
+                Server::uri(&format!("{index}.sql")),
+                "sql",
+            )
+            .await?;
+    }
+    let idle = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    let published = receive_diagnostics(&mut receiver, idle.diagnostics_published).await?;
+    for index in 0..DOCUMENTS {
+        let uri = Server::uri(&format!("{index}.sql"));
+        let of_document: Vec<_> = published
+            .iter()
+            .filter(|params| params.uri == uri)
+            .collect();
+        assert!((1..=2).contains(&of_document.len()), "{of_document:#?}");
+        let last = of_document.last().unwrap();
+        assert!(last.diagnostics.iter().any(is_database_backed), "{last:#?}");
+    }
 
     server.shutdown().await?;
     reader.abort();

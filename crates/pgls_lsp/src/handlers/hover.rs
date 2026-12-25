@@ -1,4 +1,4 @@
-use pgls_workspace::{WorkspaceError, features::on_hover::OnHoverParams};
+use pgls_workspace::{WorkspaceError, catalog_wait, features::on_hover::OnHoverParams};
 use tower_lsp_server::ls_types::{self, MarkedString, MarkupContent};
 
 use crate::{
@@ -16,12 +16,13 @@ pub(crate) fn on_hover(
     let path = session.file_path(&url)?;
     let project_key = session.project_key(&path);
 
-    match session.workspace.on_hover(OnHoverParams {
+    let params = OnHoverParams {
         project_key,
         path,
         position: get_cursor_position(session, doc, position)?,
         generation: doc.generation,
-    }) {
+    };
+    match catalog_wait::without_waiting(|| session.workspace.on_hover(params)) {
         Ok(result) => {
             tracing::trace!("Found hover items: {:#?}", result);
 
@@ -41,7 +42,10 @@ pub(crate) fn on_hover(
             // Hover loads the schema of the database, which fails either because the database
             // can't be reached or because one of its queries fails, e.g. for a missing permission.
             WorkspaceError::DatabaseConnectionError(error) => {
-                let value = if error.is_connection_failure() {
+                let value = if error.is_loading() {
+                    session.load_catalog(&url);
+                    error.message().to_string()
+                } else if error.is_connection_failure() {
                     format!("Cannot connect to the database: {}", error.message())
                 } else {
                     format!("Cannot load the database schema: {}", error.message())

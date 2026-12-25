@@ -205,6 +205,24 @@ impl WorkspaceState {
         self.catalogs.status(key, now)
     }
 
+    /// The catalog of the connection of `key` for a request that doesn't wait for it, see
+    /// [`Catalogs::status_without_waiting`].
+    #[cfg(feature = "db")]
+    pub(super) fn catalog_without_waiting(
+        &self,
+        key: &ConnectionKey,
+        fingerprint: u64,
+    ) -> CatalogStatus {
+        self.catalogs.status_without_waiting(key, fingerprint)
+    }
+
+    /// The catalog of the connection of `key` from before a schema change, see
+    /// [`Catalogs::outdated`].
+    #[cfg(feature = "db")]
+    pub(super) fn outdated_catalog(&self, key: &ConnectionKey) -> Option<Arc<Snapshot>> {
+        self.catalogs.outdated(key)
+    }
+
     /// When a request at `now` may use the connection of `key` again, if it is backed off.
     #[cfg(feature = "db")]
     pub(super) fn retry_at(&self, key: &ConnectionKey, now: Duration) -> Option<Duration> {

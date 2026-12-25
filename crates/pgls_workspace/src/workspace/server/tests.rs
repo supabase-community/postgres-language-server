@@ -10211,6 +10211,7 @@ async fn test_editor_requests_use_document_snapshots(test_db: PgPool) {
         .map(|settings| settings.settings());
     let snapshot = workspace
         .database_snapshot(settings.unwrap(), workspace.now())
+        .0
         .expect("a database snapshot");
     let outdated = workspace.document(&path).expect("an open document");
     let request = workspace.editor_request(project_key, &path, settings, snapshot, &outdated);

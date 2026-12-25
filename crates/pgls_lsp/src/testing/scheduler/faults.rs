@@ -45,6 +45,7 @@ use pgls_fs::PgLSPath;
 use pgls_text_size::{TextRange, TextSize};
 use pgls_workspace::Workspace;
 use pgls_workspace::WorkspaceError;
+use pgls_workspace::catalog_wait;
 use pgls_workspace::features::code_actions::ExecuteStatementParams;
 use pgls_workspace::features::diagnostics::CheckDatabaseConnectionParams;
 use pgls_workspace::features::inlay_hints::PullInlayHintsParams;
@@ -61,6 +62,7 @@ use tower_lsp_server::ls_types::Uri;
 
 use super::{Choice, Event, Message, Request, Server, SplitMix64, Workspaces, World};
 use crate::session::document_path;
+use crate::session_state::{Found, Write};
 use crate::testing::simulation::{SNIPPETS, STATEMENTS};
 
 /// What the simulated databases answer, recorded by `record_the_simulated_database`.
@@ -570,7 +572,7 @@ impl Workspaces {
 
     /// The probe of the database of `uri`, as the session's: whether it is reachable, and when
     /// the workspace tries it again.
-    fn probe_with(live: &WorkspaceServer, fallback: ProjectKey, uri: &Uri) -> Event {
+    pub(super) fn probe_with(live: &WorkspaceServer, fallback: ProjectKey, uri: &Uri) -> Event {
         let project_key = Self::project_key(live, fallback, uri);
         let path = Some(PgLSPath::new(document_path(uri)));
         Event::probed(
@@ -579,23 +581,25 @@ impl Workspaces {
     }
 
     /// Reads the inlay hints of the whole document of `request`, pinned to its snapshot's
-    /// generation, as the handler does. Whether it answered without the database.
+    /// generation, as the handler does. `Some` if it answered without the database: whether its
+    /// catalog was still loading.
     fn read_with(
         live: &WorkspaceServer,
         fallback: ProjectKey,
         uri: &Uri,
         request: &Request,
-    ) -> bool {
+    ) -> Option<bool> {
         let generation = request.snapshot.as_ref().and_then(|doc| doc.generation);
         let text_len = TextSize::of(&*request.text);
         let project_key = Self::project_key(live, fallback, uri);
         let path = PgLSPath::new(document_path(uri));
-        let result = live.pull_inlay_hints(PullInlayHintsParams {
+        let params = PullInlayHintsParams {
             project_key,
             path: path.clone(),
             range: TextRange::new(TextSize::from(0), text_len),
             generation,
-        });
+        };
+        let result = catalog_wait::without_waiting(|| live.pull_inlay_hints(params));
         // I9 on the live workspace: a read pinned to the snapshot's generation reads the client's
         // text or nothing, also when the session changed the document while the read waited for
         // the database (#1503).
@@ -609,7 +613,10 @@ impl Workspaces {
                 "I9: a read pinned to the snapshot's generation read another text"
             );
         }
-        matches!(result, Err(WorkspaceError::DatabaseConnectionError(_)))
+        match result {
+            Err(WorkspaceError::DatabaseConnectionError(error)) => Some(error.is_loading()),
+            _ => None,
+        }
     }
 
     /// Executes the statement `sql` of `uri`.
@@ -630,13 +637,63 @@ impl Workspaces {
             slot: 0,
             run: 0,
             uri,
+            load_ahead: false,
         };
-        let (found, _) = analyse.execute(&**live, project_key);
-        let found = found.unwrap_or_default();
+        let _ = Self::probe_with(live, *key, &analyse.uri);
+        let found = analyse.execute(&**live, project_key);
         found
+            .diagnostics
+            .unwrap_or_default()
             .iter()
             .map(|diagnostic| diagnostic.description_text().to_string())
             .collect()
+    }
+
+    /// Checks that the provisional diagnostics `found` for `text`, the live workspace's of
+    /// document `doc`, are among those that a workspace with the catalog finds, so that no error
+    /// is shown that disappears when the catalog arrives. A run without the catalog does no I/O, so
+    /// the settings and the schemas are still those that it had.
+    fn check_provisional(&mut self, doc: usize, text: Option<&str>, found: &Found) {
+        let (Some(text), Some(found)) = (text, &found.diagnostics) else {
+            return;
+        };
+        self.fresh(doc, text, true);
+        let (scratch, fallback) = &self.scratch;
+        let uri = self.uris[doc].clone();
+        // The fresh diagnostics may have come from the cache.
+        Self::write(
+            scratch,
+            *fallback,
+            Write::Open {
+                uri: uri.clone(),
+                version: 0,
+                text: text.to_string(),
+            },
+        );
+        let _ = Self::probe_with(scratch, *fallback, &uri);
+        let project_key = Self::project_key(scratch, *fallback, &uri);
+        let analyse = crate::session_state::Analyse {
+            slot: 0,
+            run: 0,
+            uri,
+            load_ahead: false,
+        };
+        let complete = analyse.execute(&**scratch, project_key);
+        assert!(!complete.provisional && complete.diagnostics.is_some());
+        let mut complete: Vec<String> = complete
+            .diagnostics
+            .iter()
+            .flatten()
+            .map(|diagnostic| serde_json::to_string(diagnostic).unwrap())
+            .collect();
+        for diagnostic in found {
+            let diagnostic = serde_json::to_string(diagnostic).unwrap();
+            let at = complete.iter().position(|complete| *complete == diagnostic);
+            let at = at.unwrap_or_else(|| {
+                panic!("the catalog retracts a provisional diagnostic of {text:?}: {diagnostic}")
+            });
+            complete.swap_remove(at);
+        }
     }
 
     pub(super) fn probe(&self, uri: &Uri) -> Event {
@@ -644,7 +701,7 @@ impl Workspaces {
         Self::probe_with(live, *key, uri)
     }
 
-    pub(super) fn read(&self, request: &Request) -> bool {
+    pub(super) fn read(&self, request: &Request) -> Option<bool> {
         let (live, key) = self.live.as_ref().unwrap();
         Self::read_with(live, *key, &self.uris[request.doc], request)
     }
@@ -682,12 +739,19 @@ impl World {
         );
         self.probed = reachable;
         self.unrefreshed[doc] |= !reachable;
+        // Provisional diagnostics are completed once, also if the database can't be reached.
+        let provisional = std::mem::take(&mut self.provisional[doc]);
         for checked in self.step(probed, workspaces) {
             assert!(
-                checked == doc && reachable && self.unrefreshed[doc],
+                checked == doc
+                    && if reachable {
+                        self.unrefreshed[doc]
+                    } else {
+                        provisional
+                    },
                 "#1692: the probe of document {doc} checked document {checked} again"
             );
-            self.unrefreshed[doc] = false;
+            self.unrefreshed[doc] &= !reachable;
         }
         self.check_refreshed(doc);
     }
@@ -697,10 +761,12 @@ impl World {
         request.read(self.workspace[request.doc].as_ref()).is_some()
     }
 
-    /// A request answered, without the database if `without_database`.
-    pub(super) fn read_with(&mut self, request: &Request, without_database: bool) {
-        if without_database {
-            self.send(Message::AnsweredWithoutDatabase { doc: request.doc });
+    /// A request answered, without the database if `without_database`, see
+    /// [`Workspaces::read_with`].
+    pub(super) fn read_with(&mut self, request: &Request, without_database: Option<bool>) {
+        if let Some(loading) = without_database {
+            let doc = request.doc;
+            self.send(Message::AnsweredWithoutDatabase { doc, loading });
         }
     }
 
@@ -870,9 +936,16 @@ impl Walk {
             Choice::Execute(index) => {
                 let analyse = self.world.lock().runs.remove(index).0;
                 let project_key = Workspaces::project_key(&workspace, fallback, &analyse.uri);
-                let result = analyse.execute(&*workspace, project_key);
+                let found = analyse.execute(&*workspace, project_key);
                 let mut workspaces = self.workspaces.lock();
-                workspaces.results.push(result);
+                // With the catalog from before a schema change, they are what the client shows.
+                if found.provisional && found.without_database {
+                    let world = self.world.lock();
+                    let doc = workspaces.doc(&analyse.uri);
+                    let text = world.workspace[doc].as_ref().map(|(_, text)| text.clone());
+                    workspaces.check_provisional(doc, text.as_deref(), &found);
+                }
+                workspaces.results.push(found);
                 let result = workspaces.results.len() - 1;
                 self.world.lock().runs.push((analyse, Some(result)));
             }

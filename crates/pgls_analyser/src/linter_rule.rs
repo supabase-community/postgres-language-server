@@ -71,6 +71,8 @@ pub struct LinterDiagnostic {
     #[advice]
     pub(crate) rule_advice: RuleAdvice,
     pub(crate) fix: Option<RuleFix>,
+    /// See [`Self::needs_database`].
+    pub(crate) needs_database: bool,
 }
 
 /// A change to the source that fixes the issue reported by a diagnostic.
@@ -273,6 +275,13 @@ pub(crate) struct Detail {
 }
 
 impl LinterDiagnostic {
+    /// Whether the rule asked for something that only the database snapshot knows, and the
+    /// analysis had none: with a snapshot, the rule may not report this. Set by the registry, see
+    /// [`crate::LinterRuleContext::needed_database`].
+    pub fn needs_database(&self) -> bool {
+        self.needs_database
+    }
+
     /// Creates a new [`LinterDiagnostic`] with a severity and title that will be
     /// used in a builder-like way to modify labels.
     pub fn new(category: &'static Category, span: Option<TextRange>, title: impl Display) -> Self {
@@ -284,6 +293,7 @@ impl LinterDiagnostic {
             tags: DiagnosticTags::empty(),
             rule_advice: RuleAdvice::default(),
             fix: None,
+            needs_database: false,
         }
     }
 

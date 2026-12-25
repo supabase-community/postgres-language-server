@@ -488,6 +488,25 @@ macro_rules! workspace_method {
     ( $builder:ident, close_file($params:ty) ) => {
         workspace_method!($builder, @write close_file($params));
     };
+    // What the documents show is from the old catalog: they are checked again, which loads the new
+    // one, as after the command `pgls.invalidateSnapshot`.
+    ( $builder:ident, invalidate_snapshot($params:ty) ) => {
+        $builder = $builder.custom_method(
+            "pgls/invalidate_snapshot",
+            |server: &LSPServer, params: $params| {
+                tracing::info!("Received request: invalidate_snapshot");
+                let session = Arc::clone(&server.session);
+                async move {
+                    session
+                        .workspace
+                        .invalidate_snapshot(params)
+                        .map_err(into_lsp_error)?;
+                    session.send(Event::Refresh.into()).await;
+                    LspResult::Ok(())
+                }
+            },
+        );
+    };
     // The methods that write documents go through the session's task, see `Session::write_file`.
     ( $builder:ident, @write $method:ident($params:ty) ) => {
         $builder = $builder.custom_method(

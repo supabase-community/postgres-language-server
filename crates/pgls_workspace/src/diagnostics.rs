@@ -267,6 +267,9 @@ pub struct DatabaseConnectionError {
     /// the reconnect backoff.
     #[serde(default)]
     pub(crate) connection_failure: bool,
+    /// See [`Self::is_loading`].
+    #[serde(default)]
+    pub(crate) loading: bool,
 }
 
 impl DatabaseConnectionError {
@@ -280,6 +283,23 @@ impl DatabaseConnectionError {
     pub fn is_connection_failure(&self) -> bool {
         self.connection_failure
     }
+
+    /// Whether nothing failed, but the catalog of the database is still loading, and the request
+    /// didn't wait for it or not that long, see [`crate::catalog_wait`].
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    /// The error of a request that got no catalog because it's still loading.
+    #[cfg(feature = "db")]
+    pub(crate) fn still_loading() -> Self {
+        Self {
+            message: "The database schema is still loading.".to_string(),
+            code: None,
+            connection_failure: false,
+            loading: true,
+        }
+    }
 }
 
 #[cfg(feature = "db")]
@@ -292,12 +312,14 @@ impl From<sqlx::Error> for WorkspaceError {
                 message: db_err.message().to_string(),
                 code: db_err.code().map(|c| c.to_string()),
                 connection_failure,
+                loading: false,
             })
         } else {
             Self::DatabaseConnectionError(DatabaseConnectionError {
                 message: err.to_string(),
                 code: None,
                 connection_failure,
+                loading: false,
             })
         }
     }

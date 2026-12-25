@@ -4,6 +4,7 @@ use pgls_console::Console;
 use pgls_fs::{FileSystem, OsFileSystem};
 
 pub mod cancellation;
+pub mod catalog_wait;
 pub mod configuration;
 pub mod diagnostics;
 pub mod features;

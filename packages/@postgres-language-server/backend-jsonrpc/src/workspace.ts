@@ -34,6 +34,10 @@ export type RuleCategory = "Lint";
 export interface PullDiagnosticsResult {
   diagnostics: Diagnostic[];
   /**
+   * Whether the catalog of the database is still loading, see [`crate::catalog_wait`]. After a schema change, the diagnostics are those with the catalog from before it. Otherwise (`without_database`) they are only those that are the same with any catalog, and a pull once it's loaded has these and more.
+   */
+  provisional: boolean;
+  /**
    * How many diagnostics `max_diagnostics` left out.
    */
   skipped_diagnostics: number;
@@ -425,6 +429,10 @@ export interface CheckDatabaseConnectionResult {
    */
   errors: string[];
   /**
+   * Whether another request still loads the catalog of a database, for longer than the check waited. It's one of the errors, but says nothing about the connection.
+   */
+  loading: boolean;
+  /**
    * In how many milliseconds the first of the databases that can't be used is tried again, if they are backed off. A check before then finds them unusable without connecting.
    */
   retry_after_ms?: number;
@@ -442,6 +450,10 @@ export interface CodeActionsParams {
 }
 export interface CodeActionsResult {
   actions: CodeAction[];
+  /**
+   * Whether the catalog of the database is still loading, so that the actions that need it are missing, see [`crate::catalog_wait`].
+   */
+  provisional: boolean;
 }
 export interface CodeAction {
   disabled_reason?: string;
@@ -559,6 +571,10 @@ export interface GetCompletionsParams {
 }
 export interface CompletionsResult {
   items: CompletionItem[];
+  /**
+   * Whether the catalog of the database is still loading, so that the items are those from before a schema change, or only the keywords and what the file itself creates, see [`crate::catalog_wait`].
+   */
+  provisional: boolean;
 }
 export interface CompletionItem {
   completion_text?: CompletionText;
