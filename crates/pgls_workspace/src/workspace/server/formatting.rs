@@ -17,7 +17,7 @@ use pgls_templating::Template;
 use super::{StatementId, document::Document, sql_function};
 use crate::{
     WorkspaceError,
-    diagnostics::PlpgsqlBodyLeftAsWritten,
+    diagnostics::{PlpgsqlBodyLeftAsWritten, RestOfFileLeftAsWritten},
     features::format::{PullFormattingResult, StatementFormatResult},
     settings::FormatterSettings,
 };
@@ -151,6 +151,7 @@ pub(super) fn format_document(
         // Formatting a range leaves everything outside its statements as written.
         collapses_blank_lines: range.is_none(),
         as_written_until: 0,
+        rest_as_written: None,
         ends_in_block_comment: false,
     };
 
@@ -363,6 +364,21 @@ pub(super) fn format_document(
         }
     }
 
+    // Nothing to say if the COPY ends the file.
+    if let Some((copy, reason)) = gaps.rest_as_written
+        && source
+            .get(usize::from(copy.end())..)
+            .is_some_and(|rest| !rest.trim().is_empty())
+    {
+        diagnostics.push(SDiagnostic::new(
+            pgls_diagnostics::Error::from(RestOfFileLeftAsWritten {
+                reason: reason.to_string(),
+            })
+            .with_file_path(path)
+            .with_file_span(copy),
+        ));
+    }
+
     Some(PullFormattingResult {
         original: doc.get_document_content().to_string(),
         formatted: formatted_output,
@@ -398,11 +414,24 @@ struct Gaps<'a> {
     /// the rest of the statement data. Data without a `\.` line runs to the end of the file:
     /// then this is `usize::MAX`.
     as_written_until: usize,
+    /// The COPY after which the rest of the file stays as written, and why.
+    rest_as_written: Option<(TextRange, &'static str)>,
     /// Whether the text written last ends in a block comment, which may be unterminated.
     ends_in_block_comment: bool,
 }
 
 impl Gaps<'_> {
+    const NO_COPY_END: &'static str =
+        "no `\\.` line ends the data of the COPY, so psql reads the rest of the file as data";
+    const COPY_BEFORE_DATA: &'static str =
+        "the COPY comes before the data of another one, so psql reads its data after that";
+
+    /// Keeps the file as written from `copy` to its end.
+    fn keep_rest(&mut self, copy: TextRange, reason: &'static str) {
+        self.as_written_until = usize::MAX;
+        self.rest_as_written.get_or_insert((copy, reason));
+    }
+
     /// Keeps the text between the statement at `range` and the next one as written. No `;` ends
     /// the statement, so to Postgres the text is inside of it, also if it doesn't parse and the
     /// splitter cut it at a blank line, see [`Document::terminator`].
@@ -426,12 +455,13 @@ impl Gaps<'_> {
         let next = self
             .copy_data
             .partition_point(|data| data.start() < copy.end());
-        self.as_written_until = match self.copy_data.get(next) {
-            Some(data) if usize::from(copy.start()) >= self.as_written_until => {
-                usize::from(data.start())
+        match self.copy_data.get(next) {
+            None => self.keep_rest(copy, Self::NO_COPY_END),
+            Some(_) if usize::from(copy.start()) < self.as_written_until => {
+                self.keep_rest(copy, Self::COPY_BEFORE_DATA)
             }
-            _ => usize::MAX,
-        };
+            Some(data) => self.as_written_until = usize::from(data.start()),
+        }
     }
 
     /// Writes the text from `from` to `to`, which is outside the statements, with at most one
@@ -480,8 +510,12 @@ impl Gaps<'_> {
                 && pgls_lexer::Lexer::reads_copy_data(text)
             {
                 // The rest of the file is its data.
-                self.as_written_until = usize::MAX;
-                end = from + usize::from(lexed.range(idx).end());
+                let copy = lexed.range(idx);
+                end = from + usize::from(copy.end());
+                // `from` is an offset in the file, whose length fits.
+                if let Ok(from) = TextSize::try_from(from) {
+                    self.keep_rest(copy + from, Self::NO_COPY_END);
+                }
                 break;
             }
         }

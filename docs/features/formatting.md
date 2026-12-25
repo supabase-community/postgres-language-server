@@ -8,6 +8,7 @@ The formatter changes whitespace, line breaks, the case of keywords, types and c
 
 - Schema qualifiers stay as written, `pg_catalog.` included.
 - Function and `DO` bodies are always dollar-quoted with `$$` (or `$body$` when the body contains `$$`), whatever quotes they were written with. `language sql` and `language plpgsql` bodies are reformatted unless `skipFnBodies` is set; other bodies are kept byte for byte. A PL/pgSQL body stays as written when it has a comment outside its SQL, a compiler option such as `#variable_conflict`, or an `ALIAS` declaration, and whenever the formatted body would not compile to the same function.
+- The data after a `COPY … FROM STDIN` is kept byte for byte, up to its `\.` line. Without one, psql reads the rest of the file as data, so it stays as written and an information says so.
 - String literals are kept as written.
 - Function signatures keep their argument names and modes, in `ALTER FUNCTION`, `GRANT` and `DROP` as well.
 - Identifiers that need quotes keep them: mixed case, reserved words such as `"user"`, and special characters.

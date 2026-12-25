@@ -15,6 +15,7 @@ const FORMATTED_PATH: &str = "tests/fixtures/format/formatted.sql";
 const UNFORMATTED_PATH: &str = "tests/fixtures/format/unformatted.sql";
 const BLANK_LINES_PATH: &str = "tests/fixtures/format/blank_lines.sql";
 const THREE_UNFORMATTED_PATH: &str = "tests/fixtures/format/three_unformatted.sql";
+const REST_LEFT_AS_WRITTEN_PATH: &str = "tests/fixtures/format/rest_left_as_written.sql";
 const PLPGSQL_LEFT_AS_WRITTEN_PATH: &str = "tests/fixtures/format/plpgsql_left_as_written.sql";
 
 #[test]
@@ -349,6 +350,16 @@ fn format_without_write_says_why_a_plpgsql_body_is_left_as_written_snapshot() {
 }
 
 /// With `--skip-errors`, a file with a syntax error is left as it is, and doesn't fail the run.
+/// An information, so the exit code is that of a formatted file.
+#[test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "snapshot expectations only validated on unix-like platforms"
+)]
+fn format_without_write_says_why_the_rest_of_a_file_is_left_as_written_snapshot() {
+    assert_snapshot!(run_format(&[REST_LEFT_AS_WRITTEN_PATH]));
+}
+
 #[test]
 fn format_write_skip_errors_leaves_files_with_syntax_errors() {
     let content = "SELECT a,b FROM t;\nselect from where;\n";
