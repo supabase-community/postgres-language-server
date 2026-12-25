@@ -10763,6 +10763,57 @@ async fn test_pull_db_diagnostics_pglinter_not_installed(test_db: PgPool) {
     );
 }
 
+/// Splinter alone runs on one connection: the database snapshot, which only pglinter needs, isn't
+/// loaded.
+#[pgls_test_utils::db_test]
+async fn test_pull_db_diagnostics_runs_splinter_on_one_connection(test_db: PgPool) {
+    test_db
+        .execute("create table public.no_primary_key (name text);")
+        .await
+        .expect("Unable to set up the database");
+    let (workspace, project_key) = get_test_workspace_with_database(&test_db);
+
+    let categories = workspace.db_diagnostic_categories(project_key);
+
+    assert_eq!(categories, ["splinter/performance/noPrimaryKey"]);
+    let connections: Vec<_> = workspace
+        .database
+        .cached_pools()
+        .iter()
+        .map(|pools| (pools.pool.size(), pools.statement_pool.size()))
+        .collect();
+    assert_eq!(connections, [(1, 0)]);
+}
+
+/// With every rule off, the database linting doesn't use the database, so one that can't be
+/// reached is no error.
+#[test]
+fn test_pull_db_diagnostics_without_rules_skips_the_database() {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(
+        serde_json::from_value(serde_json::json!({
+            "db": { "connectionString": "postgres://x:x@127.0.0.1:1/none", "connTimeoutSecs": 1 },
+            "splinter": {
+                "rules": { "performance": { "all": false }, "security": { "all": false } }
+            },
+            "pglinter": {
+                "enabled": true,
+                "rules": {
+                    "base": { "all": false },
+                    "cluster": { "all": false },
+                    "schema": { "all": false }
+                }
+            }
+        }))
+        .expect("a valid configuration"),
+    );
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+
+    assert!(workspace.db_diagnostic_categories(project_key).is_empty());
+    assert_eq!(workspace.database.pool_count(), 0);
+}
+
 /// A file open in a workspace connected to the test database, for go to definition and find
 /// references.
 struct NavigationFile {

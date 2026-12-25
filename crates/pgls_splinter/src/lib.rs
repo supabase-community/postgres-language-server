@@ -6,18 +6,19 @@ pub mod rule;
 pub mod rules;
 
 use pgls_analyse::{AnalysisFilter, RegistryVisitor, RuleMeta};
-use pgls_catalog::Snapshot;
 use pgls_configuration::splinter::SplinterConfiguration;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 
 pub use diagnostics::{SplinterAdvices, SplinterDiagnostic};
 pub use query::SplinterQueryResult;
 pub use rule::SplinterRule;
 
+/// The roles of a Supabase project. The rules that require Supabase only run if all of them exist.
+const SUPABASE_ROLES: [&str; 3] = ["anon", "authenticated", "service_role"];
+
 #[derive(Debug)]
 pub struct SplinterParams<'a> {
     pub conn: &'a PgPool,
-    pub snapshot: Option<&'a Snapshot>,
     /// Optional splinter configuration for global and per-rule database object filtering
     pub config: Option<&'a SplinterConfiguration>,
 }
@@ -48,39 +49,58 @@ impl<'a> RegistryVisitor for SplinterRuleCollector<'a> {
     }
 }
 
-pub async fn run_splinter(
-    params: SplinterParams<'_>,
-    filter: &AnalysisFilter<'_>,
-) -> Result<Vec<SplinterDiagnostic>, sqlx::Error> {
-    // Use visitor pattern to collect enabled rules
+fn collect_enabled_rules(filter: &AnalysisFilter<'_>) -> Vec<String> {
     let mut collector = SplinterRuleCollector {
         filter,
         enabled_rules: Vec::new(),
     };
     crate::registry::visit_registry(&mut collector);
+    collector.enabled_rules
+}
 
-    // If no rules are enabled, return early
-    if collector.enabled_rules.is_empty() {
+/// Whether `filter` selects any rule, so whether [`run_splinter`] uses the database.
+pub fn has_enabled_rules(filter: &AnalysisFilter<'_>) -> bool {
+    !collect_enabled_rules(filter).is_empty()
+}
+
+/// Whether all roles of `names`, which are distinct, exist.
+async fn roles_exist(conn: &mut PgConnection, names: &[&str]) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select count(*) = cardinality($1) from pg_catalog.pg_roles where rolname = any($1)",
+    )
+    .bind(names)
+    .fetch_one(conn)
+    .await
+}
+
+pub async fn run_splinter(
+    params: SplinterParams<'_>,
+    filter: &AnalysisFilter<'_>,
+) -> Result<Vec<SplinterDiagnostic>, sqlx::Error> {
+    let enabled_rules = collect_enabled_rules(filter);
+
+    // If no rules are enabled, return before using the database
+    if enabled_rules.is_empty() {
         return Ok(Vec::new());
     }
 
-    // Check if Supabase roles exist (anon, authenticated, service_role)
-    let has_supabase_roles = params.snapshot.is_some_and(|cache| {
-        let required_roles = ["anon", "authenticated", "service_role"];
-        required_roles.iter().all(|role_name| {
-            cache
-                .roles
-                .iter()
-                .any(|role| role.name.as_str() == *role_name)
-        })
-    });
+    // The role check runs in the transaction of the rules: on the pool it could open a second
+    // connection, which fails for a role that is limited to one.
+    let mut tx = params.conn.begin().await?;
+
+    // Set search path as done in the original implementation
+    sqlx::query("set local search_path = ''")
+        .execute(&mut *tx)
+        .await?;
+
+    let has_supabase_roles = roles_exist(&mut tx, &SUPABASE_ROLES).await?;
 
     // Build dynamic SQL query from enabled rules
     // Filter out Supabase-specific rules if Supabase roles don't exist
     // SQL content is embedded at compile time using include_str! for performance
     let mut sql_queries = Vec::new();
 
-    for rule_name in &collector.enabled_rules {
+    for rule_name in &enabled_rules {
         // Skip Supabase-specific rules if Supabase roles don't exist
         if !has_supabase_roles
             && let Some(metadata) = crate::registry::get_rule_metadata(rule_name)
@@ -122,13 +142,6 @@ pub async fn run_splinter(
     );
 
     // Execute the combined query
-    let mut tx = params.conn.begin().await?;
-
-    // Set search path as done in the original implementation
-    sqlx::query("set local search_path = ''")
-        .execute(&mut *tx)
-        .await?;
-
     let results = sqlx::query_as::<_, SplinterQueryResult>(sqlx::AssertSqlSafe(combined_sql))
         .fetch_all(&mut *tx)
         .await?;
@@ -191,4 +204,28 @@ pub async fn run_splinter(
     }
 
     Ok(diagnostics)
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::PgPool;
+
+    use super::{SUPABASE_ROLES, roles_exist};
+
+    /// Roles are shared by all databases of the cluster, so this creates none: the migrations of
+    /// the test database create the Supabase roles, and nothing creates the `pgls_missing_*` ones.
+    #[pgls_test_utils::db_test]
+    async fn roles_exist_only_if_all_do(test_db: PgPool) {
+        let mut conn = test_db.acquire().await.expect("a connection");
+        for (names, expected) in [
+            (&SUPABASE_ROLES[..], true),
+            (&["anon", "authenticated", "pgls_missing_1"], false),
+            // Names are case-sensitive.
+            (&["anon", "authenticated", "Service_Role"], false),
+            (&["pgls_missing_1", "pgls_missing_2"], false),
+        ] {
+            let exist = roles_exist(&mut conn, names).await.expect("the roles");
+            assert_eq!(exist, expected, "{names:?}");
+        }
+    }
 }
