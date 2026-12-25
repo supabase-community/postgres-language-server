@@ -580,7 +580,17 @@ jobs:
       # artifact, so that a snapshot of a Postgres major the developer doesn't run can be updated
       # from it, like `plpgsql_function_rules_<major>`.
       - name: Run tests
-        run: cargo nextest run --workspace --profile ci
+        id: tests
+        run: cargo nextest run --workspace --profile ci -E 'not binary_id(pgls_analyser::rules_tests)'
+        env:
+          INSTA_UPDATE: new
+
+      # The ~740 rule specs share one catalog snapshot, loaded once per process. nextest runs every test in a
+      # process of its own, so each loaded the snapshot again: a quarter of the time of all tests. With
+      # `--workspace`, so that it builds with the same features as nextest and compiles nothing again.
+      - name: Run the rule specs
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        run: cargo test --workspace --test rules_tests
         env:
           INSTA_UPDATE: new
 
