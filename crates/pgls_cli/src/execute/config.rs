@@ -14,6 +14,7 @@ pub(crate) struct ExecutionConfig {
     /// How the diagnostics are reported, if the traversal may render them for the terminal
     /// reporter as it goes.
     report: Option<ReportConfig>,
+    connection_check: ConnectionCheck,
 }
 
 impl ExecutionConfig {
@@ -24,6 +25,7 @@ impl ExecutionConfig {
             vcs_targeted: targets.is_vcs(),
             skip_errors: false,
             report: None,
+            connection_check: ConnectionCheck::Never,
         }
     }
 
@@ -37,6 +39,21 @@ impl ExecutionConfig {
     pub(crate) fn with_report_config(mut self, report: ReportConfig) -> Self {
         self.report = Some(report);
         self
+    }
+
+    pub(crate) fn with_connection_check(mut self, connection_check: ConnectionCheck) -> Self {
+        self.connection_check = connection_check;
+        self
+    }
+
+    /// Whether to check the database connection before handling the files, of which there are
+    /// some with `has_files`.
+    pub(crate) fn checks_connection(&self, has_files: bool) -> bool {
+        match self.connection_check {
+            ConnectionCheck::Never => false,
+            ConnectionCheck::WithFiles => has_files,
+            ConnectionCheck::Always => true,
+        }
     }
 
     pub(crate) fn report_config(&self) -> Option<&ReportConfig> {
@@ -69,6 +86,15 @@ impl ExecutionConfig {
     pub(crate) fn is_vcs_targeted(&self) -> bool {
         self.vcs_targeted
     }
+}
+
+/// When a run checks the database connection, which loads the schema of the whole database.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ConnectionCheck {
+    Never,
+    /// Only if there is a file to process.
+    WithFiles,
+    Always,
 }
 
 #[derive(Debug, Clone)]

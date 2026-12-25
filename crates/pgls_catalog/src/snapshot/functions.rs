@@ -259,9 +259,11 @@ impl SnapshotItem for Function {
 
 #[cfg(all(test, feature = "db"))]
 mod tests {
+    use sqlx::postgres::PgPoolOptions;
     use sqlx::{Executor, PgPool};
 
-    use crate::snapshot::{Behavior, Snapshot, functions::ProcKind};
+    use super::Function;
+    use crate::snapshot::{Behavior, Snapshot, SnapshotItem, functions::ProcKind};
 
     #[pgls_test_utils::db_test]
     async fn loads(pool: PgPool) {
@@ -365,5 +367,54 @@ mod tests {
         assert_eq!(state_fn.args.args.len(), 3);
         let arg_names: Vec<_> = state_fn.args.args.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(arg_names, &["state", "value", "separator"]);
+    }
+
+    /// A cost over `jit_above_cost`, 100,000 by default, makes Postgres compile the query on
+    /// every load, which takes longer than running it.
+    #[pgls_test_utils::db_test]
+    async fn estimated_cost_stays_far_below_the_jit_threshold(pool: PgPool) {
+        const TOTAL_COST_MAX: f64 = 20_000.0;
+
+        let plan: serde_json::Value = sqlx::query_scalar(concat!(
+            "explain (format json) ",
+            include_str!("queries/functions.sql")
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let cost = plan
+            .pointer("/0/Plan/Total Cost")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap();
+        assert!(cost < TOTAL_COST_MAX, "estimated cost is {cost}");
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn arguments_keep_their_order_without_hash_aggregates(pool: PgPool) {
+        pool.execute(
+            "create function outbetween(
+               a int, out o int, b int default 1, inout p int default 2, c int default 3
+             ) language sql as 'select 1, 2';",
+        )
+        .await
+        .unwrap();
+
+        let options = pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .options([("enable_hashagg", "off")]);
+        let sorting_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let functions = Function::load(&sorting_pool).await.unwrap();
+        sorting_pool.close().await;
+
+        let function = functions.iter().find(|f| f.name == "outbetween").unwrap();
+        let names: Vec<_> = function.args.args.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["a", "o", "b", "p", "c"]);
     }
 }
