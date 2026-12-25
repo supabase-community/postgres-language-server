@@ -43,7 +43,6 @@ pgls_walk               = { workspace = true, features = ["testing"] }
 rayon                   = { workspace = true }
 serde_json              = { workspace = true }
 sqlx                    = { workspace = true }
-termcolor               = { workspace = true }
 tokio                   = { workspace = true }
 
 [lints]

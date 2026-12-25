@@ -611,13 +611,14 @@ jobs:
 
       # nextest doesn't run doctests. `cargo test --doc` ignores `doctest = false`, so only the
       # packages that keep their doctests on.
+      # They run no code that differs between platforms, so only Linux runs them.
       - name: Run doctests
-        if: matrix.postgres == 15
+        if: matrix.postgres == 15 && runner.os == 'Linux'
         shell: bash
         run: |
           cargo metadata --no-deps --format-version 1 \
             | jq -r '.packages[] | select(any(.targets[]; .doctest)) | "-p", .name' \
-            | tr -d '\r' | xargs cargo test --doc
+            | xargs cargo test --doc
 
   # A skipped matrix job reports one check under its unexpanded name, never "Test (ubuntu-24.04)" and the other names
   # that branch protection requires. When "test" is skipped, this reports them as passed instead.

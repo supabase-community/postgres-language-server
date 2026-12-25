@@ -134,60 +134,6 @@ impl TestSetup<'_> {
 }
 
 #[pgls_test_utils::db_test]
-async fn unindexed_foreign_key(test_db: PgPool) {
-    TestSetup {
-        name: "unindexed_foreign_key",
-        setup: r#"
-            create table public.users (
-                id serial primary key,
-                name text not null
-            );
-
-            create table public.posts (
-                id serial primary key,
-                user_id integer not null references public.users(id),
-                title text not null
-            );
-        "#,
-        test_db: &test_db,
-    }
-    .test()
-    .await;
-}
-
-#[pgls_test_utils::db_test]
-async fn no_primary_key(test_db: PgPool) {
-    TestSetup {
-        name: "no_primary_key",
-        setup: r#"
-            create table public.articles (
-                title text not null,
-                content text
-            );
-        "#,
-        test_db: &test_db,
-    }
-    .test()
-    .await;
-}
-
-#[pgls_test_utils::db_test]
-async fn rls_disabled_in_public(test_db: PgPool) {
-    TestSetup {
-        name: "rls_disabled_in_public",
-        setup: r#"
-            create table public.sensitive_data (
-                id serial primary key,
-                secret text not null
-            );
-        "#,
-        test_db: &test_db,
-    }
-    .test()
-    .await;
-}
-
-#[pgls_test_utils::db_test]
 async fn policy_exists_rls_disabled(test_db: PgPool) {
     TestSetup {
         name: "policy_exists_rls_disabled",

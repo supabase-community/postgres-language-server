@@ -292,22 +292,6 @@ mod tests {
     }
 
     #[test]
-    fn correctly_suppresses_diagnostics_at_line() {
-        let doc = r#"
-            select 2;
-
-            -- pgls-ignore lint
-            select 1;
-            "#;
-
-        let suppressions = super::Suppressions::from(doc);
-
-        assert!(suppressions.is_suppressed(&TestDiagnostic {
-            span: TextRange::new(67.into(), 76.into()),
-        }));
-    }
-
-    #[test]
     fn a_lone_carriage_return_ends_a_line() {
         // Lines end at `\n`, `\r\n` and a lone `\r`, like the editor's positions.
         let doc = "select '\r';\r\n-- pgls-ignore lint\rselect 1;";

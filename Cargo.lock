@@ -1987,7 +1987,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
- "termcolor",
  "tokio",
 ]
 

@@ -100,7 +100,8 @@ async fn dblint_without_pglinter_configuration_skips_pglinter(test_db: PgPool) {
     let url = get_database_url(&test_db);
     let output = cargo_bin_cmd!("postgres-language-server")
         .current_dir(directory.path())
-        .args(["dblint", "--connection-string", &url, "--log-level", "none"])
+        .args(["dblint", "--connection-string", &url, CONN_TIMEOUT])
+        .args(["--log-level", "none"])
         .output()
         .expect("failed to run CLI");
     let output = format!(
@@ -137,9 +138,14 @@ fn dblint_no_database_snapshot() {
     assert_snapshot!(normalized);
 }
 
+/// How long the CLI waits for a connection. The default of 10 seconds is too short on a loaded
+/// machine.
+const CONN_TIMEOUT: &str = "--conn-timeout-secs=120";
+
 fn run_dblint(url: &str, args: &[&str]) -> String {
     let mut cmd = cargo_bin_cmd!("postgres-language-server");
-    let mut full_args = vec!["dblint", "--connection-string", url, "--log-level", "none"];
+    let mut full_args = vec!["dblint", "--connection-string", url, CONN_TIMEOUT];
+    full_args.extend_from_slice(&["--log-level", "none"]);
     full_args.extend_from_slice(args);
 
     let output = cmd.args(full_args).output().expect("failed to run CLI");

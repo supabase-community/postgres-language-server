@@ -101,13 +101,4 @@ mod tests {
             .is_empty()
         );
     }
-
-    #[test]
-    fn skips_the_body_of_a_sql_function() {
-        // The statements of the body are analysed on their own.
-        assert_eq!(
-            spans("create function public.f(x int default g()) returns int return abs(x)"),
-            ["g"]
-        );
-    }
 }

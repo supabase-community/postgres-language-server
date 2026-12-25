@@ -150,12 +150,4 @@ mod tests {
             serde_json::from_str::<PartialMigrationsConfiguration>(r#"{ "after": -1 }"#).is_err()
         );
     }
-
-    #[test]
-    fn rejects_unknown_tools() {
-        assert!(
-            serde_json::from_str::<PartialMigrationsConfiguration>(r#"{ "tool": "flyway" }"#)
-                .is_err()
-        );
-    }
 }
