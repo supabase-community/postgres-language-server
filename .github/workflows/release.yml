@@ -124,7 +124,7 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-22.04, runner: blacksmith-8vcpu-ubuntu-2204 }
-          - { os: ubuntu-24.04-arm, runner: blacksmith-8vcpu-ubuntu-2404-arm }
+          - { os: ubuntu-24.04-arm, runner: blacksmith-16vcpu-ubuntu-2404-arm }
           - { os: macos-15, runner: blacksmith-6vcpu-macos-15 }
           - { os: windows-2025, runner: blacksmith-16vcpu-windows-2025 }
     runs-on: ${{ matrix.runner }}
