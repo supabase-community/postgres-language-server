@@ -93,6 +93,7 @@ fn check_database_connection(session: &CliSession) -> Result<Vec<Error>, CliDiag
         .workspace()
         .check_database_connection(CheckDatabaseConnectionParams {
             project_key: session.project_key(),
+            path: None,
         })?;
     Ok(result
         .errors

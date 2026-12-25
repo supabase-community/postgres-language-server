@@ -568,11 +568,14 @@ impl Workspaces {
         self.faults().version += 1;
     }
 
-    /// The probe of the database of `uri`, as the session's: whether every connection of its
-    /// project is reachable, and when the workspace tries them again.
+    /// The probe of the database of `uri`, as the session's: whether it is reachable, and when
+    /// the workspace tries it again.
     fn probe_with(live: &WorkspaceServer, fallback: ProjectKey, uri: &Uri) -> Event {
         let project_key = Self::project_key(live, fallback, uri);
-        Event::probed(live.check_database_connection(CheckDatabaseConnectionParams { project_key }))
+        let path = Some(PgLSPath::new(document_path(uri)));
+        Event::probed(
+            live.check_database_connection(CheckDatabaseConnectionParams { project_key, path }),
+        )
     }
 
     /// Reads the inlay hints of the whole document of `request`, pinned to its snapshot's
@@ -1072,6 +1075,63 @@ mod tests {
         for seed in seeds {
             Walk::run_seed(seed, DOCUMENTS, STEPS, SETTLE_EVERY);
         }
+    }
+
+    /// The databases of two folders of a project are down, and only one comes back: the document
+    /// of that folder is checked again when the backoff ends, although the other database is
+    /// still down. A probe of every database of the project found the document's unreachable
+    /// for as long as any was.
+    #[test]
+    fn a_document_is_checked_again_while_another_database_is_down() {
+        let picker = Picker::Bytes {
+            bytes: Vec::new(),
+            at: 0,
+        };
+        // Document 0 is in the folder of the first project, document 1 in its nested folder.
+        let walk = Walk::new(2, picker);
+        walk.interleaving.store(false, Ordering::Relaxed);
+        let fault = |database, fault| walk.apply(Choice::Act(Act::Fault { database, fault }));
+        // Does the server's choices except the timer, until only that is left.
+        let run = || {
+            for _ in 0..SETTLE_STEPS_MAX {
+                let choices = walk.world.lock().server_choices();
+                let Some(choice) = choices
+                    .into_iter()
+                    .find(|choice| !matches!(choice, Choice::AdvanceTo))
+                else {
+                    return;
+                };
+                walk.apply(choice);
+            }
+            panic!("the server didn't settle within {SETTLE_STEPS_MAX} choices");
+        };
+        let ran_without = || walk.world.lock().ran_without.clone();
+
+        // The root settings use the first database, the nested folder's the second.
+        walk.apply(Choice::Act(Act::Nest(Some(1))));
+        fault(0, Fault::Refused);
+        fault(1, Fault::Refused);
+        for doc in 0..2 {
+            walk.apply(Choice::Act(Act::Open {
+                doc,
+                statements: [0; OPEN_STATEMENTS_MAX],
+                count: 1,
+            }));
+        }
+        run();
+        assert_eq!(ran_without(), [true, true]);
+
+        fault(0, Fault::None);
+        // The probes of both documents after the first backoff.
+        walk.apply(Choice::AdvanceTo);
+        run();
+        assert_eq!(walk.world.lock().now, BACKOFF.initial);
+        assert_eq!(ran_without(), [false, true]);
+
+        // The other document is checked again too once its database is back.
+        fault(1, Fault::None);
+        walk.settle();
+        assert_eq!(ran_without(), [false, false]);
     }
 
     /// Records what the simulated databases answer from the test database. Run it after changing
