@@ -1669,7 +1669,8 @@
 <span class="w">    </span><span class="nt">"password"</span><span class="p">:</span><span class="w"> </span><span class="s2">"your_password"</span><span class="p">,</span>
 <span class="w">    </span><span class="c1">// Database name to connect to (default: "postgres")</span>
 <span class="w">    </span><span class="nt">"database"</span><span class="p">:</span><span class="w"> </span><span class="s2">"your_database_name"</span><span class="p">,</span>
-<span class="w">    </span><span class="c1">// Connection timeout in seconds (default: 10)</span>
+<span class="w">    </span><span class="c1">// Connection timeout in seconds (default: 10). A refused connection, e.g. because the</span>
+<span class="w">    </span><span class="c1">// database isn't running, fails without waiting</span>
 <span class="w">    </span><span class="nt">"connTimeoutSecs"</span><span class="p">:</span><span class="w"> </span><span class="mi">10</span><span class="p">,</span>
 <span class="w">    </span><span class="c1">// Glob patterns matched against `host:port/database`; code actions may execute</span>
 <span class="w">    </span><span class="c1">// statements only when one of them matches (default: [], never)</span>
