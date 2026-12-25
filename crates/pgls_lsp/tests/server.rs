@@ -5673,6 +5673,101 @@ async fn a_section_removed_from_the_configuration_goes_back_to_its_defaults() ->
     Ok(())
 }
 
+/// A document that is opened or edited while the configuration ignores its file is checked with
+/// its current text once the configuration stops ignoring it.
+#[tokio::test]
+async fn documents_edited_while_ignored_are_checked_with_their_current_text() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let config = root.path().join(ConfigName::pgls_jsonc());
+    std::fs::write(&config, r#"{ "files": { "ignore": ["b.sql"] } }"#)?;
+
+    let factory = ServerFactory::default();
+    let (service, client) = factory
+        .create_with_fs(
+            None,
+            DynRef::Owned(Box::new(OsFileSystem::new(root.path().to_path_buf()))),
+        )
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+
+    server
+        .initialize_with_root(Uri::from_file_path(root.path()).unwrap())
+        .await?;
+    server.initialized().await?;
+
+    let configuration_changed = || DidChangeWatchedFilesParams {
+        changes: vec![FileEvent {
+            uri: Uri::from_file_path(&config).unwrap(),
+            typ: FileChangeType::CHANGED,
+        }],
+    };
+    let [a, b] =
+        ["a.sql", "b.sql"].map(|file| Uri::from_file_path(root.path().join(file)).unwrap());
+    let warning = [lsp::DiagnosticSeverity::WARNING];
+    assert_eq!(
+        open_and_check(&mut server, &mut receiver, a.clone()).await?,
+        warning
+    );
+    // Opened while it is ignored.
+    assert_eq!(
+        open_and_check(&mut server, &mut receiver, b.clone()).await?,
+        []
+    );
+
+    std::fs::write(&config, r#"{ "files": { "ignore": ["a.sql", "b.sql"] } }"#)?;
+    server
+        .notify("workspace/didChangeWatchedFiles", configuration_changed())
+        .await?;
+    wait_for_severities(&mut receiver, &a, &[]).await?;
+
+    // Edited while they are ignored: a line before the statement.
+    for uri in [&a, &b] {
+        let line = TextDocumentContentChangeEvent {
+            range: Some(Range::default()),
+            range_length: None,
+            text: "select 1;\n".to_string(),
+        };
+        server
+            .change_named_document(uri.clone(), 1, vec![line])
+            .await?;
+        assert!(
+            wait_for_diagnostics_of(&mut receiver, uri)
+                .await?
+                .is_empty()
+        );
+    }
+
+    std::fs::write(&config, "{}")?;
+    server
+        .notify("workspace/didChangeWatchedFiles", configuration_changed())
+        .await?;
+    // The documents publish in any order.
+    let mut lines = std::collections::HashMap::new();
+    while lines.len() < 2 {
+        let published = tokio::time::timeout(Duration::from_secs(5), receiver.next())
+            .await
+            .with_context(|| format!("only the diagnostics of {lines:?} came"))?;
+        let Some(ServerNotification::PublishDiagnostics(params)) = published else {
+            continue;
+        };
+        let line = params.diagnostics.iter().find_map(|diagnostic| {
+            (!ban_drop_column_severities(std::slice::from_ref(diagnostic)).is_empty())
+                .then_some(diagnostic.range.start.line)
+        });
+        if let Some(line) = line {
+            lines.insert(params.uri, line);
+        }
+    }
+    assert_eq!(lines, [(a, 1), (b, 1)].into());
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
 /// A file opened by its real path belongs to the workspace folder that was opened through a
 /// symlink, instead of getting the defaults of a file outside every folder.
 #[cfg(unix)]

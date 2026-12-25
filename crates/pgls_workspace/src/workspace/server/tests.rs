@@ -10885,6 +10885,66 @@ fn format_ignore_and_include_select_the_formatted_files() {
     assert_eq!(format(include, "formatted.sql"), 1);
 }
 
+/// The settings only decide whether an open file is checked, not whether the workspace has its
+/// text: it follows the client's edits while they ignore the file, and closes it.
+#[test]
+fn ignored_files_keep_the_text_of_the_client() {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(serde_json::from_str(r#"{ "files": { "ignore": ["a.sql"] } }"#).unwrap());
+    let (workspace, project_key) = get_test_workspace(Some(conf)).unwrap();
+    let path = PgLSPath::new("a.sql");
+    let content = |generation| {
+        workspace.get_file_content(crate::workspace::GetFileContentParams {
+            generation,
+            project_key,
+            path: path.clone(),
+        })
+    };
+
+    let opened = workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: "select 1;".into(),
+            version: 1,
+        })
+        .unwrap();
+    assert_eq!(content(opened.generation).unwrap(), "select 1;");
+
+    let changed = workspace
+        .change_file(crate::workspace::ChangeFileParams {
+            project_key,
+            path: path.clone(),
+            content: "alter table users drop column name;".into(),
+            version: 2,
+        })
+        .unwrap();
+    assert!(changed.generation.is_some());
+    assert_eq!(
+        content(changed.generation).unwrap(),
+        "alter table users drop column name;"
+    );
+    let pulled = workspace
+        .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+            project_key,
+            path: path.clone(),
+            categories: RuleCategories::all(),
+            max_diagnostics: 100,
+            only: vec![],
+            skip: vec![],
+        })
+        .unwrap();
+    assert!(pulled.diagnostics.is_empty());
+
+    workspace
+        .close_file(crate::workspace::CloseFileParams {
+            project_key,
+            path: path.clone(),
+        })
+        .unwrap();
+    assert!(content(None).is_err());
+}
+
 #[test]
 fn files_larger_than_max_size_are_not_checked() {
     let (workspace, project_key) = get_offline_test_workspace(r#"{ "files": { "maxSize": 40 } }"#);
