@@ -17,6 +17,7 @@ on:
       - "packages/**"
       - ".github/workflows/**"
       - ".github/actions/**"
+      - ".github/actionlint.yaml"
       - ".sqlx/**"
       - ".cargo/**"
       - ".config/**"
@@ -58,12 +59,14 @@ env:
 jobs:
   # Docs-only changes skip the build and test jobs, but still run the checks that cover docs:
   # formatting, codegen (which generates parts of the docs) and the docs build.
+  # So do changes to the other workflows, which nothing here reads: they run "Lint GitHub Actions".
   changes:
     name: Detect Changes
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     outputs:
       code: ${{ github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' }}
+      workflows: ${{ github.event_name != 'pull_request' || steps.filter.outputs.workflows == 'true' }}
       docs: ${{ github.event_name != 'pull_request' || steps.filter.outputs.docs == 'true' }}
       formatter: ${{ github.event_name != 'pull_request' || steps.filter.outputs.formatter == 'true' }}
       scaling: ${{ steps.scaling.outputs.args }}
@@ -87,7 +90,7 @@ jobs:
               - "rustfmt.toml"
               - ".env"
               - "packages/**"
-              - ".github/workflows/**"
+              - ".github/workflows/pull_request.yml"
               - ".github/actions/**"
               - ".sqlx/**"
               - ".cargo/**"
@@ -108,6 +111,10 @@ jobs:
               - "flake.lock"
               - "docker-compose.yml"
               - "test-db/**"
+            workflows:
+              - ".github/workflows/**"
+              - ".github/actions/**"
+              - ".github/actionlint.yaml"
             docs:
               - "docs/**"
               - "mkdocs.yml"
@@ -189,7 +196,7 @@ jobs:
   actionlint:
     name: Lint GitHub Actions
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.workflows == 'true'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
