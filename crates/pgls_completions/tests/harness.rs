@@ -19,8 +19,7 @@
 //! `tests/snapshots/harness__regress_<major>.snap`, so a change to the completions shows up as a
 //! changed summary.
 //!
-//! The run takes about two minutes in release: a request takes 17 ms at the median and up
-//! to half a second, most of it in `complete`. It is ignored in the regular debug run; CI runs it
+//! The run takes about 15 seconds in release. It is ignored in the regular debug run; CI runs it
 //! with
 //!
 //! ```sh

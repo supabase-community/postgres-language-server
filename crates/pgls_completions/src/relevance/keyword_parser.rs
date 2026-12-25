@@ -1,0 +1,498 @@
+//! Parses the statement with a keyword at the cursor, for the filter of keyword completions.
+//!
+//! There are hundreds of keywords, and parsing the statement for each of them takes a second for
+//! a PL/pgSQL function of 200 lines. Two things keep this cheap:
+//!
+//! - If the statement has a syntax error, as it mostly has while it is typed, one parse of the
+//!   text before the cursor tells in which states the parser reaches the cursor, and with them
+//!   the few keywords it can read there. The others aren't parsed, see [`Accepted`].
+//! - The parse of a long text stops soon after its first syntax error, instead of recovering from
+//!   it to the end of the statement: a keyword that leads to an error isn't offered.
+//!
+//! Cost: a request parses the text before the cursor once, and then the statement at most once
+//! per keyword that the grammar can read at the cursor, each reusing the tree before the cursor.
+//! Of the 350 keywords, no state of the grammar reads more than 111, and most read fewer than 30.
+//! Only right after a character that the keyword could belong to, like `é`, it is one parse per
+//! keyword. The tests guard the bound. A completion in the signature of a function of 10,000 lines
+//! takes 0.23 s, most of it outside of this module.
+
+use std::{
+    collections::HashSet,
+    mem,
+    ops::{ControlFlow, Range},
+    sync::{Arc, Mutex},
+};
+
+use pgls_treesitter::context::TreesitterContext;
+use tree_sitter::{InputEdit, Language, LogType, ParseOptions, ParseState, Parser, Point, Tree};
+
+use crate::providers::helper::word_at_cursor;
+
+/// The length of a text from which on a parse stops at an error. tree-sitter only tells of the
+/// error in its log, which costs more than parsing the rest of a shorter text.
+const LOGGED_BYTES_MIN: usize = 500;
+
+pub(crate) struct KeywordParser<'a> {
+    text: &'a str,
+    /// The word at the cursor, which the keywords replace.
+    word: Range<usize>,
+    /// The tree of `text`, edited for each keyword and back.
+    tree: Tree,
+    /// `None` if the grammar can't be loaded; then no keyword is offered.
+    parser: Option<Parser>,
+    /// Which keywords to parse. Found out for the first keyword: many completions have none.
+    accepted: Option<Accepted>,
+    /// The statement with a keyword. Its buffer is reused.
+    replaced: String,
+    /// How many times this parsed, for the tests of the bound.
+    pub(crate) parses: usize,
+}
+
+impl<'a> KeywordParser<'a> {
+    pub(crate) fn new(ctx: &TreesitterContext<'a>) -> Self {
+        let mut parser = Parser::new();
+        let parser = parser
+            .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
+            .is_ok()
+            .then_some(parser);
+        Self {
+            text: ctx.text,
+            word: word_at_cursor(ctx),
+            tree: ctx.tree.clone(),
+            parser,
+            accepted: None,
+            replaced: String::new(),
+            parses: 0,
+        }
+    }
+
+    /// Where the keyword starts in the text that [`Self::parse`] parses.
+    pub(crate) fn start(&self) -> usize {
+        self.word.start
+    }
+
+    /// The tree of the statement with `keyword` in place of the word at the cursor, or `None` if
+    /// it has a syntax error or the grammar can't read the keyword there.
+    pub(crate) fn parse(&mut self, keyword: &str) -> Option<Tree> {
+        let parser = self.parser.as_mut()?;
+        let (before, after) = (
+            self.text.get(..self.word.start)?,
+            self.text.get(self.word.end..)?,
+        );
+
+        let parses = &mut self.parses;
+        let accepted = self.accepted.get_or_insert_with(|| {
+            // Without an error, `complete_keywords` only tries those of the state at the cursor.
+            if !self.tree.root_node().has_error() || !Accepted::is_known_after(before) {
+                return Accepted::Unknown;
+            }
+            *parses += 1;
+            Accepted::after(parser, before)
+        });
+        if !accepted.contains(keyword) {
+            return None;
+        }
+
+        self.replaced.clear();
+        self.replaced.push_str(before);
+        self.replaced.push_str(keyword);
+        self.replaced.push_str(after);
+
+        let start_position = point_at(self.text, self.word.start);
+        let edit = InputEdit {
+            start_byte: self.word.start,
+            old_end_byte: self.word.end,
+            new_end_byte: self.word.start + keyword.len(),
+            start_position,
+            old_end_position: point_at(self.text, self.word.end),
+            new_end_position: Point {
+                row: start_position.row,
+                column: start_position.column + keyword.len(),
+            },
+        };
+        self.tree.edit(&edit);
+        self.parses += 1;
+        let tree = if self.replaced.len() < LOGGED_BYTES_MIN {
+            parser.parse(&self.replaced, Some(&self.tree))
+        } else {
+            parse_until_error(parser, &self.replaced, Some(&self.tree)).0
+        };
+        // Undo the edit for the next keyword.
+        self.tree.edit(&InputEdit {
+            old_end_byte: edit.new_end_byte,
+            new_end_byte: edit.old_end_byte,
+            old_end_position: edit.new_end_position,
+            new_end_position: edit.old_end_position,
+            ..edit
+        });
+
+        tree.filter(|tree| !tree.root_node().has_error())
+    }
+}
+
+/// The tree of `text`, or `None` if the parser stopped at a syntax error, and its log.
+///
+/// `ParseState::has_error` isn't enough to stop: it is unset again as soon as the parser has an
+/// idea how to recover from the error, which it does several times per line of a PL/pgSQL body.
+fn parse_until_error(
+    parser: &mut Parser,
+    text: &str,
+    old_tree: Option<&Tree>,
+) -> (Option<Tree>, ParseLog) {
+    let log = Arc::new(Mutex::new(ParseLog::default()));
+    let writer = Arc::clone(&log);
+    parser.set_logger(Some(Box::new(move |kind, message| {
+        if kind == LogType::Parse
+            && let Ok(mut log) = writer.lock()
+        {
+            log.add(message);
+        }
+    })));
+
+    let bytes = text.as_bytes();
+    // tree-sitter asks this every 100 steps.
+    let mut stop_at_error = |_: &ParseState| match log.lock() {
+        Ok(log) if log.failed => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    };
+    let tree = parser.parse_with_options(
+        &mut |byte, _| bytes.get(byte..).unwrap_or_default(),
+        old_tree,
+        Some(ParseOptions::new().progress_callback(&mut stop_at_error)),
+    );
+    if tree.is_none() {
+        // Or the next parse would resume this one.
+        parser.reset();
+    }
+    parser.set_logger(None);
+    let log = log.lock().map(|mut log| mem::take(&mut *log));
+    (tree, log.unwrap_or_default())
+}
+
+/// The keywords that the grammar can read after a text.
+#[derive(Debug, PartialEq, Eq)]
+enum Accepted {
+    /// Not known: every keyword is parsed.
+    Unknown,
+    /// The names of the keywords, lowercase. A keyword that doesn't start with one of them is a
+    /// syntax error or read as a name. One that starts with a shorter one can parse: where the
+    /// grammar expects no name, tree-sitter reads `called` as `call d`.
+    Only(HashSet<String>),
+}
+
+impl Accepted {
+    /// Whether the token before the cursor certainly ends at the end of `before`, whatever
+    /// follows it. The next letter could belong to a name like `é`, a number like `1.` in `1.e5`,
+    /// the tag of a dollar quote or a psql command. No other token goes on with a letter after
+    /// whitespace or punctuation.
+    fn is_known_after(before: &str) -> bool {
+        let mut bytes = before.bytes().rev();
+        match bytes.next() {
+            None => true,
+            Some(b'.') => bytes.next().is_some_and(|b| !b.is_ascii_digit()),
+            Some(b'$' | b'\\' | b'_') => false,
+            Some(b) => b.is_ascii_whitespace() || b.is_ascii_punctuation(),
+        }
+    }
+
+    /// Parses `before` and collects the keywords that have an action in the states in which the
+    /// parser reaches its end.
+    ///
+    /// The grammar is ambiguous, so the parser can be in several states at once, and the tree has
+    /// only one of them, if any. The log has all of them: before each token, the parser logs the
+    /// state and the position of each version of its stack.
+    fn after(parser: &mut Parser, before: &str) -> Self {
+        let (_, log) = parse_until_error(parser, before, None);
+        if !log.understood {
+            debug_assert!(false, "tree-sitter logs its states differently");
+            return Self::Unknown;
+        }
+        if !log.reached_end {
+            return Self::Only(HashSet::new());
+        }
+        Self::in_states(&log.states)
+    }
+
+    /// The keywords that have an action in one of `states`.
+    fn in_states(states: &[u16]) -> Self {
+        let language: Language = pgls_treesitter_grammar::LANGUAGE.into();
+        let symbols = states
+            .iter()
+            .filter_map(|state| language.lookahead_iterator(*state))
+            .flatten();
+        Self::Only(
+            symbols
+                .filter_map(|symbol| {
+                    keyword_of_symbol(language.node_kind_for_id(symbol)?).map(str::to_owned)
+                })
+                .collect(),
+        )
+    }
+
+    fn contains(&self, keyword: &str) -> bool {
+        match self {
+            Self::Unknown => true,
+            Self::Only(keywords) => keywords
+                .iter()
+                .any(|accepted| keyword.starts_with(accepted.as_str())),
+        }
+    }
+}
+
+/// The keyword that a symbol of the grammar is for: `from` for `keyword_from`. A keyword with
+/// several spellings, like `int` and `integer`, has a token for each: `keyword_int_token1`.
+fn keyword_of_symbol(symbol: &str) -> Option<&str> {
+    let name = symbol.strip_prefix("keyword_")?;
+    let without_number = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    Some(without_number.strip_suffix("_token").unwrap_or(name))
+}
+
+/// What the log of a parse says about its states and errors, which the tree doesn't.
+#[derive(Default)]
+struct ParseLog {
+    /// The states in which the parser is at `position`, the furthest one so far.
+    states: Vec<u16>,
+    position: (usize, usize),
+    /// Whether the parser got to the end of the text without an error.
+    reached_end: bool,
+    /// Whether the tree has an error for certain. The parser reads the text in every way the
+    /// grammar allows at once. When all of them are stuck, it [resumes] the best one by
+    /// inserting or skipping tokens. No tree is without an error then, unless one was finished
+    /// before.
+    ///
+    /// [resumes]: https://github.com/tree-sitter/tree-sitter/blob/v0.27.2/lib/src/parser.c#L1882
+    failed: bool,
+    /// Whether the parser finished a tree.
+    accepted: bool,
+    /// Whether the log had a state at all.
+    understood: bool,
+}
+
+impl ParseLog {
+    /// Reads a message, see the `LOG` calls in tree-sitter's `parser.c`.
+    fn add(&mut self, message: &str) {
+        if self.failed {
+            return;
+        }
+        if let Some(process) = message.strip_prefix("process ") {
+            let Some((state, position)) = parse_process(process) else {
+                return;
+            };
+            self.understood = true;
+            if position > self.position {
+                self.position = position;
+                self.states.clear();
+            }
+            if position == self.position && !self.states.contains(&state) {
+                self.states.push(state);
+            }
+        } else if message.starts_with("lexed_lookahead sym:end,") {
+            self.reached_end = true;
+        } else if message == "accept" {
+            self.accepted = true;
+        } else if message.starts_with("resume ") && !self.accepted {
+            self.failed = true;
+        }
+    }
+}
+
+/// The state and the row and column of `version:0, version_count:1, state:12, row:0, col:7`.
+fn parse_process(message: &str) -> Option<(u16, (usize, usize))> {
+    let mut fields = message
+        .split(", ")
+        .filter_map(|field| field.split_once(':'));
+    let mut field = |name: &str| fields.find(|(n, _)| *n == name).map(|(_, value)| value);
+    let state = field("state")?.parse().ok()?;
+    let row = field("row")?.parse().ok()?;
+    let col = field("col")?.parse().ok()?;
+    Some((state, (row, col)))
+}
+
+/// The row and the byte column of `byte` in `text`. Rows end at `\n` only, as in tree-sitter.
+fn point_at(text: &str, byte: usize) -> Point {
+    let before = text.as_bytes().get(..byte).unwrap_or_default();
+    let line_start = before
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(0, |i| i + 1);
+
+    Point {
+        row: before.iter().filter(|b| **b == b'\n').count(),
+        column: byte - line_start,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pgls_treesitter::goto_node_at_position;
+    use pgls_treesitter::{TreeSitterContextParams, context::TreesitterContext};
+    use tree_sitter::{Parser, Tree};
+
+    use super::{Accepted, KeywordParser};
+    use crate::providers::{ALL_KEYWORDS, keywords_to_try};
+
+    /// The bound on the parses of a request: the text before the cursor, and the keywords the
+    /// grammar can read there. The most in one state is 112; an ambiguous text can be in several.
+    const PARSES_MAX: usize = 120;
+
+    fn parse(text: &str) -> Tree {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
+            .expect("the SQL grammar");
+        parser.parse(text, None).expect("a tree")
+    }
+
+    fn with_parser<T>(
+        text: &str,
+        cursor: usize,
+        f: impl FnOnce(&TreesitterContext, &mut KeywordParser) -> T,
+    ) -> T {
+        let tree = parse(text);
+        let ctx = TreesitterContext::new(TreeSitterContextParams {
+            position: u32::try_from(cursor).expect("short").into(),
+            text,
+            tree: &tree,
+            server_version_num: None,
+        });
+        f(&ctx, &mut KeywordParser::new(&ctx))
+    }
+
+    /// Compares every keyword at `cursor` with a parse of the whole statement from scratch, and
+    /// returns the number of parses.
+    fn check(text: &str, cursor: usize) -> usize {
+        with_parser(text, cursor, |ctx, parser| {
+            let word = parser.word.clone();
+            for keyword in keywords_to_try(ctx) {
+                let replaced = format!(
+                    "{}{}{}",
+                    &text[..word.start],
+                    keyword.name,
+                    &text[word.end..]
+                );
+                let is_keyword = |tree: &Tree| {
+                    goto_node_at_position(tree, word.start)
+                        .is_none_or(|node| node.kind().starts_with("keyword_"))
+                };
+                let expected = Some(parse(&replaced))
+                    .filter(|tree| !tree.root_node().has_error() && is_keyword(tree))
+                    .map(|tree| tree.root_node().to_sexp());
+                let actual = parser
+                    .parse(keyword.name)
+                    .filter(is_keyword)
+                    .map(|tree| tree.root_node().to_sexp());
+                assert_eq!(actual, expected, "{} at {cursor} in {text}", keyword.name);
+            }
+            parser.parses
+        })
+    }
+
+    /// The keywords and their trees are those of a full parse per keyword, also where the parser
+    /// is in several states at the cursor, the statement has an error, or the last token could go
+    /// on with the keyword.
+    #[test]
+    fn matches_a_parse_per_keyword() {
+        let statements = [
+            "select a.b, 1. from t where x = 'a' and y ",
+            "select é from \"Ü\" u join lateral (select 1) v on true",
+            "create function f(a int, b text) returns int language sql as $$ select 1 $$",
+            "create function f(a int) returns int language plpgsql as $$ begin if a then end if; end $$",
+            "create table t (id int primary key, x character varying(3) not null)",
+            "grant usage, select on schema s to bob",
+            "select -- c\n 1 /* d */ + 2; select 3",
+            "select ) from",
+            "insert into t values (1) on conflict do nothing",
+            "explain (analyze, ver) select 1",
+        ];
+        for text in statements {
+            let mut boundaries: Vec<usize> = pgls_query::scan(text)
+                .map(|scanned| {
+                    let ranges = scanned.tokens.iter().filter_map(|token| token.range());
+                    ranges
+                        .flat_map(|range| [range.start().into(), range.end().into()])
+                        .collect()
+                })
+                .unwrap_or_default();
+            boundaries.push(text.len());
+            for cursor in boundaries {
+                check(text, cursor);
+            }
+        }
+    }
+
+    /// The same at a sample of the regression SQL of Postgres, where the bound holds too.
+    #[test]
+    fn matches_a_parse_per_keyword_in_regression_sql() {
+        const SAMPLE_STRIDE: usize = 331;
+        const TEXT_LEN_MAX: usize = 400;
+
+        let version = pgls_postgres_regress::version(18).expect("the fixtures of the version");
+        let mut parses_max = 0;
+        let mut checked = 0;
+        let files = version.files();
+        let statements = files
+            .iter()
+            .flat_map(|file| file.statements.iter().map(|stmt| file.sql(stmt)))
+            .filter(|sql| sql.len() <= TEXT_LEN_MAX);
+        for (i, sql) in statements.step_by(SAMPLE_STRIDE).enumerate() {
+            // A different part of each statement: the start of a word.
+            let starts: Vec<usize> = sql
+                .match_indices(char::is_whitespace)
+                .map(|(at, space)| at + space.len())
+                .collect();
+            let Some(cursor) = starts.get(i % starts.len().max(1)) else {
+                continue;
+            };
+            parses_max = parses_max.max(check(sql, *cursor));
+            // The user is typing the statement: nothing follows.
+            parses_max = parses_max.max(check(&format!("{}x", &sql[..*cursor]), *cursor));
+            checked += 2;
+        }
+        assert!(checked > 100, "{checked}");
+        assert!(parses_max <= PARSES_MAX, "{parses_max}");
+    }
+
+    /// The grammar reads few keywords in any of its states, which bounds the parses.
+    #[test]
+    fn states_read_few_keywords() {
+        let language: tree_sitter::Language = pgls_treesitter_grammar::LANGUAGE.into();
+        // State 0 is the one for recovering from errors, which reads every token. A parse stops
+        // before it gets there.
+        for state in 1..language.parse_state_count() {
+            let state = u16::try_from(state).expect("a state");
+            let accepted = Accepted::in_states(&[state]);
+            let parses = 1 + ALL_KEYWORDS
+                .iter()
+                .filter(|keyword| accepted.contains(keyword.name))
+                .count();
+            assert!(parses <= PARSES_MAX, "{parses} in state {state}");
+        }
+    }
+
+    /// The number of parses doesn't grow with the statement, and is far from one per keyword.
+    #[test]
+    fn parses_only_keywords_that_fit() {
+        let function = |lines: usize| {
+            format!(
+                "create function f(a int, b text) returns int language plpgsql as $$ begin\n{}end $$",
+                "if a > 1 then a := 2; end if;\n".repeat(lines)
+            )
+        };
+        let parses = |text: &str, before: &str| {
+            let cursor = text.find(before).expect("the cursor");
+            with_parser(text, cursor, |ctx, parser| {
+                for keyword in keywords_to_try(ctx) {
+                    parser.parse(keyword.name);
+                }
+                parser.parses
+            })
+        };
+        for before in [
+            "function", "f(", "a int", "text", "returns", "language", "as $$",
+        ] {
+            let short = parses(&function(1), before);
+            assert_eq!(parses(&function(200), before), short, "{before}");
+            assert!(short <= PARSES_MAX, "{before}: {short}");
+        }
+    }
+}
