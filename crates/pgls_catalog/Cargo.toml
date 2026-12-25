@@ -12,7 +12,7 @@ version              = "0.0.0"
 
 [features]
 # Load the snapshot from a database connection. Disable for WASM builds.
-db = ["dep:sqlx", "dep:futures-util"]
+db = ["dep:sqlx", "dep:futures-util", "dep:tokio"]
 # Derive JSON schemas for the snapshot types, used by codegen.
 schema = ["dep:schemars"]
 
@@ -27,6 +27,7 @@ serde        = { workspace = true, features = ["derive"] }
 serde_json   = { workspace = true }
 sqlx         = { workspace = true, optional = true }
 strum        = { workspace = true }
+tokio        = { workspace = true, features = ["macros", "time"], optional = true }
 tracing      = { workspace = true }
 
 [dev-dependencies]

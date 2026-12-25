@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "db")]
-use super::SnapshotItem;
+use super::{SnapshotItem, load::Rows};
 use strum::{EnumIter, IntoEnumIterator};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,9 +128,12 @@ impl From<TriggerQueried> for Trigger {
 impl SnapshotItem for Trigger {
     type Item = Trigger;
 
-    async fn load(connection: &mut sqlx::PgConnection) -> Result<Vec<Self::Item>, sqlx::Error> {
-        let results = sqlx::query_file_as!(TriggerQueried, "src/snapshot/queries/triggers.sql")
-            .fetch_all(connection)
+    async fn load(rows: &mut Rows<'_>) -> Result<Vec<Self::Item>, sqlx::Error> {
+        let results = rows
+            .fetch_all(sqlx::query_file_as!(
+                TriggerQueried,
+                "src/snapshot/queries/triggers.sql"
+            ))
             .await?;
 
         Ok(results.into_iter().map(|r| r.into()).collect())

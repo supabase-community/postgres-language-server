@@ -1,9 +1,17 @@
-//! Loads a [`Snapshot`] over a few connections that take its queries from one queue.
+//! Loads a [`Snapshot`] over a few connections that take its queries from one queue, and gives up
+//! on a database that went silent.
 
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use futures_util::TryStreamExt;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use sqlx::pool::PoolConnection;
-use sqlx::{PgConnection, PgPool, Postgres};
+use sqlx::postgres::PgRow;
+use sqlx::query::Map;
+use sqlx::{IntoArguments, PgConnection, PgPool, Postgres};
 
 use super::{
     Column, Extension, Function, Index, Policy, PostgresCast, PostgresOperator, PostgresType, Role,
@@ -19,15 +27,56 @@ pub const LOAD_CONNECTIONS_MAX: u32 = 4;
 /// Puts the result of a query into the snapshot.
 type Store = Box<dyn FnOnce(&mut Snapshot) + Send>;
 
+/// How often a load looks whether rows arrived, in parts of the longest silence. It notices a
+/// silent database at most one part late.
+const SILENCE_CHECKS: u32 = 20;
+
+/// The connection that a query of the snapshot runs on, which counts the rows that arrive.
+pub(crate) struct Rows<'a> {
+    connection: &'a mut PgConnection,
+    received: Option<&'a AtomicU64>,
+}
+
+impl<'a> Rows<'a> {
+    /// The rows of a query outside of a load.
+    #[cfg(test)]
+    pub(super) fn of(connection: &'a mut PgConnection) -> Self {
+        Self {
+            connection,
+            received: None,
+        }
+    }
+
+    pub(super) async fn fetch_all<'q, F, O, A>(
+        &mut self,
+        query: Map<'q, Postgres, F, A>,
+    ) -> Result<Vec<O>, sqlx::Error>
+    where
+        F: FnMut(PgRow) -> Result<O, sqlx::Error> + Send,
+        O: Send + Unpin,
+        A: 'q + Send + IntoArguments<Postgres>,
+    {
+        let mut rows = query.fetch(&mut *self.connection);
+        let mut fetched = Vec::new();
+        while let Some(row) = rows.try_next().await? {
+            if let Some(received) = self.received {
+                received.fetch_add(1, Ordering::Relaxed);
+            }
+            fetched.push(row);
+        }
+        Ok(fetched)
+    }
+}
+
 /// Runs a query of the snapshot. Boxing the future pins down the lifetime of the borrowed
 /// connection, which the compiler otherwise can't prove to be `Send`.
-type LoadQuery = fn(&mut PgConnection) -> BoxFuture<'_, Result<Store, sqlx::Error>>;
+type LoadQuery = fn(Rows<'_>) -> BoxFuture<'_, Result<Store, sqlx::Error>>;
 
 macro_rules! store_in {
     ($field:ident, $item:ty) => {
-        |connection| {
+        |mut rows| {
             Box::pin(async move {
-                let items = <$item>::load(connection).await?;
+                let items = <$item>::load(&mut rows).await?;
                 Ok(Box::new(move |snapshot: &mut Snapshot| snapshot.$field = items) as Store)
             })
         }
@@ -40,9 +89,9 @@ const LOAD_QUERIES: [LoadQuery; 14] = [
     store_in!(tables, Table),
     store_in!(functions, Function),
     store_in!(types, PostgresType),
-    |connection| {
+    |mut rows| {
         Box::pin(async move {
-            let versions = Version::load(connection).await?;
+            let versions = Version::load(&mut rows).await?;
             let version = versions
                 .into_iter()
                 .next()
@@ -99,9 +148,27 @@ async fn connect(pool: &PgPool) -> Step {
     }))
 }
 
-async fn run(mut connection: LoadConnection, query: LoadQuery) -> Step {
-    let result = query(&mut connection.connection).await;
+async fn run(mut connection: LoadConnection, query: LoadQuery, received: &AtomicU64) -> Step {
+    let rows = Rows {
+        connection: &mut connection.connection,
+        received: Some(received),
+    };
+    let result = query(rows).await;
     Step::Queried(connection, result)
+}
+
+/// Returns once `received` didn't change for `max`.
+async fn silence(received: &AtomicU64, max: Duration) {
+    let mut seen = received.load(Ordering::Relaxed);
+    let mut since = tokio::time::Instant::now();
+    while since.elapsed() < max {
+        tokio::time::sleep(max / SILENCE_CHECKS).await;
+        let now = received.load(Ordering::Relaxed);
+        if now != seen {
+            seen = now;
+            since = tokio::time::Instant::now();
+        }
+    }
 }
 
 /// Loads the snapshot with up to [`LOAD_CONNECTIONS_MAX`] workers, fewer if the pool is smaller.
@@ -113,7 +180,15 @@ async fn run(mut connection: LoadConnection, query: LoadQuery) -> Step {
 ///
 /// A connection that can't be opened fails the load only if no other can: the rest runs all the
 /// queries. A query that fails, also because its connection died, fails the load at once.
-pub(super) async fn load(pool: &PgPool) -> Result<Snapshot, sqlx::Error> {
+///
+/// With `silence_max`, the load also fails once no query received a row for that long. The queries
+/// share the bandwidth, so one of them may get nothing for long while the others do. The time in
+/// which no query runs, as every worker waits for its connection, has the timeout of the pool.
+pub(super) async fn load(
+    pool: &PgPool,
+    silence_max: Option<Duration>,
+) -> Result<Snapshot, sqlx::Error> {
+    let received = AtomicU64::new(0);
     let workers_max = LOAD_CONNECTIONS_MAX.min(pool.options().get_max_connections());
     let mut steps: FuturesUnordered<BoxFuture<'_, Step>> = FuturesUnordered::new();
     for _ in 0..workers_max {
@@ -124,7 +199,22 @@ pub(super) async fn load(pool: &PgPool) -> Result<Snapshot, sqlx::Error> {
     let mut running = 0_usize;
     let mut snapshot = Snapshot::default();
     let mut connect_error = None;
-    while let Some(step) = steps.next().await {
+    loop {
+        let step = match silence_max {
+            Some(max) if running > 0 => tokio::select! {
+                step = steps.next() => step,
+                () = silence(&received, max) => {
+                    return Err(sqlx::Error::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("the database sent nothing for {max:?}"),
+                    )));
+                }
+            },
+            _ => steps.next().await,
+        };
+        let Some(step) = step else {
+            break;
+        };
         let connection = match step {
             Step::Connected(Ok(connection)) => connection,
             Step::Connected(Err(error)) => {
@@ -140,11 +230,17 @@ pub(super) async fn load(pool: &PgPool) -> Result<Snapshot, sqlx::Error> {
         };
         if let Some(query) = queue.next() {
             running += 1;
-            steps.push(Box::pin(run(connection, query)));
+            steps.push(Box::pin(run(connection, query, &received)));
         } else if running == 0 {
             // The workers that still wait for a connection aren't needed anymore.
             drop(steps);
-            connection.keep().await;
+            match silence_max {
+                // Dropping it if it went silent now closes it.
+                Some(max) => {
+                    let _ = tokio::time::timeout(max, connection.keep()).await;
+                }
+                None => connection.keep().await,
+            }
             snapshot.typing_metadata = true;
             return Ok(snapshot);
         }

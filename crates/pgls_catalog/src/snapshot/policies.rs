@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "db")]
-use super::SnapshotItem;
+use super::{SnapshotItem, load::Rows};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -69,9 +69,12 @@ pub struct Policy {
 impl SnapshotItem for Policy {
     type Item = Policy;
 
-    async fn load(connection: &mut sqlx::PgConnection) -> Result<Vec<Self::Item>, sqlx::Error> {
-        let policies = sqlx::query_file_as!(PolicyQueried, "src/snapshot/queries/policies.sql")
-            .fetch_all(connection)
+    async fn load(rows: &mut Rows<'_>) -> Result<Vec<Self::Item>, sqlx::Error> {
+        let policies = rows
+            .fetch_all(sqlx::query_file_as!(
+                PolicyQueried,
+                "src/snapshot/queries/policies.sql"
+            ))
             .await?;
 
         Ok(policies.into_iter().map(Policy::from).collect())
@@ -80,6 +83,7 @@ impl SnapshotItem for Policy {
 
 #[cfg(all(test, feature = "db"))]
 mod tests {
+    use crate::snapshot::load::Rows;
 
     use std::cell::Cell;
 
@@ -229,7 +233,7 @@ mod tests {
             .await
             .expect("Failed to connect");
 
-        let policies = Policy::load(&mut reader.acquire().await.unwrap())
+        let policies = Policy::load(&mut Rows::of(&mut reader.acquire().await.unwrap()))
             .await
             .expect("Loading the policies waited for the migration");
         let mut names: Vec<_> = policies.iter().map(|p| p.name.as_str()).collect();
@@ -279,7 +283,7 @@ mod tests {
 
         let loaded = Cell::new(false);
         let load = async {
-            let policies = Policy::load(&mut reader.acquire().await.unwrap()).await;
+            let policies = Policy::load(&mut Rows::of(&mut reader.acquire().await.unwrap())).await;
             loaded.set(true);
             policies
         };

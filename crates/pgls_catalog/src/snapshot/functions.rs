@@ -1,12 +1,10 @@
 use pgls_query::protobuf::{CreateFunctionStmt, DefElem, Node};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-#[cfg(feature = "db")]
-use sqlx::PgConnection;
 
-#[cfg(feature = "db")]
-use super::SnapshotItem;
 use super::code::Code;
+#[cfg(feature = "db")]
+use super::{SnapshotItem, load::Rows};
 use crate::FunctionArgumentMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
@@ -250,15 +248,18 @@ impl Function {
 impl SnapshotItem for Function {
     type Item = Function;
 
-    async fn load(connection: &mut PgConnection) -> Result<Vec<Function>, sqlx::Error> {
-        sqlx::query_file_as!(Function, "src/snapshot/queries/functions.sql")
-            .fetch_all(connection)
-            .await
+    async fn load(rows: &mut Rows<'_>) -> Result<Vec<Function>, sqlx::Error> {
+        rows.fetch_all(sqlx::query_file_as!(
+            Function,
+            "src/snapshot/queries/functions.sql"
+        ))
+        .await
     }
 }
 
 #[cfg(all(test, feature = "db"))]
 mod tests {
+    use crate::snapshot::load::Rows;
     use sqlx::postgres::PgPoolOptions;
     use sqlx::{Executor, PgPool};
 
@@ -410,7 +411,7 @@ mod tests {
             .connect_with(options)
             .await
             .unwrap();
-        let functions = Function::load(&mut sorting_pool.acquire().await.unwrap())
+        let functions = Function::load(&mut Rows::of(&mut sorting_pool.acquire().await.unwrap()))
             .await
             .unwrap();
         sorting_pool.close().await;

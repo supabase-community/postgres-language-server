@@ -65,6 +65,7 @@ async fn schema_size_of_at_most(
 mod tests {
     use std::time::{Duration, Instant};
 
+    use crate::snapshot::load::Rows;
     use sqlx::postgres::PgPoolOptions;
     use sqlx::{Executor, PgPool};
 
@@ -82,7 +83,7 @@ mod tests {
         "#;
         test_db.execute(setup).await.expect("setup");
 
-        let tables = Table::load(&mut test_db.acquire().await.unwrap())
+        let tables = Table::load(&mut Rows::of(&mut test_db.acquire().await.unwrap()))
             .await
             .expect("tables");
         let table = tables
@@ -107,7 +108,7 @@ mod tests {
         };
         assert_eq!(table_bytes(&test_db, &renamed).await.unwrap(), None);
 
-        let schemas = Schema::load(&mut test_db.acquire().await.unwrap())
+        let schemas = Schema::load(&mut Rows::of(&mut test_db.acquire().await.unwrap()))
             .await
             .expect("schemas");
         let empty = schemas
@@ -147,8 +148,10 @@ mod tests {
             .await
             .expect("setup");
         let mut conn = test_db.acquire().await.unwrap();
-        let tables = Table::load(&mut conn).await.expect("tables");
-        let schemas = Schema::load(&mut conn).await.expect("schemas");
+        let tables = Table::load(&mut Rows::of(&mut conn)).await.expect("tables");
+        let schemas = Schema::load(&mut Rows::of(&mut conn))
+            .await
+            .expect("schemas");
         drop(conn);
         let table = tables
             .iter()

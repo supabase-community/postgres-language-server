@@ -572,10 +572,9 @@ impl WorkspaceServer {
         fingerprint: u64,
         load: LoadId,
     ) -> Option<Result<Arc<Snapshot>, WorkspaceError>> {
-        let loaded = self
-            .database
-            .pools(settings)
-            .map(|pools| pools.map(|pools| self.database.load_catalog(&pools).map(Arc::new)));
+        let loaded = self.database.pools(settings).map(|pools| {
+            pools.map(|pools| self.database.load_catalog(settings, &pools).map(Arc::new))
+        });
         #[cfg(feature = "testing")]
         let loaded = match &self.database.simulated {
             Some(simulated) => Ok(Some(simulated.load_catalog(settings))),
