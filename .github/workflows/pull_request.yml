@@ -477,28 +477,22 @@ jobs:
           cargo-nextest nextest run --archive-file release-tests.tar.zst --workspace-remap . \
             --profile ci --run-ignored only
 
-  # Linux runs the tests against every supported major of Postgres; the other platforms against 15.
+  # Linux runs the tests against every supported major of Postgres; the other platforms against 15. Windows has a job of
+  # its own, "test-windows".
   test:
     name: Test (${{ matrix.os }}${{ matrix.postgres != 15 && format(', Postgres {0}', matrix.postgres) || '' }})
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
-    env:
-      # LLD instead of MSVC's link.exe for the ~120 test binaries.
-      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
     strategy:
       # A failure on one platform or major doesn't cancel the others, so it shows where it fails.
       fail-fast: false
       # `os` names the job: branch protection requires "Test (ubuntu-24.04)", "Test (windows-2025)" and
       # "Test (macos-15)" by name, so a new name needs the protection and "test-skipped" updated too. `runner` is where
-      # it runs. Windows sets how long the run takes (~8 min), so Linux needs no more than 8 cores to finish before it.
-      # On 16 cores Windows takes ~6 min, but costs twice as much per minute.
+      # it runs.
       matrix:
         include:
-          - os: windows-2025
-            runner: blacksmith-8vcpu-windows-2025
-            postgres: 15
           - os: ubuntu-24.04
             runner: blacksmith-8vcpu-ubuntu-2404
             postgres: 15
@@ -611,6 +605,122 @@ jobs:
           cargo metadata --no-deps --format-version 1 \
             | jq -r '.packages[] | select(any(.targets[]; .doctest)) | "-p", .name' \
             | tr -d '\r' | xargs cargo test --doc
+
+  # Windows took twice as long as the other platforms and set how long every run takes, so its tests are spread over
+  # shards, and clippy and the doctests, which don't build what the tests need, run next to them. More, smaller machines
+  # cost about what one large one does. Each shard builds the tests itself: most of the build comes from the cache.
+  test-windows:
+    name: Windows ${{ matrix.part }}
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: blacksmith-8vcpu-windows-2025
+    timeout-minutes: 45
+    env:
+      # LLD instead of MSVC's link.exe for the ~120 test binaries.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
+    strategy:
+      fail-fast: false
+      # `shard` is nextest's partition. A new number of shards needs every `shard` changed.
+      matrix:
+        include:
+          - { part: "Tests 1/2", shard: 1/2 }
+          - { part: "Tests 2/2", shard: 2/2 }
+          - { part: Lint }
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install toolchain
+        uses: moonrepo/setup-rust@v1
+        with:
+          components: clippy
+          cache: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Clippy and the tests share no artifacts, so each kind of job has a cache of its own, half the size.
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: ${{ matrix.shard && 'test' || 'lint' }}-${{ runner.os }}
+          cache-workspace-crates: true
+          cache-directories: ~/.cache/pgls-source-blobs
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard != '2/2' }}
+      - name: Restore the source mtimes
+        uses: ./.github/actions/source-mtimes
+        with:
+          manifest: ~/.cache/pgls-source-blobs/manifest
+
+      - name: Setup Postgres
+        if: matrix.shard
+        uses: ./.github/actions/setup-postgres
+
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/tree-sitter
+            target/**/build/pgls_treesitter_grammar-*/out/generated
+          key: ${{ runner.os }}-tree-sitter-${{ hashFiles('.tree-sitter-cli-version', 'crates/pgls_treesitter_grammar/grammar.js', 'crates/pgls_treesitter_grammar/tree-sitter.json', 'rust-toolchain.toml', 'Cargo.lock') }}
+
+      - name: Setup tree-sitter
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
+
+      - name: Run clippy
+        if: ${{ !matrix.shard }}
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run doctests
+        if: ${{ !matrix.shard && !cancelled() }}
+        shell: bash
+        run: |
+          cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(any(.targets[]; .doctest)) | "-p", .name' \
+            | tr -d '\r' | xargs cargo test --doc
+
+      - name: Install cargo-nextest
+        if: matrix.shard
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Run tests
+        if: matrix.shard
+        id: tests
+        run: cargo nextest run --workspace --profile ci --partition slice:${{ matrix.shard }} -E 'not binary_id(pgls_analyser::rules_tests)'
+        env:
+          INSTA_UPDATE: new
+
+      # In one process, see "test".
+      - name: Run the rule specs
+        if: ${{ !cancelled() && matrix.shard == '1/2' && steps.tests.outcome != 'skipped' }}
+        run: cargo test --workspace --test rules_tests
+        env:
+          INSTA_UPDATE: new
+
+      - name: Keep the changed snapshots
+        if: failure() && matrix.shard
+        uses: actions/upload-artifact@v4
+        with:
+          name: snapshots-windows-2025-${{ strategy.job-index }}
+          path: crates/**/*.snap.new
+          if-no-files-found: ignore
+
+  # The one check that branch protection requires for Windows. It fails unless every part of "test-windows" passed, also
+  # when one was cancelled or skipped.
+  test-windows-passed:
+    name: Test (windows-2025)
+    needs: [changes, test-windows]
+    # `always()`: a required check that is skipped counts as passed, so this has to run, and fail, in a cancelled run.
+    if: ${{ always() && needs.changes.outputs.code == 'true' }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - run: test "$RESULT" = success
+        env:
+          RESULT: ${{ needs.test-windows.result }}
 
   # A skipped matrix job reports one check under its unexpanded name, never "Test (ubuntu-24.04)" and the other names
   # that branch protection requires. When "test" is skipped, this reports them as passed instead.
