@@ -28,17 +28,19 @@ upgrade-tools:
 	cargo binstall cargo-insta taplo-cli sqlx-cli --force
 	cargo binstall --git "https://github.com/astral-sh/uv" uv --force
 
+# `--bin` instead of `-p`: with `-p`, Cargo enables only the features each tool asks for, and compiles the crates they
+# share again for the next tool. `--bin` takes the features of the whole workspace for all of them.
 # Generates code generated files for the linter. The configuration, the bindings and the docs read the rules
 # compiled into the binary, so the generators that write the rules run first.
 gen-lint:
-  cargo run -p xtask_codegen -- analyser
-  cargo run -p xtask_codegen -- splinter
-  cargo run -p xtask_codegen -- pglinter
-  cargo run -p xtask_codegen -- configuration
-  cargo run -p xtask_codegen -- bindings
-  cargo run -p xtask_codegen -- schema-types
-  cargo run -p rules_check
-  cargo run -p docs_codegen
+  cargo run --bin xtask_codegen -- analyser
+  cargo run --bin xtask_codegen -- splinter
+  cargo run --bin xtask_codegen -- pglinter
+  cargo run --bin xtask_codegen -- configuration
+  cargo run --bin xtask_codegen -- bindings
+  cargo run --bin xtask_codegen -- schema-types
+  cargo run --bin rules_check
+  cargo run --bin docs_codegen
   just format
 
 # Creates a new lint rule in the given path, with the given name. Name has to be camel case. Group should be lowercase.
