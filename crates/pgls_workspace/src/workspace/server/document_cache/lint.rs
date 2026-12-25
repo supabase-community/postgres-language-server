@@ -1,18 +1,20 @@
 //! What the analysis of a document leaves for the analysis after an edit: the last analysis,
 //! and states of the analysis to resume it from, see [`AnalysisCheckpoint`].
 //!
-//! An edit keeps the diagnostics of the statements before it, unless their rules looked at the
-//! statements after them, see [`AnalysisResult::lookahead`], and the analysis resumes at the
-//! last checkpoint before the first statement that changed. The statements after it are
-//! analysed again, since the catalog and the session before them may have changed.
+//! An edit keeps the diagnostics of the statements before it, unless their rules looked at
+//! something in the statements after them that the edit changes, see
+//! [`AnalysisResult::lookahead`] and [`changes_lookahead`], and the analysis resumes at the last
+//! checkpoint before the first statement that changed. The statements after it are analysed
+//! again, since the catalog and the session before them may have changed.
 //!
 //! [`AnalysisResult::lookahead`]: pgls_analyser::AnalysisResult::lookahead
 
 use std::sync::Arc;
 
-use pgls_analyser::AnalysisCheckpoint;
+use pgls_analyser::{AnalysableStatement, AnalysisCheckpoint};
 use pgls_text_size::TextSize;
-use pgls_walk::Unit;
+use pgls_walk::{LookedFor, Unit};
+use rustc_hash::FxHashSet;
 
 use super::{ContentChange, MigrationContext};
 use crate::workspace::server::analysis::DocumentAnalysis;
@@ -24,6 +26,12 @@ use crate::workspace::server::analysis::DocumentAnalysis;
 /// analysis resumes when the edit is after it. The third keeps the statement of the edit before,
 /// for edits that alternate between two places.
 const LINT_CHECKPOINTS_MAX: usize = 3;
+
+/// How many statements an edit may change, before and after it together, for
+/// [`changes_lookahead`] to compare them with what the statements before it looked for. Typing
+/// changes one or two, and pasting a few functions some dozens. An edit that changes more, like a
+/// paste of a schema, counts as one that changes what every statement that looked ahead looked at.
+const CHANGED_STATEMENTS_MAX: usize = 1_000;
 
 /// What an analysis resumes from: the last analysis, whose diagnostics before the checkpoint
 /// are kept, and the checkpoint.
@@ -38,6 +46,63 @@ pub(crate) struct LintContext<'a> {
     pub(crate) sections: &'a [Unit],
     /// The number of top-level statements that the analysis walks.
     pub(crate) statement_count: usize,
+    /// The statements of the document that parse, with those of function bodies.
+    pub(crate) stmts: &'a [AnalysableStatement],
+}
+
+/// The statements that are in only one of `previous` and `current`: what is between the
+/// statements that both start with and those that both end with. The parse cache shares the tree of
+/// a statement that didn't change; one that was parsed again counts as changed.
+///
+/// Cost: a pointer comparison per statement.
+fn changed_statements<'s>(
+    previous: &'s [AnalysableStatement],
+    current: &'s [AnalysableStatement],
+) -> (&'s [AnalysableStatement], &'s [AnalysableStatement]) {
+    let same = |(previous, current): &(&AnalysableStatement, &AnalysableStatement)| {
+        Arc::ptr_eq(&previous.root, &current.root)
+            && previous.function.is_some() == current.function.is_some()
+    };
+    let start = previous.iter().zip(current).take_while(same).count();
+    let previous = previous.get(start..).unwrap_or_default();
+    let current = current.get(start..).unwrap_or_default();
+    let end = previous
+        .iter()
+        .rev()
+        .zip(current.iter().rev())
+        .take_while(same)
+        .count();
+    let changed = |stmts: &'s [AnalysableStatement]| {
+        stmts
+            .get(..stmts.len().saturating_sub(end))
+            .unwrap_or_default()
+    };
+    (changed(previous), changed(current))
+}
+
+/// What the statements that differ between `previous` and `current` are found with, by the
+/// statements before them. `None` if there are more than [`CHANGED_STATEMENTS_MAX`].
+///
+/// Cost: [`changed_statements`] and [`LookedFor::of_statement`] of each.
+fn changes_lookahead(
+    previous: &[AnalysableStatement],
+    current: &[AnalysableStatement],
+) -> Option<FxHashSet<LookedFor>> {
+    let (removed, added) = changed_statements(previous, current);
+    let changed = removed.len() + added.len();
+    if changed > CHANGED_STATEMENTS_MAX {
+        tracing::debug!(
+            "{changed} statements changed, more than {CHANGED_STATEMENTS_MAX}: analysing from the first statement that looks ahead"
+        );
+        return None;
+    }
+    Some(
+        removed
+            .iter()
+            .chain(added)
+            .flat_map(|stmt| LookedFor::of_statement(&stmt.root))
+            .collect(),
+    )
 }
 
 #[derive(Default)]
@@ -55,13 +120,13 @@ pub(crate) struct LintCache {
 
 impl LintCache {
     /// Keeps `analysis`, of the current content, for the analysis after the next edit, with the
-    /// checkpoints that it recorded.
+    /// checkpoints that it recorded. Returns the analysis it replaces, for the caller to drop.
     pub(crate) fn record(
         &mut self,
         analysis: Arc<DocumentAnalysis>,
         checkpoints: Vec<AnalysisCheckpoint>,
-    ) {
-        self.previous = Some(analysis);
+    ) -> Option<Arc<DocumentAnalysis>> {
+        let replaced = self.previous.replace(analysis);
         self.unchanged_before = TextSize::from(u32::MAX);
         for checkpoint in checkpoints {
             self.checkpoints
@@ -71,6 +136,7 @@ impl LintCache {
             }
             self.checkpoints.push(checkpoint);
         }
+        replaced
     }
 
     /// Where an analysis of the current content in `context` resumes: the last checkpoint before
@@ -79,20 +145,38 @@ impl LintCache {
     /// [`pgls_analyser::AnalysisResult::lookahead`]. `None` if the analysis starts at the
     /// beginning of the file.
     ///
-    /// Cost: O(statements that look ahead) and a copy of the catalog's maps of the checkpoint.
+    /// A statement that only looked for some names keeps its diagnostics if no statement that
+    /// changed since the last analysis, as it was or as it is, has one of them, see
+    /// [`changes_lookahead`]. With migration sections it doesn't: which section the statements
+    /// after it are in can change too.
+    ///
+    /// Cost: O(names that statements looked for) and a copy of the catalog's maps of the
+    /// checkpoint, and if a statement looked for one, [`changes_lookahead`].
     pub(crate) fn resumption(&self, context: &LintContext) -> Option<LintResumption> {
         let previous = self.previous.as_ref()?;
         let mut limit = self.unchanged_before;
         // Whether the file has more than one statement is the same, which is all the statements
         // that only read the number of statements look at.
-        let same_count = !previous.has_sections()
-            && context.sections.is_empty()
-            && (previous.statement_count() > 1) == (context.statement_count > 1);
-        if let Some((start, _)) = previous
-            .lookahead()
-            .iter()
-            .find(|(_, lookahead)| lookahead.later_statements || !same_count)
-        {
+        let without_sections = !previous.has_sections() && context.sections.is_empty();
+        let same_count =
+            without_sections && (previous.statement_count() > 1) == (context.statement_count > 1);
+        let looks_for_names = |(_, lookahead): &(TextSize, pgls_analyser::Lookahead)| {
+            !lookahead.looked_for.is_empty()
+        };
+        let changed = if without_sections && previous.lookahead().iter().any(looks_for_names) {
+            changes_lookahead(previous.stmts(), context.stmts)
+        } else {
+            None
+        };
+        if let Some((start, _)) = previous.lookahead().iter().find(|(_, lookahead)| {
+            lookahead.later_statements
+                || (lookahead.statement_count && !same_count)
+                || lookahead.looked_for.iter().any(|looked_for| {
+                    changed
+                        .as_ref()
+                        .is_none_or(|changed| changed.contains(looked_for))
+                })
+        }) {
             limit = limit.min(*start);
         }
         let from = self

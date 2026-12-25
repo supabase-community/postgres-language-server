@@ -40,6 +40,9 @@ pub(crate) struct DocumentAnalysis {
     /// sections, see [`super::document_cache::LintCache::resumption`].
     statement_count: usize,
     has_sections: bool,
+    /// The statements of the document, shared with its walk input, to tell which ones the next
+    /// edit changes.
+    stmts: Arc<[AnalysableStatement]>,
 }
 
 impl DocumentAnalysis {
@@ -87,6 +90,11 @@ impl DocumentAnalysis {
 
     pub(crate) fn has_sections(&self) -> bool {
         self.has_sections
+    }
+
+    /// The statements of the document that parse, with those of function bodies.
+    pub(crate) fn stmts(&self) -> &[AnalysableStatement] {
+        &self.stmts
     }
 
     /// Whether `offset` is in a migration section that isn't linted.
@@ -175,9 +183,12 @@ impl WorkspaceServer {
         let key = self.cache_key(project_key, doc, snapshot.as_ref());
         let sections = doc.migration_sections();
         let ranges = doc.statement_ranges();
+        // The analysis takes it too.
+        let input = doc.document_walk_input(request.should_stop)?;
         let lint = LintContext {
             sections,
             statement_count: ranges.len(),
+            stmts: &input.stmts,
         };
         // The top-level statement where the last edit starts.
         let edited = doc.edited_at().and_then(|edited_at| {
@@ -388,6 +399,7 @@ impl WorkspaceServer {
                 with_database,
                 statement_count: doc.statement_ranges().len(),
                 has_sections: !sections.is_empty(),
+                stmts: Arc::clone(&input.stmts),
             },
             checkpoints,
         ))

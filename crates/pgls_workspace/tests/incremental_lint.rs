@@ -634,6 +634,81 @@ async fn diagnostics_after_edits_of_a_migration_that_looks_ahead_are_those_of_a_
     .unwrap();
 }
 
+/// The last edit of each session changes something that a statement above it looked for, and with
+/// it the diagnostics of that statement, which random sessions seldom do. The edits before it
+/// leave the checkpoint that the analysis would resume from without looking.
+#[pgls_test_utils::db_test]
+async fn an_edit_of_what_a_statement_looked_for_changes_its_diagnostics(test_db: PgPool) {
+    const DEF: usize = 4;
+    const TRG: usize = 0;
+    const TABLE: usize = 7;
+    const TRIGGER: usize = 13;
+    const DROP_TRIGGER: usize = 18;
+    const RENAME_TRIGGER: usize = 20;
+    const SET_SEARCH_PATH: usize = 31;
+    const DROP_SCHEMA: usize = 37;
+    const SELECT: usize = 41;
+    // The file, and the last edit: the line and the statement to insert there.
+    let cases: [(&str, &[usize], (usize, usize)); 4] = [
+        (
+            "an `ALTER FUNCTION` of the function",
+            &[DEF, TABLE, SELECT],
+            (5, SET_SEARCH_PATH),
+        ),
+        (
+            "a `DROP SCHEMA` before the `ALTER FUNCTION`",
+            &[DEF, TABLE, SELECT, SET_SEARCH_PATH],
+            (3, DROP_SCHEMA),
+        ),
+        (
+            "a trigger that runs the function",
+            &[TRG, TABLE, SELECT],
+            (5, TRIGGER),
+        ),
+        (
+            "a rename of a trigger with the name of a dropped one",
+            &[TABLE, TRIGGER, DROP_TRIGGER, TRG, SELECT],
+            (7, RENAME_TRIGGER),
+        ),
+    ];
+    let folder = schema_folder(&test_db).await;
+    tokio::task::spawn_blocking(move || {
+        let session = Session::new(folder.path(), None, LOOKAHEAD_STATEMENTS);
+        for (name, statements, (line, statement)) in cases {
+            let text = session.text(statements);
+            // After the `SELECT` of the file.
+            let after_select = 1 + statements.iter().position(|s| *s == SELECT).unwrap();
+            let last = Edit::InsertStatement(line, statement);
+            let edits = [
+                Edit::InsertStatement(after_select, SELECT),
+                Edit::InsertStatement(after_select + 1, SELECT),
+                last.clone(),
+            ];
+            session.run(text.clone(), &edits, false).expect(name);
+
+            // The diagnostics of the statement above the edit are others after it.
+            let function = |text: &str| {
+                session
+                    .fresh(text, 0, false)
+                    .0
+                    .into_iter()
+                    .filter(|diagnostic| {
+                        diagnostic.contains("requireFunctionSearchPath")
+                            || diagnostic.contains("unknownColumn")
+                    })
+                    .count()
+            };
+            let before = edits[..2]
+                .iter()
+                .fold(text, |text, edit| edit.apply(&text, 0, session.statements));
+            let after = last.apply(&before, 0, session.statements);
+            assert_ne!(function(&before), function(&after), "{name}");
+        }
+    })
+    .await
+    .unwrap();
+}
+
 /// A session that the property test found: the edit at the end resumed the analysis after the
 /// `VACUUM` of a dbmate section that runs in a transaction, and its diagnostic was lost.
 #[pgls_test_utils::db_test]

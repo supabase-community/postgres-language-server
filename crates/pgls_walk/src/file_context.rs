@@ -1,6 +1,6 @@
 //! What a statement sees of the file: the catalog and the session after the statements before it.
 
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{OnceCell, RefCell};
 use std::sync::Arc;
 
 use pgls_catalog::{
@@ -8,7 +8,7 @@ use pgls_catalog::{
 };
 use pgls_query::{
     NodeEnum, QualifiedName,
-    protobuf::{AlterTableType, CreateTrigStmt, DropStmt, ObjectType, RangeVar},
+    protobuf::{AlterTableType, CreateTrigStmt, DropStmt, ObjectType},
 };
 use pgls_query_ext::function_body::EmbeddedKind;
 use pgls_resolve::{FunctionContext, Resolution, ResolveParams, TransitionTable, resolve};
@@ -48,10 +48,15 @@ impl CollectReferences {
     }
 }
 
+/// How many names [`Lookahead::looked_for`] keeps for a statement. A trigger function looks for a
+/// few per trigger that runs it, so this is far more than it needs, unless hundreds of triggers
+/// run it. A statement that looks for more counts as one that looks at all statements after it.
+const LOOKED_FOR_MAX: usize = 256;
+
 /// What the current statement looked at of the statements after it, since the last
 /// [`AnalysedFileContext::take_lookahead`]. Lint keeps the diagnostics of the statements before
-/// an edit only if they didn't, see `pgls_analyser::AnalysisResult::lookahead`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// an edit only if the edit doesn't change it, see `pgls_analyser::AnalysisResult::lookahead`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Lookahead {
     /// The statements after it, or anything that depends on them, like the end of the file or
     /// the number of its statements.
@@ -59,11 +64,186 @@ pub struct Lookahead {
     /// Only whether the file has more than one statement, see
     /// [`AnalysedFileContext::in_transaction`].
     pub statement_count: bool,
+    /// Only the statements after it that [`LookedFor::of_statement`] has one of these for, and
+    /// the order they are in.
+    pub looked_for: Vec<LookedFor>,
 }
 
 impl Lookahead {
-    pub fn any(self) -> bool {
-        self.later_statements || self.statement_count
+    pub fn any(&self) -> bool {
+        self.later_statements || self.statement_count || !self.looked_for.is_empty()
+    }
+
+    /// Adds what `other`, of the same top-level statement, looked at.
+    ///
+    /// Cost: O([`LOOKED_FOR_MAX`]) for each name of `other`.
+    pub fn merge(&mut self, other: Lookahead) {
+        self.later_statements |= other.later_statements;
+        self.statement_count |= other.statement_count;
+        for looked_for in other.looked_for {
+            self.look_for(looked_for);
+        }
+    }
+
+    fn look_for(&mut self, looked_for: LookedFor) {
+        if self.later_statements || self.looked_for.contains(&looked_for) {
+            return;
+        }
+        if self.looked_for.len() >= LOOKED_FOR_MAX {
+            tracing::debug!(
+                "a statement looks for more than {LOOKED_FOR_MAX} names in the statements after it"
+            );
+            self.later_statements = true;
+            self.looked_for = Vec::new();
+            return;
+        }
+        self.looked_for.push(looked_for);
+    }
+}
+
+/// What a statement looks for in the statements after it. A change of statements that have none of
+/// what it looked for, see [`Self::of_statement`], doesn't change what it found. Names are without
+/// their schema.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum LookedFor {
+    /// The statements that create, alter, rename, move or drop a function of the name, see
+    /// [`AnalysedFileContext::later_function_stmts`].
+    Function(String),
+    /// The `DROP SCHEMA ... CASCADE` statements, see
+    /// [`AnalysedFileContext::schema_drops_between`].
+    SchemaDrops,
+    /// The `CREATE TRIGGER` statements that execute a function of the name, see
+    /// [`AnalysedFileContext::triggers_of`].
+    TriggersOf(String),
+    /// The statements that drop, replace or rename a trigger of the name, see [`changed_trigger`].
+    Trigger(String),
+    /// The statements that create, alter, rename, move or drop a relation of the name, see
+    /// [`for_each_changed_relation`] and [`changed_table`].
+    Relation(String),
+}
+
+impl LookedFor {
+    /// What a statement before `stmt` finds `stmt` with. [`AnalysedFileContext`] looks the
+    /// statements up with the same functions.
+    ///
+    /// Cost: O(objects that the statement names).
+    pub fn of_statement(stmt: &NodeEnum) -> Vec<LookedFor> {
+        let mut found: Vec<LookedFor> = function_names(stmt)
+            .map(|name| Self::Function(name.to_owned()))
+            .collect();
+        if drops_schemas(stmt) {
+            found.push(Self::SchemaDrops);
+        }
+        if let Some(function) = trigger_function(stmt) {
+            found.push(Self::TriggersOf(function.to_owned()));
+        }
+        if let Some((trigger, _)) = changed_trigger(stmt) {
+            found.push(Self::Trigger(trigger.to_owned()));
+        }
+        for object in 0..changed_tables(stmt) {
+            if let Some((table, _)) = changed_table(stmt, object) {
+                found.push(Self::Relation(table.to_owned()));
+            }
+        }
+        for_each_changed_relation(stmt, |name| found.push(Self::Relation(name.to_owned())));
+        found
+    }
+}
+
+/// The functions that `stmt` creates, alters, renames, moves or drops
+/// ([`NodeEnum::function_objects`]), without their schema.
+fn function_names(stmt: &NodeEnum) -> impl Iterator<Item = &str> {
+    let created = match stmt {
+        NodeEnum::CreateFunctionStmt(create) => Some(create.funcname.as_slice()),
+        _ => None,
+    };
+    created
+        .into_iter()
+        .chain(
+            stmt.function_objects()
+                .map(|object| object.objname.as_slice()),
+        )
+        .filter_map(|name| Some(QualifiedName::of(name)?.name))
+}
+
+/// Whether `stmt` is a `DROP SCHEMA ... CASCADE`.
+fn drops_schemas(stmt: &NodeEnum) -> bool {
+    matches!(stmt, NodeEnum::DropStmt(drop) if drop.cascaded_schemas().next().is_some())
+}
+
+/// The function that the trigger that `stmt` creates executes, without its schema.
+fn trigger_function(stmt: &NodeEnum) -> Option<&str> {
+    match stmt {
+        NodeEnum::CreateTrigStmt(trigger) => Some(QualifiedName::of(&trigger.funcname)?.name),
+        _ => None,
+    }
+}
+
+/// The trigger that `stmt` drops or replaces, by name and with the name of its table, or renames,
+/// by its old name and without a table. `None` if it does none of these.
+fn changed_trigger(stmt: &NodeEnum) -> Option<(&str, Option<QualifiedName<'_>>)> {
+    match stmt {
+        NodeEnum::DropStmt(drop) => {
+            let (trigger, table) = drop.triggers().next()?;
+            Some((trigger, Some(table)))
+        }
+        NodeEnum::CreateTrigStmt(trigger) if trigger.replace => Some((
+            &trigger.trigname,
+            Some(QualifiedName::of_range_var(trigger.relation.as_ref()?)),
+        )),
+        NodeEnum::RenameStmt(rename) if rename.rename_type() == ObjectType::ObjectTrigger => {
+            Some((&rename.subname, None))
+        }
+        _ => None,
+    }
+}
+
+/// How many objects of `stmt` to ask [`changed_table`] for.
+fn changed_tables(stmt: &NodeEnum) -> usize {
+    match stmt {
+        NodeEnum::DropStmt(drop) => drop.relations().count(),
+        _ => 1,
+    }
+}
+
+/// The relation that `stmt` drops as its `object`th one, by name and with its name, or renames or
+/// moves to another schema, by its old name and without a name. `None` if it does neither.
+fn changed_table(stmt: &NodeEnum, object: usize) -> Option<(&str, Option<QualifiedName<'_>>)> {
+    match stmt {
+        NodeEnum::DropStmt(drop) => {
+            let table = drop.relations().nth(object)?;
+            Some((table.name, Some(table)))
+        }
+        NodeEnum::RenameStmt(rename) if rename.rename_type().is_relation() => {
+            Some((&rename.relation.as_ref()?.relname, None))
+        }
+        NodeEnum::AlterObjectSchemaStmt(alter) if alter.object_type().is_relation() => {
+            Some((&alter.relation.as_ref()?.relname, None))
+        }
+        _ => None,
+    }
+}
+
+/// Calls `f` with the name, without its schema, of each relation that `stmt` creates, alters,
+/// renames or drops, see [`AnalysedFileContext::later_relation_changes`]. For a drop, with every
+/// name in it, also those of schemas and other objects.
+fn for_each_changed_relation<'a>(stmt: &'a NodeEnum, mut f: impl FnMut(&'a str)) {
+    let relation = match stmt {
+        NodeEnum::CreateStmt(create) => create.relation.as_ref(),
+        NodeEnum::AlterTableStmt(alter) => alter.relation.as_ref(),
+        NodeEnum::RenameStmt(rename) => rename.relation.as_ref(),
+        NodeEnum::DropStmt(_) => {
+            for node in stmt.iter() {
+                if let pgls_query::NodeRef::String(string) = node {
+                    f(&string.sval);
+                }
+            }
+            None
+        }
+        _ => None,
+    };
+    if let Some(relation) = relation {
+        f(&relation.relname);
     }
 }
 
@@ -121,7 +301,7 @@ pub struct AnalysedFileContext<'a> {
     /// `pg_proc.oid`, sorted, see [`Self::database_function_body`].
     database_function_bodies: RefCell<Vec<(i64, Arc<DatabaseFunctionBody>)>>,
     /// See [`Self::take_lookahead`].
-    lookahead: Cell<Lookahead>,
+    lookahead: RefCell<Lookahead>,
 }
 
 impl<'a> AnalysedFileContext<'a> {
@@ -130,19 +310,7 @@ impl<'a> AnalysedFileContext<'a> {
         let mut function_stmts: Vec<(&'a str, usize)> = stmts
             .iter()
             .enumerate()
-            .flat_map(|(position, stmt)| {
-                let created = match stmt {
-                    NodeEnum::CreateFunctionStmt(create) => Some(create.funcname.as_slice()),
-                    _ => None,
-                };
-                created
-                    .into_iter()
-                    .chain(
-                        stmt.function_objects()
-                            .map(|object| object.objname.as_slice()),
-                    )
-                    .filter_map(move |name| Some((QualifiedName::of(name)?.name, position)))
-            })
+            .flat_map(|(position, stmt)| function_names(stmt).map(move |name| (name, position)))
             .collect();
         function_stmts.sort_unstable();
         // A `DROP FUNCTION` may name the function twice, as overloads.
@@ -150,9 +318,7 @@ impl<'a> AnalysedFileContext<'a> {
         let schema_drops = stmts
             .iter()
             .enumerate()
-            .filter(|(_, stmt)| {
-                matches!(stmt, NodeEnum::DropStmt(drop) if drop.cascaded_schemas().next().is_some())
-            })
+            .filter(|(_, stmt)| drops_schemas(stmt))
             .map(|(position, _)| position)
             .collect();
         Self {
@@ -176,7 +342,7 @@ impl<'a> AnalysedFileContext<'a> {
             triggers: OnceCell::new(),
             relation_changes: OnceCell::new(),
             database_function_bodies: RefCell::new(Vec::new()),
-            lookahead: Cell::new(Lookahead::default()),
+            lookahead: RefCell::default(),
         }
     }
 
@@ -212,9 +378,13 @@ impl<'a> AnalysedFileContext<'a> {
 
     /// Records that the current statement looked at the statements after it.
     fn looks_ahead(&self) {
-        let mut lookahead = self.lookahead.get();
-        lookahead.later_statements = true;
-        self.lookahead.set(lookahead);
+        self.lookahead.borrow_mut().later_statements = true;
+    }
+
+    /// Records that the current statement looked for `looked_for` in the statements after it, and
+    /// that nothing else of them changes what it found.
+    fn looks_for(&self, looked_for: LookedFor) {
+        self.lookahead.borrow_mut().look_for(looked_for);
     }
 
     /// Starts the walk at the statement at `pos`, after statements that an earlier walk
@@ -302,7 +472,7 @@ impl<'a> AnalysedFileContext<'a> {
         name: &'s str,
         after: Option<usize>,
     ) -> impl Iterator<Item = (usize, &'a NodeEnum)> + 's {
-        self.looks_ahead();
+        self.looks_for(LookedFor::Function(name.to_owned()));
         let after = after.map_or(self.pos, |after| after.max(self.pos));
         let start = self
             .function_stmts
@@ -326,7 +496,7 @@ impl<'a> AnalysedFileContext<'a> {
         after: Option<usize>,
         before: usize,
     ) -> impl Iterator<Item = &'a DropStmt> + '_ {
-        self.looks_ahead();
+        self.looks_for(LookedFor::SchemaDrops);
         let after = after.map_or(self.pos, |after| after.max(self.pos));
         let start = self
             .schema_drops
@@ -354,9 +524,7 @@ impl<'a> AnalysedFileContext<'a> {
     /// usually do, so a file with more than one statement is assumed to.
     pub fn in_transaction(&self) -> bool {
         self.session.in_transaction().unwrap_or_else(|| {
-            let mut lookahead = self.lookahead.get();
-            lookahead.statement_count = true;
-            self.lookahead.set(lookahead);
+            self.lookahead.borrow_mut().statement_count = true;
             self.stmt_count > 1
         })
     }
@@ -555,7 +723,7 @@ impl<'a> AnalysedFileContext<'a> {
         &'s self,
         name: &'s str,
     ) -> impl Iterator<Item = (usize, &'a NodeEnum)> + 's {
-        self.looks_ahead();
+        self.looks_for(LookedFor::Relation(name.to_owned()));
         let stmts = self.stmts;
         let changes = self.relation_changes.get_or_init(|| {
             stmts
@@ -574,22 +742,15 @@ impl<'a> AnalysedFileContext<'a> {
                 .collect()
         });
         let later = changes.partition_point(|&index| index <= self.pos);
-        let named = move |relation: Option<&RangeVar>| {
-            relation.is_some_and(|relation| relation.relname == name)
-        };
         changes
             .get(later..)
             .unwrap_or_default()
             .iter()
             .filter_map(|&index| Some((index, *stmts.get(index)?)))
-            .filter(move |(_, stmt)| match stmt {
-                NodeEnum::CreateStmt(create) => named(create.relation.as_ref()),
-                NodeEnum::AlterTableStmt(alter) => named(alter.relation.as_ref()),
-                NodeEnum::RenameStmt(rename) => named(rename.relation.as_ref()),
-                NodeEnum::DropStmt(_) => stmt.iter().any(
-                    |node| matches!(node, pgls_query::NodeRef::String(string) if string.sval == name),
-                ),
-                _ => false,
+            .filter(move |(_, stmt)| {
+                let mut named = false;
+                for_each_changed_relation(stmt, |changed| named |= changed == name);
+                named
             })
     }
 
@@ -731,12 +892,12 @@ impl<'a> AnalysedFileContext<'a> {
         function: &'s str,
     ) -> impl Iterator<Item = (usize, &'a CreateTrigStmt)> + 's {
         // The triggers that the statements after the current one create.
-        self.looks_ahead();
+        self.looks_for(LookedFor::TriggersOf(function.to_owned()));
         let stmts = self.stmts;
         // The trigger at an index of `stmts`, with the name of the function it executes.
         let trigger = move |index: usize| match stmts.get(index) {
-            Some(NodeEnum::CreateTrigStmt(trigger)) => {
-                Some((&**trigger, QualifiedName::of(&trigger.funcname)?.name))
+            Some(stmt @ NodeEnum::CreateTrigStmt(trigger)) => {
+                Some((&**trigger, trigger_function(stmt)?))
             }
             _ => None,
         };
@@ -805,6 +966,9 @@ impl<'a> AnalysedFileContext<'a> {
     /// [`CreateTriggerFiringOn`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/trigger.c#L178
     /// [`RemoveRelations`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L1547
     fn drops_trigger(&self, name: &str, table: QualifiedName<'_>, created: Option<usize>) -> bool {
+        // The renames after the current statement count too.
+        self.looks_for(LookedFor::Trigger(name.to_owned()));
+        self.looks_for(LookedFor::Relation(table.name.to_owned()));
         let index = self.trigger_index();
         let first = index.changed.partition_point(|&index| {
             self.changed_trigger(index)
@@ -856,47 +1020,18 @@ impl<'a> AnalysedFileContext<'a> {
         dropped
     }
 
-    /// The trigger that the statement at `index` in `stmts` drops or replaces, by name and with
-    /// the name of its table, or renames, by its old name and without a table. `None` if it does
-    /// none of these.
+    /// [`changed_trigger`] of the statement at `index` in `stmts`.
     fn changed_trigger(&self, index: usize) -> Option<(&'a str, Option<QualifiedName<'a>>)> {
-        match *self.stmts.get(index)? {
-            NodeEnum::DropStmt(drop) => {
-                let (trigger, table) = drop.triggers().next()?;
-                Some((trigger, Some(table)))
-            }
-            NodeEnum::CreateTrigStmt(trigger) if trigger.replace => Some((
-                &trigger.trigname,
-                Some(QualifiedName::of_range_var(trigger.relation.as_ref()?)),
-            )),
-            NodeEnum::RenameStmt(rename) if rename.rename_type() == ObjectType::ObjectTrigger => {
-                Some((&rename.subname, None))
-            }
-            _ => None,
-        }
+        changed_trigger(*self.stmts.get(index)?)
     }
 
-    /// The relation that the statement at `index` in `stmts` drops as its `object`th one, by
-    /// name and with its name, or renames or moves to another schema, by its old name and
-    /// without a name. `None` if it does neither.
+    /// [`changed_table`] of the statement at `index` in `stmts`.
     fn changed_table(
         &self,
         index: usize,
         object: usize,
     ) -> Option<(&'a str, Option<QualifiedName<'a>>)> {
-        match *self.stmts.get(index)? {
-            NodeEnum::DropStmt(drop) => {
-                let table = drop.relations().nth(object)?;
-                Some((table.name, Some(table)))
-            }
-            NodeEnum::RenameStmt(rename) if rename.rename_type().is_relation() => {
-                Some((&rename.relation.as_ref()?.relname, None))
-            }
-            NodeEnum::AlterObjectSchemaStmt(alter) if alter.object_type().is_relation() => {
-                Some((&alter.relation.as_ref()?.relname, None))
-            }
-            _ => None,
-        }
+        changed_table(*self.stmts.get(index)?, object)
     }
 
     /// The statements of the file that create, drop, replace or rename a trigger, and those that
@@ -909,10 +1044,8 @@ impl<'a> AnalysedFileContext<'a> {
             let mut changed = Vec::new();
             let mut tables = Vec::new();
             for (index, &stmt) in self.stmts.iter().enumerate() {
-                if let NodeEnum::CreateTrigStmt(trigger) = stmt
-                    && let Some(function) = QualifiedName::of(&trigger.funcname)
-                {
-                    created.push((function.name, index));
+                if let Some(function) = trigger_function(stmt) {
+                    created.push((function, index));
                 }
                 // A drop in a function body runs when the function is called.
                 if let Some((trigger, table)) = self.changed_trigger(index)
@@ -920,11 +1053,7 @@ impl<'a> AnalysedFileContext<'a> {
                 {
                     changed.push((trigger, index));
                 }
-                let objects = match stmt {
-                    NodeEnum::DropStmt(drop) => drop.relations().count(),
-                    _ => 1,
-                };
-                for object in 0..objects {
+                for object in 0..changed_tables(stmt) {
                     if let Some((name, table)) = self.changed_table(index, object)
                         && !(table.is_some() && self.in_body(index))
                     {

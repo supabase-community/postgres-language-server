@@ -238,7 +238,7 @@ impl AnalysisResult {
             .get(..lookahead)
             .unwrap_or_default()
             .iter()
-            .copied()
+            .cloned()
             .chain(self.lookahead)
             .collect();
         self
@@ -510,10 +510,7 @@ impl<'a> Analyser<'a> {
             let lookahead = file_context.take_lookahead();
             if lookahead.any() {
                 match result.lookahead.last_mut() {
-                    Some((start, seen)) if *start == top_start => {
-                        seen.later_statements |= lookahead.later_statements;
-                        seen.statement_count |= lookahead.statement_count;
-                    }
+                    Some((start, seen)) if *start == top_start => seen.merge(lookahead),
                     _ => result.lookahead.push((top_start, lookahead)),
                 }
             }
