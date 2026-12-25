@@ -2495,7 +2495,6 @@ version = "0.0.0"
 dependencies = [
  "insta",
  "pgls_analyse",
- "pgls_catalog",
  "pgls_configuration",
  "pgls_console",
  "pgls_diagnostics",
