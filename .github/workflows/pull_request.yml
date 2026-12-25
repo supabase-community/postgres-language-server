@@ -724,6 +724,28 @@ jobs:
         working-directory: packages/@postgres-language-server/wasm
         run: bun run test:tear
 
+      # The tests run from src/, so they don't notice a file missing from the published package.
+      - name: Load the packed package in Node and Bun
+        working-directory: packages/@postgres-language-server/wasm
+        run: |
+          dir="$(mktemp -d)"
+          npm pack --pack-destination "$dir"
+          cd "$dir"
+          echo '{ "private": true, "type": "module" }' > package.json
+          npm install --no-audit --no-fund ./*.tgz
+          test "$(find node_modules -name '*.wasm' | wc -l)" -eq 1
+          cat > check.js <<'EOF'
+          import { createLanguageServer } from "@postgres-language-server/wasm/lsp";
+          import { createWorkspace } from "@postgres-language-server/wasm/workspace";
+          await createLanguageServer();
+          const workspace = await createWorkspace();
+          if (workspace.parse("SELECT 1;").length !== 0) throw new Error("valid SQL has errors");
+          if (workspace.parse("SELEC 1;").length === 0) throw new Error("invalid SQL has no errors");
+          console.log("ok");
+          EOF
+          node check.js
+          bun check.js
+
       - name: Install Playwright
         working-directory: packages/@postgres-language-server/wasm
         run: bun run test:e2e:install
