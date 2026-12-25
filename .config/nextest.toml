@@ -15,7 +15,7 @@ corpus = { max-threads = 1 }
 filter     = 'binary(corpus)'
 test-group = 'corpus'
 
-# On Windows, the tests that measure how their time grows run before them, one at a time: it can't time a thread
+# On Windows, the tests that measure how their time grows run before the others, one at a time: it can't time a thread
 # closely enough, so they read the wall clock (`CpuTime` in crates/pgls_test_utils/src/scaling.rs) and fail when a test
 # next to them slows them down. All of them together take less than half a minute.
 [[profile.ci.overrides]]
