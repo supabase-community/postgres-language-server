@@ -119,6 +119,8 @@ jobs:
   test:
     name: Test on ${{ matrix.os }}
     strategy:
+      # A failure on one host doesn't cancel the others, so it shows where it fails.
+      fail-fast: false
       matrix:
         include:
           - { os: ubuntu-22.04, runner: blacksmith-8vcpu-ubuntu-2204 }
