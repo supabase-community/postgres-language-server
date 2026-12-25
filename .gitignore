@@ -45,6 +45,8 @@ crates/pgls_treesitter_grammar/src/parser.c
 crates/pgls_wasm/dist/
 packages/@postgres-language-server/wasm/wasm/pgls.js
 packages/@postgres-language-server/wasm/wasm/pgls.wasm
+packages/@postgres-language-server/wasm/src/pgls.js
+packages/@postgres-language-server/wasm/src/pgls.wasm
 
 # Playwright
 playwright-report/

@@ -1,0 +1,175 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "with functions as (\n  select\n    oid,\n    proname,\n    prosrc,\n    prorettype,\n    proretset,\n    pronargdefaults,\n    provariadic,\n    provolatile,\n    prosecdef,\n    prolang,\n    pronamespace,\n    prokind,\n    -- proargmodes is null when all arg modes are IN\n    coalesce(\n      p.proargmodes,\n      array_fill(\n        'i' :: text,\n        array [cardinality(coalesce(p.proallargtypes, p.proargtypes))]\n      )\n    ) as arg_modes,\n    -- proargnames is null when all args are unnamed\n    coalesce(\n      p.proargnames,\n      array_fill(\n        '' :: text,\n        array [cardinality(coalesce(p.proallargtypes, p.proargtypes))]\n      )\n    ) as arg_names,\n    -- proallargtypes is null when all arg modes are IN\n    coalesce(p.proallargtypes, string_to_array(proargtypes::text, ' ')::int[]) as arg_types,\n    array_cat(\n      array_fill(false, array [pronargs - pronargdefaults]),\n      array_fill(true, array [pronargdefaults])\n    ) as arg_has_defaults\n  from\n    pg_proc as p\n)\nselect\n  f.oid :: int8 as \"id!\",\n  f.pronargdefaults as \"input_defaults!\",\n  f.provariadic :: int8 as \"variadic_type_id!\",\n  n.nspname as \"schema!\",\n  f.proname as \"name!\",\n  l.lanname as \"language!\",\n  f.prokind as \"kind!\",\n  case\n    when l.lanname = 'internal' then null\n    else f.prosrc\n  end as body,\n  case\n    when l.lanname = 'internal' then null\n    else pg_get_functiondef(f.oid)\n  end as definition,\n  -- `unnest` and not `generate_subscripts`, for which Postgres estimates 1,000 rows per function:\n  -- that put the estimated cost over `jit_above_cost`, and the JIT took longer than the query.\n  coalesce(\n    (\n      select\n        jsonb_agg(\n          jsonb_build_object(\n            'mode',\n            case arg.mode\n              when 'i' then 'in'\n              when 'o' then 'out'\n              when 'b' then 'inout'\n              when 'v' then 'variadic'\n              else 'table'\n            end,\n            'name',\n            arg.name,\n            'type_id',\n            arg.type_id :: int8,\n            'has_default',\n            arg.has_default\n          )\n          order by\n            arg.position\n        )\n      from\n        rows from (\n          unnest(f.arg_modes),\n          unnest(f.arg_names),\n          unnest(f.arg_types),\n          unnest(f.arg_has_defaults)\n        ) with ordinality as arg (mode, name, type_id, has_default, position)\n    ),\n    '[]'\n  ) as args,\n  nullif(pg_get_function_arguments(f.oid), '') as argument_types,\n  nullif(pg_get_function_identity_arguments(f.oid), '') as identity_argument_types,\n  f.prorettype :: int8 as return_type_id,\n  pg_get_function_result(f.oid) as return_type,\n  nullif(rt.typrelid :: int8, 0) as return_type_relation_id,\n  f.proretset as \"is_set_returning_function!\",\n  case\n    when f.provolatile = 'i' then 'IMMUTABLE'\n    when f.provolatile = 's' then 'STABLE'\n    when f.provolatile = 'v' then 'VOLATILE'\n  end as behavior,\n  f.prosecdef as \"security_definer!\"\nfrom\n  functions f\n  -- inner joins skip orphaned functions whose namespace or language is gone\n  join pg_namespace n on f.pronamespace = n.oid\n  join pg_language l on f.prolang = l.oid\n  left join pg_type rt on rt.oid = f.prorettype\n-- keep the order stable across query plans, consumers list overloads in this order\norder by\n  f.oid;",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "input_defaults!",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "pg_proc",
+            "name": "pronargdefaults"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "variadic_type_id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "schema!",
+        "type_info": "Name",
+        "origin": {
+          "Table": {
+            "table": "pg_namespace",
+            "name": "nspname"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "name!",
+        "type_info": "Name",
+        "origin": {
+          "Table": {
+            "table": "pg_proc",
+            "name": "proname"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "language!",
+        "type_info": "Name",
+        "origin": {
+          "Table": {
+            "table": "pg_language",
+            "name": "lanname"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "kind!",
+        "type_info": "Char",
+        "origin": {
+          "Table": {
+            "table": "pg_proc",
+            "name": "prokind"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "body",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "definition",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "args",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "argument_types",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "identity_argument_types",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "return_type_id",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "return_type",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "return_type_relation_id",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "is_set_returning_function!",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "pg_proc",
+            "name": "proretset"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "behavior",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "security_definer!",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "pg_proc",
+            "name": "prosecdef"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      false,
+      null,
+      false,
+      false,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      false,
+      null,
+      false
+    ]
+  },
+  "hash": "8f26f6eb9c443a7941a027217517c7eebdba1b57ec6f006947ae062be51be413"
+}

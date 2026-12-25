@@ -1,7 +1,7 @@
 /**
  * The boundary between the package and the Emscripten module, for the model tests.
  *
- * `src/common.ts` imports the factory from `../wasm/pgls.js`. This plugin hands it a factory
+ * `src/common.ts` imports the factory from `./pgls.js`. This plugin hands it a factory
  * that creates the real module, but only when the test lets the instantiation finish (`load`), so
  * a test decides which pending instantiation ends first. Every module instance it creates logs
  * the LSP messages it handles.
@@ -15,14 +15,14 @@ import { plugin } from "bun";
 
 import type { PGLSModule } from "../src/types";
 
-const wasmDir = new URL("../wasm/", import.meta.url);
-const srcDir = new URL("../src/", import.meta.url).pathname;
+const srcUrl = new URL("../src/", import.meta.url);
+const srcDir = srcUrl.pathname;
 
-const createPGLS = (await import(new URL("pgls.js", wasmDir).pathname)).default as (
+const createPGLS = (await import(new URL("pgls.js", srcUrl).pathname)).default as (
   options: object,
 ) => Promise<PGLSModule>;
 // Compiled once; each instance gets its own memory.
-const compiled = new WebAssembly.Module(readFileSync(new URL("pgls.wasm", wasmDir)));
+const compiled = new WebAssembly.Module(readFileSync(new URL("pgls.wasm", srcUrl)));
 
 export interface Handled {
   module: number;
@@ -89,7 +89,7 @@ let current: ModuleBoundary | null = null;
 plugin({
   name: "pgls module boundary",
   setup(build) {
-    build.onResolve({ filter: /\/wasm\/pgls\.js$/ }, (args) =>
+    build.onResolve({ filter: /\/pgls\.js$/ }, (args) =>
       args.importer.startsWith(srcDir)
         ? { path: "pgls.js", namespace: "pgls-boundary" }
         : undefined,
