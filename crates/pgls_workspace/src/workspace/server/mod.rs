@@ -58,7 +58,7 @@ use crate::{
         references::{FindReferencesParams, FindReferencesResult},
         semantic_tokens::{PullSemanticTokensParams, PullSemanticTokensResult, SemanticToken},
     },
-    settings::{SchemaFiles, Settings, WorkspaceSettings},
+    settings::{FormatterSettings, SchemaFiles, Settings, WorkspaceSettings},
 };
 
 use super::{
@@ -746,6 +746,54 @@ impl WorkspaceServer {
     pub fn clear_schema(&self) {
         let now = self.now();
         self.step(&mut self.state.lock(), now, Event::SchemaJson(None));
+    }
+
+    /// Formats a file like [`Workspace::pull_file_formatting`], with `formatter` instead of the
+    /// formatter settings of the file. The settings don't change, so the open documents keep
+    /// their caches.
+    pub fn format_file_with(
+        &self,
+        params: PullFileFormattingParams,
+        formatter: &FormatterSettings,
+    ) -> Result<PullFormattingResult, WorkspaceError> {
+        self.format_file(params, Some(formatter))
+    }
+
+    /// Formats a file with `formatter`, or with the formatter settings of the file.
+    #[ignored_path(project=params.project_key, path=&params.path)]
+    fn format_file(
+        &self,
+        params: PullFileFormattingParams,
+        formatter: Option<&FormatterSettings>,
+    ) -> Result<PullFormattingResult, WorkspaceError> {
+        let snapshot = self.snapshot(params.project_key, &params.path);
+
+        let settings = match snapshot.settings_for(params.project_key, params.path.as_path()) {
+            Some(settings) => settings,
+            None => {
+                return Ok(PullFormattingResult::default());
+            }
+        };
+
+        let formatter = formatter.unwrap_or(&settings.formatter);
+        if !formatter.is_formatted(settings.path()) {
+            return Ok(PullFormattingResult::default());
+        }
+
+        let doc: &Document = snapshot.document(params.generation)?;
+
+        let should_stop = self.should_stop(&params.path, doc);
+        let result = formatting::format_document(
+            doc,
+            formatter,
+            params.range,
+            &params.path.as_path().display().to_string(),
+            &should_stop,
+        );
+        self.charge_document_caches(&params.path, doc);
+        // The document changed or the request was cancelled, so the result would be discarded.
+        // An empty result has no edits.
+        Ok(result.unwrap_or_default())
     }
 
     /// Split raw SQL into byte ranges of individual statements.
@@ -1515,38 +1563,11 @@ impl Workspace for WorkspaceServer {
         ))
     }
 
-    #[ignored_path(project=params.project_key, path=&params.path)]
     fn pull_file_formatting(
         &self,
         params: PullFileFormattingParams,
     ) -> Result<PullFormattingResult, WorkspaceError> {
-        let snapshot = self.snapshot(params.project_key, &params.path);
-
-        let settings = match snapshot.settings_for(params.project_key, params.path.as_path()) {
-            Some(settings) => settings,
-            None => {
-                return Ok(PullFormattingResult::default());
-            }
-        };
-
-        if !settings.formatter.is_formatted(settings.path()) {
-            return Ok(PullFormattingResult::default());
-        }
-
-        let doc: &Document = snapshot.document(params.generation)?;
-
-        let should_stop = self.should_stop(&params.path, doc);
-        let result = formatting::format_document(
-            doc,
-            &settings.formatter,
-            params.range,
-            &params.path.as_path().display().to_string(),
-            &should_stop,
-        );
-        self.charge_document_caches(&params.path, doc);
-        // The document changed or the request was cancelled, so the result would be discarded.
-        // An empty result has no edits.
-        Ok(result.unwrap_or_default())
+        self.format_file(params, None)
     }
 
     #[cfg(feature = "db")]

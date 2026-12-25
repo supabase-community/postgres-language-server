@@ -23,7 +23,9 @@
 use std::path::PathBuf;
 
 use pgls_analyse::RuleCategories;
-use pgls_configuration::{Merge, PartialConfiguration, PartialFormatConfiguration};
+use pgls_configuration::{
+    FormatConfiguration, Merge, PartialConfiguration, PartialFormatConfiguration,
+};
 use pgls_diagnostics::Diagnostic as _;
 use pgls_fs::PgLSPath;
 use pgls_text_size::{TextRange, TextSize};
@@ -37,6 +39,7 @@ use pgls_workspace::features::format::PullFileFormattingParams;
 use pgls_workspace::features::goto_definition::GoToDefinitionParams;
 use pgls_workspace::features::on_hover::OnHoverParams;
 use pgls_workspace::features::references::FindReferencesParams;
+use pgls_workspace::settings::FormatterSettings;
 use pgls_workspace::workspace::{
     ChangeFileParams, CloseFileParams, OpenFileParams, ProjectKey, RegisterProjectFolderParams,
     UpdateSettingsParams,
@@ -337,19 +340,11 @@ impl Workspace {
     pub fn insert_file(&mut self, path: &str, content: &str) {
         self.fs.insert(path, content);
 
-        // Also open in the inner workspace
-        let pgls_path = PgLSPath::new(PathBuf::from(path));
-        let _ = self.inner.open_file(OpenFileParams {
-            project_key: self.project_key,
-            path: pgls_path.clone(),
-            content: content.into(),
-            version: 0,
-        });
-
-        // Update the content
+        // Opens the file if it isn't open. Opening an open file again would drop its caches, so
+        // that every edit would split, parse and analyse the whole file.
         let _ = self.inner.change_file(ChangeFileParams {
             project_key: self.project_key,
-            path: pgls_path,
+            path: PgLSPath::new(PathBuf::from(path)),
             content: content.into(),
             version: 1,
         });
@@ -509,31 +504,24 @@ impl Workspace {
         format.ignore = None;
         format.include = None;
 
-        self.inner
-            .update_settings(UpdateSettingsParams {
-                project_key: self.project_key,
-                configuration: PartialConfiguration {
-                    format: Some(format),
-                    ..Default::default()
-                },
-                vcs_base_path: None,
-                gitignore_matches: vec![],
-                workspace_directory: None,
-                // Only the formatter settings change, the others keep their values.
-                replace: false,
-            })
-            .map_err(|e| {
+        let formatter =
+            FormatterSettings::new(None, FormatConfiguration::from(format)).map_err(|e| {
                 WasmError::InvalidOptions(format!("Failed to apply format options: {e}"))
             })?;
 
+        // The options only apply to this call. Changing the settings of the workspace instead
+        // would drop the cached analyses of all files.
         let result = self
             .inner
-            .pull_file_formatting(PullFileFormattingParams {
-                generation: None,
-                project_key: self.project_key,
-                path,
-                range: None,
-            })
+            .format_file_with(
+                PullFileFormattingParams {
+                    generation: None,
+                    project_key: self.project_key,
+                    path,
+                    range: None,
+                },
+                &formatter,
+            )
             .map_err(|e| WasmError::Internal(format!("Format failed: {e}")))?;
 
         Ok(FormatResult {
@@ -983,6 +971,31 @@ mod tests {
             safe_fixes(&workspace, "/dbmate.sql"),
             "-- migrate:up transaction:false\nreindex index concurrently my_index;\n"
         );
+    }
+
+    #[test]
+    fn test_workspace_edits_and_formatting_keep_the_caches() {
+        let mut workspace = Workspace::new();
+        let path = PgLSPath::new("/test.sql");
+        let stats = |workspace: &Workspace| workspace.inner.document_cache_stats(&path).unwrap();
+        let sql = "select 1;\nselect 2;\nselect 3;\n";
+        workspace.insert_file("/test.sql", sql);
+        workspace.lint("/test.sql").unwrap();
+        assert_eq!(stats(&workspace).parse_results, 3);
+
+        // An edit only drops what is cached for the statement it changes.
+        workspace.insert_file("/test.sql", &sql.replace('3', "34"));
+        assert_eq!(stats(&workspace).parse_results, 2);
+
+        // Formatting, also of another text, keeps the analysis.
+        workspace.lint("/test.sql").unwrap();
+        assert!(stats(&workspace).analysis);
+        let options = r#"{"keywordCase":"upper"}"#;
+        workspace.format("/test.sql", options).unwrap();
+        workspace.format_sql("select 4", options).unwrap();
+        // A read gives the document the current settings, which drops the analysis if they changed.
+        workspace.hover("/test.sql", 0).unwrap();
+        assert!(stats(&workspace).analysis);
     }
 
     #[test]
