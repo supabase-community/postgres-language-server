@@ -124,8 +124,9 @@ pub struct WorkspaceServer {
     #[cfg(feature = "db")]
     catalog_loaded: Condvar,
 
-    /// The indexed database snapshot the catalog starts from
-    catalog_base: Mutex<Option<Arc<CatalogBase>>>,
+    /// The indexed database snapshots that catalogs start from, the most recently used last, see
+    /// [`WorkspaceServer::catalog_base`].
+    catalog_bases: Mutex<Vec<Arc<CatalogBase>>>,
 
     /// What the caches of the open documents keep together, see
     /// [`DOCUMENT_CACHE_ENTRIES_MAX`].
@@ -219,7 +220,7 @@ impl WorkspaceServer {
         Self {
             state: Mutex::new(WorkspaceState::with_backoff(backoff)),
             catalog_loaded: Condvar::new(),
-            catalog_base: Mutex::default(),
+            catalog_bases: Mutex::default(),
             document_caches: CacheBudget::new(DOCUMENT_CACHE_ENTRIES_MAX),
             database: Database::default(),
             started: Instant::now(),
@@ -259,7 +260,7 @@ impl WorkspaceServer {
     pub fn new() -> Self {
         Self {
             state: Mutex::default(),
-            catalog_base: Mutex::default(),
+            catalog_bases: Mutex::default(),
             document_caches: CacheBudget::new(DOCUMENT_CACHE_ENTRIES_MAX),
             #[cfg(test)]
             walked_statements: Default::default(),

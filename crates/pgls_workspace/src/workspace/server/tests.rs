@@ -11519,3 +11519,185 @@ async fn the_schema_file_serves_requests_without_a_database(test_db: PgPool) {
         assert_eq!(typecheck_categories(), expected);
     }
 }
+
+/// Two projects that each have their own `db.schemaFile`, with one open document each.
+struct TwoSchemaFiles {
+    workspace: WorkspaceServer,
+    folder: tempfile::TempDir,
+    projects: [(ProjectKey, PgLSPath); 2],
+}
+
+impl TwoSchemaFiles {
+    fn new() -> Self {
+        let workspace = WorkspaceServer::new();
+        let folder = tempfile::tempdir().unwrap();
+        let projects = ["a", "b"].map(|name| {
+            let root = folder.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            let snapshot = pgls_catalog::Snapshot {
+                typing_metadata: true,
+                ..Default::default()
+            };
+            std::fs::write(
+                root.join("schema.json"),
+                serde_json::to_string(&snapshot).unwrap(),
+            )
+            .unwrap();
+            let project_key = workspace
+                .register_project_folder(RegisterProjectFolderParams {
+                    path: Some(root.clone()),
+                    real_path: None,
+                })
+                .unwrap();
+            (project_key, PgLSPath::new(root.join("test.sql")))
+        });
+        let this = Self {
+            workspace,
+            folder,
+            projects,
+        };
+        for (index, (project_key, path)) in this.projects.iter().enumerate() {
+            this.configure(index);
+            this.workspace
+                .open_file(OpenFileParams {
+                    project_key: *project_key,
+                    path: path.clone(),
+                    content: "select 1;\nselect 2;\n".into(),
+                    version: 1,
+                })
+                .unwrap();
+        }
+        this
+    }
+
+    /// Applies the configuration of the project at `index`, which loads its schema file again.
+    fn configure(&self, index: usize) {
+        self.workspace
+            .update_settings(UpdateSettingsParams {
+                project_key: self.projects[index].0,
+                configuration: PartialConfiguration {
+                    db: Some(PartialDatabaseConfiguration {
+                        disable_connection: Some(true),
+                        schema_file: Some("schema.json".to_string()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                gitignore_matches: vec![],
+                vcs_base_path: None,
+                workspace_directory: Some(self.folder.path().join(["a", "b"][index])),
+                replace: true,
+            })
+            .unwrap();
+    }
+
+    /// Pulls the diagnostics of the document at `index`. Returns how many statements that
+    /// analysed.
+    fn pull(&self, index: usize) -> usize {
+        let analysed = || {
+            self.workspace
+                .analysed_statements
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let before = analysed();
+        let (project_key, path) = &self.projects[index];
+        self.workspace
+            .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+                project_key: *project_key,
+                path: path.clone(),
+                categories: RuleCategories::all(),
+                max_diagnostics: 100,
+                only: vec![],
+                skip: vec![],
+            })
+            .unwrap();
+        analysed() - before
+    }
+
+    /// The bases that the workspace keeps, the most recently used last.
+    fn bases(&self) -> Vec<Arc<pgls_catalog::CatalogBase>> {
+        self.workspace.catalog_bases.lock().clone()
+    }
+}
+
+/// Requests that alternate between two schema files index each once, so the analyses of their
+/// documents, which are cached for the index, stay cached.
+#[test]
+fn alternating_between_schema_files_keeps_the_bases_and_analyses() {
+    let files = TwoSchemaFiles::new();
+    assert_eq!((files.pull(0), files.pull(1)), (2, 2));
+    let bases = files.bases();
+    assert_eq!(bases.len(), 2);
+
+    for _ in 0..3 {
+        assert_eq!((files.pull(0), files.pull(1)), (0, 0));
+        // The same bases, not ones built again.
+        let after = files.bases();
+        assert_eq!(after.len(), 2);
+        assert!(
+            bases
+                .iter()
+                .zip(&after)
+                .all(|(before, after)| Arc::ptr_eq(before, after))
+        );
+    }
+}
+
+/// The base of a snapshot that was replaced is freed by the next request that needs a base, also
+/// one for another schema file whose base is kept.
+#[test]
+fn the_base_of_a_replaced_snapshot_is_freed() {
+    let files = TwoSchemaFiles::new();
+    files.pull(0);
+    files.pull(1);
+    let [replaced, kept] = files
+        .bases()
+        .iter()
+        .map(Arc::downgrade)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+
+    files.configure(0);
+    // A request for the other schema file, whose base is kept.
+    files.pull(1);
+    let bases = files.bases();
+    assert_eq!(bases.len(), 1);
+    assert!(Arc::ptr_eq(&bases[0], &kept.upgrade().unwrap()));
+
+    // The cache of the first document held the replaced base until its next request.
+    files.pull(0);
+    super::document_cache::StaleEntries::join_drop_threads();
+    assert!(replaced.upgrade().is_none());
+    assert_eq!(files.bases().len(), 2);
+}
+
+/// One database more than the workspace keeps bases for evicts the one used least recently.
+#[test]
+fn a_database_past_the_limit_evicts_the_least_recently_used_base() {
+    let workspace = WorkspaceServer::new();
+    let snapshots: Vec<_> = (0..=super::walk::CATALOG_BASES_MAX)
+        .map(|_| Arc::new(pgls_catalog::Snapshot::default()))
+        .collect();
+    let (past_limit, kept) = snapshots.split_last().unwrap();
+    let bases: Vec<_> = kept
+        .iter()
+        .map(|snapshot| workspace.catalog_base(snapshot))
+        .collect();
+    // The first one is used again, so the second one is the least recently used.
+    assert!(Arc::ptr_eq(&workspace.catalog_base(&kept[0]), &bases[0]));
+
+    workspace.catalog_base(past_limit);
+    let is_kept = |snapshot| {
+        workspace
+            .catalog_bases
+            .lock()
+            .iter()
+            .any(|base| base.is_built_from(snapshot))
+    };
+    assert_eq!(
+        snapshots.iter().map(is_kept).collect::<Vec<_>>(),
+        [true, false, true, true, true]
+    );
+    assert!(!Arc::ptr_eq(&workspace.catalog_base(&kept[1]), &bases[1]));
+}
