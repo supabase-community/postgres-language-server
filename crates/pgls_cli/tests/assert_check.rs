@@ -1154,16 +1154,19 @@ fn check_finds_the_sql_files_among_others() {
         ("nested/g.ts", DROP),
         ("links/.gitkeep", ""),
     ]);
+    // The temporary folder is behind a symbolic link on macOS. The cycle has to lead back to the
+    // path of the working directory, or the traversal takes it for another folder.
+    let root_path = root.path().canonicalize().unwrap();
     for (target, link) in [
         (outside.path().to_path_buf(), "folder"),
-        (root.path().join("folder.ts"), "ignored_link"),
-        (root.path().to_path_buf(), "cycle"),
-        (root.path().join("missing.ts"), "broken.ts"),
+        (root_path.join("folder.ts"), "ignored_link"),
+        (root_path.clone(), "cycle"),
+        (root_path.join("missing.ts"), "broken.ts"),
     ] {
-        std::os::unix::fs::symlink(target, root.path().join("links").join(link)).unwrap();
+        std::os::unix::fs::symlink(target, root_path.join("links").join(link)).unwrap();
     }
 
-    let (_, output) = check_in(root.path(), &["--reporter", "github"], &[]);
+    let (_, output) = check_in(&root_path, &["--reporter", "github"], &[]);
     let level_of = |path: &Path| {
         let file = format!("file={},", path.display());
         output
@@ -1173,18 +1176,18 @@ fn check_finds_the_sql_files_among_others() {
             .collect::<Vec<_>>()
     };
     for file in ["a.sql", "b.pg", "folder.ts/e.sql"] {
-        let level = level_of(&root.path().join(file));
+        let level = level_of(&root_path.join(file));
         assert_eq!(level, ["::warning"], "{file}: {output}");
     }
-    assert_eq!(level_of(&root.path().join("nested/f.sql")), ["::error"]);
+    assert_eq!(level_of(&root_path.join("nested/f.sql")), ["::error"]);
     let findings = output.matches("title=lint/banDropColumn").count();
     assert_eq!(findings, 4, "{output}");
 
-    let (_, output) = check_in(root.path(), &[], &[]);
+    let (_, output) = check_in(&root_path, &[], &[]);
     assert!(output.contains("broken.ts"), "{output}");
 
     let args = ["--reporter", "github", "a.sql", "c.ts", "no_extension"];
-    let (_, output) = check_in(root.path(), &args, &[]);
+    let (_, output) = check_in(&root_path, &args, &[]);
     let findings = output.matches("title=lint/banDropColumn").count();
     assert_eq!(findings, 1, "{output}");
 }
