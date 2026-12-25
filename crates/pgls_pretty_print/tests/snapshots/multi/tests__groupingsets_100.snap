@@ -31,7 +31,7 @@ create temporary table gstest2 (
   h int
 );
 
-copy gstest2 from stdout;
+copy gstest2 from stdin;
 
 create temporary table gstest3 (
   a int,
@@ -40,7 +40,7 @@ create temporary table gstest3 (
   d int
 );
 
-copy gstest3 from stdout;
+copy gstest3 from stdin;
 
 alter table gstest3
   add primary key (a);

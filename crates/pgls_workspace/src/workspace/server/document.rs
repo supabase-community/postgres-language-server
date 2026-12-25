@@ -488,6 +488,18 @@ impl Document {
         &self.split.ranges
     }
 
+    /// The COPY data blocks of the file, in file order, each up to its `\.`. They are outside the
+    /// statements.
+    pub(crate) fn copy_data(&self) -> &[TextRange] {
+        self.split.copy_data()
+    }
+
+    /// The [`FileTooLarge`] diagnostic of a content larger than `max_size`, which has no
+    /// statements.
+    pub(crate) fn too_large_diagnostic(&self) -> Option<&SDiagnostic> {
+        self.diagnostics.first().filter(|_| self.too_large)
+    }
+
     pub(crate) fn get_document_content(&self) -> &str {
         &self.content
     }

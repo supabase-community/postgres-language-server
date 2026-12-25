@@ -2688,6 +2688,7 @@ dependencies = [
  "pgls_matcher",
  "pgls_migrations",
  "pgls_pglinter",
+ "pgls_postgres_regress",
  "pgls_pretty_print",
  "pgls_query",
  "pgls_query_ext",

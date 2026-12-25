@@ -152,6 +152,57 @@ fn format_stdin_with_syntax_error_snapshot() {
     ));
 }
 
+/// The code goes to stdout byte for byte, also control characters and joined emojis.
+#[test]
+fn format_and_check_stdin_keep_every_byte() {
+    let content =
+        "copy t from stdin;\na\u{1}\u{1b}[1m\tb\r\n\n\n\n\u{200d}\u{1f468}\u{200d}\u{1f469}\n\\.\n";
+    for command in ["format", "check"] {
+        cargo_bin_cmd!("postgres-language-server")
+            .args([
+                command,
+                "--config-path",
+                CONFIG_PATH,
+                "--log-level",
+                "none",
+                "--stdin-file-path",
+                "virtual.sql",
+            ])
+            .write_stdin(content)
+            .assert()
+            .stdout(content);
+    }
+}
+
+/// `format --write` leaves a file over `files.maxSize` as it is and says so, like `check`.
+#[test]
+fn format_write_keeps_a_file_over_the_size_limit() {
+    let content = "insert into t values ('a\n\n\n\nb');\n";
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("postgres-language-server.jsonc");
+    std::fs::write(&config, r#"{ "files": { "maxSize": 10 } }"#).unwrap();
+    let path = dir.path().join("large.sql");
+    std::fs::write(&path, content).unwrap();
+
+    let output = cargo_bin_cmd!("postgres-language-server")
+        .args(["format", "--log-level", "none", "--write", "--config-path"])
+        .args([&config, &path])
+        .output()
+        .expect("failed to run CLI");
+
+    let report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+    assert!(output.status.success(), "{report}");
+    assert!(
+        report.contains("exceeds the configured maximum"),
+        "{report}"
+    );
+}
+
 /// A formatted file with a syntax error comes back as written, with a diagnostic.
 #[test]
 fn format_write_keeps_unchanged_file() {
