@@ -235,6 +235,16 @@ impl WorkspaceServer {
         }
     }
 
+    /// Fails to load the catalog of a database that refuses connections after one connection
+    /// attempt, and leaves the next one to the backoff, instead of retrying until the connection
+    /// timeout. For the language server, whose requests wait for the load. The CLI retries, so
+    /// that a run waits for a database that is still starting, e.g. in a CI job.
+    #[cfg(feature = "db")]
+    pub fn fail_fast(mut self) -> Self {
+        self.database.fail_fast = true;
+        self
+    }
+
     /// Create a new [Workspace] like [`Self::with_backoff`], whose time is that of `clock`: it
     /// only passes when the test advances it, so that backoffs and idle deadlines pass without
     /// waiting, at the times the test chooses.

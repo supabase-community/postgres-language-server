@@ -339,9 +339,13 @@ pub fn server() -> Box<dyn Workspace> {
     Box::new(server::WorkspaceServer::new())
 }
 
-/// Convenience function for constructing a server instance of [Workspace]
+/// Convenience function for constructing the server instance of [Workspace] of the language
+/// server, which doesn't wait for a database that refuses connections
 pub fn server_sync() -> Arc<dyn Workspace> {
-    Arc::new(server::WorkspaceServer::new())
+    let workspace = server::WorkspaceServer::new();
+    #[cfg(feature = "db")]
+    let workspace = workspace.fail_fast();
+    Arc::new(workspace)
 }
 
 // Convenience function for constructing a client instance of [Workspace]

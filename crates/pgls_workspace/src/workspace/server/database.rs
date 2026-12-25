@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use parking_lot::RwLock;
 use pgls_catalog::Snapshot;
-use sqlx::{PgPool, Postgres, pool::PoolOptions, postgres::PgConnectOptions};
+use sqlx::{
+    ConnectOptions, Connection, PgPool, Postgres, pool::PoolOptions, postgres::PgConnectOptions,
+};
 
 use crate::{
     WorkspaceError,
@@ -55,6 +57,9 @@ struct CachedPools {
 #[derive(Default)]
 pub(super) struct Database {
     pools: RwLock<HashMap<ConnectionKey, CachedPools>>,
+
+    /// Whether a catalog load first makes one connection attempt, see [`Self::connect_once`].
+    pub(super) fail_fast: bool,
 
     /// Where the database queries run.
     pub(super) runtime: WorkspaceRuntime,
@@ -136,9 +141,36 @@ impl Database {
     /// Loads the catalog of the database of `pools` on the runtime.
     pub(super) fn load_catalog(&self, pools: &DatabasePools) -> Result<Snapshot, WorkspaceError> {
         let pool = pools.pool.clone();
+        let fail_fast = self.fail_fast;
         self.runtime
-            .run(async move { Snapshot::load(&pool).await })
+            .run(async move {
+                if fail_fast {
+                    Self::connect_once(&pool).await?;
+                }
+                Snapshot::load(&pool).await
+            })
             .and_then(|loaded| loaded.map_err(WorkspaceError::from))
+    }
+
+    /// Connects to the database of `pool` once, outside of the pool, and returns why that failed.
+    ///
+    /// The pool retries a connection that is refused, or that the server turns away because it
+    /// is starting or full, until its acquire timeout, on every connection of a load. The
+    /// requests of the editor wait for that, and the workspace's backoff only starts after it.
+    ///
+    /// Every load does this, also with connections in the pool: they are dead if the database
+    /// stopped since the last load, and the pool then retries to replace them. It costs a login,
+    /// about seven round trips, before the load.
+    async fn connect_once(pool: &PgPool) -> Result<(), sqlx::Error> {
+        // The configured connection timeout. A host that doesn't answer fails here, so that the
+        // load doesn't wait for a timeout of its own.
+        let timeout = pool.options().get_acquire_timeout();
+        let connection = tokio::time::timeout(timeout, pool.connect_options().connect())
+            .await
+            .map_err(|_elapsed| sqlx::Error::PoolTimedOut)??;
+        // The load doesn't wait for the goodbye.
+        tokio::spawn(connection.close());
+        Ok(())
     }
 
     /// Closes and drops the pools of the connection of `key`, including the one for executed
@@ -227,9 +259,16 @@ impl Database {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Instant};
+    use std::{
+        io::{Read, Write},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Instant,
+    };
 
-    use pgls_configuration::database::PartialDatabaseConfiguration;
+    use pgls_configuration::{PartialConfiguration, database::PartialDatabaseConfiguration};
     use sqlx::Executor;
 
     use super::super::{
@@ -238,6 +277,10 @@ mod tests {
         state::{Effect, Event},
     };
     use super::*;
+    use crate::{
+        features::diagnostics::CheckDatabaseConnectionParams,
+        workspace::{self, RegisterProjectFolderParams, UpdateSettingsParams, Workspace},
+    };
 
     const START: Duration = Duration::ZERO;
 
@@ -516,5 +559,204 @@ mod tests {
             ));
             assert!(waiting.join().unwrap().is_none());
         });
+    }
+
+    /// Settings for `port` with a connection timeout of `timeout`, without TLS.
+    fn local_settings(port: u16, timeout: Duration) -> DatabaseSettings {
+        DatabaseSettings::from(PartialDatabaseConfiguration {
+            connection_string: Some(format!(
+                "postgres://postgres:postgres@127.0.0.1:{port}/postgres?sslmode=disable"
+            )),
+            conn_timeout_secs: Some(u16::try_from(timeout.as_secs()).unwrap()),
+            ..Default::default()
+        })
+    }
+
+    /// A server that turns every connection away with the SQLSTATE `code`, and the number of
+    /// connections it got.
+    fn turning_away(code: &'static str) -> (u16, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&connections);
+        std::thread::spawn(move || {
+            for connection in listener.incoming() {
+                let mut connection = connection.unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
+                // The startup message arrives in one piece.
+                let _ = connection.read(&mut [0; 1024]);
+                let fields = format!("SFATAL\0VFATAL\0C{code}\0Mturned away\0\0");
+                let length = u32::try_from(fields.len() + 4).unwrap();
+                let mut message = vec![b'E'];
+                message.extend(length.to_be_bytes());
+                message.extend(fields.as_bytes());
+                let _ = connection.write_all(&message);
+            }
+        });
+        (port, connections)
+    }
+
+    fn connection_failed(result: Result<Snapshot, WorkspaceError>) -> bool {
+        matches!(
+            result,
+            Err(WorkspaceError::DatabaseConnectionError(error)) if error.connection_failure
+        )
+    }
+
+    fn failing_fast() -> Database {
+        Database {
+            fail_fast: true,
+            ..Database::default()
+        }
+    }
+
+    /// Far longer than a refused connection takes, also on a loaded machine.
+    const LONG_TIMEOUT: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_refused_connection_fails_a_load_at_once() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let database = failing_fast();
+        let pools = database
+            .pools(&local_settings(port, LONG_TIMEOUT))
+            .unwrap()
+            .unwrap();
+        let start = Instant::now();
+        assert!(connection_failed(database.load_catalog(&pools)));
+        assert!(start.elapsed() < LONG_TIMEOUT / 2);
+    }
+
+    /// A server that is starting (57P03) or full (53300) gets one connection per load, where the
+    /// pool would retry until its timeout.
+    #[test]
+    fn a_load_connects_once_to_a_server_that_turns_it_away() {
+        for code in ["57P03", "53300"] {
+            let (port, connections) = turning_away(code);
+            let database = failing_fast();
+            let pools = database
+                .pools(&local_settings(port, LONG_TIMEOUT))
+                .unwrap()
+                .unwrap();
+            for loads in 1..=2 {
+                assert!(connection_failed(database.load_catalog(&pools)));
+                assert_eq!(connections.load(Ordering::SeqCst), loads, "{code}");
+            }
+        }
+    }
+
+    /// The connections that the pool kept from a load are dead once the database stopped. The
+    /// next load doesn't retry to replace them.
+    #[pgls_test_utils::db_test]
+    async fn a_load_fails_at_once_after_the_database_stopped(test_db: PgPool) {
+        let options = test_db.connect_options();
+        let target = (options.get_host().to_string(), options.get_port());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // The load blocks the thread of the test, so the proxy runs on a runtime of its own.
+        let proxy = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_io()
+            .build()
+            .unwrap();
+        proxy.spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            while let Ok((mut client, _)) = listener.accept().await {
+                let target = target.clone();
+                tokio::spawn(async move {
+                    let mut server = tokio::net::TcpStream::connect(target).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                });
+            }
+        });
+
+        let mut settings = test_db_settings(&test_db, None);
+        let mut url = url::Url::parse(settings.connection_string.as_ref().unwrap()).unwrap();
+        url.set_host(Some("127.0.0.1")).unwrap();
+        url.set_port(Some(port)).unwrap();
+        settings.connection_string = Some(url.to_string());
+        settings.conn_timeout_secs = LONG_TIMEOUT;
+        let database = failing_fast();
+        let pools = database.pools(&settings).unwrap().unwrap();
+        database.load_catalog(&pools).unwrap();
+        assert!(pools.pool.size() > 0);
+
+        // Closes the listener and every connection.
+        proxy.shutdown_background();
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let start = Instant::now();
+        assert!(connection_failed(database.load_catalog(&pools)));
+        assert!(start.elapsed() < LONG_TIMEOUT / 2);
+    }
+
+    /// A host that never answers costs the connection timeout once: the load doesn't wait for it
+    /// again after the first attempt.
+    #[test]
+    fn a_host_that_never_answers_costs_one_timeout() {
+        let timeout = Duration::from_secs(3);
+        let (hanging, _) = hanging_database(timeout);
+        let port = hanging.local_addr().unwrap().port();
+        let database = failing_fast();
+        let pools = database
+            .pools(&local_settings(port, timeout))
+            .unwrap()
+            .unwrap();
+        let start = Instant::now();
+        assert!(connection_failed(database.load_catalog(&pools)));
+        let elapsed = start.elapsed();
+        assert!(elapsed >= timeout && elapsed < 2 * timeout, "{elapsed:?}");
+
+        // The listener's backlog has the one connection of the load.
+        assert!(hanging.accept().is_ok());
+        assert!(hanging.accept().is_err());
+    }
+
+    /// Only the language server's workspace gives up after one attempt. The CLI's waits for a
+    /// database that is starting.
+    #[test]
+    fn only_the_language_server_fails_fast() {
+        let connections_of = |workspace: &dyn Workspace| {
+            let (port, connections) = turning_away("57P03");
+            let project_key = workspace
+                .register_project_folder(RegisterProjectFolderParams {
+                    path: None,
+                    real_path: None,
+                })
+                .unwrap();
+            workspace
+                .update_settings(UpdateSettingsParams {
+                    project_key,
+                    configuration: PartialConfiguration {
+                        db: Some(PartialDatabaseConfiguration {
+                            connection_string: local_settings(port, LONG_TIMEOUT).connection_string,
+                            conn_timeout_secs: Some(1),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    gitignore_matches: vec![],
+                    vcs_base_path: None,
+                    workspace_directory: None,
+                    replace: false,
+                })
+                .unwrap();
+            let checked = workspace
+                .check_database_connection(CheckDatabaseConnectionParams {
+                    project_key,
+                    path: None,
+                })
+                .unwrap();
+            assert_eq!(checked.errors.len(), 1, "{checked:?}");
+            connections.load(Ordering::SeqCst)
+        };
+        assert_eq!(connections_of(workspace::server_sync().as_ref()), 1);
+        let queries = usize::try_from(Snapshot::QUERIES).unwrap();
+        assert!(connections_of(workspace::server().as_ref()) > queries);
     }
 }
