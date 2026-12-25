@@ -165,9 +165,12 @@ impl SnapshotItem for Column {
 
 #[cfg(all(test, feature = "db"))]
 mod tests {
-    use sqlx::{Executor, PgPool};
+    use sqlx::{Executor, PgPool, postgres::PgPoolOptions};
 
-    use crate::snapshot::{Snapshot, columns::ColumnClassKind};
+    use crate::snapshot::{
+        Snapshot, SnapshotItem,
+        columns::{Column, ColumnClassKind},
+    };
 
     #[pgls_test_utils::db_test]
     async fn loads_columns(test_db: PgPool) {
@@ -283,5 +286,89 @@ mod tests {
         assert!(!properties_owner_id_col.is_primary_key);
         assert!(!properties_owner_id_col.is_unique);
         assert_eq!(properties_owner_id_col.varchar_length, None);
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn loads_the_expressions_of_all_kinds_of_columns(test_db: PgPool) {
+        test_db
+            .execute(
+                r#"
+                create type public.mood as enum ('happy', 'sad');
+                create function public.one() returns int language sql stable as 'select 1';
+                create table public.kinds (
+                    plain int,
+                    literal text default 'a',
+                    enum_value public.mood default 'sad',
+                    call int default public.one() + 1,
+                    counter serial,
+                    ident int generated always as identity,
+                    total int generated always as (plain * 2) stored
+                );
+                "#,
+            )
+            .await
+            .expect("Failed to setup test database");
+
+        let columns = Column::load(&test_db).await.expect("Failed to load");
+        let exprs: Vec<_> = columns
+            .iter()
+            .filter(|c| c.table_name == "kinds")
+            .map(|c| (c.name.as_str(), c.default_expr.as_deref()))
+            .collect();
+
+        assert_eq!(
+            exprs,
+            [
+                ("plain", None),
+                ("literal", Some("'a'::text")),
+                ("enum_value", Some("'sad'::mood")),
+                ("call", Some("(one() + 1)")),
+                ("counter", Some("nextval('kinds_counter_seq'::regclass)")),
+                ("ident", None),
+                ("total", Some("(plain * 2)")),
+            ]
+        );
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn does_not_wait_for_an_open_migration(test_db: PgPool) {
+        test_db
+            .execute("create table public.locked (id serial primary key, name text default 'a');")
+            .await
+            .expect("Failed to setup test database");
+
+        let mut migration = test_db.begin().await.expect("Failed to begin");
+        migration
+            .execute("alter table public.locked add column added int default 1;")
+            .await
+            .expect("Failed to alter the table");
+
+        // Waiting for the migration fails the load instead of hanging the test.
+        let options = test_db.connect_options().as_ref().clone();
+        let reader = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.options([("lock_timeout", "500ms")]))
+            .await
+            .expect("Failed to connect");
+
+        let columns = Column::load(&reader)
+            .await
+            .expect("Loading the columns waited for the migration");
+        let exprs: Vec<_> = columns
+            .iter()
+            .filter(|c| c.table_name == "locked")
+            .map(|c| (c.name.as_str(), c.default_expr.as_deref()))
+            .collect();
+
+        assert_eq!(
+            exprs,
+            [
+                ("id", Some("nextval('locked_id_seq'::regclass)")),
+                ("name", Some("'a'::text")),
+            ]
+        );
+
+        migration.rollback().await.expect("Failed to roll back");
+        reader.close().await;
     }
 }

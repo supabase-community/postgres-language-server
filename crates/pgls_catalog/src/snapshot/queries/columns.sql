@@ -43,7 +43,15 @@ select
     information_schema._pg_char_max_length (atts.atttypid, atts.atttypmod),
     -1
   ) as varchar_length,
-  pg_get_expr (def.adbin, def.adrelid) as default_expr,
+  -- with a relation, `pg_get_expr` locks the table and waits for an open migration on it. without one, it
+  -- opens no table and only fails if the expression contains a column:
+  -- https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ruleutils.c#L2748-L2772
+  -- only a generated column's can, `cookDefault` rejects columns in an ordinary default:
+  -- https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/heap.c#L3357
+  pg_get_expr (
+    def.adbin,
+    case when atts.attgenerated = '' then 0 else def.adrelid end
+  ) as default_expr,
   atts.attgenerated :: text as "generated!",
   atts.attidentity :: text as "identity!",
   coalesce(ix.is_primary, false) as "is_primary_key!",
