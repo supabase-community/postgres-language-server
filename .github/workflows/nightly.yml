@@ -112,7 +112,7 @@ jobs:
   # (crates/pgls_workspace/tests/exhaustive.rs). The pull requests check shorter ones.
   exhaustive:
     name: Exhaustive
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
