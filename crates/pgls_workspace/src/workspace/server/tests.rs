@@ -4476,6 +4476,70 @@ async fn executed_statements_do_not_affect_the_server_connections(test_db: PgPoo
     assert_eq!(row.get::<String, _>(1), "\"$user\", public");
 }
 
+/// A PgBouncer with default settings refuses the login of an executed statement. That says so, and
+/// doesn't hold back the language server's own queries.
+#[pgls_test_utils::db_test]
+async fn execute_statement_refused_by_pgbouncer_leaves_hover_working(test_db: PgPool) {
+    use crate::workspace::{InvalidateSnapshotParams, SnapshotScope};
+
+    test_db
+        .execute("create table bounced (some_column int);")
+        .await
+        .unwrap();
+    let options = test_db.connect_options();
+    let port = pgls_test_utils::pgbouncer::spawn(options.get_host(), options.get_port()).unwrap();
+    let (workspace, project_key) = get_test_workspace(Some(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            host: Some("127.0.0.1".to_string()),
+            port: Some(port),
+            database: options.get_database().map(str::to_string),
+            allow_statement_executions_against: Some(StringSet::from_iter([
+                "127.0.0.1/*".to_string()
+            ])),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }))
+    .unwrap();
+
+    let (_, result) = execute_sql(
+        &workspace,
+        project_key,
+        "create table not_created (id int);",
+    );
+    assert_eq!(
+        result.message,
+        "Executing a statement needs a direct connection to Postgres, but `db` connects through a connection pooler such as PgBouncer."
+    );
+    assert_eq!(result.error.unwrap().code, "08P01");
+
+    // Load the schema again, so that hover needs the connection.
+    workspace
+        .invalidate_snapshot(InvalidateSnapshotParams {
+            scope: SnapshotScope::All,
+        })
+        .unwrap();
+    let path = PgLSPath::new("hover.sql");
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: "select some_column from bounced;".into(),
+            version: 1,
+        })
+        .unwrap();
+    let hover = workspace
+        .on_hover(OnHoverParams {
+            generation: None,
+            project_key,
+            path,
+            position: TextSize::new(26),
+        })
+        .unwrap();
+    let hover = format!("{hover:?}");
+    assert!(hover.contains("some_column"), "{hover}");
+}
+
 #[pgls_test_utils::db_test]
 async fn execute_statement_times_out(test_db: PgPool) {
     let (workspace, project_key) = get_statement_execution_workspace_with_timeout(

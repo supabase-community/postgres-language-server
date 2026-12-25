@@ -118,9 +118,15 @@ impl Database {
             // gets a connection for each of its queries.
             pool: pool_options()
                 .max_connections(Snapshot::QUERIES)
-                .connect_lazy_with(options.clone()),
+                // PgBouncer refuses a login with this parameter by default.
+                .connect_lazy_with(options.clone().extra_float_digits(None)),
             // Without cached prepared statements, `discard all` can reset the whole session after
             // a statement.
+            //
+            // sqlx's `extra_float_digits` stays on purpose, so that a PgBouncer with default
+            // settings refuses the login. In transaction mode, the timeout, the statement and the
+            // reset can each run on another server connection, so the timeout and the cancels
+            // would hit the queries of other clients.
             statement_pool: pool_options().connect_lazy_with(options.statement_cache_capacity(0)),
         };
         pools.insert(
@@ -303,6 +309,32 @@ mod tests {
         assert!(unused_pools.statement_pool.is_closed());
         assert!(!used_pools.pool.is_closed());
         assert!(!used_pools.statement_pool.is_closed());
+    }
+
+    /// Behind a PgBouncer with default settings, the language server's own queries run, but
+    /// executed statements get no connection.
+    #[pgls_test_utils::db_test]
+    async fn pgbouncer_refuses_only_the_statement_pool(test_db: PgPool) {
+        let options = test_db.connect_options();
+        let port =
+            pgls_test_utils::pgbouncer::spawn(options.get_host(), options.get_port()).unwrap();
+        let database = Database::default();
+        let pools = database
+            .pools(&DatabaseSettings {
+                host: "127.0.0.1".to_string(),
+                port,
+                database: options.get_database().unwrap().to_string(),
+                ..settings()
+            })
+            .unwrap()
+            .unwrap();
+
+        pools.pool.execute("select 1").await.unwrap();
+        let error = pools.statement_pool.acquire().await.unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().message(),
+            "unsupported startup parameter: extra_float_digits"
+        );
     }
 
     /// The queries of a snapshot load that take longer than the connection timeout don't wait

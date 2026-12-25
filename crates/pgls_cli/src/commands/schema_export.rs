@@ -6,7 +6,7 @@
 use pgls_catalog::Snapshot;
 use pgls_console::{ConsoleExt, EnvConsole, markup};
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
@@ -124,13 +124,20 @@ async fn connect(
     connection_string: &str,
     connect_timeout: Duration,
 ) -> Result<PgPool, CliDiagnostic> {
-    let connecting = PgPoolOptions::new()
-        .max_connections(1)
-        .acquire_timeout(ACQUIRE_TIMEOUT)
-        // The queries follow each other directly, so testing the connection before each only adds
-        // a round trip.
-        .test_before_acquire(false)
-        .connect(connection_string);
+    let connecting = async {
+        // PgBouncer refuses a login with this parameter of sqlx by default.
+        let options = connection_string
+            .parse::<PgConnectOptions>()?
+            .extra_float_digits(None);
+        PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(ACQUIRE_TIMEOUT)
+            // The queries follow each other directly, so testing the connection before each only adds
+            // a round trip.
+            .test_before_acquire(false)
+            .connect_with(options)
+            .await
+    };
 
     // The pool would try to connect for as long as `ACQUIRE_TIMEOUT`.
     let reason = match tokio::time::timeout(connect_timeout, connecting).await {
@@ -174,6 +181,20 @@ mod tests {
 
         drop(held);
         waiting.await.unwrap();
+    }
+
+    /// A PgBouncer with default settings refuses startup parameters that it doesn't know.
+    #[pgls_test_utils::db_test]
+    async fn connects_through_pgbouncer(test_db: PgPool) {
+        let options = test_db.connect_options();
+        let port =
+            pgls_test_utils::pgbouncer::spawn(options.get_host(), options.get_port()).unwrap();
+        let url = format!(
+            "postgres://postgres:postgres@127.0.0.1:{port}/{}",
+            options.get_database().unwrap()
+        );
+        let pool = connect(&url, CONNECT_TIMEOUT).await.unwrap();
+        pgls_catalog::Snapshot::load(&pool).await.unwrap();
     }
 
     /// The timeout for the queries doesn't apply to an unreachable host.
