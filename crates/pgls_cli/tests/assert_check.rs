@@ -2098,6 +2098,42 @@ fn check_stdin_applies_fixes() {
     );
 }
 
+/// `check` and `format` print the code from stdin as it is if the settings skip its file. An editor
+/// replaces its buffer with the output.
+#[test]
+fn stdin_of_a_skipped_file_is_printed_as_it_is() {
+    const CODE: &str = "reindex   index my_index;\n";
+    for configuration in [
+        r#""files": { "ignore": ["a.sql"] }"#,
+        r#""files": { "include": ["b.sql"] }"#,
+        r#""files": { "maxSize": 5 }"#,
+        r#""linter": { "enabled": false }, "format": { "enabled": false }"#,
+        r#""linter": { "ignore": ["a.sql"] }, "format": { "ignore": ["a.sql"] }"#,
+    ] {
+        let configuration =
+            format!(r#"{{ "db": {{ "disableConnection": true }}, {configuration} }}"#);
+        let root = write_tree(&[("postgres-language-server.jsonc", &configuration)]);
+        for args in [
+            &["check"][..],
+            &["check", "--fix"],
+            &["check", "--fix", "--unsafe"],
+            &["check", "--fix", "--skip-errors"],
+            &["format"],
+            &["format", "--skip-errors"],
+        ] {
+            let output = cargo_bin_cmd!("postgres-language-server")
+                .current_dir(root.path())
+                .args(args)
+                .args(["--log-level", "none", "--stdin-file-path", "a.sql"])
+                .write_stdin(CODE)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(stdout, CODE, "{args:?} with {configuration}: {output:?}");
+        }
+    }
+}
+
 /// The traversal skips the folders of version control, dependencies and build output, like the
 /// search for nested configuration files: `target` too.
 #[test]

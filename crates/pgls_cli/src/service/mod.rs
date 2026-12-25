@@ -702,7 +702,7 @@ mod tests {
                 skip: vec![],
             })
             .unwrap();
-        client
+        let fixed = client
             .fix_file(FixFileParams {
                 generation: None,
                 project_key,
@@ -712,6 +712,7 @@ mod tests {
                 skip: vec![],
             })
             .unwrap();
+        assert_eq!(fixed.map(|fixed| fixed.code).as_deref(), Some(content));
         client
             .get_completions(GetCompletionsParams {
                 generation: None,
@@ -787,6 +788,30 @@ mod tests {
                 path: path.clone(),
             })
             .unwrap();
+
+        // A file that the settings ignore has no fixed content, rather than an empty one.
+        client
+            .update_settings(UpdateSettingsParams {
+                project_key,
+                configuration: serde_json::from_str(r#"{ "files": { "ignore": ["test.sql"] } }"#)
+                    .unwrap(),
+                vcs_base_path: None,
+                gitignore_matches: vec![],
+                workspace_directory: None,
+                replace: true,
+            })
+            .unwrap();
+        let ignored = client
+            .fix_file(FixFileParams {
+                generation: None,
+                project_key,
+                path: path.clone(),
+                fix_file_mode: FixFileMode::SafeFixes,
+                only: vec![],
+                skip: vec![],
+            })
+            .unwrap();
+        assert!(ignored.is_none(), "{ignored:?}");
         client
             .unregister_project_folder(UnregisterProjectFolderParams { path })
             .unwrap();
