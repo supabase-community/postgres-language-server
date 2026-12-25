@@ -572,6 +572,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#connection-poolers" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Connection poolers
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#supabase-projects" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1500,6 +1511,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#connection-poolers" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Connection poolers
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#supabase-projects" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1664,6 +1686,15 @@
 <span class="w">  </span><span class="p">}</span>
 <span class="p">}</span>
 </code></pre></div>
+<h2 id="connection-poolers">Connection poolers<a class="headerlink" href="#connection-poolers" title="Permanent link">&para;</a></h2>
+<p>The language server and the CLI work through <a href="https://www.pgbouncer.org">PgBouncer</a> with its default settings:</p>
+<ul>
+<li>Session mode (<code>pool_mode = session</code>) works.</li>
+<li>Transaction mode needs support for prepared statements: <code>max_prepared_statements</code> above 0, which is the default since PgBouncer 1.24. PgBouncer 1.21 to 1.23 support it, but it is off by default there.</li>
+<li>Executing statements needs a direct connection to Postgres, in either mode. PgBouncer refuses the connection for it by default, and the editor shows a message that says so.</li>
+<li>PgBouncer refuses most settings in the <code>options</code> of a connection string by default.</li>
+</ul>
+<p>Don't execute statements through a pooler in transaction mode that accepts or ignores the startup parameter <code>extra_float_digits</code>, e.g. a PgBouncer with <code>ignore_startup_parameters = extra_float_digits</code>. The language server can't tell that it is connected to one. The statement timeout, the statement and the session reset can then run on different server connections, so the queries of other clients can get the timeout or be cancelled.</p>
 <h2 id="supabase-projects">Supabase projects<a class="headerlink" href="#supabase-projects" title="Permanent link">&para;</a></h2>
 <p>When you run <code>postgres-language-server init</code> in a directory that contains a <code>supabase/config.toml</code>, the generated configuration connects to the local Supabase database started by <code>supabase start</code>: host <code>127.0.0.1</code>, the port from <code>[db] port</code> in <code>supabase/config.toml</code> (default: <code>54322</code>), and <code>postgres</code> as username, password, and database. If the port cannot be read from <code>supabase/config.toml</code>, <code>init</code> uses <code>54322</code> and prints a warning. It also sets <code>migrations.migrationsDir</code> to <code>supabase/migrations</code> and <code>migrations.tool</code> to <code>"supabase"</code>, so that the <a href="../checking_migrations/">migration rules</a> apply to your migrations. Executing statements stays disabled; allow it with <code>db.allowStatementExecutionsAgainst</code> if you want to.</p>
 <p>In a monorepo, run <code>init</code> at the root: if the root has no <code>supabase/config.toml</code>, <code>init</code> looks for one in the folders one or two levels below it, such as <code>apps/web/supabase/config.toml</code>, and uses it if there is exactly one. With several, or with a <a href="../checking_migrations/#up-and-down-migrations-in-one-file">dbmate project</a> next to it, it leaves the connection alone and lists them, so run <code>init</code> in the folder of the project you want instead.</p>
