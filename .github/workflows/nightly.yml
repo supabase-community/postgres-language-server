@@ -372,7 +372,7 @@ jobs:
   fuzz:
     name: Fuzz ${{ matrix.target }}
     needs: corpus-sources
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ matrix.runner || 'blacksmith-4vcpu-ubuntu-2404' }}
     timeout-minutes: 60
     # AddressSanitizer keeps the stack of every allocation and free, 30 frames by default, and
     # never frees one. The formatter's recursion makes most of them unique, so formatter_roundtrip
@@ -395,11 +395,13 @@ jobs:
       # lsp_sessions keeps what only the transport reaches (ordering on the wire, cancellation,
       # the blocking pool), and lsp_messages the parameters.
       # plpgsql_parse runs libpg_query's PL/pgSQL parser, which upstream fuzzes too.
+      # lexer_vs_scan is as fast on 2 vCPUs as on 4. splitter_vs_parser replayed its corpus at least
+      # 8% slower there, and plpgsql_parse fuzzed at least 8% slower.
       matrix:
         include:
           - { target: splitter_vs_parser, seconds: 600 }
           - { target: formatter_roundtrip, seconds: 840 }
-          - { target: lexer_vs_scan, seconds: 120 }
+          - { target: lexer_vs_scan, seconds: 120, runner: blacksmith-2vcpu-ubuntu-2404 }
           - { target: lsp_messages, seconds: 180, cmin: -use_counters=0 -max_len=4096 -timeout=30 }
           - { target: lsp_sessions, seconds: 240, cmin: -use_counters=0 -len_control=0 -max_len=4096 -timeout=30 }
           - { target: lsp_steps, seconds: 420, cmin: -max_len=1024 -timeout=30 }
