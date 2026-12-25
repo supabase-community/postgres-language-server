@@ -10,6 +10,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -140,8 +141,10 @@ fn start_replaces_the_socket_of_a_crashed_daemon() {
 #[test]
 fn start_fails_when_the_daemon_exits() {
     let cache = cache();
-    // The daemon can't remove a folder to put its socket there, and exits.
-    fs::create_dir(socket(cache.path())).unwrap();
+    // A link into a missing folder: connecting finds no socket, so a daemon is started, which can't
+    // create its socket there, and exits. A folder in place of the socket doesn't do on macOS, where
+    // connecting to it fails with `ENOTSOCK` before a daemon is started.
+    symlink(cache.path().join("missing/socket"), socket(cache.path())).unwrap();
 
     let start = Instant::now();
     let output = Command::new(env!("CARGO_BIN_EXE_postgres-language-server"))
@@ -155,6 +158,7 @@ fn start_fails_when_the_daemon_exits() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
     assert!(stderr.contains("the server process exited"), "{stderr}");
+    assert!(stderr.contains("exit status: 1"), "{stderr}");
     // Long before the limit of 30 seconds.
     assert!(duration < Duration::from_secs(15), "{duration:?}");
 }
