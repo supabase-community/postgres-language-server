@@ -334,6 +334,66 @@ mod tests {
     }
 
     #[pgls_test_utils::db_test]
+    async fn it_loads_comments(test_db: PgPool) {
+        // OIDs are only unique within a catalog. The comments on `pg_proc` stand for functions that
+        // have the OID of a table or type: they must neither win over its comment nor become it.
+        let setup = r#"
+            create type public.commented_type as enum ('a');
+            create type public.plain_type as enum ('a');
+            create table public.commented_table (commented_column int, plain_column int);
+            create table public.plain_table (plain_column int);
+
+            comment on type public.commented_type is 'a type';
+            comment on table public.commented_table is 'a table';
+            comment on column public.commented_table.commented_column is 'a column';
+
+            insert into pg_catalog.pg_description (objoid, classoid, objsubid, description)
+            select oid, 'pg_catalog.pg_proc'::regclass, 0, 'a function'
+            from (values
+                ('public.commented_type'::regtype::oid),
+                ('public.plain_type'::regtype::oid),
+                ('public.commented_table'::regclass::oid),
+                ('public.plain_table'::regclass::oid)
+            ) as colliding (oid);
+        "#;
+
+        test_db.execute(setup).await.unwrap();
+
+        let snapshot = Snapshot::load(&test_db)
+            .await
+            .expect("Failed to load snapshot");
+
+        let table_comment = |name: &str| {
+            let table = snapshot.tables.iter().find(|t| t.name == name).unwrap();
+            table.comment.as_deref()
+        };
+        assert_eq!(table_comment("commented_table"), Some("a table"));
+        assert_eq!(table_comment("plain_table"), None);
+
+        let type_comment = |name: &str| {
+            let ty = snapshot.types.iter().find(|t| t.name == name).unwrap();
+            ty.comment.as_deref()
+        };
+        assert_eq!(type_comment("commented_type"), Some("a type"));
+        assert_eq!(type_comment("plain_type"), None);
+
+        let column_comment = |table: &str, name: &str| {
+            let column = snapshot
+                .columns
+                .iter()
+                .find(|c| c.table_name == table && c.name == name)
+                .unwrap();
+            column.comment.as_deref()
+        };
+        assert_eq!(
+            column_comment("commented_table", "commented_column"),
+            Some("a column")
+        );
+        assert_eq!(column_comment("commented_table", "plain_column"), None);
+        assert_eq!(column_comment("plain_table", "plain_column"), None);
+    }
+
+    #[pgls_test_utils::db_test]
     async fn it_skips_orphaned_catalog_objects(test_db: PgPool) {
         // objects whose namespace no longer exists must be skipped instead of failing the
         // whole snapshot. deleting the `pg_namespace` row directly leaves them orphaned.

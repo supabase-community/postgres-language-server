@@ -48,7 +48,9 @@ select
   atts.attidentity :: text as "identity!",
   coalesce(ix.is_primary, false) as "is_primary_key!",
   coalesce(ix.is_unique, false) as "is_unique!",
-  pg_catalog.col_description (ts.table_oid, atts.attnum) as comment
+  -- keep the `?`: `description` is `not null`, and sqlx can miss that the left join makes it
+  -- nullable, depending on the plan. every load would then fail with `UnexpectedNullError`
+  descr.description as "comment?"
 from
   pg_catalog.pg_attribute atts
   join available_tables ts on atts.attrelid = ts.table_oid
@@ -57,6 +59,9 @@ from
   left join pg_catalog.pg_attrdef def on atts.attrelid = def.adrelid
   and atts.attnum = def.adnum
   left join pg_catalog.pg_type tps on atts.atttypid = tps.oid
+  left join pg_catalog.pg_description descr on descr.objoid = atts.attrelid
+  and descr.classoid = 'pg_catalog.pg_class'::regclass
+  and descr.objsubid = atts.attnum
 where
   -- system columns, such as `cmax` or `tableoid`, have negative `attnum`s
   atts.attnum >= 0 and atts.atttypid is not null and tps.oid is not null
