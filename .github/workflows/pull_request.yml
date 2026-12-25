@@ -573,9 +573,10 @@ jobs:
         with:
           tree-sitter-ref: v0.25.9
 
-      # Linux code is linted in "Lint Project".
+      # Linux code is linted in "Lint Project", and with it all but a few lines of what macOS compiles. A minute on
+      # macOS costs five times one on Linux, so only Windows, which has more code of its own, is linted again.
       - name: Run clippy
-        if: runner.os != 'Linux'
+        if: runner.os == 'Windows'
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Install cargo-nextest
