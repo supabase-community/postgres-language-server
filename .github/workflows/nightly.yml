@@ -12,6 +12,10 @@ on:
 env:
   RUST_BACKTRACE: 1
 
+# On a schedule, every job but corpus-sources, which the fuzz jobs wait for, runs on Blacksmith's flex
+# scheduling: 40% cheaper, but it may start up to 24 hours late
+# (https://docs.blacksmith.sh/blacksmith-runners/flex-scheduling). actionlint can't check a label with an
+# expression, so a typo in one only shows as a job that stays queued.
 jobs:
   # Fetches the corpus test's sources (crates/pgls_cli/tests/corpus.toml) for the fuzz jobs' seeds,
   # and keeps them in the Actions cache until a pin moves. Building the test takes a while, so it
@@ -51,7 +55,7 @@ jobs:
   # (crates/pgls_cli/tests/grammar_positions.rs). The pull requests check a sample of it.
   grammar-positions:
     name: Grammar Positions
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -81,7 +85,7 @@ jobs:
   # the prefixes of the regression statements, which reach fewer states.
   synthesised-cuts:
     name: Synthesised Cuts
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-4vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -112,7 +116,7 @@ jobs:
   # (crates/pgls_workspace/tests/exhaustive.rs). The pull requests check shorter ones.
   exhaustive:
     name: Exhaustive
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: blacksmith-2vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -145,7 +149,7 @@ jobs:
   # run the ones in the files they change once the same way, in "Build Release".
   scaling:
     name: Scaling
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-4vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -182,7 +186,7 @@ jobs:
   simulation:
     name: LSP Simulation
     if: github.event_name != 'pull_request'
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -226,7 +230,7 @@ jobs:
   seeded-simulation:
     name: Seeded Simulation
     if: github.event_name != 'pull_request'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-4vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -296,7 +300,7 @@ jobs:
   split-edited:
     name: Split Edited
     if: github.event_name != 'pull_request'
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -330,7 +334,7 @@ jobs:
   # call every 25th.
   generated-calls:
     name: Generated Calls (Postgres ${{ matrix.postgres }})
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-4vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -372,7 +376,7 @@ jobs:
   fuzz:
     name: Fuzz ${{ matrix.target }}
     needs: corpus-sources
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-4vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 60
     # AddressSanitizer keeps the stack of every allocation and free, 30 frames by default, and
     # never frees one. The formatter's recursion makes most of them unique, so formatter_roundtrip
