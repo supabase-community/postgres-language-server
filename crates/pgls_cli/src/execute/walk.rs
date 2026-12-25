@@ -1,5 +1,6 @@
 use super::config::ExecutionConfig;
 use super::process_file::{FileStatus, Message, process_file};
+use crate::commands::check::check_database_connection;
 use crate::execute::diagnostics::{PanicDiagnostic, SkippedDiagnostic};
 use crate::reporter::terminal::render_diagnostic;
 use crate::reporter::{Report, ReportConfig, ReportMode, TraversalData};
@@ -68,7 +69,7 @@ pub(crate) fn traverse(
 
     let printer = DiagnosticsPrinter::new(max_diagnostics);
 
-    let (duration, evaluated_paths, (diagnostics, rendered)) = thread::scope(|s| {
+    let (traversed, (diagnostics, rendered)) = thread::scope(|s| {
         let handler = thread::Builder::new()
             .name(String::from("pgls::console"))
             .spawn_scoped(s, || printer.run(receiver))
@@ -76,7 +77,7 @@ pub(crate) fn traverse(
 
         // The traversal context is scoped to ensure all the channels it
         // contains are properly closed once the traversal finishes
-        let (elapsed, evaluated_paths) = traverse_inputs(
+        let traversed = traverse_inputs(
             fs,
             inputs,
             &TraversalOptions {
@@ -99,8 +100,13 @@ pub(crate) fn traverse(
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 
-        Ok::<_, CliDiagnostic>((elapsed, evaluated_paths, diagnostics))
+        Ok::<_, CliDiagnostic>((traversed?, diagnostics))
     })?;
+    let Traversed {
+        duration,
+        evaluated_paths,
+        database_errors,
+    } = traversed;
 
     let changed = changed.load(Ordering::Relaxed);
     let unchanged = unchanged.load(Ordering::Relaxed);
@@ -135,6 +141,9 @@ pub(crate) fn traverse(
     report.warnings = warnings;
     report.infos = infos;
     report.rendered = rendered;
+    for error in database_errors.into_iter().rev() {
+        report.prepend_diagnostic(error);
+    }
     Ok(report)
 }
 
@@ -156,13 +165,22 @@ fn init_thread_pool() {
     });
 }
 
+struct Traversed {
+    /// How long collecting and handling the files took, without the check of the connection.
+    duration: Duration,
+    evaluated_paths: BTreeSet<PgLSPath>,
+    /// Why the configured databases can't be used.
+    database_errors: Vec<Error>,
+}
+
 /// Initiate the filesystem traversal tasks with the provided input paths and
-/// run it to completion, returning the duration of the process and the evaluated paths
+/// run it to completion. Fails before it handles any file if the check of the database connection
+/// fails; a database that can't be reached is no failure of the check.
 fn traverse_inputs(
     fs: &dyn FileSystem,
     inputs: Vec<OsString>,
     ctx: &TraversalOptions,
-) -> (Duration, BTreeSet<PgLSPath>) {
+) -> Result<Traversed, CliDiagnostic> {
     let start = Instant::now();
     fs.traversal(Box::new(move |scope: &dyn TraversalScope| {
         for input in inputs {
@@ -171,13 +189,26 @@ fn traverse_inputs(
     }));
 
     let paths = ctx.evaluated_paths();
+    let collecting = start.elapsed();
+
+    let database_errors = if ctx.config.checks_connection(!paths.is_empty()) {
+        check_database_connection(ctx.workspace, ctx.project_key)?
+    } else {
+        Vec::new()
+    };
+
+    let start = Instant::now();
     fs.traversal(Box::new(|scope: &dyn TraversalScope| {
         for path in &paths {
             scope.handle(ctx, path.to_path_buf());
         }
     }));
 
-    (start.elapsed(), ctx.evaluated_paths())
+    Ok(Traversed {
+        duration: collecting + start.elapsed(),
+        evaluated_paths: ctx.evaluated_paths(),
+        database_errors,
+    })
 }
 
 struct DiagnosticsPrinter {
