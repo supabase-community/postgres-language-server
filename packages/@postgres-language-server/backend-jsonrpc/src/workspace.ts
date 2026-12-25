@@ -391,6 +391,9 @@ export interface PullFileFormattingParams {
 export interface PullFormattingResult {
   diagnostics: Diagnostic[];
   formatted: string;
+  /**
+   * The content that was formatted. Empty, like `formatted`, if the settings ignore the file and it isn't open: `formatted` only replaces a content that is this one.
+   */
   original: string;
   statements: StatementFormatResult[];
 }
@@ -528,6 +531,7 @@ export interface FixFileParams {
  * Which fixes `fix_file` applies.
  */
 export type FixFileMode = "SafeFixes" | "SafeAndUnsafeFixes";
+export type Nullable_FixFileResult = FixFileResult | null;
 export interface FixFileResult {
   /**
    * The content of the file with the fixes applied.
@@ -2263,7 +2267,7 @@ export interface Workspace {
     params: CheckDatabaseConnectionParams,
   ): Promise<CheckDatabaseConnectionResult>;
   pullCodeActions(params: CodeActionsParams): Promise<CodeActionsResult>;
-  fixFile(params: FixFileParams): Promise<FixFileResult>;
+  fixFile(params: FixFileParams): Promise<Nullable_FixFileResult>;
   getCompletions(params: GetCompletionsParams): Promise<CompletionsResult>;
   onHover(params: OnHoverParams): Promise<OnHoverResult>;
   goToDefinition(params: GoToDefinitionParams): Promise<GoToDefinitionResult>;

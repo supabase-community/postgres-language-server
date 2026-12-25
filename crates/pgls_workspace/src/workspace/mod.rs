@@ -210,7 +210,8 @@ macro_rules! for_each_workspace_method {
             fn pull_file_diagnostics($crate::features::diagnostics::PullFileDiagnosticsParams)
                 -> $crate::features::diagnostics::PullDiagnosticsResult;
 
-            /// Formats a file and returns per-statement results
+            /// Formats a file and returns per-statement results. A file that isn't formatted, e.g.
+            /// because the settings ignore it, comes back as it is if it is open.
             fn pull_file_formatting($crate::features::format::PullFileFormattingParams)
                 -> $crate::features::format::PullFormattingResult;
 
@@ -231,9 +232,10 @@ macro_rules! for_each_workspace_method {
                 -> $crate::features::code_actions::CodeActionsResult;
 
             /// Applies the fixes of the lint rules to a file and returns its new content. The file in
-            /// the workspace is not changed.
+            /// the workspace is not changed. Returns nothing for a file that the settings ignore,
+            /// which is not checked and keeps its content.
             fn fix_file($crate::features::code_actions::FixFileParams)
-                -> $crate::features::code_actions::FixFileResult;
+                -> Option<$crate::features::code_actions::FixFileResult>;
 
             fn get_completions($crate::features::completions::GetCompletionsParams)
                 -> $crate::features::completions::CompletionsResult;

@@ -435,7 +435,7 @@ impl Workspace {
     /// The content of the file with all safe fixes applied, and with the unsafe ones too if
     /// `unsafe_fixes` is set.
     pub fn fix_file(&self, path: &str, unsafe_fixes: bool) -> Result<FixFileResult, WasmError> {
-        self.fs.read(path)?;
+        let content = self.fs.read(path)?;
         self.inner
             .fix_file(FixFileParams {
                 generation: None,
@@ -450,6 +450,14 @@ impl Workspace {
                 skip: vec![],
             })
             .map_err(|e| WasmError::ParseError(format!("Fixing failed: {e}")))
+            // An ignored file has no fixes.
+            .map(|fixed| {
+                fixed.unwrap_or(FixFileResult {
+                    code: content,
+                    fixes_applied: 0,
+                    skipped_suggested_fixes: 0,
+                })
+            })
     }
 
     /// Format a file in the workspace.
@@ -467,9 +475,9 @@ impl Workspace {
     /// or an error if the file doesn't exist or the options are invalid.
     pub fn format(&self, path: &str, options_json: &str) -> Result<FormatResult, WasmError> {
         // Verify file exists
-        let _content = self.fs.read(path)?;
+        let content = self.fs.read(path)?;
 
-        self.format_open_document(PgLSPath::new(PathBuf::from(path)), options_json)
+        self.format_open_document(PgLSPath::new(PathBuf::from(path)), &content, options_json)
     }
 
     /// Format a SQL string without adding it to the workspace.
@@ -486,7 +494,7 @@ impl Workspace {
             })
             .map_err(|e| WasmError::Internal(format!("Failed to open document: {e}")))?;
 
-        let result = self.format_open_document(pgls_path.clone(), options_json);
+        let result = self.format_open_document(pgls_path.clone(), sql, options_json);
 
         let _ = self.inner.close_file(CloseFileParams {
             project_key: self.project_key,
@@ -496,9 +504,11 @@ impl Workspace {
         result
     }
 
+    /// Formats the file at `path`, whose content is `content`.
     fn format_open_document(
         &self,
         path: PgLSPath,
+        content: &str,
         options_json: &str,
     ) -> Result<FormatResult, WasmError> {
         // The options of the call go on top of the `format` section of the configuration.
@@ -537,7 +547,12 @@ impl Workspace {
             .map_err(|e| WasmError::Internal(format!("Format failed: {e}")))?;
 
         Ok(FormatResult {
-            formatted: result.formatted,
+            // The workspace doesn't have the content of an ignored file.
+            formatted: if result.original == content {
+                result.formatted
+            } else {
+                content.to_string()
+            },
             diagnostics: result
                 .diagnostics
                 .into_iter()
@@ -865,6 +880,23 @@ mod tests {
         assert_eq!(result.diagnostics[0].severity, "error");
 
         assert!(workspace.format("/missing.sql", "").is_err());
+    }
+
+    #[test]
+    fn test_ignored_files_keep_their_content() {
+        let text = "reindex   index my_index;";
+        let mut workspace = Workspace::new();
+        workspace
+            .configure(r#"{"files":{"include":["other.sql"]}}"#)
+            .unwrap();
+        workspace.insert_file("/test.sql", text);
+
+        for unsafe_fixes in [false, true] {
+            let fixed = workspace.fix_file("/test.sql", unsafe_fixes).unwrap();
+            assert_eq!((fixed.code.as_str(), fixed.fixes_applied), (text, 0));
+        }
+        assert_eq!(workspace.format("/test.sql", "").unwrap().formatted, text);
+        assert_eq!(workspace.format_sql(text, "").unwrap().formatted, text);
     }
 
     #[test]
