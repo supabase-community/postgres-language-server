@@ -90,15 +90,15 @@
           {
             x86_64-linux = {
               target = "linux-x64";
-              sha256 = "00ffe4a332a112b6fd7f47d20be61bf76cbf39856fa98c944de51c822d39bdfc";
+              sha256 = "d01042f94ba3d6827ddc9788e235f75d8366431be42bdf90ade534d960c98b7d";
             };
             aarch64-linux = {
               target = "linux-arm64";
-              sha256 = "8ddaba064d2c424bde08e6b6de38773cf2d650f9b3f3cb36c719d16bad8e9457";
+              sha256 = "404be5d54a4955571c4067c21d4699660eab3a534cefb0659341b207f7139ec5";
             };
             aarch64-darwin = {
               target = "macos-arm64";
-              sha256 = "c650b555ce82e5dff62d11e9b7aeda3ccc70e611b8776d639f3f067087e5dd94";
+              sha256 = "46cb97d9a2c52c94e22d9a76c2f1116156b8b61f98360e2a9cce05fcb197cd4d";
             };
           }
           .${system};

@@ -40,7 +40,7 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       - name: Fetch the sources
         if: steps.cache.outputs.cache-hit != 'true'
         run: cargo test -p pgls_cli --test corpus -- --ignored --exact corpus_sources
@@ -70,7 +70,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       - name: Sweep
         run: cargo test -p pgls_cli --release --test grammar_positions -- --ignored --exact grammar_positions
 
@@ -100,7 +100,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       - name: Build
         run: cargo test --release -p pgls_postgres_regress --test splitter --no-run
       - name: Sweep
@@ -131,7 +131,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       - name: Check
         run: cargo test --release -p pgls_lexer -p pgls_workspace --test exhaustive -- --ignored
 
@@ -164,7 +164,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       - name: Build
         run: cargo test --release -p pgls_analyser -p pgls_cli -p pgls_postgres_regress -p pgls_query_ext -p pgls_walk -p pgls_workspace --lib --test scaling --test time_scaling --no-run
       # One test at a time, so that they don't slow each other down. Without stopping at the first
@@ -201,7 +201,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       - name: Build
         run: cargo test -p pgls_lsp --test simulation --no-run
       # One simulation per core, each with its own random sessions; the job fails if one does.
@@ -245,7 +245,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       # One package at a time, as the steps below test them: built together, they unify the
       # features of pgls_workspace's dev-dependencies into a build that no step runs, and the walks
       # then built their own.
@@ -315,7 +315,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       - name: Build
         run: cargo test --release -p pgls_lsp --test split_edited --no-run
       - name: Search
@@ -358,7 +358,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       - name: Build
         run: cargo test -p pgls_resolve --lib --no-run
       - name: Check
@@ -426,7 +426,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       - name: Setup Just
         uses: extractions/setup-just@v3
       - uses: actions/cache@v5
