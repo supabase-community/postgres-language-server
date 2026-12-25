@@ -139,7 +139,7 @@ fn parse_until_error(
     text: &str,
     old_tree: Option<&Tree>,
 ) -> (Option<Tree>, ParseLog) {
-    let log = Arc::new(Mutex::new(ParseLog::default()));
+    let log = Arc::new(Mutex::new(ParseLog::of(text)));
     let writer = Arc::clone(&log);
     parser.set_logger(Some(Box::new(move |kind, message| {
         if kind == LogType::Parse
@@ -152,7 +152,7 @@ fn parse_until_error(
     let bytes = text.as_bytes();
     // tree-sitter asks this every 100 steps.
     let mut stop_at_error = |_: &ParseState| match log.lock() {
-        Ok(log) if log.failed => ControlFlow::Break(()),
+        Ok(log) if log.failed() => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
     };
     let tree = parser.parse_with_options(
@@ -203,14 +203,26 @@ impl Accepted {
     /// state and the position of each version of its stack.
     fn after(parser: &mut Parser, before: &str) -> Self {
         let (_, log) = parse_until_error(parser, before, None);
+        let accepted = Self::from_log(&log);
+        debug_assert!(
+            accepted != Self::Unknown,
+            "tree-sitter logs its parse differently"
+        );
+        accepted
+    }
+
+    /// `Unknown` if the log has no states, or says neither that the parser reached the end nor
+    /// that it failed before.
+    fn from_log(log: &ParseLog) -> Self {
         if !log.understood {
-            debug_assert!(false, "tree-sitter logs its states differently");
-            return Self::Unknown;
+            Self::Unknown
+        } else if log.reached_end() {
+            Self::in_states(&log.states)
+        } else if log.failed() {
+            Self::Only(HashSet::new())
+        } else {
+            Self::Unknown
         }
-        if !log.reached_end {
-            return Self::Only(HashSet::new());
-        }
-        Self::in_states(&log.states)
     }
 
     /// The keywords that have an action in one of `states`.
@@ -248,30 +260,57 @@ fn keyword_of_symbol(symbol: &str) -> Option<&str> {
 }
 
 /// What the log of a parse says about its states and errors, which the tree doesn't.
+///
+/// The messages aren't an API of tree-sitter. If an upgrade rewords one of them, more keywords are
+/// parsed or parses stop later, but no keyword gets lost:
+///
+/// - `process`: no states are known, so every keyword is parsed.
+/// - `lexed_lookahead sym:end` or `accept`: the position also tells that the end is reached.
+/// - `resume`: no parse stops early, and the states of the recovery are added to the others.
 #[derive(Default)]
 struct ParseLog {
     /// The states in which the parser is at `position`, the furthest one so far.
     states: Vec<u16>,
     position: (usize, usize),
-    /// Whether the parser got to the end of the text without an error.
-    reached_end: bool,
-    /// Whether the tree has an error for certain. The parser reads the text in every way the
-    /// grammar allows at once. When all of them are stuck, it [resumes] the best one by
-    /// inserting or skipping tokens. No tree is without an error then, unless one was finished
-    /// before.
-    ///
-    /// [resumes]: https://github.com/tree-sitter/tree-sitter/blob/v0.27.2/lib/src/parser.c#L1882
-    failed: bool,
+    /// Where the last token of the text ends at the latest.
+    end: (usize, usize),
+    /// Whether the parser read the end of the text as a token.
+    lexed_end: bool,
     /// Whether the parser finished a tree.
     accepted: bool,
+    /// Whether every way to read the text got stuck. The parser reads it in all the ways the
+    /// grammar allows at once. When none can go on, it [resumes] the best one by inserting or
+    /// skipping tokens.
+    ///
+    /// [resumes]: https://github.com/tree-sitter/tree-sitter/blob/v0.27.2/lib/src/parser.c#L1882
+    resumed: bool,
     /// Whether the log had a state at all.
     understood: bool,
 }
 
 impl ParseLog {
+    fn of(text: &str) -> Self {
+        let end = point_at(text, text.trim_end().len());
+        Self {
+            end: (end.row, end.column),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the parser got to the end of the text without an error.
+    fn reached_end(&self) -> bool {
+        self.lexed_end || self.accepted || self.position >= self.end
+    }
+
+    /// Whether the parser got stuck before the end, so that the tree has an error for certain.
+    fn failed(&self) -> bool {
+        self.resumed && !self.reached_end()
+    }
+
     /// Reads a message, see the `LOG` calls in tree-sitter's `parser.c`.
     fn add(&mut self, message: &str) {
-        if self.failed {
+        // From there on, the parser recovers from an error.
+        if self.resumed {
             return;
         }
         if let Some(process) = message.strip_prefix("process ") {
@@ -287,11 +326,11 @@ impl ParseLog {
                 self.states.push(state);
             }
         } else if message.starts_with("lexed_lookahead sym:end,") {
-            self.reached_end = true;
+            self.lexed_end = true;
         } else if message == "accept" {
             self.accepted = true;
-        } else if message.starts_with("resume ") && !self.accepted {
-            self.failed = true;
+        } else if message.starts_with("resume ") {
+            self.resumed = true;
         }
     }
 }
@@ -328,7 +367,7 @@ mod tests {
     use pgls_treesitter::{TreeSitterContextParams, context::TreesitterContext};
     use tree_sitter::{Parser, Tree};
 
-    use super::{Accepted, KeywordParser};
+    use super::{Accepted, KeywordParser, LogType, ParseLog};
     use crate::providers::{ALL_KEYWORDS, keywords_to_try};
 
     /// The bound on the parses of a request: the text before the cursor, and the keywords the
@@ -450,6 +489,82 @@ mod tests {
         }
         assert!(checked > 100, "{checked}");
         assert!(parses_max <= PARSES_MAX, "{parses_max}");
+    }
+
+    /// The messages that tree-sitter logs for `text`.
+    fn messages(text: &str) -> Vec<String> {
+        let (sender, messages) = std::sync::mpsc::channel();
+        let mut parser = Parser::new();
+        parser
+            .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
+            .expect("the SQL grammar");
+        parser.set_logger(Some(Box::new(move |kind, message| {
+            if kind == LogType::Parse {
+                sender.send(message.to_owned()).expect("the receiver");
+            }
+        })));
+        parser.parse(text, None);
+        drop(parser);
+        messages.iter().collect()
+    }
+
+    /// If a new version of tree-sitter rewords a message, no keyword gets lost, and this test
+    /// fails to tell that completions got slower.
+    #[test]
+    fn a_reworded_log_loses_no_keyword() {
+        // The parser gets stuck at the end, before it, or not at all.
+        let texts = [
+            "",
+            "select * from t ",
+            "select a, ",
+            "create table t (id int ",
+            "select 1; ",
+            "select 1 -- c\n ",
+            "select ) from ",
+        ];
+        let known = ["process ", "lexed_lookahead sym:end,", "accept", "resume "];
+        let all: Vec<Vec<String>> = texts.iter().map(|text| messages(text)).collect();
+        for known in known {
+            assert!(
+                all.iter().flatten().any(|m| m.starts_with(known)),
+                "tree-sitter doesn't log `{known}` anymore"
+            );
+        }
+
+        for (text, messages) in texts.iter().zip(&all) {
+            let read = |reworded: &str| {
+                let mut log = ParseLog::of(text);
+                for message in messages {
+                    if !reworded.is_empty() && message.starts_with(reworded) {
+                        log.add(&format!("reworded {message}"));
+                    } else {
+                        log.add(message);
+                    }
+                }
+                log
+            };
+            let original = read("");
+            let expected = Accepted::from_log(&original);
+            assert_ne!(expected, Accepted::Unknown, "{text}");
+            for reworded in known {
+                let log = read(reworded);
+                assert!(!log.failed() || original.failed(), "{reworded}: {text}");
+                let accepted = Accepted::from_log(&log);
+                for keyword in ALL_KEYWORDS {
+                    assert!(
+                        accepted.contains(keyword.name) || !expected.contains(keyword.name),
+                        "{} without `{reworded}`: {text}",
+                        keyword.name
+                    );
+                }
+            }
+            assert_eq!(Accepted::from_log(&read("process ")), Accepted::Unknown);
+        }
+
+        // Neither the end nor an error.
+        let mut log = ParseLog::of("select 1");
+        log.add("process version:0, version_count:1, state:1, row:0, col:0");
+        assert_eq!(Accepted::from_log(&log), Accepted::Unknown);
     }
 
     /// The grammar reads few keywords in any of its states, which bounds the parses.
