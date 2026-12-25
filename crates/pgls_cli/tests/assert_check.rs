@@ -1192,6 +1192,73 @@ fn check_finds_the_sql_files_among_others() {
     assert_eq!(findings, 1, "{output}");
 }
 
+/// Symbolic links that lead back into the project, and arguments that name it by another path,
+/// check each file once, with the settings of its nearest configuration file.
+#[cfg(unix)]
+#[test]
+fn check_finds_a_file_once_however_links_lead_to_it() {
+    const DROP: &str = "alter table users drop column name;\n";
+    let directory = write_tree(&[
+        (
+            "project/postgres-language-server.jsonc",
+            r#"{ "db": { "disableConnection": true } }"#,
+        ),
+        (
+            "project/nested/postgres-language-server.jsonc",
+            r#"{ "db": { "disableConnection": true }, "linter": { "rules": { "banDropColumn": "error" } } }"#,
+        ),
+        ("project/a.sql", DROP),
+        ("project/nested/b.sql", DROP),
+        ("project/links/.gitkeep", ""),
+        ("outside/.gitkeep", ""),
+    ]);
+    let directory = directory.path().canonicalize().unwrap();
+    let project = directory.join("project");
+    let linked = directory.join("linked");
+    for (target, link) in [
+        (project.clone(), linked.clone()),
+        // The root by its real path, by a path behind a link, and relative to the link.
+        (project.clone(), project.join("links/real")),
+        (linked.clone(), project.join("links/linked")),
+        ("..".into(), project.join("links/relative")),
+        (linked.join("nested"), project.join("links/nested")),
+        (linked.join("nested/b.sql"), project.join("links/b.sql")),
+        (directory.join("outside"), project.join("links/outside")),
+        (project.join("a.sql"), directory.join("outside/a.sql")),
+    ] {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    let findings = |args: &[&str]| {
+        let args = [&["--reporter", "github"], args].concat();
+        let (_, output) = check_in(&project, &args, &[]);
+        let mut findings: Vec<_> = output
+            .lines()
+            .filter_map(|line| {
+                let (level, rest) = line.split_once(" title=lint/banDropColumn,file=")?;
+                let (file, _) = rest.split_once(',')?;
+                let file = project.join(file).canonicalize().unwrap();
+                let file = file.strip_prefix(&directory).unwrap().display().to_string();
+                Some(format!("{file} {level}"))
+            })
+            .collect();
+        findings.sort();
+        findings
+    };
+    let expected = ["project/a.sql ::warning", "project/nested/b.sql ::error"];
+    let linked = linked.to_str().unwrap();
+    for args in [
+        &[][..],
+        &["."],
+        &[linked],
+        &[".", linked, "nested", "a.sql"],
+    ] {
+        assert_eq!(findings(args), expected, "{args:?}");
+    }
+    let nested = format!("{linked}/nested/b.sql");
+    assert_eq!(findings(&[&nested]), ["project/nested/b.sql ::error"]);
+}
+
 /// A nested configuration file that can't be loaded is reported with its path, its folder uses
 /// the default settings, and the other files are still checked.
 #[test]

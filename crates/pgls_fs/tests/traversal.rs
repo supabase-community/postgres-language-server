@@ -94,6 +94,47 @@ fn traverse(inputs: &[PathBuf], checks_file_names: bool) -> Traversed {
     }
 }
 
+/// Each file is found once, by the path without a link if there is one, also if links lead back to
+/// a folder above them.
+#[test]
+fn files_behind_links_are_found_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path().canonicalize().unwrap();
+    let root = directory.join("project");
+    let outside = directory.join("outside");
+    fs::create_dir_all(root.join("a/links")).unwrap();
+    fs::create_dir(&outside).unwrap();
+    for file in ["project/a/a.sql", "project/b.sql", "outside/c.sql"] {
+        fs::write(directory.join(file), "select 1;").unwrap();
+    }
+    for (target, link) in [
+        (root.clone(), directory.join("linked")),
+        (directory.join("linked"), root.join("a/links/linked")),
+        (PathBuf::from("../.."), root.join("a/links/relative")),
+        (PathBuf::from("../a.sql"), root.join("a/links/a.sql")),
+        (outside.clone(), root.join("a/links/outside")),
+        (directory.join("linked"), outside.join("back")),
+        (directory.join("linked/b.sql"), outside.join("b.sql")),
+        (outside.join("c.sql"), outside.join("c.ts")),
+    ] {
+        symlink(target, link).unwrap();
+    }
+
+    // The links are read by many threads, whose order must not matter.
+    for _ in 0..20 {
+        let found = traverse(std::slice::from_ref(&root), true);
+        assert_eq!(
+            found.visited,
+            [
+                outside.join("c.sql"),
+                root.join("a/a.sql"),
+                root.join("b.sql"),
+            ]
+        );
+        assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    }
+}
+
 #[test]
 fn skipping_files_by_name_finds_the_same_files() {
     let directory = tempfile::tempdir().unwrap();

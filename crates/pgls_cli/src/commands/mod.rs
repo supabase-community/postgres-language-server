@@ -10,10 +10,10 @@ use pgls_configuration::{
 };
 use pgls_console::{Console, ConsoleExt, markup};
 use pgls_diagnostics::{Category, Error, PrintDiagnostic};
-use pgls_fs::FileSystem;
+use pgls_fs::{FileSystem, normalize_path};
 use pgls_workspace::DynRef;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 pub(crate) mod check;
 pub(crate) mod clean;
 pub(crate) mod daemon;
@@ -433,13 +433,14 @@ impl Targets {
             Self::Changed { since } => get_changed_files(fs, configuration, since.as_deref()),
             Self::Staged => get_staged_files(fs),
             Self::Paths(paths) => {
-                let mut paths = paths.clone();
-                if paths.is_empty()
-                    && let Some(current_dir) = fs.working_directory()
-                {
-                    paths.push(current_dir.into_os_string());
+                let Some(working_directory) = fs.working_directory() else {
+                    return Ok(paths.clone());
+                };
+                if paths.is_empty() {
+                    return Ok(vec![working_directory.into_os_string()]);
                 }
-                Ok(paths)
+                let below = |path| path_below_working_directory(fs, &working_directory, path);
+                Ok(paths.iter().map(below).collect())
             }
         }
     }
@@ -452,6 +453,25 @@ impl Targets {
             Self::Paths(_) | Self::Staged | Self::Changed { .. } => paths.to_vec(),
         }
     }
+}
+
+/// `path`, or its path below the working directory if it leads there through a symbolic link from
+/// outside, e.g. `/tmp/project` on macOS, where the working directory is `/private/tmp/project`.
+/// The settings of a file are found by its path below the working directory.
+fn path_below_working_directory(
+    fs: &DynRef<'_, dyn FileSystem>,
+    working_directory: &Path,
+    path: &OsString,
+) -> OsString {
+    let absolute = working_directory.join(path);
+    if normalize_path(&absolute).starts_with(working_directory) {
+        return path.clone();
+    }
+    let real = |path| fs.canonicalize(path).ok();
+    real(&absolute)
+        .zip(real(working_directory))
+        .and_then(|(path, folder)| Some(working_directory.join(path.strip_prefix(folder).ok()?)))
+        .map_or_else(|| path.clone(), PathBuf::into_os_string)
 }
 
 /// Fails the command if the report has errors, warnings with `--error-on-warnings`, or, for the
