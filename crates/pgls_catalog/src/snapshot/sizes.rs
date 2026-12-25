@@ -67,7 +67,9 @@ mod tests {
         "#;
         test_db.execute(setup).await.expect("setup");
 
-        let tables = Table::load(&test_db).await.expect("tables");
+        let tables = Table::load(&mut test_db.acquire().await.unwrap())
+            .await
+            .expect("tables");
         let table = tables
             .iter()
             .find(|t| t.schema == "sized" && t.name == "t")
@@ -90,7 +92,9 @@ mod tests {
         };
         assert_eq!(table_bytes(&test_db, &renamed).await.unwrap(), None);
 
-        let schemas = Schema::load(&test_db).await.expect("schemas");
+        let schemas = Schema::load(&mut test_db.acquire().await.unwrap())
+            .await
+            .expect("schemas");
         let empty = schemas
             .iter()
             .find(|s| s.name == "empty_schema")

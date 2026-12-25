@@ -2,7 +2,7 @@ use pgls_query::protobuf::{CreateFunctionStmt, DefElem, Node};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 #[cfg(feature = "db")]
-use sqlx::PgPool;
+use sqlx::PgConnection;
 
 #[cfg(feature = "db")]
 use super::SnapshotItem;
@@ -250,9 +250,9 @@ impl Function {
 impl SnapshotItem for Function {
     type Item = Function;
 
-    async fn load(pool: &PgPool) -> Result<Vec<Function>, sqlx::Error> {
+    async fn load(connection: &mut PgConnection) -> Result<Vec<Function>, sqlx::Error> {
         sqlx::query_file_as!(Function, "src/snapshot/queries/functions.sql")
-            .fetch_all(pool)
+            .fetch_all(connection)
             .await
     }
 }

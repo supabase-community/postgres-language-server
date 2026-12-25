@@ -29,9 +29,9 @@ impl Role {
 impl SnapshotItem for Role {
     type Item = Role;
 
-    async fn load(pool: &sqlx::PgPool) -> Result<Vec<Self::Item>, sqlx::Error> {
+    async fn load(connection: &mut sqlx::PgConnection) -> Result<Vec<Self::Item>, sqlx::Error> {
         sqlx::query_file_as!(Role, "src/snapshot/queries/roles.sql")
-            .fetch_all(pool)
+            .fetch_all(connection)
             .await
     }
 }

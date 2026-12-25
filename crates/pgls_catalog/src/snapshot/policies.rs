@@ -75,9 +75,9 @@ pub struct Policy {
 impl SnapshotItem for Policy {
     type Item = Policy;
 
-    async fn load(pool: &sqlx::PgPool) -> Result<Vec<Self::Item>, sqlx::Error> {
+    async fn load(connection: &mut sqlx::PgConnection) -> Result<Vec<Self::Item>, sqlx::Error> {
         let policies = sqlx::query_file_as!(PolicyQueried, "src/snapshot/queries/policies.sql")
-            .fetch_all(pool)
+            .fetch_all(connection)
             .await?;
 
         Ok(policies.into_iter().map(Policy::from).collect())

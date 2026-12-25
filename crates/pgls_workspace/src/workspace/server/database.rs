@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::RwLock;
-use pgls_catalog::Snapshot;
+use pgls_catalog::{LOAD_CONNECTIONS_MAX, Snapshot};
 use sqlx::{PgPool, Postgres, pool::PoolOptions, postgres::PgConnectOptions};
 
 use crate::{
@@ -17,6 +17,13 @@ use super::catalogs::POOL_IDLE_TIMEOUT;
 use super::connection_key::ConnectionKey;
 use super::pgpass::{PassfileTarget, password_from_passfile};
 use super::runtime::WorkspaceRuntime;
+
+/// The most connections of the pool for the language server's own queries: those of a snapshot
+/// load, and as many again for what runs meanwhile, i.e. the sizes that hovers look up, database
+/// lints and cancels of executed statements. The acquire timeout also bounds the wait for a free
+/// connection, so they would fail if a slow load used up the pool. The pool opens connections
+/// only as needed.
+const POOL_CONNECTIONS_MAX: u32 = 2 * LOAD_CONNECTIONS_MAX;
 
 /// The connection pools of one database.
 #[derive(Clone)]
@@ -114,10 +121,8 @@ impl Database {
         };
         let _runtime = self.runtime.enter()?;
         let created = DatabasePools {
-            // The acquire timeout also bounds the wait for a free connection, so the snapshot load
-            // gets a connection for each of its queries.
             pool: pool_options()
-                .max_connections(Snapshot::QUERIES)
+                .max_connections(POOL_CONNECTIONS_MAX)
                 // PgBouncer refuses a login with this parameter by default.
                 .connect_lazy_with(options.clone().extra_float_digits(None)),
             // Without cached prepared statements, `discard all` can reset the whole session after
@@ -337,39 +342,37 @@ mod tests {
         );
     }
 
-    /// The queries of a snapshot load that take longer than the connection timeout don't wait
-    /// for each other's connections until they time out.
+    /// A load whose queries take longer than the connection timeout succeeds, and leaves
+    /// connections for what else runs meanwhile.
     #[pgls_test_utils::db_test]
-    async fn snapshot_queries_do_not_wait_for_a_connection(test_db: PgPool) {
+    async fn a_slow_load_leaves_connections_for_other_queries(test_db: PgPool) {
+        // Enough to log in on a loaded machine.
+        let timeout = Duration::from_secs(2);
+        let settings = DatabaseSettings {
+            conn_timeout_secs: timeout,
+            ..test_db_settings(&test_db, None)
+        };
         let database = Database::default();
-        let pool = database
-            .pools(&DatabaseSettings {
-                database: test_db
-                    .connect_options()
-                    .get_database()
-                    .unwrap()
-                    .to_string(),
-                conn_timeout_secs: Duration::from_secs(1),
-                ..settings()
-            })
-            .unwrap()
-            .unwrap()
-            .pool;
+        let pool = database.pools(&settings).unwrap().unwrap().pool;
 
-        // Open the connections one after the other first. The test runs on a single thread, where
-        // the client's side of the password exchange of 14 connects at once can take longer than
-        // the timeout on a loaded machine, though each connect alone takes a fraction of it.
-        let mut connections = Vec::new();
-        for _ in 0..Snapshot::QUERIES {
-            connections.push(pool.acquire().await.unwrap());
-        }
-        drop(connections);
-
-        futures::future::try_join_all(
-            (0..Snapshot::QUERIES).map(|_| sqlx::query("select pg_sleep(1.5)").execute(&pool)),
-        )
-        .await
-        .unwrap();
+        let mut lock = test_db.begin().await.unwrap();
+        // Queries of the load read it, but unlike catalogs with a syscache, logins don't.
+        lock.execute("lock table pg_catalog.pg_description in access exclusive mode")
+            .await
+            .unwrap();
+        let other_queries = async {
+            while pool.size() < LOAD_CONNECTIONS_MAX {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let mut connections = Vec::new();
+            for _ in LOAD_CONNECTIONS_MAX..POOL_CONNECTIONS_MAX {
+                connections.push(pool.acquire().await.unwrap());
+            }
+            tokio::time::sleep(timeout + Duration::from_millis(500)).await;
+            lock.commit().await.unwrap();
+        };
+        let (loaded, ()) = futures::future::join(Snapshot::load(&pool), other_queries).await;
+        loaded.unwrap();
     }
 
     /// The `options` of a connection string whose connections run as `test_login`, a role of the

@@ -7,6 +7,8 @@ mod columns;
 mod extensions;
 mod functions;
 mod indexes;
+#[cfg(feature = "db")]
+mod load;
 mod operators;
 mod policies;
 mod roles;
@@ -26,6 +28,8 @@ pub use columns::*;
 pub use extensions::Extension;
 pub use functions::{ArgumentMode, Behavior, Function, FunctionArg, FunctionArgs, ProcKind};
 pub use indexes::Index;
+#[cfg(feature = "db")]
+pub use load::LOAD_CONNECTIONS_MAX;
 pub use operators::PostgresOperator;
 pub use policies::{Policy, PolicyCommand};
 pub use roles::*;
@@ -38,7 +42,7 @@ pub use versions::Version;
 
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "db")]
-use sqlx::postgres::PgPool;
+use sqlx::{PgConnection, PgPool};
 
 /// The objects of the connected database, loaded from the database or from JSON.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -68,66 +72,11 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// How many queries [`Snapshot::load`] runs at once.
-    #[cfg(feature = "db")]
-    pub const QUERIES: u32 = 14;
-
+    /// Loads the snapshot over at most [`LOAD_CONNECTIONS_MAX`] connections of `pool` and leaves
+    /// one of them open.
     #[cfg(feature = "db")]
     pub async fn load(pool: &PgPool) -> Result<Snapshot, sqlx::Error> {
-        let (
-            schemas,
-            tables,
-            functions,
-            types,
-            versions,
-            columns,
-            policies,
-            triggers,
-            roles,
-            extensions,
-            indexes,
-            sequences,
-            casts,
-            operators,
-        ) = futures_util::try_join!(
-            Schema::load(pool),
-            Table::load(pool),
-            Function::load(pool),
-            PostgresType::load(pool),
-            Version::load(pool),
-            Column::load(pool),
-            Policy::load(pool),
-            Trigger::load(pool),
-            Role::load(pool),
-            Extension::load(pool),
-            Index::load(pool),
-            Sequence::load(pool),
-            PostgresCast::load(pool),
-            PostgresOperator::load(pool),
-        )?;
-
-        let version = versions
-            .into_iter()
-            .next()
-            .ok_or(sqlx::Error::RowNotFound)?;
-
-        Ok(Snapshot {
-            schemas,
-            tables,
-            functions,
-            types,
-            version,
-            columns,
-            policies,
-            triggers,
-            roles,
-            extensions,
-            indexes,
-            sequences,
-            casts,
-            operators,
-            typing_metadata: true,
-        })
+        load::load(pool).await
     }
 
     /// Reads a snapshot that `postgres-language-server schema-export` wrote. A snapshot without
@@ -224,7 +173,7 @@ impl Snapshot {
 pub(crate) trait SnapshotItem {
     type Item;
 
-    async fn load(pool: &PgPool) -> Result<Vec<Self::Item>, sqlx::Error>;
+    async fn load(connection: &mut PgConnection) -> Result<Vec<Self::Item>, sqlx::Error>;
 }
 
 #[cfg(all(test, feature = "db"))]
