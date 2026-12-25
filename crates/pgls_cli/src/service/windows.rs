@@ -6,12 +6,13 @@ use std::{
     os::windows::process::CommandExt,
     path::PathBuf,
     pin::Pin,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
 
+use super::{DAEMON_START_DURATION_MAX, poll_interval};
 use crate::commands::LogOptions;
 use pgls_lsp::{ServerConnection, ServerFactory};
 use tokio::{
@@ -19,7 +20,7 @@ use tokio::{
     net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions},
     time,
 };
-use tracing::Instrument;
+use tracing::{Instrument, warn};
 
 /// Returns the name of the global named pipe used to communicate with the
 /// server daemon
@@ -55,7 +56,7 @@ fn spawn_daemon(
     stop_on_disconnect: bool,
     config_path: Option<PathBuf>,
     log_options: Option<&LogOptions>,
-) -> io::Result<()> {
+) -> io::Result<Child> {
     let binary = env::current_exe()?;
 
     let mut cmd = Command::new(binary);
@@ -78,9 +79,7 @@ fn spawn_daemon(
         .stderr(Stdio::null());
     cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
 
-    cmd.spawn()?;
-
-    Ok(())
+    cmd.spawn()
 }
 
 /// Open a connection to the daemon server process, returning [None] if the
@@ -172,21 +171,38 @@ pub(crate) async fn ensure_daemon(
     config_path: Option<PathBuf>,
     log_options: Option<&LogOptions>,
 ) -> io::Result<bool> {
-    let mut did_spawn = false;
-
-    loop {
-        match open_socket().await {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                spawn_daemon(stop_on_disconnect, config_path.clone(), log_options)?;
-                did_spawn = true;
-                time::sleep(Duration::from_millis(50)).await;
-            }
-            Err(err) => return Err(err),
-        }
+    if open_socket().await?.is_some() {
+        return Ok(false);
     }
 
-    Ok(did_spawn)
+    let mut daemon = spawn_daemon(stop_on_disconnect, config_path, log_options)?;
+    let start = time::Instant::now();
+    loop {
+        // Checked before connecting: a daemon also exits when another process started one at the
+        // same time, whose pipe then exists.
+        let exited = daemon.try_wait()?;
+        if open_socket().await?.is_some() {
+            return Ok(true);
+        }
+        if let Some(status) = exited {
+            return Err(io::Error::new(
+                ErrorKind::ConnectionReset,
+                format!(
+                    "the server process exited before the connection could be established ({status}), its log has the reason"
+                ),
+            ));
+        }
+        let waited = start.elapsed();
+        if waited >= DAEMON_START_DURATION_MAX {
+            warn!("The daemon wasn't ready after {DAEMON_START_DURATION_MAX:?}");
+            daemon.kill()?;
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                format!("the daemon wasn't ready after {DAEMON_START_DURATION_MAX:?}"),
+            ));
+        }
+        time::sleep(poll_interval(waited)).await;
+    }
 }
 
 /// Ensure the server daemon is running and ready to receive connections and

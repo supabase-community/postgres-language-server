@@ -47,6 +47,23 @@ mod unix;
 #[cfg(unix)]
 pub(crate) use self::unix::{ensure_daemon, open_socket, print_socket, run_daemon};
 
+/// How long to wait for a daemon that was just started to accept connections. It usually takes
+/// 20 ms, but seconds on a machine that is short of CPU or reads the binary from a cold disk. Giving
+/// up there leaves the editor without a language server, and a daemon that never gets ready is rare:
+/// one that fails exits, which ends the wait at once.
+const DAEMON_START_DURATION_MAX: Duration = Duration::from_secs(30);
+
+/// The shortest and the longest pause of [poll_interval].
+const POLL_INTERVAL_MIN: Duration = Duration::from_millis(2);
+const POLL_INTERVAL_MAX: Duration = Duration::from_millis(50);
+
+/// How long to pause before the next look at something another process does, after having waited for
+/// `waited`: a tenth of it. So the pauses add at most a tenth to a wait of 20 ms or more, and a wait
+/// of 30 seconds looks some 600 times, not 15,000 times.
+fn poll_interval(waited: Duration) -> Duration {
+    (waited / 10).clamp(POLL_INTERVAL_MIN, POLL_INTERVAL_MAX)
+}
+
 /// Tries to open a connection to a running daemon instance, returning a
 /// [WorkspaceTransport] instance if the socket is currently active
 pub fn open_transport(runtime: Runtime) -> io::Result<Option<impl WorkspaceTransport>> {

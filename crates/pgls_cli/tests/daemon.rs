@@ -10,11 +10,12 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Runs `command` with `cache` as the cache folder (`XDG_CACHE_HOME` on Linux, `HOME` on macOS),
 /// and `stdout` as its standard output.
@@ -27,6 +28,17 @@ fn run(command: &str, cache: &Path, stdout: Stdio) -> Child {
         .stderr(Stdio::null())
         .spawn()
         .unwrap()
+}
+
+/// Creates the folder of the socket and the logs below `cache`, and returns the path of the socket.
+fn socket(cache: &Path) -> PathBuf {
+    let folder = cache.join(if cfg!(target_os = "macos") {
+        "Library/Caches/dev.supabase-community.pgls"
+    } else {
+        "pgls"
+    });
+    fs::create_dir_all(&folder).unwrap();
+    folder.join(format!("pgls-socket-{}", pgls_env::VERSION))
 }
 
 /// The pids of the daemons that started with `cache`, from their logs: each logs its pid when it
@@ -107,4 +119,42 @@ fn start_ends_its_output() {
         output.contains("The server was successfully started"),
         "{output}"
     );
+}
+
+#[test]
+fn start_replaces_the_socket_of_a_crashed_daemon() {
+    let cache = cache();
+    let socket = socket(cache.path());
+    // The file stays when its listener is gone.
+    drop(UnixListener::bind(&socket).unwrap());
+    assert!(socket.exists());
+
+    let status = run("start", cache.path(), Stdio::null()).wait().unwrap();
+    let pids = daemon_pids(cache.path());
+    stop(&pids);
+
+    assert!(status.success());
+    assert_eq!(pids.len(), 1, "daemons {pids:?}");
+}
+
+#[test]
+fn start_fails_when_the_daemon_exits() {
+    let cache = cache();
+    // The daemon can't remove a folder to put its socket there, and exits.
+    fs::create_dir(socket(cache.path())).unwrap();
+
+    let start = Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_postgres-language-server"))
+        .arg("start")
+        .env("XDG_CACHE_HOME", cache.path())
+        .env("HOME", cache.path())
+        .output()
+        .unwrap();
+    let duration = start.elapsed();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("the server process exited"), "{stderr}");
+    // Long before the limit of 30 seconds.
+    assert!(duration < Duration::from_secs(15), "{duration:?}");
 }
