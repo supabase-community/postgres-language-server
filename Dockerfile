@@ -37,4 +37,7 @@ RUN echo "\\c template1" > /docker-entrypoint-initdb.d/01-create-extension.sql &
 # workspace and the language server opens up to 20 connections of its own, so the default of 100
 # runs out and the tests fail with `PoolTimedOut`. A command-line setting also applies to a
 # database volume that was initialised by an older image.
-CMD ["postgres", "-c", "max_connections=500"]
+#
+# No JIT: the tests load the catalog snapshot hundreds of times, each on a new connection that
+# compiles the query of the functions again. On Postgres 18 that took 400 ms a load instead of 80.
+CMD ["postgres", "-c", "max_connections=500", "-c", "jit=off"]
