@@ -904,7 +904,10 @@ impl Workspace for WorkspaceServer {
     }
 
     /// Add a new file to the workspace
-    #[ignored_path(project=params.project_key, path=&params.path)]
+    ///
+    /// Also if the settings ignore the file, like [`Self::change_file`], [`Self::close_file`] and
+    /// [`Self::get_file_content`]: they may stop ignoring it while it is open, and the text has
+    /// to be the client's then. Only the requests that work on the text skip an ignored file.
     #[tracing::instrument(level = "info", skip_all, fields(path = params.path.as_path().as_os_str().to_str()), err)]
     fn open_file(&self, params: OpenFileParams) -> Result<OpenFileResult, WorkspaceError> {
         // The content is split without the lock, which every request waits for: O(content), as
@@ -928,13 +931,15 @@ impl Workspace for WorkspaceServer {
     }
 
     /// Remove a file from the workspace
-    #[ignored_path(project=params.project_key, path=&params.path)]
     fn close_file(&self, params: super::CloseFileParams) -> Result<(), WorkspaceError> {
-        let closed = self
-            .state
-            .lock()
-            .close(&params.path)
-            .ok_or_else(WorkspaceError::not_found)?;
+        let closed = self.state.lock().close(&params.path);
+        let Some(closed) = closed else {
+            // Nothing works on an ignored file, so a client may close one that it didn't open.
+            if self.is_ignored(params.project_key, &params.path) {
+                return Ok(());
+            }
+            return Err(WorkspaceError::not_found());
+        };
         self.document_caches.remove(&params.path);
         drop(closed);
 
@@ -946,7 +951,6 @@ impl Workspace for WorkspaceServer {
         path = params.path.as_os_str().to_str(),
         version = params.version
     ), err)]
-    #[ignored_path(project=params.project_key, path=&params.path)]
     fn change_file(
         &self,
         params: super::ChangeFileParams,
@@ -970,7 +974,6 @@ impl Workspace for WorkspaceServer {
         None
     }
 
-    #[ignored_path(project=params.project_key, path=&params.path)]
     fn get_file_content(&self, params: GetFileContentParams) -> Result<String, WorkspaceError> {
         let snapshot = self.state.lock().snapshot(&params.path);
         let document = snapshot.document(params.generation)?;
