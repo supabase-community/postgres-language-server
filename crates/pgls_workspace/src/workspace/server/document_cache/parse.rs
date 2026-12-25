@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{num::NonZeroU32, sync::Arc};
 
 use parking_lot::Mutex;
 use pgls_lexer::convert_to_positional_params_with_metadata;
@@ -32,7 +32,16 @@ pub(crate) struct ParameterScan {
 struct Parsed {
     result: Arc<ParseResult>,
     parameters: ParameterScan,
+    /// The style that the statement is already formatted in, see
+    /// [`PgQueryStore::mark_formatted`]. It fits in the padding, so an entry isn't larger with it.
+    formatted_in: Option<StyleId>,
 }
+
+/// A formatter style of a document, see [`DocumentCache::format_style`].
+///
+/// [`DocumentCache::format_style`]: super::DocumentCache::format_style
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StyleId(pub(super) NonZeroU32);
 
 /// A statement embedded in a top-level statement, with the context of the function whose body
 /// it is in: its parameters, and in a PL/pgSQL body the names in scope at it. `None` where the
@@ -203,6 +212,26 @@ impl PgQueryStore {
         self.get_or_cache_parsed(statement, may_insert).1
     }
 
+    /// Remembers that formatting `statement` in `style` with a `;` after it returns its text and
+    /// reports nothing. It is forgotten with the parse result, and not remembered without one.
+    ///
+    /// Cost: a lookup.
+    pub(super) fn mark_formatted(&self, statement: &StatementId, style: StyleId) {
+        if let Some(parsed) = self.ast_db.lock().get_mut(statement) {
+            parsed.formatted_in = Some(style);
+        }
+    }
+
+    /// Whether `statement` was marked with [`Self::mark_formatted`] for `style`.
+    ///
+    /// Cost: a lookup.
+    pub(super) fn is_formatted(&self, statement: &StatementId, style: StyleId) -> bool {
+        self.ast_db
+            .lock()
+            .get(statement)
+            .is_some_and(|parsed| parsed.formatted_in == Some(style))
+    }
+
     /// Cost: a scan of the statement for its parameters and a parse, once per text of the
     /// statement.
     fn get_or_cache_parsed(
@@ -242,6 +271,7 @@ impl PgQueryStore {
                 Parsed {
                     result: Arc::clone(&result),
                     parameters,
+                    formatted_in: None,
                 },
             );
         }
@@ -298,6 +328,11 @@ mod tests {
     use pgls_query_ext::plpgsql_compile::PlpgsqlCompiled;
 
     use super::*;
+
+    #[test]
+    fn the_formatted_marker_fits_in_the_padding_of_an_entry() {
+        assert_eq!(size_of::<Parsed>(), 2 * size_of::<Arc<ParseResult>>());
+    }
 
     #[test]
     fn dropping_results_releases_the_maps() {
