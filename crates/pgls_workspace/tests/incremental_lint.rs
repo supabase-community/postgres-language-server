@@ -5,8 +5,12 @@
 //! functions called before they are created), statements that don't parse, placeholder names and
 //! migration sections, typed and deleted character by character or statement by statement.
 //!
-//! Hover and inlay hints, whose walk resumes from the checkpoints that the editor requests leave,
-//! are checked the same way in one session in [`EDITOR_SESSIONS_EVERY`].
+//! Files that start with functions that look at the statements after them have sessions of their
+//! own, see [`LOOKAHEAD_STATEMENTS`]: an edit after such a function keeps what doesn't depend on
+//! the statement it changes.
+//!
+//! Hover, inlay hints and semantic tokens, whose walk resumes from the checkpoints that the editor
+//! requests leave, are checked the same way in one session in [`EDITOR_SESSIONS_EVERY`].
 //!
 //! The caches key their entries by offsets, so edits at the start of the file and edits that move
 //! the migration markers are more likely than the others: a statement and a section can start
@@ -23,8 +27,8 @@ use std::path::Path;
 
 use pgls_analyse::RuleCategories;
 use pgls_configuration::{
-    PartialConfiguration, database::PartialDatabaseConfiguration,
-    migrations::PartialMigrationsConfiguration,
+    PartialConfiguration, PartialLinterConfiguration, Rules,
+    database::PartialDatabaseConfiguration, migrations::PartialMigrationsConfiguration,
 };
 use pgls_fs::PgLSPath;
 use pgls_migrations::MigrationTool;
@@ -33,7 +37,7 @@ use pgls_workspace::{
     Workspace,
     features::{
         diagnostics::PullFileDiagnosticsParams, inlay_hints::PullInlayHintsParams,
-        on_hover::OnHoverParams,
+        on_hover::OnHoverParams, semantic_tokens::PullSemanticTokensParams,
     },
     workspace::{
         ChangeFileParams, CloseFileParams, OpenFileParams, ProjectKey, RegisterProjectFolderParams,
@@ -46,7 +50,7 @@ use sqlx::{Executor, PgPool};
 /// The number of sessions, without `PROPTEST_CASES`.
 const SESSIONS_DEFAULT: u32 = 192;
 
-/// Hover and inlay hints are requested at every line after every edit, which costs about 14
+/// Hover, inlay hints and tokens are requested at every line after every edit, which costs about 14
 /// times the diagnostics, so one session in this many checks them. The others check more
 /// sessions of diagnostics in the same time.
 const EDITOR_SESSIONS_EVERY: u32 = 4;
@@ -111,17 +115,86 @@ const STATEMENTS: &[&str] = &[
     "-- migrate:down",
 ];
 
+/// The statements of the sessions whose file starts with statements that look at the statements
+/// after them, the first [`LOOKING_AHEAD`] of these: trigger functions, which look at their
+/// triggers and the tables of those, functions with a finding that a later statement can take
+/// back, functions whose options a later `ALTER FUNCTION` sets, and a transaction. The others
+/// create, change, rename and drop what they look at, or something else. One per line, so that an
+/// edit of a line is one of a statement.
+const LOOKAHEAD_STATEMENTS: &[&str] = &[
+    "create function trg() returns trigger language plpgsql as $$ begin new.name := upper(new.nope); return new; end $$;",
+    "create function trg2() returns trigger language plpgsql as $$ begin new.id := new.note; insert into b (id) select id from gone; return null; end $$;",
+    "create function g() returns int language plpgsql as $$ declare r int; begin select count(*) into r from b where a_id = 1; return r; end $$;",
+    "create function k() returns text language plpgsql as $$ begin return (select name from v) || f(1); end $$;",
+    "create function def() returns int language sql security definer as $$ select 1 $$;",
+    "create or replace function trg() returns trigger language plpgsql as $$ begin new.note := old.name; return new; end $$;",
+    "begin;",
+    "create table a (id int primary key, name text);",
+    "create table a (id bigint, nope text, note int);",
+    "create table b (id int, a_id int);",
+    "create table b (id int, name text, note int);",
+    "create table other.a (id int, note text);",
+    "create table items2 (id int);",
+    "create trigger a_trg before insert or update on a for each row execute function trg();",
+    "create trigger b_trg before insert or update on b for each row execute function trg();",
+    "create or replace trigger a_trg before insert or update on b for each row execute function trg2();",
+    "create trigger items_trg after insert on items referencing new table as gone for each statement execute function trg2();",
+    "create trigger a_trg2 after insert on a referencing new table as gone for each statement execute function trg2();",
+    "drop trigger a_trg on a;",
+    "drop trigger b_trg on b;",
+    "alter trigger a_trg on b rename to b_trg3;",
+    "alter table a add column note text;",
+    "alter table a rename column name to nope;",
+    "alter table a rename to c;",
+    "alter table b drop column a_id;",
+    "alter table a set schema other;",
+    "drop table a;",
+    "drop table b;",
+    "create view v as select id, name from a;",
+    "create function f(x int) returns text language sql as $$ select 'x' $$;",
+    "drop function f(int);",
+    "alter function def() set search_path = pg_catalog, pg_temp;",
+    "alter function def() rename to def2;",
+    "alter function trg() rename to trg2;",
+    "drop function trg();",
+    "create schema other;",
+    "drop schema other cascade;",
+    "drop schema public cascade;",
+    "set search_path to other, public;",
+    "comment on table a is 'x';",
+    "-- a comment",
+    "select * from a;",
+    "select g(), k(), nope from b;",
+    "create index a_id_idx on a (id);",
+    "alter table :tbl add column x int;",
+    "do $$ begin perform 1; end $$;",
+    "do $$ begin create table d (id int); end $$;",
+    "selec 1;",
+    "commit;",
+    "-- migrate:up",
+    "-- migrate:down",
+];
+
+/// How many of [`LOOKAHEAD_STATEMENTS`] look at the statements after them.
+const LOOKING_AHEAD: usize = 7;
+
+/// The first of [`LOOKAHEAD_STATEMENTS`], the trigger function `trg`, and then the tables `a` and
+/// `b` with the trigger that runs it on `a`: half of the sessions start with them, since random
+/// statements rarely give a trigger function its table, and an edit only changes what the function
+/// sees if it has one.
+const TRIGGER_WITH_TABLE: [usize; 4] = [0, 7, 9, 13];
+
 /// Characters that typing inserts: they start and end statements, strings and dollar quotes.
 const TYPED: &[char] = &[' ', ';', 'a', '(', ')', '\'', '$', '\n', ':', '-', 'x'];
 
 #[derive(Debug, Clone)]
 enum Edit {
-    /// Inserts the statement of [`STATEMENTS`] before the statement at the index, modulo the
+    /// Inserts the statement of the session's statements before the statement at the index, modulo the
     /// number of statements plus one.
     InsertStatement(usize, usize),
     /// Removes the line at the index, modulo the number of lines.
     RemoveLine(usize),
-    /// Replaces the line at the index with a statement of [`STATEMENTS`].
+    /// Replaces the line at the index with a statement of the session's statements.
     ReplaceLine(usize, usize),
     /// Types a character of [`TYPED`] at the offset, modulo the length of the text plus one.
     Type(usize, usize),
@@ -133,11 +206,12 @@ enum Edit {
 }
 
 /// An index of [`STATEMENTS`]: one in five is a migration marker, the last two.
-fn statement() -> impl Strategy<Value = usize> + Clone {
+fn statement() -> BoxedStrategy<usize> {
     prop_oneof![
         1 => (STATEMENTS.len() - 2)..STATEMENTS.len(),
         4 => 0..STATEMENTS.len(),
     ]
+    .boxed()
 }
 
 /// Where an edit is, modulo the number of lines or the length of the text: one in four is at
@@ -146,11 +220,12 @@ fn at() -> impl Strategy<Value = usize> {
     prop_oneof![1 => Just(0), 3 => any::<usize>()]
 }
 
-fn edit() -> impl Strategy<Value = Edit> {
+/// An edit that inserts the statements that `statement` gives.
+fn edit(statement: BoxedStrategy<usize>) -> impl Strategy<Value = Edit> {
     prop_oneof![
-        (at(), statement()).prop_map(|(at, s)| Edit::InsertStatement(at, s)),
+        (at(), statement.clone()).prop_map(|(at, s)| Edit::InsertStatement(at, s)),
         at().prop_map(Edit::RemoveLine),
-        (at(), statement()).prop_map(|(at, s)| Edit::ReplaceLine(at, s)),
+        (at(), statement).prop_map(|(at, s)| Edit::ReplaceLine(at, s)),
         (at(), 0..TYPED.len()).prop_map(|(at, c)| Edit::Type(at, c)),
         (at(), 1..12usize).prop_map(|(at, n)| Edit::Delete(at, n)),
         (0..TYPED.len()).prop_map(Edit::TypeAgain),
@@ -158,14 +233,14 @@ fn edit() -> impl Strategy<Value = Edit> {
 }
 
 impl Edit {
-    /// The text after the edit. `last` is where the last edit changed the text. The statements
-    /// are ASCII, so every offset is a char boundary.
-    fn apply(&self, text: &str, last: usize) -> String {
+    /// The text after the edit, which takes its statements from `statements`. `last` is where the
+    /// last edit changed the text. The statements are ASCII, so every offset is a char boundary.
+    fn apply(&self, text: &str, last: usize, statements: &[&str]) -> String {
         let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
         match *self {
             Edit::InsertStatement(at, statement) => {
                 let at = at % (lines.len() + 1);
-                let line = format!("{}\n", STATEMENTS[statement]);
+                let line = format!("{}\n", statements[statement]);
                 lines.insert(at, &line);
                 lines.concat()
             }
@@ -174,7 +249,7 @@ impl Edit {
                 lines.concat()
             }
             Edit::ReplaceLine(at, statement) if !lines.is_empty() => {
-                let line = format!("{}\n", STATEMENTS[statement]);
+                let line = format!("{}\n", statements[statement]);
                 let at = at % lines.len();
                 lines[at] = &line;
                 lines.concat()
@@ -206,10 +281,16 @@ struct Session {
     project_key: ProjectKey,
     edited: PgLSPath,
     fresh: PgLSPath,
+    /// The statements that the text and the edits are put together from.
+    statements: &'static [&'static str],
 }
 
 impl Session {
-    fn new(folder: &Path, tool: Option<MigrationTool>) -> Self {
+    fn new(
+        folder: &Path,
+        tool: Option<MigrationTool>,
+        statements: &'static [&'static str],
+    ) -> Self {
         let workspace = WorkspaceServer::new();
         let project_key = workspace
             .register_project_folder(RegisterProjectFolderParams {
@@ -224,6 +305,15 @@ impl Session {
                     db: Some(PartialDatabaseConfiguration {
                         disable_connection: Some(true),
                         schema_file: Some("schema.json".into()),
+                        ..Default::default()
+                    }),
+                    // Also those that are off by default, like the ones that look at a later
+                    // `ALTER FUNCTION`.
+                    linter: Some(PartialLinterConfiguration {
+                        rules: Some(Rules {
+                            all: Some(true),
+                            ..Default::default()
+                        }),
                         ..Default::default()
                     }),
                     migrations: tool.map(|tool| PartialMigrationsConfiguration {
@@ -246,6 +336,7 @@ impl Session {
             project_key,
             edited: path("20250301120000_edited.sql"),
             fresh: path("20250301120000_fresh.sql"),
+            statements,
         }
     }
 
@@ -270,10 +361,12 @@ impl Session {
             .collect()
     }
 
-    /// The diagnostics, and with `editor` the hover and inlay hints of the document at `path`
-    /// whose text is `text`. Hover is requested where the last edit changed the text, `edited`,
-    /// like after a keystroke, then at two offsets of each line from the top, with the inlay
-    /// hints of each line after it, like an editor scrolling through the file.
+    /// The diagnostics, and with `editor` the hover, inlay hints and semantic tokens of the
+    /// document at `path` whose text is `text`. Hover is requested where the last edit changed the text, `edited`,
+    /// like after a keystroke, then at two offsets and the
+    /// fields of `NEW` and `OLD` of each line from the top, with the inlay
+    /// hints of each line after it, like an editor scrolling through the file, and last the
+    /// tokens of the whole file.
     fn features(
         &self,
         path: &PgLSPath,
@@ -304,6 +397,12 @@ impl Session {
             for at in [start + line.len() / 3, start + line.len() * 2 / 3] {
                 features.push(hover(at));
             }
+            // The fields of `NEW` and `OLD`, which are columns of the table of the triggers.
+            for row in ["new.", "old."] {
+                for (at, _) in line.match_indices(row) {
+                    features.push(hover((start + at + row.len()).min(text.len())));
+                }
+            }
             let end = start + line.len();
             let hints = self
                 .workspace
@@ -320,10 +419,20 @@ impl Session {
             features.push(format!("hints {start}..{end}: {:?}", hints.hints));
             start = end;
         }
+        let tokens = self
+            .workspace
+            .pull_semantic_tokens(PullSemanticTokensParams {
+                project_key: self.project_key,
+                path: path.clone(),
+                range: None,
+                generation: None,
+            })
+            .unwrap();
+        features.push(format!("tokens {tokens:?}"));
         (diagnostics, features)
     }
 
-    /// The diagnostics, hover and inlay hints of a document opened on `text`, see
+    /// The diagnostics and editor features of a document opened on `text`, see
     /// [`Self::features`].
     fn fresh(&self, text: &str, edited: usize, editor: bool) -> (Vec<String>, Vec<String>) {
         self.workspace
@@ -344,16 +453,16 @@ impl Session {
         features
     }
 
-    /// The text of the statements of [`STATEMENTS`] at the indices, one per line.
-    fn text(statements: &[usize]) -> String {
+    /// The text of the session's statements at the indices, one per line.
+    fn text(&self, statements: &[usize]) -> String {
         statements
             .iter()
-            .map(|statement| format!("{}\n", STATEMENTS[*statement]))
+            .map(|statement| format!("{}\n", self.statements[*statement]))
             .collect()
     }
 
     /// Opens `text`, applies `edits` one by one and checks the diagnostics after each, and with
-    /// `editor` the hover and inlay hints, see [`Self::features`].
+    /// `editor` the editor features, see [`Self::features`].
     fn run(&self, text: String, edits: &[Edit], editor: bool) -> Result<(), TestCaseError> {
         self.workspace
             .open_file(OpenFileParams {
@@ -372,7 +481,7 @@ impl Session {
         // Where the last edit changed the text.
         let mut last = 0;
         for (version, edit) in (2..).zip(edits) {
-            let edited_text = edit.apply(&text, last);
+            let edited_text = edit.apply(&text, last, self.statements);
             last = text
                 .bytes()
                 .zip(edited_text.bytes())
@@ -391,7 +500,7 @@ impl Session {
             let fresh = self.fresh(&text, last, editor);
             if edited != fresh {
                 result = Err(TestCaseError::fail(format!(
-                    "after {edit:?} the diagnostics, hover or inlay hints of\n{text}\ndiffer from a fresh document's:\nedited: {edited:#?}\nfresh: {fresh:#?}"
+                    "after {edit:?} the diagnostics or editor features of\n{text}\ndiffer from a fresh document's:\nedited: {edited:#?}\nfresh: {fresh:#?}"
                 )));
                 break;
             }
@@ -407,7 +516,51 @@ impl Session {
 }
 
 fn sessions(folder: &Path, tool: Option<MigrationTool>) {
-    let session = Session::new(folder, tool);
+    run_sessions(
+        &Session::new(folder, tool, STATEMENTS),
+        prop::collection::vec(statement(), 1..24).boxed(),
+        edit(statement()),
+        EDITOR_SESSIONS_EVERY,
+    );
+}
+
+/// Sessions whose file starts with statements that look at the statements after them, see
+/// [`LOOKAHEAD_STATEMENTS`]. Only with a migration `tool` do the statements include the markers.
+fn lookahead_sessions(folder: &Path, tool: Option<MigrationTool>) {
+    let markers = if tool.is_some() { 0 } else { 2 };
+    let statement = (0..LOOKAHEAD_STATEMENTS.len() - markers).boxed();
+    let text = (
+        any::<bool>(),
+        prop::collection::vec(0..LOOKING_AHEAD, 1..5),
+        prop::collection::vec(statement.clone(), 1..12),
+    )
+        .prop_map(|(with_table, looking_ahead, others)| {
+            let mut text = Vec::new();
+            if with_table {
+                text.extend(TRIGGER_WITH_TABLE);
+            }
+            text.extend(looking_ahead);
+            text.extend(others);
+            text
+        });
+    run_sessions(
+        &Session::new(folder, tool, LOOKAHEAD_STATEMENTS),
+        text.boxed(),
+        edit(statement),
+        // The files are shorter, and what a trigger function resolved is only seen in the editor
+        // features.
+        2,
+    );
+}
+
+/// Runs sessions of up to 11 edits of `edit` on files of the statements `text`. One in
+/// `editor_every` checks the editor features.
+fn run_sessions(
+    session: &Session,
+    text: BoxedStrategy<Vec<usize>>,
+    edit: impl Strategy<Value = Edit>,
+    editor_every: u32,
+) {
     let cases = std::env::var("PROPTEST_CASES")
         .ok()
         .and_then(|cases| cases.parse().ok())
@@ -418,15 +571,11 @@ fn sessions(folder: &Path, tool: Option<MigrationTool>) {
         ..ProptestConfig::default()
     });
     // Part of the input, so that shrinking a failure keeps checking what failed.
-    let editor = prop::bool::weighted(1.0 / f64::from(EDITOR_SESSIONS_EVERY));
-    let strategy = (
-        prop::collection::vec(statement(), 1..24),
-        prop::collection::vec(edit(), 1..12),
-        editor,
-    );
+    let editor = prop::bool::weighted(1.0 / f64::from(editor_every));
+    let strategy = (text, prop::collection::vec(edit, 1..12), editor);
     runner
         .run(&strategy, |(statements, edits, editor)| {
-            session.run(Session::text(&statements), &edits, editor)
+            session.run(session.text(&statements), &edits, editor)
         })
         .unwrap();
 }
@@ -463,6 +612,28 @@ async fn diagnostics_after_edits_of_a_migration_are_those_of_a_fresh_document(te
         .unwrap();
 }
 
+#[pgls_test_utils::db_test]
+async fn diagnostics_after_edits_below_statements_that_look_ahead_are_those_of_a_fresh_document(
+    test_db: PgPool,
+) {
+    let folder = schema_folder(&test_db).await;
+    tokio::task::spawn_blocking(move || lookahead_sessions(folder.path(), None))
+        .await
+        .unwrap();
+}
+
+#[pgls_test_utils::db_test]
+async fn diagnostics_after_edits_of_a_migration_that_looks_ahead_are_those_of_a_fresh_document(
+    test_db: PgPool,
+) {
+    let folder = schema_folder(&test_db).await;
+    tokio::task::spawn_blocking(move || {
+        lookahead_sessions(folder.path(), Some(MigrationTool::Dbmate))
+    })
+    .await
+    .unwrap();
+}
+
 /// A session that the property test found: the edit at the end resumed the analysis after the
 /// `VACUUM` of a dbmate section that runs in a transaction, and its diagnostic was lost.
 #[pgls_test_utils::db_test]
@@ -471,8 +642,8 @@ async fn a_statement_in_a_migration_transaction_keeps_its_diagnostic_after_an_ed
 ) {
     let folder = schema_folder(&test_db).await;
     tokio::task::spawn_blocking(move || {
-        let session = Session::new(folder.path(), Some(MigrationTool::Dbmate));
-        let text = Session::text(&[29, 53, 5, 31, 3, 1, 14, 11, 28, 0, 48, 2, 0, 0, 0]);
+        let session = Session::new(folder.path(), Some(MigrationTool::Dbmate), STATEMENTS);
+        let text = session.text(&[29, 53, 5, 31, 3, 1, 14, 11, 28, 0, 48, 2, 0, 0, 0]);
         let edits = [
             Edit::TypeAgain(2),
             Edit::InsertStatement(1059794735330723042, 1),
@@ -494,8 +665,8 @@ async fn a_statement_in_a_migration_transaction_keeps_its_diagnostic_after_an_ed
 async fn the_body_of_a_function_in_a_down_section_is_skipped_with_it(test_db: PgPool) {
     let folder = schema_folder(&test_db).await;
     tokio::task::spawn_blocking(move || {
-        let session = Session::new(folder.path(), Some(MigrationTool::Dbmate));
-        let text = Session::text(&[
+        let session = Session::new(folder.path(), Some(MigrationTool::Dbmate), STATEMENTS);
+        let text = session.text(&[
             53, 54, 2, 53, 54, 27, 54, 5, 43, 53, 53, 53, 5, 53, 54, 53, 53, 53, 53, 53, 53,
         ]);
         let edits = [

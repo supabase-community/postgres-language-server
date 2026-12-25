@@ -153,8 +153,8 @@ impl WorkspaceServer {
     /// and from `end` on aren't visited, but a statement sees them as in a walk of the whole
     /// file from the start, like a trigger function sees the triggers before and after it, see
     /// [`AnalysedFileContext::triggers_of`]. So what it resolves doesn't depend on where the walk
-    /// resumes or ends. The first statement that looks at the statements after it is recorded,
-    /// see [`WalkCache::record_lookahead`].
+    /// resumes or ends. The statements that look at the statements after them are recorded,
+    /// see [`WalkCache::record_looked_ahead`].
     ///
     /// Cost: the walk input, built once per edit and shared with the analysis, see
     /// [`Document::document_walk_input`], O(statements between the checkpoint and `end`) for
@@ -217,8 +217,8 @@ impl WorkspaceServer {
                 .get(ranges.partition_point(|range| range.end() <= stmt.range.start()))
                 .map_or(stmt.range.start(), |range| range.start())
         };
-        // The first top-level statement that looked at the statements after it.
-        let mut lookahead: Option<TextSize> = None;
+        // The top-level statements that looked at the statements after them, in file order.
+        let mut looked_ahead: Vec<TextSize> = Vec::new();
         let mut previous_top = None;
         let mut visit = visit;
 
@@ -246,15 +246,13 @@ impl WorkspaceServer {
             |stmt, file_context| {
                 let top = top_start(stmt);
                 // What the walk looked at after visiting the previous statement, and before
-                // this one, like the triggers of a trigger function: counted from the earlier
-                // of the two.
+                // this one, like the triggers of a trigger function: counted for both.
                 if file_context.take_lookahead().any() {
-                    let at = previous_top.unwrap_or(top);
-                    lookahead = Some(lookahead.map_or(at, |first: TextSize| first.min(at)));
+                    looked_ahead.extend(previous_top.into_iter().chain([top]));
                 }
                 visit(stmt, file_context);
                 if file_context.take_lookahead().any() {
-                    lookahead = Some(lookahead.map_or(top, |first: TextSize| first.min(top)));
+                    looked_ahead.push(top);
                 }
                 previous_top = Some(top);
             },
@@ -266,9 +264,7 @@ impl WorkspaceServer {
             for state in walk.checkpoints {
                 cache.record_checkpoint(state);
             }
-            if let Some(at) = lookahead {
-                cache.record_lookahead(at);
-            }
+            cache.record_looked_ahead(looked_ahead);
         });
         let visited = stmts.get(visited_stmts).unwrap_or_default().to_vec();
         Some((walk.catalog, visited))

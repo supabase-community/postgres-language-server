@@ -54,6 +54,15 @@ pub const STOP_CHECK_INTERVAL: usize = 64;
 /// The state of a walk before a top-level statement: the catalog and the session after the
 /// statements before it. It only depends on the text before the statement, the section the
 /// statement is in, and the parameters of the walk other than the statements.
+///
+/// That also holds after statements that look at the statements after them, see
+/// [`crate::Lookahead`]. Only two things of the walk itself do: the row and the transition tables
+/// of the triggers of a PL/pgSQL trigger function ([`AnalysedFileContext::begin_body`]), and the
+/// findings of a statement of a PL/pgSQL function body ([`AnalysedFileContext::resolution`]). They
+/// end up in the references, the findings and the output of the statements of the body, and the
+/// output only in the catalog that the later statements of the body see, which is dropped after
+/// the body. The state takes nothing of a PL/pgSQL function body but its text, and a `DO` block
+/// neither has triggers nor looks ahead. What the rules look at doesn't change the state.
 #[derive(Clone)]
 pub struct WalkState {
     at: TextSize,
