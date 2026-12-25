@@ -410,7 +410,9 @@ mod tests {
             .connect_with(options)
             .await
             .unwrap();
-        let functions = Function::load(&sorting_pool).await.unwrap();
+        let functions = Function::load(&mut sorting_pool.acquire().await.unwrap())
+            .await
+            .unwrap();
         sorting_pool.close().await;
 
         let function = functions.iter().find(|f| f.name == "outbetween").unwrap();

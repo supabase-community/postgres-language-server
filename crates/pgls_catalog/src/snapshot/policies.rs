@@ -229,7 +229,7 @@ mod tests {
             .await
             .expect("Failed to connect");
 
-        let policies = Policy::load(&reader)
+        let policies = Policy::load(&mut reader.acquire().await.unwrap())
             .await
             .expect("Loading the policies waited for the migration");
         let mut names: Vec<_> = policies.iter().map(|p| p.name.as_str()).collect();
@@ -279,7 +279,7 @@ mod tests {
 
         let loaded = Cell::new(false);
         let load = async {
-            let policies = Policy::load(&reader).await;
+            let policies = Policy::load(&mut reader.acquire().await.unwrap()).await;
             loaded.set(true);
             policies
         };
