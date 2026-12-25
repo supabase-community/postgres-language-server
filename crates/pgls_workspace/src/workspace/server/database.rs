@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::str::FromStr;
 #[cfg(feature = "testing")]
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use crate::{
 use super::catalogs::POOL_IDLE_TIMEOUT;
 use super::connection_key::ConnectionKey;
 use super::pgpass::{PassfileTarget, password_from_passfile};
+use super::refusal::DatabaseAddress;
 use super::runtime::WorkspaceRuntime;
 
 /// The most connections of the pool for the language server's own queries: those of a snapshot
@@ -36,6 +38,10 @@ pub(crate) struct DatabasePools {
     /// prepared statements, and each user of a connection resets its session with `discard all`
     /// before returning it.
     pub(crate) statement_pool: PgPool,
+    /// Where both pools connect to. What may open a connection of a pool runs in
+    /// [`DatabaseAddress::unless_refused`], so that it doesn't wait for a database that isn't
+    /// running.
+    pub(crate) address: DatabaseAddress,
 }
 
 impl DatabasePools {
@@ -121,6 +127,7 @@ impl Database {
         };
         let _runtime = self.runtime.enter()?;
         let created = DatabasePools {
+            address: DatabaseAddress::new(&options, Self::hostaddr(settings)),
             pool: pool_options()
                 .max_connections(POOL_CONNECTIONS_MAX)
                 // PgBouncer refuses a login with this parameter by default.
@@ -146,9 +153,9 @@ impl Database {
 
     /// Loads the catalog of the database of `pools` on the runtime.
     pub(super) fn load_catalog(&self, pools: &DatabasePools) -> Result<Snapshot, WorkspaceError> {
-        let pool = pools.pool.clone();
+        let DatabasePools { pool, address, .. } = pools.clone();
         self.runtime
-            .run(async move { Snapshot::load(&pool).await })
+            .run(async move { address.unless_refused(Snapshot::load(&pool)).await })
             .and_then(|loaded| loaded.map_err(WorkspaceError::from))
     }
 
@@ -207,6 +214,24 @@ impl Database {
             .username(&settings.username)
             .password(&password)
             .database(&settings.database))
+    }
+
+    /// The IP address that sqlx connects to instead of the host: `hostaddr` of the connection
+    /// string, or else `PGHOSTADDR`.
+    fn hostaddr(settings: &DatabaseSettings) -> Option<IpAddr> {
+        let url = settings
+            .connection_string
+            .as_ref()
+            .and_then(|uri| url::Url::parse(uri).ok());
+        let parameter = url.and_then(|url| {
+            url.query_pairs()
+                .filter(|(key, _)| key == "hostaddr")
+                .last()
+                .map(|(_, value)| value.into_owned())
+        });
+        parameter
+            .or_else(|| std::env::var("PGHOSTADDR").ok())
+            .and_then(|hostaddr| hostaddr.parse().ok())
     }
 
     /// sqlx looks up the password file for a connection string too, but unlike libpq it does not
@@ -293,6 +318,44 @@ mod tests {
         let second = database.pools(&settings).unwrap().unwrap();
         assert!(!second.pool.is_closed());
         assert_eq!(database.pool_count(), 1);
+    }
+
+    /// A database that isn't running fails the load right away, not after the connection timeout,
+    /// and the error says so. `hostaddr` takes the place of the host.
+    #[test]
+    fn a_load_from_a_refusing_database_fails_at_once() {
+        let refusing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = refusing.local_addr().unwrap().port();
+        drop(refusing);
+        let timeout = Duration::from_secs(60);
+        let uri = format!("postgres://postgres@db.invalid:{port}/postgres?hostaddr=127.0.0.1");
+        for settings in [
+            DatabaseSettings {
+                host: "127.0.0.1".to_string(),
+                port,
+                conn_timeout_secs: timeout,
+                ..settings()
+            },
+            DatabaseSettings {
+                connection_string: Some(uri),
+                conn_timeout_secs: timeout,
+                ..settings()
+            },
+        ] {
+            let start = Instant::now();
+            let result = WorkspaceServer::new().catalog(&settings, START);
+            assert!(start.elapsed() < timeout / 2, "{:?}", start.elapsed());
+            let Some(Err(WorkspaceError::DatabaseConnectionError(error))) = result else {
+                panic!("{result:?}");
+            };
+            assert!(error.connection_failure);
+            assert!(
+                error
+                    .message
+                    .ends_with(&format!("127.0.0.1:{port} refused the connection")),
+                "{error:?}"
+            );
+        }
     }
 
     /// Both pools of a dropped connection are closed, also the one for executed statements, even

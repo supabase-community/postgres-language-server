@@ -149,7 +149,11 @@ async fn execute_on_own_connection(
     options: ExecuteOptions,
     cancel: oneshot::Receiver<()>,
 ) -> Result<ExecuteStatementResult, sqlx::Error> {
-    let mut pool_conn = match pools.statement_pool.acquire().await {
+    let acquired = pools
+        .address
+        .unless_refused(pools.statement_pool.acquire())
+        .await;
+    let mut pool_conn = match acquired {
         Ok(conn) => conn,
         Err(err) => return refused_by_pgbouncer(&err).ok_or(err),
     };

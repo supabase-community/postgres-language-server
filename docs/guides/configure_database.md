@@ -27,7 +27,8 @@ Configure database connection details in your `postgres-language-server.jsonc` f
     "password": "your_password",
     // Database name to connect to (default: "postgres")
     "database": "your_database_name",
-    // Connection timeout in seconds (default: 10)
+    // Connection timeout in seconds (default: 10). A refused connection, e.g. because the
+    // database isn't running, fails without waiting
     "connTimeoutSecs": 10,
     // Glob patterns matched against `host:port/database`; code actions may execute
     // statements only when one of them matches (default: [], never)
