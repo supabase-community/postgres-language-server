@@ -4738,6 +4738,12 @@ async fn executed_ddl_refreshes_the_snapshot(test_db: PgPool) {
 
 #[pgls_test_utils::db_test]
 async fn only_executed_statements_that_may_change_the_schema_drop_the_snapshot(test_db: PgPool) {
+    sqlx::raw_sql(
+        "create table refreshed (id int); create materialized view refreshed_view as select id from refreshed;",
+    )
+    .execute(&test_db)
+    .await
+    .unwrap();
     let (workspace, project_key) =
         get_statement_execution_workspace(&test_db, &allow_test_host(&test_db));
     let db = workspace
@@ -4762,15 +4768,22 @@ async fn only_executed_statements_that_may_change_the_schema_drop_the_snapshot(t
         "set search_path to pg_catalog;",
         "explain select 1;",
         "explain analyze select 1;",
+        "truncate refreshed;",
+        "refresh materialized view refreshed_view;",
     ] {
         execute(sql);
         assert!(Arc::ptr_eq(&before, &snapshot()), "{sql}");
     }
 
+    // Hover shows the row estimates that `analyze` refreshes.
+    execute("analyze refreshed;");
+    let analyzed = snapshot();
+    assert!(!Arc::ptr_eq(&before, &analyzed));
+
     execute("explain analyze create table created_by_explain as select 1 as id;");
     let after = snapshot();
-    assert!(!Arc::ptr_eq(&before, &after));
-    assert!(before.find_tables("created_by_explain", None).is_empty());
+    assert!(!Arc::ptr_eq(&analyzed, &after));
+    assert!(analyzed.find_tables("created_by_explain", None).is_empty());
     assert_eq!(after.find_tables("created_by_explain", None).len(), 1);
 }
 

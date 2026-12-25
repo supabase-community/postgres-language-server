@@ -78,6 +78,8 @@ pub(crate) fn refusal(ast: &NodeEnum) -> Option<String> {
 
 /// Whether executing `ast` may change the schema, i.e. it does more than reading or writing rows.
 ///
+/// `vacuum` and `analyze` count as such, because the snapshot holds the row estimates they refresh.
+///
 /// An `explain` counts as the statement it explains, whether or not its options run it.
 pub(crate) fn may_change_schema(ast: &NodeEnum) -> bool {
     let statement = match ast {
@@ -100,6 +102,9 @@ pub(crate) fn may_change_schema(ast: &NodeEnum) -> bool {
         | NodeEnum::UpdateStmt(_)
         | NodeEnum::DeleteStmt(_)
         | NodeEnum::MergeStmt(_)
+        | NodeEnum::TruncateStmt(_)
+        | NodeEnum::RefreshMatViewStmt(_)
+        | NodeEnum::CopyStmt(_)
         | NodeEnum::VariableShowStmt(_)
         // A setting only lasts until the session is reset after the statement.
         | NodeEnum::VariableSetStmt(_) => false,
@@ -427,6 +432,15 @@ mod tests {
         let cases = [
             ("select 1", false),
             ("insert into t values (1)", false),
+            ("truncate t", false),
+            ("truncate t, u restart identity cascade", false),
+            ("refresh materialized view m", false),
+            ("refresh materialized view concurrently m", false),
+            ("refresh materialized view m with no data", false),
+            ("copy t to '/tmp/t'", false),
+            ("copy t from '/tmp/t'", false),
+            ("copy t from program 'echo 1'", false),
+            ("copy (select 1) to '/tmp/t'", false),
             ("show search_path", false),
             ("set work_mem = '1MB'", false),
             ("set local work_mem = '1MB'", false),
@@ -451,9 +465,13 @@ mod tests {
                 "explain analyze create materialized view m as select 1",
                 true,
             ),
-            ("explain analyze refresh materialized view m", true),
+            ("explain analyze refresh materialized view m", false),
             ("explain analyze execute p", true),
             ("explain analyze declare c cursor for select 1", true),
+            ("vacuum t", true),
+            ("vacuum (analyze) t", true),
+            ("analyze t", true),
+            ("commit prepared 'x'", true),
             ("alter system set work_mem = '1MB'", true),
             ("alter role postgres set work_mem = '1MB'", true),
             ("alter database postgres set work_mem = '1MB'", true),
