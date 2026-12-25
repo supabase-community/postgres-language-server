@@ -4736,6 +4736,44 @@ async fn executed_ddl_refreshes_the_snapshot(test_db: PgPool) {
     assert_eq!(typecheck_findings(), 0);
 }
 
+#[pgls_test_utils::db_test]
+async fn only_executed_statements_that_may_change_the_schema_drop_the_snapshot(test_db: PgPool) {
+    let (workspace, project_key) =
+        get_statement_execution_workspace(&test_db, &allow_test_host(&test_db));
+    let db = workspace
+        .settings()
+        .get_settings(project_key)
+        .unwrap()
+        .db
+        .clone();
+    let snapshot = || {
+        workspace
+            .catalog(&db, workspace.now())
+            .unwrap()
+            .expect("snapshot")
+    };
+    let execute = |sql: &str| {
+        let (_, result) = execute_sql(&workspace, project_key, sql);
+        assert_eq!(result.error, None, "{sql}");
+    };
+
+    let before = snapshot();
+    for sql in [
+        "set search_path to pg_catalog;",
+        "explain select 1;",
+        "explain analyze select 1;",
+    ] {
+        execute(sql);
+        assert!(Arc::ptr_eq(&before, &snapshot()), "{sql}");
+    }
+
+    execute("explain analyze create table created_by_explain as select 1 as id;");
+    let after = snapshot();
+    assert!(!Arc::ptr_eq(&before, &after));
+    assert!(before.find_tables("created_by_explain", None).is_empty());
+    assert_eq!(after.find_tables("created_by_explain", None).len(), 1);
+}
+
 /// A workspace with the section markers of a migration tool.
 fn section_workspace(tool: MigrationTool) -> (WorkspaceServer, ProjectKey) {
     let mut conf = PartialConfiguration::init();
