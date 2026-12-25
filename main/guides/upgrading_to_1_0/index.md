@@ -104,6 +104,7 @@ Every command, including `lsp-proxy`, stops at startup while a removed variable 
 | Workspace method `pgls/invalidate_schema_cache` | `pgls/invalidate_snapshot` | No |
 | WASM type `SchemaCache`, `schema-cache.d.ts` | `Snapshot`, `snapshot.d.ts` | No |
 | A schema JSON without `typing_metadata`, exported before 0.27 | Export it again with `postgres-language-server schema-export` | No |
+| `security_qualification` and `with_check` of a policy, in the schema JSON and the WASM type `Policy` | Nothing: read `qual` and `with_check` of `pg_catalog.pg_policies` from the database. An older schema JSON with them still loads. | No |
 | `PullFileDiagnosticsParams.databaseChecks` and `DatabaseChecks` | Nothing: the database checks are gone, see below | No |
 | Diagnostic category `plpgsql_check` | The categories of the PL/pgSQL rules | No |
 
