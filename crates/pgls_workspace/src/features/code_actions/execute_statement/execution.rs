@@ -149,7 +149,10 @@ async fn execute_on_own_connection(
     options: ExecuteOptions,
     cancel: oneshot::Receiver<()>,
 ) -> Result<ExecuteStatementResult, sqlx::Error> {
-    let mut pool_conn = pools.statement_pool.acquire().await?;
+    let mut pool_conn = match pools.statement_pool.acquire().await {
+        Ok(conn) => conn,
+        Err(err) => return refused_by_pgbouncer(&err).ok_or(err),
+    };
     let conn: &mut PgConnection = &mut pool_conn;
     let backend_pid = prepare_session(conn, options.timeout).await?;
 
@@ -204,6 +207,24 @@ async fn execute_on_own_connection(
             result
         }
     }
+}
+
+/// The result if `err` is PgBouncer's refusal of the `extra_float_digits` that only the logins of
+/// the statement pool send. It isn't a failed connection: the language server's own queries work
+/// through the same PgBouncer, so it must not start their backoff.
+///
+/// <https://github.com/pgbouncer/pgbouncer/blob/pgbouncer_1_26_1/src/client.c#L1059>
+fn refused_by_pgbouncer(err: &sqlx::Error) -> Option<ExecuteStatementResult> {
+    let err = err
+        .as_database_error()?
+        .try_downcast_ref::<PgDatabaseError>()?;
+    if err.code() != "08P01" || err.message() != "unsupported startup parameter: extra_float_digits"
+    {
+        return None;
+    }
+    let mut result = rejected(err, "", 0);
+    result.message = "Executing a statement needs a direct connection to Postgres, but `db` connects through a connection pooler such as PgBouncer.".into();
+    Some(result)
 }
 
 /// Applies the statement timeout and returns the process ID of the connection's backend, which
