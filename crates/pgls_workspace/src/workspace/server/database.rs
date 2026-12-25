@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::str::FromStr;
-#[cfg(feature = "testing")]
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
 use pgls_catalog::Snapshot;
@@ -18,6 +20,21 @@ use super::connection_key::ConnectionKey;
 use super::pgpass::{PassfileTarget, password_from_passfile};
 use super::runtime::WorkspaceRuntime;
 
+/// How many connections of the language server's own pool stay open after a catalog load, which
+/// opens [`Snapshot::QUERIES`] of them. Small databases allow 15 to 25 connections in total, so
+/// the others would lock out a second editor until [`POOL_IDLE_TIMEOUT`]. One stays because a
+/// hover's size lookup on a remote database has no time to connect first.
+const CONNECTIONS_AFTER_LOAD_MAX: usize = 1;
+
+/// How often the release after a load looks for connections that came back to the pool. sqlx pings
+/// a connection before it returns it, so most come back a round trip after the load.
+const RELEASE_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long the release after a load waits for connections to come back. Those of a failed load
+/// come back when their cancelled queries end, and those on a dead network may never do. What
+/// comes back later closes after [`POOL_IDLE_TIMEOUT`].
+const RELEASE_WAIT_MAX: Duration = Duration::from_secs(60);
+
 /// The connection pools of one database.
 #[derive(Clone)]
 pub(crate) struct DatabasePools {
@@ -29,6 +46,8 @@ pub(crate) struct DatabasePools {
     /// prepared statements, and each user of a connection resets its session with `discard all`
     /// before returning it.
     pub(crate) statement_pool: PgPool,
+    /// How many catalog loads run on `pool`.
+    loads: Arc<AtomicUsize>,
 }
 
 impl DatabasePools {
@@ -39,6 +58,40 @@ impl DatabasePools {
         // for the connections that are in use.
         drop(self.pool.close());
         drop(self.statement_pool.close());
+    }
+
+    /// Closes the idle connections of `pool` after a catalog load until
+    /// [`CONNECTIONS_AFTER_LOAD_MAX`] are left. If another load is running, it needs them, and
+    /// releases them when it ends.
+    ///
+    /// A connection is taken out of the pool before it's closed, so no query can be using it or
+    /// get it.
+    async fn release_connections(self) {
+        let pool = &self.pool;
+        let start = Instant::now();
+        while pool.size() as usize > CONNECTIONS_AFTER_LOAD_MAX && !pool.is_closed() {
+            while self.loads.load(Ordering::SeqCst) == 0
+                && pool.num_idle() > CONNECTIONS_AFTER_LOAD_MAX
+                && let Some(mut connection) = pool.try_acquire()
+            {
+                // A query may have taken the others since the check: then this one goes back.
+                if pool.num_idle() >= CONNECTIONS_AFTER_LOAD_MAX {
+                    // Closes it in a task of its own, for at most 5 seconds.
+                    connection.close_on_drop();
+                }
+            }
+            if self.loads.load(Ordering::SeqCst) > 0 {
+                return;
+            }
+            if start.elapsed() >= RELEASE_WAIT_MAX {
+                tracing::debug!(
+                    "{} connections are still open {RELEASE_WAIT_MAX:?} after a catalog load",
+                    pool.size()
+                );
+                return;
+            }
+            tokio::time::sleep(RELEASE_INTERVAL).await;
+        }
     }
 }
 
@@ -122,6 +175,7 @@ impl Database {
             // Without cached prepared statements, `discard all` can reset the whole session after
             // a statement.
             statement_pool: pool_options().connect_lazy_with(options.statement_cache_capacity(0)),
+            loads: Arc::default(),
         };
         pools.insert(
             key,
@@ -133,11 +187,18 @@ impl Database {
         Ok(Some(created))
     }
 
-    /// Loads the catalog of the database of `pools` on the runtime.
+    /// Loads the catalog of the database of `pools` on the runtime. The connections it opened are
+    /// released in the background, whether it succeeds or not.
     pub(super) fn load_catalog(&self, pools: &DatabasePools) -> Result<Snapshot, WorkspaceError> {
-        let pool = pools.pool.clone();
+        let pools = pools.clone();
         self.runtime
-            .run(async move { Snapshot::load(&pool).await })
+            .run(async move {
+                pools.loads.fetch_add(1, Ordering::SeqCst);
+                let loaded = Snapshot::load(&pools.pool).await;
+                pools.loads.fetch_sub(1, Ordering::SeqCst);
+                tokio::spawn(pools.release_connections());
+                loaded
+            })
             .and_then(|loaded| loaded.map_err(WorkspaceError::from))
     }
 
@@ -227,8 +288,6 @@ impl Database {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Instant};
-
     use pgls_configuration::database::PartialDatabaseConfiguration;
     use sqlx::Executor;
 
@@ -406,6 +465,92 @@ mod tests {
             workspace.catalog(&unrestricted, START),
             Some(Ok(_))
         ));
+    }
+
+    /// The backends of the connections with `application_name`, once at most one is left.
+    async fn backends_after_release(test_db: &PgPool, application_name: &str) -> Vec<i32> {
+        let start = Instant::now();
+        loop {
+            let backends: Vec<i32> =
+                sqlx::query_scalar("select pid from pg_stat_activity where application_name = $1")
+                    .bind(application_name)
+                    .fetch_all(test_db)
+                    .await
+                    .unwrap();
+            if backends.len() <= CONNECTIONS_AFTER_LOAD_MAX {
+                return backends;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "{} connections are still open",
+                backends.len()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A load leaves one connection open, and the next query runs on it.
+    #[pgls_test_utils::db_test]
+    async fn a_load_keeps_one_connection(test_db: PgPool) {
+        let name = format!("keeps_one_{}", std::process::id());
+        let settings = test_db_settings(&test_db, Some(&format!("application_name={name}")));
+        let database = Database::default();
+        let pools = database.pools(&settings).unwrap().unwrap();
+        database.load_catalog(&pools).unwrap();
+
+        let kept = backends_after_release(&test_db, &name).await;
+        assert_eq!(kept.len(), 1);
+        let used: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&pools.pool)
+            .await
+            .unwrap();
+        assert_eq!(kept, [used]);
+        assert_eq!(pools.pool.size(), 1);
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn a_failed_load_releases_its_connections(test_db: PgPool) {
+        test_db
+            .execute("revoke select on pg_catalog.pg_proc from public")
+            .await
+            .unwrap();
+        let name = format!("failed_load_{}", std::process::id());
+        let query = format!("{AS_TEST_LOGIN}&application_name={name}");
+        let database = Database::default();
+        let pools = database
+            .pools(&test_db_settings(&test_db, Some(&query)))
+            .unwrap()
+            .unwrap();
+        // With all connections open, the failure can't come before most of them are.
+        let mut connections = Vec::new();
+        for _ in 0..Snapshot::QUERIES {
+            connections.push(pools.pool.acquire().await.unwrap());
+        }
+        drop(connections);
+
+        assert!(database.load_catalog(&pools).is_err());
+        backends_after_release(&test_db, &name).await;
+        assert!(pools.pool.size() <= 1);
+    }
+
+    /// The release after the first of two loads doesn't take the connections of the other.
+    #[pgls_test_utils::db_test]
+    async fn two_loads_at_once_succeed_and_release_their_connections(test_db: PgPool) {
+        let name = format!("two_loads_{}", std::process::id());
+        let settings = DatabaseSettings {
+            conn_timeout_secs: Duration::from_secs(60),
+            ..test_db_settings(&test_db, Some(&format!("application_name={name}")))
+        };
+        let database = Database::default();
+        let pools = database.pools(&settings).unwrap().unwrap();
+        std::thread::scope(|scope| {
+            let loads = [(); 2].map(|()| scope.spawn(|| database.load_catalog(&pools)));
+            for load in loads {
+                load.join().unwrap().unwrap();
+            }
+        });
+
+        assert_eq!(backends_after_release(&test_db, &name).await.len(), 1);
     }
 
     /// A database that never answers, like one that hangs, and the settings to connect to it
