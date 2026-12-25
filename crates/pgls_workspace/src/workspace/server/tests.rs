@@ -2269,6 +2269,129 @@ async fn hover_looks_up_sizes(test_db: PgPool) {
     assert!(created[0].ends_with("dead rows  \n```"), "{created:?}");
 }
 
+/// A workspace on `test_db` with `locked_max` tables `held.t_<n>` and a table `free.t`, and its
+/// file, which selects from each: `held.t_<n>` on line `n`, `free.t` on line 0.
+fn workspace_over_lockable_tables(
+    test_db: &PgPool,
+    locked_max: u32,
+) -> (WorkspaceServer, impl Fn(&WorkspaceServer, u32) -> String) {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: test_db.connect_options().get_database().map(str::to_string),
+            conn_timeout_secs: Some(2),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("test.sql");
+    let mut content = "select * from free.t;\n".to_string();
+    let mut positions = vec![content.find("t;").unwrap()];
+    for n in 1..=locked_max {
+        content.push_str("select * from held.");
+        positions.push(content.len());
+        content.push_str(&format!("t_{n};\n"));
+    }
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content,
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    let hover = move |workspace: &WorkspaceServer, line: u32| {
+        workspace
+            .on_hover(OnHoverParams {
+                generation: None,
+                project_key,
+                path: path.clone(),
+                position: u32::try_from(positions[line as usize]).unwrap().into(),
+            })
+            .expect("Unable to hover")
+            .markdown_blocks
+            .join("\n")
+    };
+    (workspace, hover)
+}
+
+/// Creates the tables of [`workspace_over_lockable_tables`].
+async fn create_lockable_tables(test_db: &PgPool, locked_max: u32) {
+    let setup = format!(
+        "create schema free; create schema held; \
+         create table free.t as select 1 as id; \
+         do $$ begin for n in 1..{locked_max} loop \
+         execute format('create table held.t_%s (id int)', n); end loop; end $$;"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(setup))
+        .execute(test_db)
+        .await
+        .expect("setup");
+}
+
+/// Locks `held.t_1` to `held.t_<locked_max>` like an open migration.
+async fn lock_tables(
+    test_db: &PgPool,
+    locked_max: u32,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut migration = test_db.begin().await.expect("begin");
+    for n in 1..=locked_max {
+        let lock = format!("alter table held.t_{n} add column added int");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(lock))
+            .execute(&mut *migration)
+            .await
+            .expect("lock");
+    }
+    migration
+}
+
+/// The lookup of the size of a table that a migration has locked gives its connection back, so
+/// more of them than the pool has connections leave one for the size of another table.
+#[pgls_test_utils::db_test]
+async fn hovers_over_locked_tables_leave_a_connection_for_other_sizes(test_db: PgPool) {
+    let locked_max = super::database::POOL_CONNECTIONS_MAX + 1;
+    create_lockable_tables(&test_db, locked_max).await;
+    let (workspace, hover) = workspace_over_lockable_tables(&test_db, locked_max);
+    let migration = lock_tables(&test_db, locked_max).await;
+
+    for n in 1..=locked_max {
+        let locked = hover(&workspace, n);
+        assert!(locked.ends_with("dead rows  \n```"), "{locked}");
+    }
+    let free = hover(&workspace, 0);
+    assert!(free.contains(" dead rows, "), "{free}");
+    migration.rollback().await.expect("rollback");
+}
+
+/// As above, for a reload of the schema.
+#[pgls_test_utils::db_test]
+async fn hovers_over_locked_tables_leave_connections_for_a_reload(test_db: PgPool) {
+    use crate::workspace::{InvalidateSnapshotParams, SnapshotScope};
+
+    let locked_max = super::database::POOL_CONNECTIONS_MAX + 1;
+    create_lockable_tables(&test_db, locked_max).await;
+    let (workspace, hover) = workspace_over_lockable_tables(&test_db, locked_max);
+    let migration = lock_tables(&test_db, locked_max).await;
+
+    for n in 1..=locked_max {
+        hover(&workspace, n);
+    }
+    test_db
+        .execute("alter table free.t add column added_meanwhile int")
+        .await
+        .expect("alter");
+    workspace
+        .invalidate_snapshot(InvalidateSnapshotParams {
+            scope: SnapshotScope::All,
+        })
+        .expect("invalidate");
+    let free = hover(&workspace, 0);
+    assert!(free.contains("added_meanwhile"), "{free}");
+    migration.rollback().await.expect("rollback");
+}
+
 /// GitHub issue #835: `RETURNS TABLE` columns are not parameters of the body, and `r.received_at`
 /// is a column of `r` even if an output column has the same name.
 #[pgls_test_utils::db_test]
