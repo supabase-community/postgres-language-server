@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select\n  c.oid :: int8 as \"id!\",\n  nc.nspname as schema,\n  c.relname as name,\n  c.relkind as table_kind,\n  c.relrowsecurity as rls_enabled,\n  c.relforcerowsecurity as rls_forced,\n  case\n    when c.relreplident = 'd' then 'DEFAULT'\n    when c.relreplident = 'i' then 'INDEX'\n    when c.relreplident = 'f' then 'FULL'\n    else 'NOTHING'\n  end as \"replica_identity!\",\n  pg_stat_get_live_tuples(c.oid) as \"live_rows_estimate!\",\n  pg_stat_get_dead_tuples(c.oid) as \"dead_rows_estimate!\",\n  obj_description(c.oid) as comment,\n  exists (\n    select\n      1\n    from\n      pg_inherits i\n    where\n      i.inhrelid = c.oid\n  ) as \"is_inheritance_child!\"\nfrom\n  pg_namespace nc\n  join pg_class c on nc.oid = c.relnamespace\nwhere\n  c.relkind in ('r', 'p', 'v', 'm')\n  and not pg_is_other_temp_schema(nc.oid)\n  and (\n    pg_has_role(c.relowner, 'USAGE')\n    or has_table_privilege(\n      c.oid,\n      'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'\n    )\n    or has_any_column_privilege(c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')\n  )\n",
+  "query": "select\n  c.oid :: int8 as \"id!\",\n  nc.nspname as schema,\n  c.relname as name,\n  c.relkind as table_kind,\n  c.relrowsecurity as rls_enabled,\n  c.relforcerowsecurity as rls_forced,\n  case\n    when c.relreplident = 'd' then 'DEFAULT'\n    when c.relreplident = 'i' then 'INDEX'\n    when c.relreplident = 'f' then 'FULL'\n    else 'NOTHING'\n  end as \"replica_identity!\",\n  pg_stat_get_live_tuples(c.oid) as \"live_rows_estimate!\",\n  pg_stat_get_dead_tuples(c.oid) as \"dead_rows_estimate!\",\n  -- keep the `?`: `description` is `not null`, and sqlx can miss that the left join makes it\n  -- nullable, depending on the plan. every load would then fail with `UnexpectedNullError`\n  descr.description as \"comment?\",\n  exists (\n    select\n      1\n    from\n      pg_inherits i\n    where\n      i.inhrelid = c.oid\n  ) as \"is_inheritance_child!\"\nfrom\n  pg_namespace nc\n  join pg_class c on nc.oid = c.relnamespace\n  left join pg_catalog.pg_description descr on descr.objoid = c.oid\n  and descr.classoid = 'pg_catalog.pg_class'::regclass\n  and descr.objsubid = 0\nwhere\n  c.relkind in ('r', 'p', 'v', 'm')\n  and not pg_is_other_temp_schema(nc.oid)\n  and (\n    pg_has_role(c.relowner, 'USAGE')\n    or has_table_privilege(\n      c.oid,\n      'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'\n    )\n    or has_any_column_privilege(c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')\n  )\n",
   "describe": {
     "columns": [
       {
@@ -84,9 +84,14 @@
       },
       {
         "ordinal": 9,
-        "name": "comment",
+        "name": "comment?",
         "type_info": "Text",
-        "origin": "Expression"
+        "origin": {
+          "Table": {
+            "table": "pg_description",
+            "name": "description"
+          }
+        }
       },
       {
         "ordinal": 10,
@@ -108,9 +113,9 @@
       null,
       null,
       null,
-      null,
+      true,
       null
     ]
   },
-  "hash": "c0011fbb827ce30546ca4004601c1f15860b94f9c18002a3e0e95c81a464cf3c"
+  "hash": "ac7740078965c8086c9a67a5deda99e9b3e0d9686bfe97f1959313c13a762bc6"
 }
