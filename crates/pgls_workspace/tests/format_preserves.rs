@@ -11,6 +11,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use pgls_diagnostics::{Diagnostic, Severity};
 use pgls_fs::PgLSPath;
 use pgls_lexer::{Lexer, SyntaxKind};
 use pgls_pretty_print::NormalizedStatements;
@@ -115,6 +116,58 @@ fn copy_data_that_nothing_ends_stays_as_written() {
     for copy in ["copy t from stdin;", "\\copy t from stdin"] {
         let content = format!("{copy}\na\n\n\n\nb\n\n\nselect   1;\n\n\n\n");
         check(&content, &content, &content);
+    }
+}
+
+/// The formatter says once per file, at the COPY, that it leaves the rest as written.
+#[test]
+fn the_rest_of_a_file_left_as_written_is_reported() {
+    let no_end = "no `\\.` line ends the data of the COPY";
+    let before_data = "the COPY comes before the data of another one";
+    for (content, copy, reason) in [
+        (
+            "select 1;\ncopy t from stdin;\nselect   1;\ncopy t from stdin;\nselect   2;\n",
+            "copy t from stdin;",
+            no_end,
+        ),
+        (
+            "\n\n\\copy t from stdin\nselect   1;\n",
+            "\\copy t from stdin",
+            no_end,
+        ),
+        (
+            "copy t from stdin; copy u from stdin;\n1\n\\.\n2\n\\.\nselect   1;\n",
+            "copy u from stdin;",
+            before_data,
+        ),
+    ] {
+        let diagnostics: Vec<_> = format(content, None, "")
+            .diagnostics
+            .into_iter()
+            .filter(|diagnostic| {
+                diagnostic
+                    .description_text()
+                    .starts_with("The rest of the file is left as written")
+            })
+            .collect();
+        let [diagnostic] = diagnostics.as_slice() else {
+            panic!("{content}: {diagnostics:?}");
+        };
+        assert_eq!(diagnostic.severity(), Severity::Information);
+        assert!(diagnostic.description_text().contains(reason), "{content}");
+        let start = content.find(copy).unwrap();
+        let span = diagnostic.span().expect("a span");
+        assert_eq!(usize::from(span.start()), start, "{content}");
+        assert_eq!(&content[span], copy);
+    }
+    // Nothing is left out after a COPY with its data, or one that ends the file.
+    for content in [
+        "copy t from stdin;\n1\n\\.\nselect 1;\n",
+        "select 1;\ncopy t from stdin;\n\n",
+        "copy t from '/tmp/t';\nselect 1;\n",
+    ] {
+        let diagnostics = format(content, None, "").diagnostics;
+        assert!(diagnostics.is_empty(), "{content}: {diagnostics:?}");
     }
 }
 
