@@ -106,6 +106,7 @@ Every command, including `lsp-proxy`, stops at startup while a removed variable 
 | LSP command `pgls.invalidateSchemaCache` | `pgls.invalidateSnapshot` | No |
 | Workspace method `pgls/invalidate_schema_cache` | `pgls/invalidate_snapshot` | No |
 | WASM type `SchemaCache`, `schema-cache.d.ts` | `Snapshot`, `snapshot.d.ts` | No |
+| `wasm/pgls.js` and `wasm/pgls.wasm` in the npm package `@postgres-language-server/wasm`, read by path, e.g. in a copy step or a CDN URL | `dist/pgls.js` and `dist/pgls.wasm`, the same files | No |
 | A schema JSON without `typing_metadata`, exported before 0.27 | Export it again with `postgres-language-server schema-export` | No |
 | `PullFileDiagnosticsParams.databaseChecks` and `DatabaseChecks` | Nothing: the database checks are gone, see below | No |
 | Diagnostic category `plpgsql_check` | The categories of the PL/pgSQL rules | No |
