@@ -1555,11 +1555,23 @@ impl Workspace for WorkspaceServer {
         params: CheckDatabaseConnectionParams,
     ) -> Result<CheckDatabaseConnectionResult, WorkspaceError> {
         let now = self.now();
+        let all_settings = self.settings();
+        // A file uses the settings of one configuration file.
+        let settings_of_path = params.path.as_ref().map(|path| {
+            all_settings
+                .get_settings_for_path(params.project_key, path.as_path())
+                .map(|settings| settings.settings())
+        });
         // Every configuration file of the project can have its own database, so check each of
         // them once, with the folders that use it.
         let mut connections: Vec<(DatabaseSettings, Vec<PathBuf>)> = Vec::new();
         let mut errors = Vec::new();
-        for (folder, settings) in self.settings().get_all_settings(params.project_key) {
+        for (folder, settings) in all_settings.get_all_settings(params.project_key) {
+            if settings_of_path
+                .is_some_and(|only| !only.is_some_and(|only| std::ptr::eq(only, settings)))
+            {
+                continue;
+            }
             // An invalid connection string disables the connection, so say why.
             if let Some(error) = &settings.db.connection_string_error {
                 if !errors.contains(error) {

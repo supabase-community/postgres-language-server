@@ -920,7 +920,10 @@ fn the_connection_check_says_when_a_backed_off_database_is_tried_again() {
     for _ in 0..2 {
         let checked = workspace
             .check_database_connection(
-                crate::features::diagnostics::CheckDatabaseConnectionParams { project_key },
+                crate::features::diagnostics::CheckDatabaseConnectionParams {
+                    project_key,
+                    path: None,
+                },
             )
             .unwrap();
         assert_eq!(checked.errors.len(), 1, "{checked:?}");
@@ -8278,6 +8281,133 @@ fn migrations_after_is_a_number_or_a_string() {
     assert!(!ignored(r#""v1""#, "/repo/migrations/0001_a.sql"));
 }
 
+/// With a path, the check of the connection loads only the database of the settings that apply to
+/// it, and an unreachable database of another folder isn't its error. Without one, it checks
+/// every database of the project.
+#[pgls_test_utils::db_test]
+async fn the_connection_check_of_a_path_checks_only_its_database(test_db: PgPool) {
+    use crate::features::diagnostics::CheckDatabaseConnectionParams;
+
+    let options = test_db.connect_options();
+    let database = |port: u16, database: &str| PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            host: Some(options.get_host().to_string()),
+            port: Some(port),
+            database: Some(database.to_string()),
+            conn_timeout_secs: Some(5),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let reachable = options.get_database().unwrap();
+    // A port that refuses connections.
+    let refused = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    // A workspace with the database of the test in `db1` and `second` in `db2`.
+    let workspace = |second: PartialConfiguration| {
+        let workspace = WorkspaceServer::new();
+        let project_key = workspace
+            .register_project_folder(RegisterProjectFolderParams {
+                path: Some(PathBuf::from("/repo")),
+                real_path: None,
+            })
+            .unwrap();
+        workspace
+            .update_settings(UpdateSettingsParams {
+                project_key,
+                configuration: serde_json::from_str(r#"{ "db": { "disableConnection": true } }"#)
+                    .unwrap(),
+                gitignore_matches: vec![],
+                vcs_base_path: None,
+                workspace_directory: Some(PathBuf::from("/repo")),
+                replace: true,
+            })
+            .unwrap();
+        let nested = [
+            ("db1", database(options.get_port(), reachable)),
+            ("db2", second),
+        ]
+        .into_iter()
+        .map(
+            |(folder, configuration)| crate::workspace::NestedSettingsParams {
+                directory: PathBuf::from("/repo").join(folder),
+                configuration,
+                vcs_base_path: None,
+                gitignore_matches: vec![],
+            },
+        )
+        .collect();
+        workspace
+            .update_nested_settings(UpdateNestedSettingsParams {
+                project_key,
+                nested,
+            })
+            .unwrap();
+        (workspace, project_key)
+    };
+    let check = |workspace: &WorkspaceServer, project_key, path: Option<&str>| {
+        workspace
+            .check_database_connection(CheckDatabaseConnectionParams {
+                project_key,
+                path: path.map(PgLSPath::new),
+            })
+            .unwrap()
+    };
+    // A connection is kept from its first load on.
+    let loaded = |workspace: &WorkspaceServer| workspace.state.lock().connection_count();
+
+    // The maintenance database is another one on the same server.
+    let (both, project_key) = workspace(database(options.get_port(), "postgres"));
+    // The root settings have no database.
+    let root = check(&both, project_key, Some("/repo/a.sql"));
+    assert!(root.errors.is_empty(), "{root:?}");
+    assert_eq!(loaded(&both), 0);
+    let one = check(&both, project_key, Some("/repo/db1/a.sql"));
+    assert!(one.errors.is_empty(), "{one:?}");
+    assert_eq!(loaded(&both), 1);
+    let all = check(&both, project_key, None);
+    assert!(all.errors.is_empty(), "{all:?}");
+    assert_eq!(loaded(&both), 2);
+
+    let (neighbour_down, project_key) = workspace(database(refused, reachable));
+    let up = check(&neighbour_down, project_key, Some("/repo/db1/a.sql"));
+    assert!(up.errors.is_empty(), "{up:?}");
+    assert_eq!(up.retry_after_ms, None);
+    let down = check(&neighbour_down, project_key, Some("/repo/db2/a.sql"));
+    assert_eq!(down.errors.len(), 1, "{down:?}");
+    let all = check(&neighbour_down, project_key, None);
+    assert_eq!(all.errors.len(), 1, "{all:?}");
+}
+
+/// Clients and servers of versions with and without the path of the connection check understand
+/// each other.
+#[test]
+fn the_path_of_the_connection_check_is_optional() {
+    use crate::features::diagnostics::CheckDatabaseConnectionParams;
+
+    /// The parameters before the path.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Old {
+        project_key: ProjectKey,
+    }
+    let project_key = ProjectKey::default();
+    let old = serde_json::to_value(Old { project_key }).unwrap();
+    let read: CheckDatabaseConnectionParams = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(read.path, None);
+    assert_eq!(serde_json::to_value(read).unwrap(), old);
+
+    let new = serde_json::to_value(CheckDatabaseConnectionParams {
+        project_key,
+        path: Some(PgLSPath::new("/repo/a.sql")),
+    })
+    .unwrap();
+    let read: Old = serde_json::from_value(new).unwrap();
+    assert_eq!(read.project_key, project_key);
+}
+
 /// When no configuration points at a database any more, its pool and snapshot are dropped, so that
 /// a reload or a removed folder doesn't keep every database ever configured in memory.
 #[pgls_test_utils::db_test]
@@ -8325,7 +8455,10 @@ async fn the_connection_of_a_removed_configuration_is_dropped(test_db: PgPool) {
     workspace.update_nested_settings(nested(&["db1"])).unwrap();
     let result = workspace
         .check_database_connection(
-            crate::features::diagnostics::CheckDatabaseConnectionParams { project_key },
+            crate::features::diagnostics::CheckDatabaseConnectionParams {
+                project_key,
+                path: None,
+            },
         )
         .unwrap();
     assert_eq!(result.errors, Vec::<String>::new());
