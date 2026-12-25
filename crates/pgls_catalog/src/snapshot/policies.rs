@@ -39,8 +39,6 @@ struct PolicyQueried {
     is_permissive: String,
     command: String,
     role_names: Option<Vec<String>>,
-    security_qualification: Option<String>,
-    with_check: Option<String>,
 }
 
 impl From<PolicyQueried> for Policy {
@@ -52,8 +50,6 @@ impl From<PolicyQueried> for Policy {
             is_permissive: value.is_permissive == "PERMISSIVE",
             command: PolicyCommand::from(value.command),
             role_names: value.role_names.unwrap_or_default(),
-            security_qualification: value.security_qualification,
-            with_check: value.with_check,
         }
     }
 }
@@ -67,8 +63,6 @@ pub struct Policy {
     pub is_permissive: bool,
     pub command: PolicyCommand,
     pub role_names: Vec<String>,
-    pub security_qualification: Option<String>,
-    pub with_check: Option<String>,
 }
 
 #[cfg(feature = "db")]
@@ -87,9 +81,18 @@ impl SnapshotItem for Policy {
 #[cfg(all(test, feature = "db"))]
 mod tests {
 
-    use sqlx::{Executor, PgPool};
+    use std::cell::Cell;
 
-    use crate::snapshot::{Snapshot, policies::PolicyCommand};
+    use futures_util::future::join;
+    use sqlx::{Executor, PgPool, postgres::PgPoolOptions};
+
+    use crate::snapshot::{
+        Snapshot, SnapshotItem,
+        policies::{Policy, PolicyCommand},
+    };
+
+    /// How often the deadlock test looks whether the load finished or waits.
+    const LOAD_CHECKS_MAX: usize = 1_000;
 
     #[pgls_test_utils::db_test]
     async fn loads_policies(test_db: PgPool) {
@@ -173,8 +176,6 @@ mod tests {
         assert!(public_policy.is_permissive);
         assert_eq!(public_policy.command, PolicyCommand::Select);
         assert_eq!(public_policy.role_names, vec!["public"]);
-        assert_eq!(public_policy.security_qualification, Some("true".into()));
-        assert_eq!(public_policy.with_check, None);
 
         let owner_policy = cache
             .policies
@@ -186,8 +187,6 @@ mod tests {
         assert!(owner_policy.is_permissive);
         assert_eq!(owner_policy.command, PolicyCommand::All);
         assert_eq!(owner_policy.role_names, vec!["owner"]);
-        assert_eq!(owner_policy.security_qualification, None);
-        assert_eq!(owner_policy.with_check, Some("true".into()));
 
         let owner_policy = cache
             .policies
@@ -199,10 +198,137 @@ mod tests {
         assert!(owner_policy.is_permissive);
         assert_eq!(owner_policy.command, PolicyCommand::Update);
         assert_eq!(owner_policy.role_names, vec!["test_nologin"]);
-        assert_eq!(
-            owner_policy.security_qualification,
-            Some("(owner_id = (CURRENT_USER)::integer)".into())
-        );
-        assert_eq!(owner_policy.with_check, None);
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn does_not_wait_for_an_open_migration(test_db: PgPool) {
+        test_db
+            .execute(
+                r#"
+                create table public.locked (id int);
+                create table public.other (id int);
+                create policy own on public.locked using (id > 0);
+                create policy reads_locked on public.other
+                    using (exists (select 1 from public.locked l where l.id = other.id));
+                "#,
+            )
+            .await
+            .expect("Failed to setup test database");
+
+        let mut migration = test_db.begin().await.expect("Failed to begin");
+        migration
+            .execute("alter table public.locked add column added int;")
+            .await
+            .expect("Failed to alter the table");
+
+        // Waiting for the migration fails the load instead of hanging the test.
+        let options = test_db.connect_options().as_ref().clone();
+        let reader = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.options([("lock_timeout", "500ms")]))
+            .await
+            .expect("Failed to connect");
+
+        let policies = Policy::load(&reader)
+            .await
+            .expect("Loading the policies waited for the migration");
+        let mut names: Vec<_> = policies.iter().map(|p| p.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["own", "reads_locked"]);
+
+        migration.rollback().await.expect("Failed to roll back");
+        reader.close().await;
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn does_not_deadlock_with_a_migration(test_db: PgPool) {
+        // Deparsing the expression locks `b`, then `a`.
+        test_db
+            .execute(
+                r#"
+                create table public.a (id int);
+                create table public.b (id int);
+                create table public.guarded (id int);
+                create policy reads_both on public.guarded using (
+                    exists (select 1 from public.b) and exists (select 1 from public.a)
+                );
+                "#,
+            )
+            .await
+            .expect("Failed to setup test database");
+
+        // The first session whose `deadlock_timeout` passes is cancelled: always the migration.
+        let options = test_db.connect_options().as_ref().clone();
+        let reader = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.options([("deadlock_timeout", "60s")]))
+            .await
+            .expect("Failed to connect");
+        let reader_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&reader)
+            .await
+            .expect("Failed to read the pid");
+
+        let mut migration = test_db.begin().await.expect("Failed to begin");
+        migration
+            .execute(
+                "set local deadlock_timeout = '10ms'; alter table public.a add column added int;",
+            )
+            .await
+            .expect("Failed to alter the first table");
+
+        let loaded = Cell::new(false);
+        let load = async {
+            let policies = Policy::load(&reader).await;
+            loaded.set(true);
+            policies
+        };
+        let migrate = async {
+            let mut waits = false;
+            for _ in 0..LOAD_CHECKS_MAX {
+                if waits || loaded.get() {
+                    break;
+                }
+                waits = sqlx::query_scalar(
+                    "select cardinality(pg_blocking_pids($1)) > 0 from pg_sleep(0.01)",
+                )
+                .bind(reader_pid)
+                .fetch_one(&test_db)
+                .await
+                .expect("Failed to check the load");
+            }
+            assert!(waits || loaded.get(), "The load neither finished nor waits");
+
+            migration
+                .execute("alter table public.b add column added int;")
+                .await
+                .expect("Loading the policies cancelled the migration");
+            migration.commit().await.expect("Failed to commit");
+        };
+        let (policies, ()) = join(load, migrate).await;
+
+        assert_eq!(policies.expect("Failed to load").len(), 1);
+        reader.close().await;
+    }
+
+    #[test]
+    fn loads_a_schema_json_with_the_expressions() {
+        let mut json = serde_json::to_value(Snapshot::default()).unwrap();
+        json["typing_metadata"] = true.into();
+        json["policies"] = serde_json::json!([{
+            "name": "own",
+            "table_name": "users",
+            "schema_name": "public",
+            "is_permissive": true,
+            "command": "All",
+            "role_names": ["public"],
+            "security_qualification": "(id > 0)",
+            "with_check": null,
+        }]);
+
+        let snapshot = Snapshot::from_json(&json.to_string()).expect("Failed to load the JSON");
+
+        assert_eq!(snapshot.policies.len(), 1);
+        assert_eq!(snapshot.policies[0].name, "own");
     }
 }
