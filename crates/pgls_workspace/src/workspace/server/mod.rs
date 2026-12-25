@@ -95,6 +95,8 @@ mod formatting;
 #[cfg(feature = "db")]
 mod pgpass;
 #[cfg(feature = "db")]
+mod refusal;
+#[cfg(feature = "db")]
 mod relation_sizes;
 #[cfg(feature = "db")]
 mod runtime;
@@ -1453,9 +1455,9 @@ impl Workspace for WorkspaceServer {
                 None
             }
         };
-        let Some(database_diagnostics) = self.with_pool(&settings.db, now, |pool| {
-            let pool = pool.clone();
-            let result = self.database.runtime.run(async move {
+        let Some(database_diagnostics) = self.with_pools(&settings.db, now, |pools| {
+            let DatabasePools { pool, address, .. } = pools.clone();
+            let lint = async move {
                 let mut splinter_diagnostics = Vec::new();
                 if splinter_enabled {
                     let filter = AnalysisFilter {
@@ -1496,9 +1498,11 @@ impl Workspace for WorkspaceServer {
                 }
 
                 Ok::<_, sqlx::Error>((splinter_diagnostics, pglinter_diagnostics))
-            })?;
-
-            result.map_err(WorkspaceError::from)
+            };
+            self.database
+                .runtime
+                .run(async move { address.unless_refused(lint).await })?
+                .map_err(WorkspaceError::from)
         }) else {
             debug!("No database connection available. Skipping database linting.");
             return Ok(PullDiagnosticsResult::default());

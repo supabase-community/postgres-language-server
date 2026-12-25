@@ -149,7 +149,10 @@ async fn execute_on_own_connection(
     options: ExecuteOptions,
     cancel: oneshot::Receiver<()>,
 ) -> Result<ExecuteStatementResult, sqlx::Error> {
-    let mut pool_conn = pools.statement_pool.acquire().await?;
+    let mut pool_conn = pools
+        .address
+        .unless_refused(pools.statement_pool.acquire())
+        .await?;
     let conn: &mut PgConnection = &mut pool_conn;
     let backend_pid = prepare_session(conn, options.timeout).await?;
 
