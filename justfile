@@ -28,14 +28,15 @@ upgrade-tools:
 	cargo binstall cargo-insta taplo-cli sqlx-cli --force
 	cargo binstall --git "https://github.com/astral-sh/uv" uv --force
 
-# Generates code generated files for the linter
+# Generates code generated files for the linter. The configuration, the bindings and the docs read the rules
+# compiled into the binary, so the generators that write the rules run first.
 gen-lint:
   cargo run -p xtask_codegen -- analyser
+  cargo run -p xtask_codegen -- splinter
+  cargo run -p xtask_codegen -- pglinter
   cargo run -p xtask_codegen -- configuration
   cargo run -p xtask_codegen -- bindings
   cargo run -p xtask_codegen -- schema-types
-  cargo run -p xtask_codegen -- splinter
-  cargo run -p xtask_codegen -- pglinter
   cargo run -p rules_check
   cargo run -p docs_codegen
   just format
