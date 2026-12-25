@@ -2,7 +2,7 @@
 use super::SnapshotItem;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "db")]
-use sqlx::PgPool;
+use sqlx::PgConnection;
 
 use super::code::Code;
 use crate::{Behavior, OperatorKind};
@@ -28,9 +28,9 @@ pub struct PostgresOperator {
 #[cfg(feature = "db")]
 impl SnapshotItem for PostgresOperator {
     type Item = PostgresOperator;
-    async fn load(pool: &PgPool) -> Result<Vec<Self::Item>, sqlx::Error> {
+    async fn load(connection: &mut PgConnection) -> Result<Vec<Self::Item>, sqlx::Error> {
         sqlx::query_file_as!(PostgresOperator, "src/snapshot/queries/operators.sql")
-            .fetch_all(pool)
+            .fetch_all(connection)
             .await
     }
 }

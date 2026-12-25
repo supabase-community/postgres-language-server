@@ -670,8 +670,10 @@ impl Session {
     /// Checks whether the database of `uri` is reachable, see [`Effect::Probe`].
     async fn probe(self: Arc<Self>, uri: Uri) {
         let workspace = Arc::clone(&self.workspace);
+        let path = PgLSPath::new(document_path(&uri));
         let params = features::diagnostics::CheckDatabaseConnectionParams {
-            project_key: self.project_key(&document_path(&uri)),
+            project_key: self.project_key(&path),
+            path: Some(path),
         };
         let checked = self
             .spawn_blocking(move || workspace.check_database_connection(params))

@@ -950,6 +950,72 @@ fn check_staged_checks_only_the_staged_files() {
     assert!(output.contains("Checked 0 files"), "{output}");
 }
 
+/// Nothing listens on port 1.
+const DEAD_PORT_REPO: &[(&str, &str)] = &[
+    (
+        "postgres-language-server.jsonc",
+        r#"{
+            "db": { "host": "127.0.0.1", "port": 1, "connTimeoutSecs": 1 },
+            "files": { "ignore": ["ignored/**"] }
+        }"#,
+    ),
+    ("notes.txt", "notes\n"),
+];
+
+/// Without a file to check, `--staged` and `--changed` don't connect to the database, so an
+/// unreachable one doesn't fail a pre-commit hook.
+#[test]
+fn check_staged_and_changed_only_connect_with_files_to_check() {
+    let repo = git_repo(DEAD_PORT_REPO);
+    let nothing_selected = |args: &[&str]| {
+        let (success, output) = check_in(repo.path(), args, &[]);
+        assert!(success, "{args:?}: {output}");
+        assert!(output.contains("Checked 0 files in "), "{args:?}: {output}");
+        assert!(
+            !output.contains("database/connection"),
+            "{args:?}: {output}"
+        );
+    };
+    nothing_selected(&["--staged"]);
+    nothing_selected(&["--changed", "--since", "HEAD"]);
+
+    // Only files that `check` skips are staged.
+    std::fs::write(repo.path().join("notes.txt"), "more notes\n").unwrap();
+    std::fs::create_dir(repo.path().join("ignored")).unwrap();
+    std::fs::write(repo.path().join("ignored/a.sql"), "select 1;\n").unwrap();
+    git(repo.path(), &["add", "--all"]);
+    nothing_selected(&["--staged"]);
+
+    // `--staged` ignores the paths, but a run with paths always checks the connection.
+    let (success, output) = check_in(repo.path(), &["--staged", "notes.txt"], &[]);
+    assert!(!success, "{output}");
+    assert!(output.contains("database/connection"), "{output}");
+
+    std::fs::write(repo.path().join("a.sql"), "select 1;\n").unwrap();
+    git(repo.path(), &["add", "a.sql"]);
+    let (success, output) = check_in(repo.path(), &["--staged"], &[]);
+    assert!(!success, "{output}");
+    assert!(output.contains("database/connection"), "{output}");
+    assert!(output.contains("Checked 1 file in "), "{output}");
+}
+
+/// A run with paths checks the connection also without a file to check, so it reports a typo in a
+/// path and an unreachable database at once.
+#[test]
+fn check_with_paths_connects_without_files_to_check() {
+    let root = write_tree(DEAD_PORT_REPO);
+    std::fs::create_dir(root.path().join("empty")).unwrap();
+    for path in ["empty", "typo.sql"] {
+        let (success, output) = check_in(root.path(), &[path], &[]);
+        assert!(!success, "{path}: {output}");
+        assert!(output.contains("database/connection"), "{path}: {output}");
+        assert!(
+            output.contains("No files were processed"),
+            "{path}: {output}"
+        );
+    }
+}
+
 /// A base git doesn't know is an error, not a run without changed files.
 #[test]
 fn check_changed_fails_for_an_unknown_base() {

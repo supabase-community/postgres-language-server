@@ -920,7 +920,10 @@ fn the_connection_check_says_when_a_backed_off_database_is_tried_again() {
     for _ in 0..2 {
         let checked = workspace
             .check_database_connection(
-                crate::features::diagnostics::CheckDatabaseConnectionParams { project_key },
+                crate::features::diagnostics::CheckDatabaseConnectionParams {
+                    project_key,
+                    path: None,
+                },
             )
             .unwrap();
         assert_eq!(checked.errors.len(), 1, "{checked:?}");
@@ -4471,6 +4474,70 @@ async fn executed_statements_do_not_affect_the_server_connections(test_db: PgPoo
         "the connection is inside a transaction"
     );
     assert_eq!(row.get::<String, _>(1), "\"$user\", public");
+}
+
+/// A PgBouncer with default settings refuses the login of an executed statement. That says so, and
+/// doesn't hold back the language server's own queries.
+#[pgls_test_utils::db_test]
+async fn execute_statement_refused_by_pgbouncer_leaves_hover_working(test_db: PgPool) {
+    use crate::workspace::{InvalidateSnapshotParams, SnapshotScope};
+
+    test_db
+        .execute("create table bounced (some_column int);")
+        .await
+        .unwrap();
+    let options = test_db.connect_options();
+    let port = pgls_test_utils::pgbouncer::spawn(options.get_host(), options.get_port()).unwrap();
+    let (workspace, project_key) = get_test_workspace(Some(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            host: Some("127.0.0.1".to_string()),
+            port: Some(port),
+            database: options.get_database().map(str::to_string),
+            allow_statement_executions_against: Some(StringSet::from_iter([
+                "127.0.0.1/*".to_string()
+            ])),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }))
+    .unwrap();
+
+    let (_, result) = execute_sql(
+        &workspace,
+        project_key,
+        "create table not_created (id int);",
+    );
+    assert_eq!(
+        result.message,
+        "Executing a statement needs a direct connection to Postgres, but `db` connects through a connection pooler such as PgBouncer."
+    );
+    assert_eq!(result.error.unwrap().code, "08P01");
+
+    // Load the schema again, so that hover needs the connection.
+    workspace
+        .invalidate_snapshot(InvalidateSnapshotParams {
+            scope: SnapshotScope::All,
+        })
+        .unwrap();
+    let path = PgLSPath::new("hover.sql");
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: "select some_column from bounced;".into(),
+            version: 1,
+        })
+        .unwrap();
+    let hover = workspace
+        .on_hover(OnHoverParams {
+            generation: None,
+            project_key,
+            path,
+            position: TextSize::new(26),
+        })
+        .unwrap();
+    let hover = format!("{hover:?}");
+    assert!(hover.contains("some_column"), "{hover}");
 }
 
 #[pgls_test_utils::db_test]
@@ -8278,6 +8345,133 @@ fn migrations_after_is_a_number_or_a_string() {
     assert!(!ignored(r#""v1""#, "/repo/migrations/0001_a.sql"));
 }
 
+/// With a path, the check of the connection loads only the database of the settings that apply to
+/// it, and an unreachable database of another folder isn't its error. Without one, it checks
+/// every database of the project.
+#[pgls_test_utils::db_test]
+async fn the_connection_check_of_a_path_checks_only_its_database(test_db: PgPool) {
+    use crate::features::diagnostics::CheckDatabaseConnectionParams;
+
+    let options = test_db.connect_options();
+    let database = |port: u16, database: &str| PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            host: Some(options.get_host().to_string()),
+            port: Some(port),
+            database: Some(database.to_string()),
+            conn_timeout_secs: Some(5),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let reachable = options.get_database().unwrap();
+    // A port that refuses connections.
+    let refused = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    // A workspace with the database of the test in `db1` and `second` in `db2`.
+    let workspace = |second: PartialConfiguration| {
+        let workspace = WorkspaceServer::new();
+        let project_key = workspace
+            .register_project_folder(RegisterProjectFolderParams {
+                path: Some(PathBuf::from("/repo")),
+                real_path: None,
+            })
+            .unwrap();
+        workspace
+            .update_settings(UpdateSettingsParams {
+                project_key,
+                configuration: serde_json::from_str(r#"{ "db": { "disableConnection": true } }"#)
+                    .unwrap(),
+                gitignore_matches: vec![],
+                vcs_base_path: None,
+                workspace_directory: Some(PathBuf::from("/repo")),
+                replace: true,
+            })
+            .unwrap();
+        let nested = [
+            ("db1", database(options.get_port(), reachable)),
+            ("db2", second),
+        ]
+        .into_iter()
+        .map(
+            |(folder, configuration)| crate::workspace::NestedSettingsParams {
+                directory: PathBuf::from("/repo").join(folder),
+                configuration,
+                vcs_base_path: None,
+                gitignore_matches: vec![],
+            },
+        )
+        .collect();
+        workspace
+            .update_nested_settings(UpdateNestedSettingsParams {
+                project_key,
+                nested,
+            })
+            .unwrap();
+        (workspace, project_key)
+    };
+    let check = |workspace: &WorkspaceServer, project_key, path: Option<&str>| {
+        workspace
+            .check_database_connection(CheckDatabaseConnectionParams {
+                project_key,
+                path: path.map(PgLSPath::new),
+            })
+            .unwrap()
+    };
+    // A connection is kept from its first load on.
+    let loaded = |workspace: &WorkspaceServer| workspace.state.lock().connection_count();
+
+    // The maintenance database is another one on the same server.
+    let (both, project_key) = workspace(database(options.get_port(), "postgres"));
+    // The root settings have no database.
+    let root = check(&both, project_key, Some("/repo/a.sql"));
+    assert!(root.errors.is_empty(), "{root:?}");
+    assert_eq!(loaded(&both), 0);
+    let one = check(&both, project_key, Some("/repo/db1/a.sql"));
+    assert!(one.errors.is_empty(), "{one:?}");
+    assert_eq!(loaded(&both), 1);
+    let all = check(&both, project_key, None);
+    assert!(all.errors.is_empty(), "{all:?}");
+    assert_eq!(loaded(&both), 2);
+
+    let (neighbour_down, project_key) = workspace(database(refused, reachable));
+    let up = check(&neighbour_down, project_key, Some("/repo/db1/a.sql"));
+    assert!(up.errors.is_empty(), "{up:?}");
+    assert_eq!(up.retry_after_ms, None);
+    let down = check(&neighbour_down, project_key, Some("/repo/db2/a.sql"));
+    assert_eq!(down.errors.len(), 1, "{down:?}");
+    let all = check(&neighbour_down, project_key, None);
+    assert_eq!(all.errors.len(), 1, "{all:?}");
+}
+
+/// Clients and servers of versions with and without the path of the connection check understand
+/// each other.
+#[test]
+fn the_path_of_the_connection_check_is_optional() {
+    use crate::features::diagnostics::CheckDatabaseConnectionParams;
+
+    /// The parameters before the path.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Old {
+        project_key: ProjectKey,
+    }
+    let project_key = ProjectKey::default();
+    let old = serde_json::to_value(Old { project_key }).unwrap();
+    let read: CheckDatabaseConnectionParams = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(read.path, None);
+    assert_eq!(serde_json::to_value(read).unwrap(), old);
+
+    let new = serde_json::to_value(CheckDatabaseConnectionParams {
+        project_key,
+        path: Some(PgLSPath::new("/repo/a.sql")),
+    })
+    .unwrap();
+    let read: Old = serde_json::from_value(new).unwrap();
+    assert_eq!(read.project_key, project_key);
+}
+
 /// When no configuration points at a database any more, its pool and snapshot are dropped, so that
 /// a reload or a removed folder doesn't keep every database ever configured in memory.
 #[pgls_test_utils::db_test]
@@ -8325,7 +8519,10 @@ async fn the_connection_of_a_removed_configuration_is_dropped(test_db: PgPool) {
     workspace.update_nested_settings(nested(&["db1"])).unwrap();
     let result = workspace
         .check_database_connection(
-            crate::features::diagnostics::CheckDatabaseConnectionParams { project_key },
+            crate::features::diagnostics::CheckDatabaseConnectionParams {
+                project_key,
+                path: None,
+            },
         )
         .unwrap();
     assert_eq!(result.errors, Vec::<String>::new());
@@ -10812,6 +11009,57 @@ async fn test_pull_db_diagnostics_pglinter_not_installed(test_db: PgPool) {
         workspace.db_diagnostic_categories(project_key),
         ["pglinter/extensionNotInstalled"]
     );
+}
+
+/// Splinter alone runs on one connection: the database snapshot, which only pglinter needs, isn't
+/// loaded.
+#[pgls_test_utils::db_test]
+async fn test_pull_db_diagnostics_runs_splinter_on_one_connection(test_db: PgPool) {
+    test_db
+        .execute("create table public.no_primary_key (name text);")
+        .await
+        .expect("Unable to set up the database");
+    let (workspace, project_key) = get_test_workspace_with_database(&test_db);
+
+    let categories = workspace.db_diagnostic_categories(project_key);
+
+    assert_eq!(categories, ["splinter/performance/noPrimaryKey"]);
+    let connections: Vec<_> = workspace
+        .database
+        .cached_pools()
+        .iter()
+        .map(|pools| (pools.pool.size(), pools.statement_pool.size()))
+        .collect();
+    assert_eq!(connections, [(1, 0)]);
+}
+
+/// With every rule off, the database linting doesn't use the database, so one that can't be
+/// reached is no error.
+#[test]
+fn test_pull_db_diagnostics_without_rules_skips_the_database() {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(
+        serde_json::from_value(serde_json::json!({
+            "db": { "connectionString": "postgres://x:x@127.0.0.1:1/none", "connTimeoutSecs": 1 },
+            "splinter": {
+                "rules": { "performance": { "all": false }, "security": { "all": false } }
+            },
+            "pglinter": {
+                "enabled": true,
+                "rules": {
+                    "base": { "all": false },
+                    "cluster": { "all": false },
+                    "schema": { "all": false }
+                }
+            }
+        }))
+        .expect("a valid configuration"),
+    );
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+
+    assert!(workspace.db_diagnostic_categories(project_key).is_empty());
+    assert_eq!(workspace.database.pool_count(), 0);
 }
 
 /// A file open in a workspace connected to the test database, for go to definition and find

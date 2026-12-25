@@ -77,6 +77,11 @@ fn collect_enabled_rules(filter: &AnalysisFilter<'_>) -> Vec<String> {
     collector.enabled_rules
 }
 
+/// Whether `filter` selects any rule, so whether [`run_pglinter`] has anything to report.
+pub fn has_enabled_rules(filter: &AnalysisFilter<'_>) -> bool {
+    !collect_enabled_rules(filter).is_empty()
+}
+
 /// Run pglinter rules against the database
 pub async fn run_pglinter(
     params: PglinterParams<'_>,

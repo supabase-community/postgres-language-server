@@ -23,7 +23,7 @@ use parking_lot::Mutex;
 #[cfg(feature = "db")]
 use parking_lot::{Condvar, MutexGuard};
 #[cfg(feature = "db")]
-use pgls_analyse::AnalysisFilter;
+use pgls_analyse::{AnalysisFilter, RuleCategories, RuleFilter};
 use pgls_catalog::CatalogBase;
 #[cfg(feature = "db")]
 use sqlx::PgPool;
@@ -829,6 +829,19 @@ fn is_ignored_by_migration_settings(settings: &Settings, path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// The filter for the enabled and the disabled `rules` of splinter or pglinter.
+#[cfg(feature = "db")]
+fn database_lint_filter<'a>(
+    categories: RuleCategories,
+    (enabled_rules, disabled_rules): &'a (Vec<RuleFilter<'static>>, Vec<RuleFilter<'static>>),
+) -> AnalysisFilter<'a> {
+    AnalysisFilter {
+        categories,
+        enabled_rules: Some(enabled_rules),
+        disabled_rules,
+    }
+}
+
 impl Workspace for WorkspaceServer {
     fn register_project_folder(
         &self,
@@ -1432,42 +1445,50 @@ impl Workspace for WorkspaceServer {
         }
 
         // A filter per tool, each from its own registry and configuration.
-        let (splinter_enabled_rules, splinter_disabled_rules) =
-            AnalyserVisitorBuilder::new(settings)
-                .with_splinter_rules(&params.only, &params.skip)
-                .finish();
-        let (pglinter_enabled_rules, pglinter_disabled_rules) =
-            AnalyserVisitorBuilder::new(settings)
-                .with_pglinter_rules(&params.only, &params.skip)
-                .finish();
+        let splinter_rules = AnalyserVisitorBuilder::new(settings)
+            .with_splinter_rules(&params.only, &params.skip)
+            .finish();
+        let pglinter_rules = AnalyserVisitorBuilder::new(settings)
+            .with_pglinter_rules(&params.only, &params.skip)
+            .finish();
 
         let categories = params.categories;
+        let run_splinter = splinter_enabled
+            && pgls_splinter::has_enabled_rules(&database_lint_filter(categories, &splinter_rules));
+        let run_pglinter = pglinter_enabled
+            && pgls_pglinter::has_enabled_rules(&database_lint_filter(categories, &pglinter_rules));
+        if !run_splinter && !run_pglinter {
+            debug!("No database lint rule is enabled. Skipping database linting.");
+            return Ok(PullDiagnosticsResult::default());
+        }
+
         let splinter_config = settings.splinter.to_configuration();
-        let snapshot = match self.catalog(&settings.db, now) {
-            None => {
-                debug!("No database connection available. Skipping database linting.");
-                return Ok(PullDiagnosticsResult::default());
+        // Only pglinter needs the snapshot, to name the objects it reports. Loading it opens a
+        // connection per query and reads the whole catalog, so splinter runs without it.
+        let snapshot = if run_pglinter {
+            match self.catalog(&settings.db, now) {
+                None => {
+                    debug!("No database connection available. Skipping database linting.");
+                    return Ok(PullDiagnosticsResult::default());
+                }
+                Some(Ok(snapshot)) => Some(snapshot),
+                Some(Err(err @ WorkspaceError::DatabaseConnectionError(_))) => return Err(err),
+                Some(Err(err)) => {
+                    debug!("Unable to load the database snapshot. Skipping pglinter: {err}");
+                    None
+                }
             }
-            Some(Ok(snapshot)) => Some(snapshot),
-            Some(Err(err @ WorkspaceError::DatabaseConnectionError(_))) => return Err(err),
-            Some(Err(err)) => {
-                debug!("Unable to load the database snapshot for database linting: {err}");
-                None
-            }
+        } else {
+            None
         };
         let Some(database_diagnostics) = self.with_pools(&settings.db, now, |pools| {
             let DatabasePools { pool, address, .. } = pools.clone();
             let lint = async move {
                 let mut splinter_diagnostics = Vec::new();
-                if splinter_enabled {
-                    let filter = AnalysisFilter {
-                        categories,
-                        enabled_rules: Some(splinter_enabled_rules.as_slice()),
-                        disabled_rules: &splinter_disabled_rules,
-                    };
+                if run_splinter {
+                    let filter = database_lint_filter(categories, &splinter_rules);
                     let splinter_params = pgls_splinter::SplinterParams {
                         conn: &pool,
-                        snapshot: snapshot.as_deref(),
                         config: Some(&splinter_config),
                     };
                     splinter_diagnostics =
@@ -1475,26 +1496,16 @@ impl Workspace for WorkspaceServer {
                 }
 
                 let mut pglinter_diagnostics = Vec::new();
-                match snapshot.as_deref() {
-                    Some(snapshot) if pglinter_enabled => {
-                        let filter = AnalysisFilter {
-                            categories,
-                            enabled_rules: Some(pglinter_enabled_rules.as_slice()),
-                            disabled_rules: &pglinter_disabled_rules,
-                        };
-                        let pglinter_params = pgls_pglinter::PglinterParams {
-                            conn: &pool,
-                            snapshot,
-                        };
-                        // Each run reads the rules and the messages of the extension again, so
-                        // that changes to them show on the next run.
-                        pglinter_diagnostics =
-                            pgls_pglinter::run_pglinter(pglinter_params, &filter).await?;
-                    }
-                    None if pglinter_enabled => {
-                        debug!("pglinter needs the database snapshot. Skipping pglinter checks.");
-                    }
-                    _ => {}
+                if let Some(snapshot) = snapshot.as_deref() {
+                    let filter = database_lint_filter(categories, &pglinter_rules);
+                    let pglinter_params = pgls_pglinter::PglinterParams {
+                        conn: &pool,
+                        snapshot,
+                    };
+                    // Each run reads the rules and the messages of the extension again, so
+                    // that changes to them show on the next run.
+                    pglinter_diagnostics =
+                        pgls_pglinter::run_pglinter(pglinter_params, &filter).await?;
                 }
 
                 Ok::<_, sqlx::Error>((splinter_diagnostics, pglinter_diagnostics))
@@ -1559,11 +1570,23 @@ impl Workspace for WorkspaceServer {
         params: CheckDatabaseConnectionParams,
     ) -> Result<CheckDatabaseConnectionResult, WorkspaceError> {
         let now = self.now();
+        let all_settings = self.settings();
+        // A file uses the settings of one configuration file.
+        let settings_of_path = params.path.as_ref().map(|path| {
+            all_settings
+                .get_settings_for_path(params.project_key, path.as_path())
+                .map(|settings| settings.settings())
+        });
         // Every configuration file of the project can have its own database, so check each of
         // them once, with the folders that use it.
         let mut connections: Vec<(DatabaseSettings, Vec<PathBuf>)> = Vec::new();
         let mut errors = Vec::new();
-        for (folder, settings) in self.settings().get_all_settings(params.project_key) {
+        for (folder, settings) in all_settings.get_all_settings(params.project_key) {
+            if settings_of_path
+                .is_some_and(|only| !only.is_some_and(|only| std::ptr::eq(only, settings)))
+            {
+                continue;
+            }
             // An invalid connection string disables the connection, so say why.
             if let Some(error) = &settings.db.connection_string_error {
                 if !errors.contains(error) {

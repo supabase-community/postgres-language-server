@@ -11,7 +11,6 @@ with functions as (
     prosecdef,
     prolang,
     pronamespace,
-    proconfig,
     prokind,
     -- proargmodes is null when all arg modes are IN
     coalesce(
@@ -54,7 +53,41 @@ select
     when l.lanname = 'internal' then null
     else pg_get_functiondef(f.oid)
   end as definition,
-  coalesce(f_args.args, '[]') as args,
+  -- `unnest` and not `generate_subscripts`, for which Postgres estimates 1,000 rows per function:
+  -- that put the estimated cost over `jit_above_cost`, and the JIT took longer than the query.
+  coalesce(
+    (
+      select
+        jsonb_agg(
+          jsonb_build_object(
+            'mode',
+            case arg.mode
+              when 'i' then 'in'
+              when 'o' then 'out'
+              when 'b' then 'inout'
+              when 'v' then 'variadic'
+              else 'table'
+            end,
+            'name',
+            arg.name,
+            'type_id',
+            arg.type_id :: int8,
+            'has_default',
+            arg.has_default
+          )
+          order by
+            arg.position
+        )
+      from
+        rows from (
+          unnest(f.arg_modes),
+          unnest(f.arg_names),
+          unnest(f.arg_types),
+          unnest(f.arg_has_defaults)
+        ) with ordinality as arg (mode, name, type_id, has_default, position)
+    ),
+    '[]'
+  ) as args,
   nullif(pg_get_function_arguments(f.oid), '') as argument_types,
   nullif(pg_get_function_identity_arguments(f.oid), '') as identity_argument_types,
   f.prorettype :: int8 as return_type_id,
@@ -73,65 +106,6 @@ from
   join pg_namespace n on f.pronamespace = n.oid
   join pg_language l on f.prolang = l.oid
   left join pg_type rt on rt.oid = f.prorettype
-  left join (
-    select
-      oid,
-      jsonb_object_agg(param, value) filter (
-        where
-          param is not null
-      ) as config_params
-    from
-      (
-        select
-          oid,
-          (string_to_array(unnest(proconfig), '=')) [1] as param,
-          (string_to_array(unnest(proconfig), '=')) [2] as value
-        from
-          functions
-      ) as t
-    group by
-      oid
-  ) f_config on f_config.oid = f.oid
-  left join (
-    select
-      oid,
-      jsonb_agg(
-        jsonb_build_object(
-          'mode',
-          t2.mode,
-          'name',
-          name,
-          'type_id',
-          type_id,
-          'has_default',
-          has_default
-        )
-      ) as args
-    from
-      (
-        select
-          oid,
-          arg_modes[i] as mode,
-          arg_names[i] as name,
-          arg_types[i] :: int8 as type_id,
-          arg_has_defaults[i] as has_default
-        from
-          functions,
-          pg_catalog.generate_subscripts(arg_names, 1) as i
-      ) as t1,
-      lateral (
-        select
-          case
-            when t1.mode = 'i' then 'in'
-            when t1.mode = 'o' then 'out'
-            when t1.mode = 'b' then 'inout'
-            when t1.mode = 'v' then 'variadic'
-            else 'table'
-          end as mode
-      ) as t2
-    group by
-      t1.oid
-  ) f_args on f_args.oid = f.oid
 -- keep the order stable across query plans, consumers list overloads in this order
 order by
   f.oid;

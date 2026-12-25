@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "db")]
-use sqlx::PgPool;
+use sqlx::PgConnection;
 
 #[cfg(feature = "db")]
 use super::SnapshotItem;
@@ -31,9 +31,9 @@ impl Schema {
 impl SnapshotItem for Schema {
     type Item = Schema;
 
-    async fn load(pool: &PgPool) -> Result<Vec<Schema>, sqlx::Error> {
+    async fn load(connection: &mut PgConnection) -> Result<Vec<Schema>, sqlx::Error> {
         sqlx::query_file_as!(Schema, "src/snapshot/queries/schemas.sql")
-            .fetch_all(pool)
+            .fetch_all(connection)
             .await
     }
 }
@@ -66,7 +66,7 @@ mod tests {
             .await
             .expect("Failed to setup test database");
 
-        let schemas = Schema::load(&test_db)
+        let schemas = Schema::load(&mut test_db.acquire().await.unwrap())
             .await
             .expect("Failed to load schemas");
 
