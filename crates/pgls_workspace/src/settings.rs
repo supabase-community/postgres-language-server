@@ -8,7 +8,7 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     num::NonZeroU64,
     ops::Deref,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -132,8 +132,18 @@ impl NestedSettings {
         if self.entries.is_empty() {
             return None;
         }
+        // On Windows, a path also starts with its prefix alone, `C:` or `\\?\C:`, but its
+        // ancestors end at the root of the prefix, `C:\`. The search for configuration files
+        // never finds one in a bare prefix, but a client can send one for a project without a
+        // folder.
+        let prefix = path
+            .components()
+            .next()
+            .filter(|component| matches!(component, Component::Prefix(_)))
+            .map(|prefix| Path::new(prefix.as_os_str()));
         let index = path
             .ancestors()
+            .chain(prefix)
             .find_map(|folder| self.by_folder.get(folder))?;
         self.entries.get(*index).map(|(_, settings)| settings)
     }
@@ -1548,17 +1558,24 @@ mod tests {
         proptest::sample::select(names)
     }
 
-    /// Up to six components after one of `starts`, with repeated and trailing separators.
+    /// Up to five components after one of `starts`, with repeated and trailing separators.
+    ///
+    /// Leaves out two spellings that the standard library compares as equal on Windows but hashes
+    /// differently: `C:./db` for `C:db`, and `\\?\C:/db` for `\\?\C:\db`. The search for
+    /// configuration files yields neither: it appends the names of folders to the root, and a
+    /// verbatim root comes from Windows, with `\`.
     fn path_after(starts: &'static [&'static str]) -> impl Strategy<Value = PathBuf> {
         (
             proptest::sample::select(starts),
             proptest::collection::vec(component(), 0..6),
         )
             .prop_map(|(start, components)| {
+                let is_verbatim = start.starts_with(r"\\?\");
+                let separator = if is_verbatim { r"\" } else { "/" };
                 let mut path = std::ffi::OsString::from(start);
                 for (index, component) in components.into_iter().enumerate() {
                     if index > 0 || !start.is_empty() {
-                        path.push("/");
+                        path.push(separator);
                     }
                     path.push(component);
                 }
@@ -1566,7 +1583,17 @@ mod tests {
             })
     }
 
-    const ROOTS: &[&str] = &["/repo", "/repo/db", "/", "", r"C:\repo", r"\\?\C:\repo"];
+    const ROOTS: &[&str] = &[
+        "/repo",
+        "/repo/db",
+        "/",
+        "",
+        r"C:\repo",
+        r"\\?\C:\repo",
+        r"C:\",
+        r"\\?\C:\",
+        r"\\server\share",
+    ];
     const STARTS: &[&str] = &[
         "/repo",
         "/repo/",
@@ -1581,6 +1608,12 @@ mod tests {
         r"C:\Repo",
         r"\\?\C:\repo",
         r"\\server\share",
+        // The prefixes alone, which other paths start with without having them as ancestor.
+        "C:",
+        r"\\?\C:",
+        r"\\?\UNC\server\share",
+        r"\\?\UNC\server\share\repo",
+        r"\\.\COM1",
     ];
 
     /// Settings that `number_of` recognises.
@@ -1665,6 +1698,26 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A folder that is only the prefix of a Windows path contains the paths below its root.
+    #[cfg(windows)]
+    #[test]
+    fn a_bare_prefix_contains_the_paths_below_its_root() {
+        for (folder, path) in [
+            ("C:", r"c:\repo\a.sql"),
+            (r"\\?\C:", r"\\?\C:\repo\a.sql"),
+            (r"\\server\share", r"\\server\share\a.sql"),
+            (r"\\?\UNC\server\share", r"\\?\UNC\server\share\a.sql"),
+        ] {
+            let mut settings = WorkspaceSettings::default();
+            let key = settings.insert_project("");
+            settings.set_nested_settings(key, vec![(PathBuf::from(folder), with_linter(false))]);
+            assert!(
+                !linter_enabled(&settings, key, path),
+                "{folder} contains {path}"
+            );
         }
     }
 
