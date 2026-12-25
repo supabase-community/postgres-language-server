@@ -93,7 +93,7 @@ impl Catalog {
         self.dropped_schemas.insert(name.to_owned());
         self.renamed_schemas.remove(name);
         self.relations.retain(|(schema, _), _| schema != name);
-        self.types.retain(|(schema, _), _| schema != name);
+        self.types.remove_schema(name);
         self.functions.retain(|(schema, _), _| schema != name);
         self.operators.retain(|(schema, _), _| schema != name);
         self.indexes.retain(|(schema, _), _| schema != name);
@@ -131,9 +131,7 @@ impl Catalog {
         self.relations.move_schema(old, new, |entry| {
             entry.change(|relation| new.clone_into(&mut relation.schema));
         });
-        self.types.move_schema(old, new, |entry| {
-            entry.change(|type_info| new.clone_into(&mut type_info.schema));
-        });
+        self.types.move_schema(old, new);
         self.indexes.move_schema(old, new, |entry| {
             entry.change(|index| new.clone_into(&mut index.schema));
         });
@@ -659,9 +657,7 @@ impl Catalog {
                 _ => None,
             })
             .unwrap_or_else(|| self.allocate_type_id());
-        if let Some(Entry::Defined(row)) = self.types.get_mut(&row_key) {
-            Arc::make_mut(row).array = Some(array_id.clone());
-        }
+        self.types.set_array(&row_key, array_id.clone());
         self.types.insert(
             array_key,
             Entry::defined(TypeInfo {

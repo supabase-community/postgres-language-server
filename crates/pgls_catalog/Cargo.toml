@@ -30,9 +30,10 @@ strum        = { workspace = true }
 tracing      = { workspace = true }
 
 [dev-dependencies]
-insta           = { workspace = true }
-pgls_test_utils = { workspace = true }
-tokio           = { workspace = true, features = ["time"] }
+insta                 = { workspace = true }
+pgls_postgres_regress = { workspace = true }
+pgls_test_utils       = { workspace = true }
+tokio                 = { workspace = true, features = ["time"] }
 
 [lib]
 doctest = false

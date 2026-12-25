@@ -77,7 +77,7 @@ impl Catalog {
             });
         }
         builder.index();
-        for (key, entry) in &self.types {
+        for (key, entry) in self.types.iter() {
             if let Entry::Defined(type_) = entry
                 && type_.origin == Origin::File
             {

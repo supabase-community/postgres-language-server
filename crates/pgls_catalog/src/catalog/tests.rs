@@ -3311,3 +3311,217 @@ fn dropped_altered_and_moved_operators() {
     assert_eq!(listed_operators(&catalog, "<~>").0[2].0, "public");
     assert_eq!(listed_operators(&catalog, "~>"), (vec![], true));
 }
+
+/// [`Catalog::type_by_id`] finds each type of the file by its identity, like a scan of the types.
+mod types_by_id {
+    use std::sync::atomic::Ordering;
+
+    use pgls_test_utils::scaling::{CpuTime, LinearTime};
+
+    use super::*;
+    use crate::catalog::Entry;
+    use crate::lookup::TypeInfo;
+    use crate::typing::TypeId;
+
+    /// The type of every identity, from a scan of the types. Fails if two types share one: the
+    /// scan of a lookup would find either.
+    fn scan(catalog: &Catalog, context: &str) -> FxHashMap<u64, Arc<TypeInfo>> {
+        let mut types = FxHashMap::default();
+        for entry in catalog.types.values() {
+            if let Entry::Defined(info) = entry
+                && let Some(TypeId::File(id)) = info.id
+            {
+                let other = types.insert(id, Arc::clone(info));
+                assert_eq!(other, None, "types share the identity {id} after {context}");
+            }
+        }
+        types
+    }
+
+    /// Looks up every identity allocated so far, and the next one. Returns how many it found.
+    fn assert_like_scan(catalog: &Catalog, context: &str) -> usize {
+        let types = scan(catalog, context);
+        for id in 0..=catalog.next_file_type_id.load(Ordering::Relaxed) {
+            let scanned = types.get(&id).map_or_else(
+                || catalog.not_found(),
+                |info| Lookup::Found(Arc::clone(info)),
+            );
+            let by_id = catalog.type_by_id(&TypeId::File(id));
+            assert_eq!(by_id, scanned, "type {id} after {context}");
+        }
+        types.len()
+    }
+
+    fn apply(catalog: &mut Catalog, sql: &str) {
+        let parsed = pgls_query::parse(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        for stmt in parsed.stmts() {
+            catalog.apply(stmt, &path(&["public"]), None);
+        }
+    }
+
+    /// A small deterministic random number generator (xorshift), so that a failure reproduces.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+
+        fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+            items[self.below(items.len())]
+        }
+
+        /// A statement over few names, so that statements often hit the same object, and valid
+        /// or not: a rename onto an existing name must not break the index either. `_a` is also
+        /// the name of the array type of `a`.
+        fn statement(&mut self) -> String {
+            const SCHEMAS: &[&str] = &["public", "app", "s1", "s2"];
+            const NAMES: &[&str] = &["a", "b", "c", "_a", "__a", "users"];
+            let schema = self.pick(SCHEMAS);
+            let to_schema = self.pick(SCHEMAS);
+            let name = self.pick(NAMES);
+            let to = self.pick(NAMES);
+            let savepoint = self.pick(&["p", "q"]);
+            match self.below(30) {
+                0..=2 => format!("create table {schema}.{name} (id int)"),
+                3 => format!("create table if not exists {schema}.{name} (id int)"),
+                4 => format!("create or replace view {schema}.{name} as select 1 as x"),
+                5 => format!("create table {schema}.{name} (x {to_schema}.{to})"),
+                6 | 7 => format!("create type {schema}.{name} as enum ('x')"),
+                8 => format!("create type {schema}.{name} as (x int)"),
+                9 => format!("create domain {schema}.{name} as {to_schema}.{to}"),
+                10 => format!("alter type {schema}.{name} add value 'y'"),
+                11 => format!("alter type {schema}.{name} add attribute y int"),
+                12 | 13 => format!("alter type {schema}.{name} rename to {to}"),
+                14 => format!("alter type {schema}.{name} set schema {to_schema}"),
+                15 | 16 => format!("alter table {schema}.{name} rename to {to}"),
+                17 => format!("alter table {schema}.{name} set schema {to_schema}"),
+                18 => format!("alter table {schema}.{name} add column y int"),
+                19 => format!("drop table {schema}.{name} cascade"),
+                20 => format!("drop type {schema}.{name} cascade"),
+                21 => format!("drop schema {schema} cascade"),
+                22 => format!("create schema if not exists {schema}"),
+                23 => format!("alter schema {schema} rename to {to_schema}"),
+                24 => "begin".to_owned(),
+                25 => format!("savepoint {savepoint}"),
+                26 => format!("rollback to savepoint {savepoint}"),
+                27 => format!("release savepoint {savepoint}"),
+                28 => "rollback".to_owned(),
+                _ => "commit".to_owned(),
+            }
+        }
+    }
+
+    #[test]
+    fn agree_with_a_scan_over_random_ddl() {
+        const FILES: u64 = 150;
+        const STATEMENTS: usize = 80;
+        const CHECKPOINTS_MAX: usize = 4;
+
+        let mut found = 0;
+        for seed in 1..=FILES {
+            let mut rng = Rng(seed);
+            let mut catalog = Catalog::from_base(base());
+            let mut checkpoints: Vec<(Catalog, usize)> = Vec::new();
+            let mut log = format!("seed {seed}:");
+            for _ in 0..STATEMENTS {
+                // Like the editor walk, which copies the catalog at a checkpoint and resumes from
+                // it, while the other copies go on.
+                match rng.below(12) {
+                    0 if checkpoints.len() < CHECKPOINTS_MAX => {
+                        checkpoints.push((catalog.clone(), assert_like_scan(&catalog, &log)));
+                    }
+                    1 if !checkpoints.is_empty() => {
+                        catalog = checkpoints[rng.below(checkpoints.len())].0.clone();
+                        log.push_str("\n<resumed>");
+                    }
+                    _ => {}
+                }
+                let sql = rng.statement();
+                log.push('\n');
+                log.push_str(&sql);
+                apply(&mut catalog, &sql);
+                found += assert_like_scan(&catalog, &log);
+            }
+            for (checkpoint, types) in &checkpoints {
+                assert_eq!(assert_like_scan(checkpoint, &log), *types, "{log}");
+            }
+        }
+        assert!(
+            found > 10_000,
+            "the statements define too few types: {found}"
+        );
+    }
+
+    /// The types at the end of the files of `version`, compared after every statement.
+    fn regression_types(version: &pgls_postgres_regress::Version) -> usize {
+        let snapshot: Snapshot = serde_json::from_str(&version.catalog_json()).unwrap();
+        let base = Arc::new(CatalogBase::new(Arc::new(snapshot)));
+        let mut found = 0;
+        for file in version.files() {
+            let mut catalog = Catalog::from_base(Arc::clone(&base));
+            for statement in &file.statements {
+                let sql = file.sql(statement);
+                let Ok(parsed) = pgls_query::parse(sql) else {
+                    continue;
+                };
+                for stmt in parsed.stmts() {
+                    catalog.apply(stmt, &path(&["public"]), None);
+                }
+                assert_like_scan(&catalog, sql);
+            }
+            found += scan(&catalog, &file.name).len();
+        }
+        found
+    }
+
+    #[test]
+    fn agree_with_a_scan_over_the_postgres_regression_files() {
+        let versions = pgls_postgres_regress::versions();
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = versions
+                .iter()
+                .map(|version| (version.major, scope.spawn(|| regression_types(version))))
+                .collect();
+            for (major, thread) in threads {
+                let found = thread.join().unwrap();
+                assert!(found > 500, "Postgres {major}: only {found} types");
+            }
+        });
+    }
+
+    #[test]
+    fn lookups_of_every_type_take_linear_time() {
+        LinearTime::new(
+            "looking up each type of a file by identity",
+            |tables| {
+                let mut catalog = Catalog::from_base(base());
+                let parsed = pgls_query::parse("create table t (id int)").unwrap();
+                let Some(pgls_query::NodeEnum::CreateStmt(create)) = parsed.into_root() else {
+                    panic!("not a table");
+                };
+                for i in 0..tables {
+                    let mut create = create.clone();
+                    create.relation.as_mut().unwrap().relname = format!("t{i}");
+                    let stmt = pgls_query::NodeEnum::CreateStmt(create);
+                    catalog.apply(&stmt, &path(&["public"]), None);
+                }
+                catalog
+            },
+            |catalog| {
+                let types = catalog.next_file_type_id.load(Ordering::Relaxed);
+                let start = CpuTime::now();
+                let found = (1..types)
+                    .filter(|id| catalog.type_by_id(&TypeId::File(*id)).found().is_some())
+                    .count();
+                let elapsed = start.elapsed();
+                assert_eq!(found as u64, types - 1);
+                elapsed
+            },
+        )
+        .assert();
+    }
+}
