@@ -18,9 +18,10 @@ use sqlx::{Connection, PgPool, Postgres};
 
 /// The connections one test holds at most. sqlx allows 5, but the pools of all tests in a binary
 /// take their connections from one parent pool of 20, and the setup of the next test's database
-/// waits at most 30 seconds for one of them (not configurable). `Snapshot::load` runs 14 queries
-/// at once, so a few tests that load a snapshot took all 20 and the setup of other tests timed out
-/// on a loaded machine. With 2, a binary on 8 test threads needs at most 16.
+/// waits at most 30 seconds for one of them (not configurable). A few tests that
+/// load a snapshot, which uses as many connections as it gets up to a limit, took all 20 and the
+/// setup of other tests timed out on a loaded machine. With 2, a binary on 8 test threads needs at
+/// most 16.
 pub const TEST_POOL_CONNECTIONS_MAX: u32 = 2;
 
 /// How long a test waits for a connection. sqlx's default of 30 seconds is too short when several

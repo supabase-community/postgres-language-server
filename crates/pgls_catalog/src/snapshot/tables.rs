@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "db")]
-use sqlx::PgPool;
+use sqlx::PgConnection;
 
 #[cfg(feature = "db")]
 use super::SnapshotItem;
@@ -80,9 +80,9 @@ pub struct Table {
 impl SnapshotItem for Table {
     type Item = Table;
 
-    async fn load(pool: &PgPool) -> Result<Vec<Table>, sqlx::Error> {
+    async fn load(connection: &mut PgConnection) -> Result<Vec<Table>, sqlx::Error> {
         sqlx::query_file_as!(Table, "src/snapshot/queries/tables.sql")
-            .fetch_all(pool)
+            .fetch_all(connection)
             .await
     }
 }
