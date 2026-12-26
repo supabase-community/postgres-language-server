@@ -27,29 +27,14 @@ pub(crate) fn range(
     Ok(ls_types::Range::new(start, end))
 }
 
-/// The most edits that [`text_edits`] returns. Editors do work of their own for each one: in a file
-/// of 64,000 lines, Neovim 0.12 with a language server takes 0.4 s to apply 2,000 edits and 7 s for
-/// 46,000. The first formatting of such a file has 180,000 before they are joined.
-const EDITS_MAX: usize = 2_000;
-
 /// Convert a TextEdit diff of `old`, the text of `line_index`, to a list of LSP TextEdits.
 ///
 /// A position can't point between the `\r` and the `\n` of a line break, so an edit that starts
 /// or ends there takes in the half of the line break next to it, and keeps it, like
 /// [`pgls_line_index::changed_range`].
 ///
-/// More than [`EDITS_MAX`] edits are joined with the ones next to them, see [`join_edits`].
+/// More than `edits_max` edits are joined with the ones next to them, see [`join_edits`].
 pub(crate) fn text_edits(
-    diff: &TextEdit,
-    old: &str,
-    line_index: &LineIndex,
-    encoding: PositionEncoding,
-) -> Result<Vec<ls_types::TextEdit>> {
-    text_edits_up_to(EDITS_MAX, diff, old, line_index, encoding)
-}
-
-/// Like [`text_edits`], with at most `edits_max` edits.
-fn text_edits_up_to(
     edits_max: usize,
     diff: &TextEdit,
     old: &str,
@@ -173,7 +158,10 @@ mod tests {
     use pgls_text_edit::TextEdit;
     use tower_lsp_server::ls_types as lsp;
 
-    use super::{text_edits, text_edits_up_to};
+    use super::text_edits;
+
+    /// A limit that a formatting has, see `handlers::formatting::edits_max`.
+    const EDITS_MAX: usize = 1_000;
     use crate::adapters::from_lsp;
     use pgls_line_index::{PositionEncoding, WideEncoding};
     use pgls_text_edit::RangeEdit;
@@ -220,7 +208,8 @@ line 7 new";
         let line_index = LineIndex::new(OLD);
         let diff = TextEdit::from_unicode_words(OLD, NEW);
 
-        let text_edit = text_edits(&diff, OLD, &line_index, PositionEncoding::Utf8).unwrap();
+        let text_edit =
+            text_edits(EDITS_MAX, &diff, OLD, &line_index, PositionEncoding::Utf8).unwrap();
 
         assert_eq!(
             text_edit.as_slice(),
@@ -263,7 +252,8 @@ line 7 new";
         let line_index = LineIndex::new(OLD);
         let diff = TextEdit::from_unicode_words(OLD, NEW);
 
-        let text_edit = text_edits(&diff, OLD, &line_index, PositionEncoding::Utf8).unwrap();
+        let text_edit =
+            text_edits(EDITS_MAX, &diff, OLD, &line_index, PositionEncoding::Utf8).unwrap();
 
         assert_eq!(
             text_edit.as_slice(),
@@ -326,7 +316,7 @@ line 7 new";
         ] {
             let index = LineIndex::new(old);
             let diff = TextEdit::from_unicode_words(old, new);
-            let edits: Vec<RangeEdit> = text_edits(&diff, old, &index, encoding)
+            let edits: Vec<RangeEdit> = text_edits(EDITS_MAX, &diff, old, &index, encoding)
                 .unwrap()
                 .into_iter()
                 .map(|edit| {
@@ -342,7 +332,7 @@ line 7 new";
     /// Past the limit, the edits that start in the same few lines are joined, and none covers more.
     #[test]
     fn many_edits_are_joined_with_their_neighbours() {
-        const LINES: usize = super::EDITS_MAX;
+        const LINES: usize = EDITS_MAX;
         // The number of lines, and the edits and the lines of each that they lead to.
         for (lines, expected, height) in [
             (LINES / 4, LINES, 1),
@@ -356,7 +346,7 @@ line 7 new";
             let index = LineIndex::new(&old);
             let encoding = PositionEncoding::Wide(WideEncoding::Utf16);
             let diff = TextEdit::from_unicode_words(&old, &new);
-            let edits = text_edits(&diff, &old, &index, encoding).unwrap();
+            let edits = text_edits(EDITS_MAX, &diff, &old, &index, encoding).unwrap();
             assert_eq!(edits.len(), expected, "{lines} lines");
             assert!(
                 edits
@@ -374,7 +364,7 @@ line 7 new";
         let new = "a b ".repeat(100);
         let index = LineIndex::new(&old);
         let diff = TextEdit::from_changed_ranges(&old, &new, []);
-        let edits = text_edits_up_to(100, &diff, &old, &index, PositionEncoding::Utf8).unwrap();
+        let edits = text_edits(100, &diff, &old, &index, PositionEncoding::Utf8).unwrap();
         assert_eq!(edits.len(), 100);
         assert!(
             edits
@@ -396,7 +386,7 @@ line 7 new";
         let index = LineIndex::new(old);
         let diff = TextEdit::from_unicode_words(old, &new);
         let encoding = PositionEncoding::Utf8;
-        let edits: Vec<RangeEdit> = text_edits(&diff, old, &index, encoding)
+        let edits: Vec<RangeEdit> = text_edits(EDITS_MAX, &diff, old, &index, encoding)
             .unwrap()
             .into_iter()
             .map(|edit| {
@@ -421,7 +411,7 @@ line 7 new";
             for (old, new) in [(old, new), (new, old)] {
                 let index = LineIndex::new(old);
                 let diff = TextEdit::from_unicode_words(old, new);
-                let edits: Vec<RangeEdit> = text_edits(&diff, old, &index, encoding)
+                let edits: Vec<RangeEdit> = text_edits(EDITS_MAX, &diff, old, &index, encoding)
                     .unwrap()
                     .into_iter()
                     .map(|edit| {
@@ -462,11 +452,11 @@ line 7 new";
             });
             let formatted = format.format(&file, range);
             let diff = TextEdit::from_unicode_words(&file, &formatted);
-            let edits = text_edits(&diff, &file, &index, encoding).unwrap();
+            let edits = text_edits(EDITS_MAX, &diff, &file, &index, encoding).unwrap();
             let applied = apply(&file, &index, encoding, edits);
             prop_assert_eq!(applied.as_deref(), Some(&formatted[..]), "{:?}", file);
             // The same with the edits joined.
-            let edits = text_edits_up_to(edits_max, &diff, &file, &index, encoding).unwrap();
+            let edits = text_edits(edits_max, &diff, &file, &index, encoding).unwrap();
             prop_assert!(edits.len() <= edits_max);
             let applied = apply(&file, &index, encoding, edits);
             prop_assert_eq!(applied.as_deref(), Some(&formatted[..]), "{:?}", file);

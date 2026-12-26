@@ -66,8 +66,34 @@ pub(crate) fn formatting(
         return Ok(None);
     }
 
-    let edits = edits(&result, &doc.line_index, session.position_encoding())?;
+    let edits_max = edits_max(doc.line_index.line_starts().len(), doc.diagnostics_shown);
+    let edits = edits(
+        &result,
+        &doc.line_index,
+        session.position_encoding(),
+        edits_max,
+    )?;
     Ok(Some(edits))
+}
+
+/// The most edits of a formatting. Editors do work of their own for each one, also without
+/// diagnostics: in a file of 64,000 lines, Neovim 0.13 takes 0.2 s for 1,000.
+const EDITS_MAX: usize = 1_000;
+
+/// The most edits times diagnostics of the document. For each edit, Neovim goes through every
+/// diagnostic of the buffer (`restore_extmarks`), which takes about 1.4 µs each: 0.4 s in total.
+const EDITS_TIMES_DIAGNOSTICS_MAX: usize = 250_000;
+
+/// The most lines that joining the edits makes one cover, whatever [`EDITS_TIMES_DIAGNOSTICS_MAX`]
+/// says: the cursor, the marks and the folds in an edit can move to another of its lines.
+const JOINED_LINES_MAX: usize = 256;
+
+/// The most edits of a formatting of a file with `lines` lines, while the editor shows
+/// `diagnostics` diagnostics for it.
+fn edits_max(lines: usize, diagnostics: usize) -> usize {
+    (EDITS_TIMES_DIAGNOSTICS_MAX / diagnostics.max(1))
+        .min(EDITS_MAX)
+        .max(lines.div_ceil(JOINED_LINES_MAX))
 }
 
 /// The largest file whose words are aligned as a whole, whatever its statements are. That is
@@ -76,7 +102,7 @@ pub(crate) fn formatting(
 const WHOLE_DIFF_BYTES_MAX: usize = 8 * 1024;
 
 /// The edits that turn the original text of `result`, the text of `line_index`, into the formatted
-/// text. They are in order and don't overlap.
+/// text, at most `edits_max`. They are in order and don't overlap.
 ///
 /// Cost: O(text), and the diff of each changed statement on its own, see
 /// [`PglsTextEdit::from_changed_ranges`].
@@ -84,13 +110,14 @@ fn edits(
     result: &PullFormattingResult,
     line_index: &LineIndex,
     encoding: PositionEncoding,
+    edits_max: usize,
 ) -> Result<Vec<TextEdit>, LspError> {
     let changed = if result.original.len() <= WHOLE_DIFF_BYTES_MAX {
         &[]
     } else {
         result.statements.as_slice()
     };
-    edits_of_statements(result, changed, line_index, encoding)
+    edits_of_statements(result, changed, line_index, encoding, edits_max)
 }
 
 /// Like [`edits`], with the words of each of `changed`, statements of `result`, aligned on their
@@ -100,6 +127,7 @@ fn edits_of_statements(
     changed: &[StatementFormatResult],
     line_index: &LineIndex,
     encoding: PositionEncoding,
+    edits_max: usize,
 ) -> Result<Vec<TextEdit>, LspError> {
     let diff = PglsTextEdit::from_changed_ranges(
         &result.original,
@@ -108,7 +136,7 @@ fn edits_of_statements(
             .iter()
             .map(|statement| (statement.range, statement.formatted_range)),
     );
-    let edits = to_lsp::text_edits(&diff, &result.original, line_index, encoding)?;
+    let edits = to_lsp::text_edits(edits_max, &diff, &result.original, line_index, encoding)?;
     debug_assert_eq!(
         apply(&result.original, line_index, encoding, &edits).as_ref(),
         Some(&result.formatted),
@@ -212,8 +240,14 @@ mod tests {
         }
         let line_index = LineIndex::new(&result.original);
         for encoding in ENCODINGS {
-            for changed in [&[], result.statements.as_slice()] {
-                let edits = edits_of_statements(result, changed, &line_index, encoding).unwrap();
+            for (changed, edits_max) in [
+                (&[][..], EDITS_MAX),
+                (result.statements.as_slice(), EDITS_MAX),
+                (result.statements.as_slice(), 2),
+            ] {
+                let edits =
+                    edits_of_statements(result, changed, &line_index, encoding, edits_max).unwrap();
+                prop_assert!(edits.len() <= edits_max);
                 for (edit, next) in edits.iter().zip(edits.iter().skip(1)) {
                     prop_assert!(edit.range.end <= next.range.start, "{edit:?} {next:?}");
                 }
@@ -222,6 +256,18 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// Few diagnostics leave the edits as they are, and many don't make them longer than 256 lines.
+    #[test]
+    fn the_limit_of_the_edits_depends_on_the_diagnostics() {
+        assert_eq!(edits_max(5_000, 0), 1_000);
+        assert_eq!(edits_max(5_000, 250), 1_000);
+        assert_eq!(edits_max(5_000, 1_000), 250);
+        assert_eq!(edits_max(5_000, 11_627), 21);
+        assert_eq!(edits_max(5_000, usize::MAX), 20);
+        assert_eq!(edits_max(63_786, 11_627), 250);
+        assert_eq!(edits_max(1, usize::MAX), 1);
     }
 
     /// Only the words of a statement count for its diff: one alignment of the whole file reached
@@ -233,13 +279,22 @@ mod tests {
             .map(|i| format!("SELECT a.id::bigint, a.name_{i}\nFROM t a\nWHERE a.b > 'x'::date;\n"))
             .collect();
         let result = format(&text, None, "");
-        let edits = edits(&result, &LineIndex::new(&text), PositionEncoding::Utf8).unwrap();
-        assert!((1_000..=2_000).contains(&edits.len()), "{}", edits.len());
-        let lines = edits
-            .iter()
-            .map(|edit| edit.range.end.line - edit.range.start.line)
-            .max();
-        assert!(lines <= Some(4), "{lines:?}");
+        let index = LineIndex::new(&text);
+        // The number of diagnostics, and the edits that they leave and the lines of each.
+        for (diagnostics, count, height) in [
+            (0, 500..=1_000, 8),
+            (1_000, 100..=250, 32),
+            (11_627, 19..=19, 256),
+        ] {
+            let edits_max = edits_max(index.line_starts().len(), diagnostics);
+            let edits = edits(&result, &index, PositionEncoding::Utf8, edits_max).unwrap();
+            assert!(count.contains(&edits.len()), "{}", edits.len());
+            let lines = edits
+                .iter()
+                .map(|edit| edit.range.end.line - edit.range.start.line)
+                .max();
+            assert!(lines <= Some(height), "{lines:?}");
+        }
     }
 
     const PARTS: &[&str] = &[

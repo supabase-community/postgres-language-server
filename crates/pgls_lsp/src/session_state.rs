@@ -365,6 +365,7 @@ impl SessionState {
                     generation,
                     version,
                     line_index,
+                    diagnostics_shown: 0,
                 };
                 let slot = self.slot_of(&uri, &doc);
                 let Some(s) = self.slots.get_mut(slot as usize) else {
@@ -388,13 +389,14 @@ impl SessionState {
                     version,
                     text,
                 });
+                let Some(s) = self.slots.get_mut(slot as usize) else {
+                    return;
+                };
                 let doc = Document {
                     generation,
                     version,
                     line_index,
-                };
-                let Some(s) = self.slots.get_mut(slot as usize) else {
-                    return;
+                    diagnostics_shown: s.doc.diagnostics_shown,
                 };
                 let at = now + Self::debounce_of(self.debounce, s.analysis);
                 s.doc = doc;
@@ -729,6 +731,7 @@ impl SessionState {
         let Some(s) = self.slots.get_mut(slot as usize) else {
             return;
         };
+        s.doc.diagnostics_shown = publish.1.len();
         if s.pending.replace(publish).is_none() {
             self.outbox.push_back(slot);
         }
@@ -924,6 +927,39 @@ mod tests {
                 without_database: false,
             },
         )
+    }
+
+    /// An edit doesn't change what the client shows until the next publish, a close clears it.
+    #[test]
+    fn a_document_knows_how_many_diagnostics_the_client_shows() {
+        use pgls_diagnostics::DiagnosticExt;
+
+        let shown = |state: &SessionState| state.snapshot(&uri()).map(|doc| doc.diagnostics_shown);
+        let mut state = state();
+        let (slot, run) = open(&mut state, 1);
+        assert_eq!(shown(&state), Some(0));
+        let diagnostic = pgls_diagnostics::serde::Diagnostic::new(
+            pgls_diagnostics::Error::from(WorkspaceError::runtime("a diagnostic"))
+                .with_file_span(pgls_text_size::TextRange::empty(0.into())),
+        );
+        step(
+            &mut state,
+            Event::Analysed {
+                slot,
+                run,
+                diagnostics: Some(vec![diagnostic; 3]),
+                without_database: false,
+            },
+        );
+        assert_eq!(shown(&state), Some(3));
+        change(&mut state, 2);
+        assert_eq!(shown(&state), Some(3));
+        let run = run_of(&timer(&mut state));
+        analysed(&mut state, run);
+        assert_eq!(shown(&state), Some(0));
+        close(&mut state);
+        open(&mut state, 1);
+        assert_eq!(shown(&state), Some(0));
     }
 
     /// The run that `effects` start.
