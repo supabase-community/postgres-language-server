@@ -10815,6 +10815,92 @@ async fn test_cancelled_formatting_stops() {
     assert_eq!(format().formatted, "select 1;\n".repeat(200));
 }
 
+/// Settings that change while a file is formatted, like when the configuration is loaded right after
+/// the file was opened, don't leave it as written: it is formatted with the new ones. An edit fails
+/// the request instead, whose edits would be of the previous text.
+#[tokio::test]
+async fn test_formatting_starts_again_with_new_settings() {
+    const STATEMENTS: usize = 5_000;
+    let content: String = (0..STATEMENTS)
+        .map(|n| format!("Select   {n};\n"))
+        .collect();
+    let configuration = |keyword_case: &str| -> PartialConfiguration {
+        serde_json::from_str(&format!(
+            r#"{{ "db": {{ "disableConnection": true }}, "format": {{ "enabled": true, "keywordCase": "{keyword_case}" }} }}"#
+        ))
+        .unwrap()
+    };
+    let formatted = |select: &str| -> String {
+        (0..STATEMENTS)
+            .map(|n| format!("{select} {n};\n"))
+            .collect()
+    };
+
+    for edit in [false, true] {
+        let (workspace, project_key) = get_test_workspace(Some(configuration("lower")))
+            .expect("Unable to create test workspace");
+        let path = PgLSPath::new("test.sql");
+        let generation = workspace
+            .open_file(OpenFileParams {
+                project_key,
+                path: path.clone(),
+                content: content.clone(),
+                version: 1,
+            })
+            .expect("Unable to open test file")
+            .generation;
+        let result = std::thread::scope(|scope| {
+            let formatting = scope.spawn(|| {
+                workspace.pull_file_formatting(PullFileFormattingParams {
+                    generation,
+                    project_key,
+                    path: path.clone(),
+                    range: None,
+                })
+            });
+            // The formatting parses each statement before it prints the first one.
+            let is_parsing = || {
+                workspace
+                    .document_cache_stats(&path)
+                    .is_some_and(|stats| stats.parse_results > 0)
+            };
+            while !is_parsing() && !formatting.is_finished() {
+                std::thread::yield_now();
+            }
+            if edit {
+                workspace
+                    .change_file(crate::workspace::ChangeFileParams {
+                        project_key,
+                        path: path.clone(),
+                        version: 2,
+                        content: format!("{content}select 1;\n"),
+                    })
+                    .expect("Unable to change test file");
+            } else {
+                workspace
+                    .update_settings(UpdateSettingsParams {
+                        project_key,
+                        configuration: configuration("upper"),
+                        vcs_base_path: None,
+                        gitignore_matches: vec![],
+                        workspace_directory: None,
+                        replace: false,
+                    })
+                    .expect("Unable to update settings");
+                // The next request on the file gives it the new settings.
+                drop(workspace.snapshot(project_key, &path));
+            }
+            formatting.join().expect("the formatting panicked")
+        });
+        if edit {
+            assert!(matches!(result, Err(WorkspaceError::DocumentChanged(_))));
+        } else {
+            let result = result.expect("Unable to pull formatting");
+            assert!(result.formatted == formatted("SELECT"));
+        }
+    }
+}
+
 /// A workspace without a database connection, with `configuration` on top of the defaults.
 fn get_offline_test_workspace(configuration: &str) -> (WorkspaceServer, ProjectKey) {
     let mut conf = PartialConfiguration::init();

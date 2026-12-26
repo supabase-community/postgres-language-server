@@ -111,6 +111,11 @@ mod walk;
 
 use state::{Effect, Event, FileSnapshot, WorkspaceState};
 
+/// How often a formatting request starts again because the document or its settings changed while it
+/// ran. The configuration is loaded a few times at most in a row, so more means that something
+/// keeps changing it.
+const FORMATTING_RUNS_MAX: usize = 8;
+
 /// How long a request waits for the catalog that another request loads, in connection timeouts
 /// of its settings. A load's connections time out after one; its queries take a fraction of that
 /// on a reachable database.
@@ -1543,33 +1548,49 @@ impl Workspace for WorkspaceServer {
         &self,
         params: PullFileFormattingParams,
     ) -> Result<PullFormattingResult, WorkspaceError> {
-        let snapshot = self.snapshot(params.project_key, &params.path);
+        // New settings, like when the configuration is loaded right after the file was opened,
+        // stop a formatting that runs with the previous ones. The text is the same, so it starts
+        // again with the new ones: without edits, a save would leave the file as it is.
+        for _ in 0..FORMATTING_RUNS_MAX {
+            let snapshot = self.snapshot(params.project_key, &params.path);
 
-        let settings = match snapshot.settings_for(params.project_key, params.path.as_path()) {
-            Some(settings) => settings,
-            None => {
+            let settings = match snapshot.settings_for(params.project_key, params.path.as_path()) {
+                Some(settings) => settings,
+                None => {
+                    return Ok(PullFormattingResult::default());
+                }
+            };
+
+            if !settings.formatter.is_formatted(settings.path()) {
                 return Ok(PullFormattingResult::default());
             }
-        };
 
-        if !settings.formatter.is_formatted(settings.path()) {
-            return Ok(PullFormattingResult::default());
+            // Fails if the text changed since the request.
+            let doc: &Document = snapshot.document(params.generation)?;
+
+            let should_stop = self.should_stop(&params.path, doc);
+            let result = formatting::format_document(
+                doc,
+                &settings.formatter,
+                params.range,
+                &params.path.as_path().display().to_string(),
+                &should_stop,
+            );
+            self.charge_document_caches(&params.path, doc);
+            match result {
+                Some(result) => return Ok(result),
+                // Nobody reads the result of a cancelled request. An empty one has no edits.
+                None if crate::cancellation::is_cancelled() => {
+                    return Ok(PullFormattingResult::default());
+                }
+                None => debug!("The document or its settings changed, formatting it again"),
+            }
         }
-
-        let doc: &Document = snapshot.document(params.generation)?;
-
-        let should_stop = self.should_stop(&params.path, doc);
-        let result = formatting::format_document(
-            doc,
-            &settings.formatter,
-            params.range,
-            &params.path.as_path().display().to_string(),
-            &should_stop,
+        tracing::warn!(
+            "Not formatting {}: it or its settings changed during {FORMATTING_RUNS_MAX} runs",
+            params.path.display()
         );
-        self.charge_document_caches(&params.path, doc);
-        // The document changed or the request was cancelled, so the result would be discarded.
-        // An empty result has no edits.
-        Ok(result.unwrap_or_default())
+        Err(WorkspaceError::document_changed())
     }
 
     #[cfg(feature = "db")]
