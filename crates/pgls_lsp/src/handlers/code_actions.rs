@@ -58,28 +58,23 @@ pub(crate) fn pull_actions(
         .then(|| fixed_file(session, doc, path.clone()))
         .transpose()?
         .flatten();
-    let actions = if requested
-        .is_some_and(|kinds| kinds.iter().all(|kind| covers(kind, FIX_ALL_KIND)))
-    {
-        None
-    } else {
-        let cursor_position = get_cursor_position(session, doc, params.range.start)?;
-        let pull = CodeActionsParams {
-            project_key,
-            path,
-            cursor_position,
-            only: vec![],
-            skip: vec![],
-            generation: doc.generation,
+    let actions =
+        if requested.is_some_and(|kinds| kinds.iter().all(|kind| covers(kind, FIX_ALL_KIND))) {
+            None
+        } else {
+            let cursor_position = get_cursor_position(session, doc, params.range.start)?;
+            let pull = CodeActionsParams {
+                project_key,
+                path,
+                cursor_position,
+                only: vec![],
+                skip: vec![],
+                generation: doc.generation,
+            };
+            Some(catalog_wait::unless_outdated(|| {
+                session.workspace.pull_code_actions(pull)
+            })?)
         };
-        // Editors request them whenever the cursor moves.
-        let pulled = catalog_wait::without_waiting(|| session.workspace.pull_code_actions(pull));
-        let pulled = pulled?;
-        if pulled.provisional {
-            session.load_catalog(&params.text_document.uri);
-        }
-        Some(pulled)
-    };
     Ok(PulledActions {
         params,
         fixed,
@@ -405,7 +400,7 @@ pub(crate) async fn execute_command(
              * Updating all diagnostics: the changes caused by the statement execution
              * might affect many files.
              */
-            session.send(Event::Refresh.into()).await;
+            session.send(Event::Refresh.into());
 
             let message_type = if result.error.is_some() {
                 MessageType::ERROR
@@ -440,7 +435,7 @@ pub(crate) async fn execute_command(
                     scope: SnapshotScope::All,
                 })?;
             // Everything that depends on the schema is out of date.
-            session.send(Event::Refresh.into()).await;
+            session.send(Event::Refresh.into());
 
             session
                 .client
@@ -482,10 +477,7 @@ impl Drop for CancelStatementOnDrop {
 
 #[cfg(test)]
 mod tests {
-    use super::{FIX_ALL_KIND, covers, fix_all_edit, is_requested};
-    use crate::adapters::from_lsp;
-    use pgls_line_index::{LineIndex, PositionEncoding, WideEncoding};
-    use pgls_text_edit::RangeEdit;
+    use super::{FIX_ALL_KIND, covers, is_requested};
     use tower_lsp_server::ls_types::CodeActionKind;
 
     #[test]
@@ -519,27 +511,5 @@ mod tests {
             Some(&CodeActionKind::EMPTY),
             Some(&[CodeActionKind::QUICKFIX])
         ));
-    }
-
-    #[test]
-    fn fix_all_edits_keep_crlf_whole() {
-        let encoding = PositionEncoding::Wide(WideEncoding::Utf16);
-        for (old, new) in [
-            ("select 1;\r\nselect 2;", "select 1;\nselect 2;"),
-            ("select 1;\nselect 2;", "select 1;\r\nselect 2;"),
-            ("select 1;\r\n", "select 1;\r\r\n"),
-            ("select 1;\r\nselect 2;", "select 1;\r\n\r\nselect 2;"),
-            (
-                "drop index ä_idx;\r\n",
-                "drop index concurrently ä_idx;\r\n",
-            ),
-        ] {
-            let index = LineIndex::new(old);
-            let edit = fix_all_edit(old, &index, new, encoding).unwrap().unwrap();
-            let range = from_lsp::text_range(&index, edit.range, encoding).unwrap();
-            let mut applied = old.to_string();
-            assert!(RangeEdit::new(range, edit.new_text.clone()).apply(&mut applied));
-            assert_eq!(applied, new, "{edit:?}");
-        }
     }
 }

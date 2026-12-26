@@ -11,6 +11,7 @@ repository.workspace = true
 version              = "0.0.0"
 
 [dependencies]
+futures-util               = "0.3.31"
 pgls_analyse.workspace     = true
 pgls_catalog               = { workspace = true }
 pgls_diagnostics.workspace = true

@@ -1,12 +1,9 @@
-use std::{
-    panic::RefUnwindSafe,
-    path::Path,
-    sync::{Arc, LazyLock},
-    time::Duration,
-};
 #[cfg(feature = "db")]
-use std::{path::PathBuf, time::Instant};
+use std::{collections::HashSet, path::PathBuf, time::Instant};
+use std::{panic::RefUnwindSafe, path::Path, sync::Arc, time::Duration};
 
+#[cfg(feature = "db")]
+use crate::catalog_wait::CatalogWait;
 #[cfg(feature = "db")]
 use crate::diagnostics::DatabaseConnectionError;
 #[cfg(feature = "db")]
@@ -82,6 +79,8 @@ pub use backoff::BackoffDurations;
 #[cfg(feature = "db")]
 mod connection_key;
 #[cfg(feature = "db")]
+use crate::features::diagnostics::CONNECTION_CHECK_PATHS_MAX;
+#[cfg(feature = "db")]
 use crate::settings::DatabaseSettings;
 #[cfg(feature = "db")]
 use connection_key::ConnectionKey;
@@ -118,12 +117,12 @@ use state::{Effect, Event, FileSnapshot, WorkspaceState};
 #[cfg(feature = "db")]
 const CATALOG_WAIT_CONNECTION_TIMEOUTS_MAX: u32 = 2;
 
-/// How long after a schema change a request waits for the new catalog before it answers with the one
-/// from before the change. A local database is loaded again by then, with 5,000 tables too, so that
-/// most people never see an old answer. With a slow one, only the requests right after the change
-/// wait, and not every one until it's loaded.
+/// How long after a schema change a request of the language server waits for the new catalog before
+/// it answers with the one from before the change. A local database is loaded again by then, with
+/// 5,000 tables too, also on a busy machine. With a slow one, only the requests right after the
+/// change wait, and not every one until it's loaded.
 #[cfg(feature = "db")]
-const RELOAD_WAIT_MAX: Duration = Duration::from_millis(500);
+const RELOAD_WAIT_MAX: Duration = Duration::from_secs(2);
 
 pub struct WorkspaceServer {
     /// The settings, the open documents and the catalogs. Every change holds the lock for the
@@ -428,7 +427,7 @@ impl WorkspaceServer {
     /// Whether `error` is that of a request that doesn't wait for the catalog that is loading.
     #[cfg(feature = "db")]
     fn is_catalog_loading(error: &WorkspaceError) -> bool {
-        !crate::catalog_wait::waits()
+        crate::catalog_wait::current() != CatalogWait::Load
             && matches!(error, WorkspaceError::DatabaseConnectionError(error) if error.is_loading())
     }
 
@@ -599,11 +598,19 @@ impl WorkspaceServer {
         let waiting_since = Instant::now();
 
         let mut state = self.lock_state(now);
-        // A loop for the wait after a schema change only.
-        while !crate::catalog_wait::waits() {
+        let wait = crate::catalog_wait::current();
+        while wait == CatalogWait::Never
+            || wait == CatalogWait::UnlessOutdated && state.outdated_catalog(&key).is_some()
+        {
             match state.catalog_without_waiting(&key, fingerprint) {
-                // The loop returns it, after noting the use.
+                // The loop below returns it, after noting the use.
                 CatalogStatus::Loaded(_) => break,
+                // The loop below tries again once the backoff ended.
+                CatalogStatus::Unavailable(_) | CatalogStatus::Failed(_)
+                    if wait == CatalogWait::UnlessOutdated =>
+                {
+                    break;
+                }
                 CatalogStatus::Unavailable(error) => {
                     return report_backoff
                         .then_some(Err(WorkspaceError::DatabaseConnectionError(error)));
@@ -613,13 +620,12 @@ impl WorkspaceServer {
                 }
                 CatalogStatus::Loading => {
                     let remaining = self.reload_wait(&state, &key, waiting_since.elapsed());
-                    if !remaining.is_zero() {
-                        self.catalog_loaded.wait_for(&mut state, remaining);
-                        continue;
+                    if remaining.is_zero() {
+                        return Some(Err(WorkspaceError::DatabaseConnectionError(
+                            DatabaseConnectionError::still_loading(),
+                        )));
                     }
-                    return Some(Err(WorkspaceError::DatabaseConnectionError(
-                        DatabaseConnectionError::still_loading(),
-                    )));
+                    self.catalog_loaded.wait_for(&mut state, remaining);
                 }
             }
         }
@@ -667,9 +673,9 @@ impl WorkspaceServer {
         }
     }
 
-    /// How long a request that doesn't wait for a catalog still waits for the one after a schema
-    /// change, when it `waited` already: until [`RELOAD_WAIT_MAX`] after the change. Zero if there
-    /// is none from before it, as at the first load.
+    /// How long a request that has the catalog from before a schema change goes on waiting for the new
+    /// one, when it `waited` already: until [`RELOAD_WAIT_MAX`] after the change. Zero without an
+    /// old one, as at the first load.
     #[cfg(feature = "db")]
     fn reload_wait(
         &self,
@@ -810,7 +816,7 @@ impl WorkspaceServer {
 
     /// Runs `operation` on the connection of the database in `settings` for a request that came
     /// in at `now`, and steps its result. `None` if connections are disabled, the connection
-    /// failed recently, or `operation` didn't run.
+    /// failed recently, or `operation` has no result yet or didn't run.
     #[cfg(feature = "db")]
     fn with_connection<T>(
         &self,
@@ -946,13 +952,6 @@ impl WorkspaceServer {
             .and_then(|s| s.to_str())
             .is_some_and(|file_name| ConfigName::file_names().contains(&file_name))
     }
-}
-
-/// The catalog of a request that doesn't wait for the one of the database: always the same, so
-/// that the caches of the documents know it again.
-fn empty_snapshot() -> Arc<Snapshot> {
-    static EMPTY: LazyLock<Arc<Snapshot>> = LazyLock::new(Arc::default);
-    Arc::clone(&EMPTY)
 }
 
 /// Check whether a file is a migration up to `migrations.after`. Both versions are read in the
@@ -1142,7 +1141,6 @@ impl Workspace for WorkspaceServer {
         };
 
         let mut actions = Vec::new();
-        let mut provisional = false;
         if let Some(settings) = &settings {
             // Editors request code actions whenever the cursor moves. Without a rule selection,
             // this is the analysis that the diagnostics of the last edit cached.
@@ -1154,7 +1152,6 @@ impl Workspace for WorkspaceServer {
                 doc,
                 &AnalysisRequest::all(&params.only, &params.skip, &should_stop, now),
             ) {
-                provisional = analysis.is_provisional();
                 // Only the diagnostics at the cursor, before the suppressions look at them.
                 let suppressions = analysis.suppressions(doc);
                 actions.extend(code_actions::lint::lint_actions(
@@ -1201,10 +1198,7 @@ impl Workspace for WorkspaceServer {
         ));
 
         self.charge_document_caches(&params.path, doc);
-        Ok(CodeActionsResult {
-            actions,
-            provisional,
-        })
+        Ok(CodeActionsResult { actions })
     }
 
     #[ignored_path(project=params.project_key, path=&params.path)]
@@ -1355,8 +1349,14 @@ impl Workspace for WorkspaceServer {
         };
 
         let mut result = result?;
-        // Diagnostics, completions and hover should see the objects the statement created.
-        if result.error.is_none() && execution::may_change_schema(&ast) {
+        // Diagnostics, completions and hover should see the objects the statement created, also if it
+        // failed after it committed them.
+        let schema_may_have_changed = if result.error.is_none() {
+            execution::may_change_schema(&ast)
+        } else {
+            execution::can_commit_partway(&ast)
+        };
+        if schema_may_have_changed {
             let key = ConnectionKey::from(&db);
             let now = self.now();
             self.step(
@@ -1717,19 +1717,38 @@ impl Workspace for WorkspaceServer {
     ) -> Result<CheckDatabaseConnectionResult, WorkspaceError> {
         let now = self.now();
         let all_settings = self.settings();
-        // A file uses the settings of one configuration file.
-        let settings_of_path = params.path.as_ref().map(|path| {
-            all_settings
-                .get_settings_for_path(params.project_key, path.as_path())
-                .map(|settings| settings.settings())
-        });
+        // The settings of the configuration files that the paths use, or `None` for all of them.
+        let paths_count = params.paths.as_ref().map_or(0, Vec::len);
+        let used_settings: Option<HashSet<*const Settings>> = if params.path.is_none()
+            && params.paths.is_none()
+        {
+            None
+        } else if paths_count > CONNECTION_CHECK_PATHS_MAX {
+            tracing::warn!(
+                "Checking every database of the project: the connection check got more than {CONNECTION_CHECK_PATHS_MAX} paths."
+            );
+            None
+        } else {
+            Some(
+                params
+                    .path
+                    .iter()
+                    .chain(params.paths.iter().flatten())
+                    .filter_map(|path| {
+                        all_settings.get_settings_for_path(params.project_key, path.as_path())
+                    })
+                    .map(|settings| std::ptr::from_ref(settings.settings()))
+                    .collect(),
+            )
+        };
         // Every configuration file of the project can have its own database, so check each of
         // them once, with the folders that use it.
         let mut connections: Vec<(DatabaseSettings, Vec<PathBuf>)> = Vec::new();
         let mut errors = Vec::new();
         for (folder, settings) in all_settings.get_all_settings(params.project_key) {
-            if settings_of_path
-                .is_some_and(|only| !only.is_some_and(|only| std::ptr::eq(only, settings)))
+            if used_settings
+                .as_ref()
+                .is_some_and(|used| !used.contains(&std::ptr::from_ref(settings)))
             {
                 continue;
             }
@@ -1865,16 +1884,9 @@ impl Workspace for WorkspaceServer {
             .settings_for(params.project_key, params.path.as_path())
             .map(|settings| settings.settings());
 
-        let (snapshot, provisional) = match self.request_catalog(settings, self.now(), false) {
-            // The catalog from before a schema change, or else the keywords and what the file
-            // creates, which don't need the database.
-            Err(error) if Self::is_catalog_loading(&error) => {
-                let outdated = settings.and_then(|settings| self.outdated_catalog(settings));
-                (Some(outdated.unwrap_or_else(empty_snapshot)), true)
-            }
-            snapshot => (snapshot?, false),
-        };
-        let Some(snapshot) = snapshot else {
+        let Some((snapshot, provisional)) =
+            self.request_catalog_or_outdated(settings, self.now(), false)?
+        else {
             tracing::debug!(
                 "No database connection or schema file available. Skipping completions."
             );
@@ -1960,7 +1972,8 @@ impl Workspace for WorkspaceServer {
                     .map(|settings| settings.db.search_path.as_slice())
                     .unwrap_or_default();
                 // The sizes come from the database, if hover can reach it: one small query for
-                // each table or schema it shows that isn't cached, see `relation_sizes`.
+                // each table or schema it shows that isn't cached, which hover waits for only
+                // shortly, see `relation_sizes`.
                 #[cfg(feature = "db")]
                 let database_sizes = settings.map(|settings| relation_sizes::DatabaseSizes {
                     workspace: self,

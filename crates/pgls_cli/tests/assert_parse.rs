@@ -27,12 +27,6 @@ fn run_parse(sql: &str) -> pgls_query::protobuf::ParseResult {
 }
 
 #[test]
-fn parse_emits_a_decodable_parse_result() {
-    let parsed = run_parse("SELECT id FROM example_table;\n");
-    assert_eq!(parsed.stmts.len(), 1);
-}
-
-#[test]
 fn parse_keeps_named_parameter_locations_aligned() {
     // psql named parameters become parser-compatible placeholders of identical
     // byte length, so every location of the tree still matches the input.

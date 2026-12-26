@@ -41,10 +41,6 @@ pub struct CodeActionsParams {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CodeActionsResult {
     pub actions: Vec<CodeAction>,
-    /// Whether the catalog of the database is still loading, so that the actions that need it are
-    /// missing, see [`crate::catalog_wait`].
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub provisional: bool,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

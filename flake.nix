@@ -8,11 +8,6 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # mbx (mr boxington), a build cache for Cargo: the shell runs `cargo` through it (shellHook below).
-    mbx = {
-      url = "github:jdx/mr-boxington/v2.4.0";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
   };
 
   outputs =
@@ -21,7 +16,6 @@
       nixpkgs,
       flake-utils,
       rust-overlay,
-      mbx,
     }:
     flake-utils.lib.eachDefaultSystem (
       system:
@@ -34,7 +28,49 @@
         # Read rust-toolchain.toml to get the exact Rust version
         rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
 
-        mbxPackage = mbx.packages.${system}.mbx;
+        # mbx (mr boxington), a build cache for Cargo: the shell runs `cargo` through it (shellHook below). From its
+        # release binaries: its flake builds it from source, which took four minutes of the first `nix develop`. The
+        # wrapper is the one of its flake (`postInstall`). After changing the version, update the hashes, which are
+        # the digests of the release's assets.
+        mbxVersion = "2.4.0";
+        mbxRelease =
+          {
+            x86_64-linux = {
+              target = "x86_64-unknown-linux-musl";
+              sha256 = "882ca1c8a2ffe9000ce98048bd4f38b08299a14b84130fb02b972e1b9abae1f5";
+            };
+            aarch64-linux = {
+              target = "aarch64-unknown-linux-musl";
+              sha256 = "4bbe93b9b5692f461a262c4559d3b3a7458593b125e8f15521793983bb4849f6";
+            };
+            aarch64-darwin = {
+              target = "aarch64-apple-darwin";
+              sha256 = "0e666dbad163e381c0be7e39170ed3bd8f132f284dfb064bcb0a68ecb6b975c8";
+            };
+          }
+          .${system};
+        mbxPackage = pkgs.stdenvNoCC.mkDerivation {
+          pname = "mbx";
+          version = mbxVersion;
+          src = pkgs.fetchurl {
+            url = "https://github.com/jdx/mr-boxington/releases/download/v${mbxVersion}/mbx-${mbxRelease.target}.tar.gz";
+            inherit (mbxRelease) sha256;
+          };
+          sourceRoot = ".";
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          # The binary stays as released: stripping would break the signature of the macOS one.
+          dontStrip = true;
+          installPhase = ''
+            runHook preInstall
+            install -Dm755 mbx "$out/bin/mbx"
+            makeWrapper "$out/bin/mbx" "$out/libexec/mbx/cargo" \
+              --set MBX_CARGO_SHIM_MODE 1 \
+              --set MBX_CARGO_SHIM_PATH "$out/libexec/mbx/cargo"
+            runHook postInstall
+          '';
+          doInstallCheck = true;
+          installCheckPhase = ''"$out/bin/mbx" --version | grep -F "${mbxVersion}"'';
+        };
 
         # Nightly toolchain for rustfmt (used by codegen)
         rustNightly = pkgs.rust-bin.nightly.latest.minimal.override {
@@ -47,18 +83,46 @@
           ln -s ${rustNightly}/bin/rustfmt $out/bin/rustfmt
         '';
 
-        # The tree-sitter CLI at the version CI uses (.tree-sitter-cli-version),
-        # built from crates.io since nixpkgs doesn't package every release.
-        # After changing the version, update both hashes.
-        treeSitterCli = pkgs.rustPlatform.buildRustPackage rec {
+        # The tree-sitter CLI at the version CI uses (.tree-sitter-cli-version), from its release binaries:
+        # nixpkgs doesn't package every release, and building it from crates.io took a minute and a half.
+        # After changing the version, update the hashes.
+        treeSitterCliRelease =
+          {
+            x86_64-linux = {
+              target = "linux-x64";
+              sha256 = "d01042f94ba3d6827ddc9788e235f75d8366431be42bdf90ade534d960c98b7d";
+            };
+            aarch64-linux = {
+              target = "linux-arm64";
+              sha256 = "404be5d54a4955571c4067c21d4699660eab3a534cefb0659341b207f7139ec5";
+            };
+            aarch64-darwin = {
+              target = "macos-arm64";
+              sha256 = "46cb97d9a2c52c94e22d9a76c2f1116156b8b61f98360e2a9cce05fcb197cd4d";
+            };
+          }
+          .${system};
+        treeSitterCli = pkgs.stdenv.mkDerivation rec {
           pname = "tree-sitter-cli";
           version = pkgs.lib.trim (builtins.readFile ./.tree-sitter-cli-version);
-          src = pkgs.fetchCrate {
-            inherit pname version;
-            hash = "sha256-rde/jA+oXtWbvpMTncMDbtqQHNEjZRiaIP63nheLUq0=";
+          src = pkgs.fetchurl {
+            url = "https://github.com/tree-sitter/tree-sitter/releases/download/v${version}/tree-sitter-${treeSitterCliRelease.target}.gz";
+            inherit (treeSitterCliRelease) sha256;
           };
-          cargoHash = "sha256-QgwMhNkLgnYSUJAdolOm3iSp3gOOm9iX+rIcIw44ZTU=";
-          doCheck = false;
+          dontUnpack = true;
+          dontStrip = true;
+          # The Linux binaries are linked against the system's glibc and libgcc.
+          nativeBuildInputs = pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.autoPatchelfHook;
+          buildInputs = pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.stdenv.cc.cc.lib;
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out/bin"
+            gunzip -c "$src" > "$out/bin/tree-sitter"
+            chmod 755 "$out/bin/tree-sitter"
+            runHook postInstall
+          '';
+          doInstallCheck = true;
+          installCheckPhase = ''"$out/bin/tree-sitter" --version | grep -F "${version}"'';
         };
 
         # Development dependencies

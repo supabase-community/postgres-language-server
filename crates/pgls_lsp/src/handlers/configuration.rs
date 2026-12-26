@@ -51,7 +51,7 @@ pub(crate) async fn did_change_configuration(
                 RemovedSetting::error_message(&params.settings, &error)
             );
             session.reload_workspace_settings().await;
-            session.send(Event::Refresh.into()).await;
+            session.send(Event::Refresh.into());
         }
     }
 }

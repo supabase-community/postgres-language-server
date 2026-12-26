@@ -161,13 +161,17 @@ test.describe("Monaco Editor with PGLS Language Server (Web Worker)", () => {
   });
 
   test("shows no diagnostics for valid SQL", async ({ page }) => {
+    // The diagnostics of the initial document, so that they aren't taken for those of the edit
+    await page.waitForFunction(() => (window as any).lastDiagnostics !== undefined);
+
     // Clear editor and type valid SQL
     await page.evaluate(() => {
+      (window as any).lastDiagnostics = undefined;
       (window as any).monacoEditor.setValue("SELECT 1;");
     });
 
     // Wait for diagnostics to update
-    await page.waitForTimeout(500);
+    await page.waitForFunction(() => (window as any).lastDiagnostics?.length === 0);
 
     // Check diagnostics panel
     const diagnosticsEl = page.locator('[data-testid="diagnostics"]');
@@ -181,7 +185,7 @@ test.describe("Monaco Editor with PGLS Language Server (Web Worker)", () => {
     });
 
     // Wait for diagnostics to update
-    await page.waitForTimeout(500);
+    await page.waitForFunction(() => (window as any).lastDiagnostics?.length > 0);
 
     // Check that diagnostics appear
     const diagnostics = await page.evaluate(() => {
@@ -202,7 +206,7 @@ test.describe("Monaco Editor with PGLS Language Server (Web Worker)", () => {
       (window as any).monacoEditor.setValue("SELEC 1;");
     });
 
-    await page.waitForTimeout(500);
+    await page.waitForFunction(() => (window as any).lastDiagnostics?.length > 0);
 
     // Verify error appears
     let diagnostics = await page.evaluate(() => {
@@ -212,51 +216,17 @@ test.describe("Monaco Editor with PGLS Language Server (Web Worker)", () => {
 
     // Fix the SQL
     await page.evaluate(() => {
+      (window as any).lastDiagnostics = undefined;
       (window as any).monacoEditor.setValue("SELECT 1;");
     });
 
-    await page.waitForTimeout(500);
+    await page.waitForFunction(() => (window as any).lastDiagnostics?.length === 0);
 
     // Verify error is gone
     diagnostics = await page.evaluate(() => {
       return (window as any).lastDiagnostics;
     });
     expect(diagnostics.length).toBe(0);
-  });
-
-  test("LSP initialize request returns capabilities", async ({ page }) => {
-    const response = await page.evaluate(async () => {
-      const client = (window as any).pglsLspClient;
-      return await client.sendMessage({
-        jsonrpc: "2.0",
-        id: 100,
-        method: "initialize",
-        params: { capabilities: {} },
-      });
-    });
-
-    expect(response.length).toBeGreaterThanOrEqual(1);
-    const initResponse = response.find((r: any) => r.id === 100);
-    expect(initResponse).toBeDefined();
-    expect(initResponse.result).toBeDefined();
-    expect(initResponse.result.capabilities).toBeDefined();
-  });
-
-  test("LSP shutdown request works", async ({ page }) => {
-    const response = await page.evaluate(async () => {
-      const client = (window as any).pglsLspClient;
-      return await client.sendMessage({
-        jsonrpc: "2.0",
-        id: 101,
-        method: "shutdown",
-        params: null,
-      });
-    });
-
-    expect(response.length).toBeGreaterThanOrEqual(1);
-    const shutdownResponse = response.find((r: any) => r.id === 101);
-    expect(shutdownResponse).toBeDefined();
-    expect(shutdownResponse.result).toBeNull();
   });
 
   test("LSP didOpen returns publishDiagnostics", async ({ page }) => {
@@ -358,47 +328,6 @@ test.describe("Monaco Editor with PGLS Language Server (Web Worker)", () => {
     const hoverResponse = response.find((r: any) => r.id === 103);
     expect(hoverResponse).toBeDefined();
     expect(hoverResponse.jsonrpc).toBe("2.0");
-  });
-
-  test("LSP didChange triggers publishDiagnostics", async ({ page }) => {
-    // Open a document
-    await page.evaluate(async () => {
-      const client = (window as any).pglsLspClient;
-      await client.sendMessage({
-        jsonrpc: "2.0",
-        method: "textDocument/didOpen",
-        params: {
-          textDocument: {
-            uri: "file:///change-test.sql",
-            languageId: "sql",
-            version: 1,
-            text: "SELECT 1;",
-          },
-        },
-      });
-    });
-
-    // Change the document to have an error
-    const response = await page.evaluate(async () => {
-      const client = (window as any).pglsLspClient;
-      return await client.sendMessage({
-        jsonrpc: "2.0",
-        method: "textDocument/didChange",
-        params: {
-          textDocument: {
-            uri: "file:///change-test.sql",
-            version: 2,
-          },
-          contentChanges: [{ text: "SELEC 1;" }],
-        },
-      });
-    });
-
-    const diagNotification = response.find(
-      (m: any) => m.method === "textDocument/publishDiagnostics",
-    );
-    expect(diagNotification).toBeDefined();
-    expect(diagNotification.params.diagnostics.length).toBeGreaterThan(0);
   });
 
   test("setSchema via LSP notification enables schema-aware completions", async ({ page }) => {

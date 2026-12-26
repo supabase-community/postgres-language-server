@@ -415,9 +415,13 @@ export interface PullDatabaseDiagnosticsParams {
 }
 export interface CheckDatabaseConnectionParams {
   /**
-   * The file whose database is checked: the one of the settings that apply to it. Without a path, the databases of the root settings and of every nested configuration file are.
+   * The file whose database is checked: the one of the settings that apply to it. Without a path and `paths`, the databases of the root settings and of every nested configuration file are.
    */
   path?: PgLSPath;
+  /**
+   * More files whose databases are checked, each database once. An empty list adds none. With more than 10,000 paths, every database of the project is checked.
+   */
+  paths?: PgLSPath[];
   /**
    * The project whose databases are checked.
    */
@@ -450,10 +454,6 @@ export interface CodeActionsParams {
 }
 export interface CodeActionsResult {
   actions: CodeAction[];
-  /**
-   * Whether the catalog of the database is still loading, so that the actions that need it are missing, see [`crate::catalog_wait`].
-   */
-  provisional: boolean;
 }
 export interface CodeAction {
   disabled_reason?: string;
@@ -572,7 +572,7 @@ export interface GetCompletionsParams {
 export interface CompletionsResult {
   items: CompletionItem[];
   /**
-   * Whether the catalog of the database is still loading, so that the items are those from before a schema change, or only the keywords and what the file itself creates, see [`crate::catalog_wait`].
+   * Whether these are from the catalog from before a schema change, because the new one is still loading, see [`crate::catalog_wait`].
    */
   provisional: boolean;
 }

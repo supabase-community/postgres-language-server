@@ -690,6 +690,7 @@ mod tests {
             .check_database_connection(CheckDatabaseConnectionParams {
                 project_key,
                 path: Some(path.clone()),
+                paths: None,
             })
             .unwrap();
         client

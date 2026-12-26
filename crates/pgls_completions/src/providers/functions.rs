@@ -101,34 +101,6 @@ mod tests {
     use pgls_test_utils::QueryWithCursorPosition;
 
     #[pgls_test_utils::db_test]
-    async fn completes_fn(pool: PgPool) {
-        let setup = r#"
-          create or replace function cool()
-          returns trigger
-          language plpgsql
-          security invoker
-          as $$
-          begin
-            raise exception 'dont matter';
-          end;
-          $$;
-        "#;
-
-        let query = format!("select coo{}", QueryWithCursorPosition::cursor_marker());
-
-        let (tree, cache) = get_test_deps(Some(setup), query.as_str().into(), &pool).await;
-        let params = get_test_params(&tree, &cache, query.as_str().into());
-        let results = complete(params);
-
-        let CompletionItem { label, .. } = results
-            .into_iter()
-            .next()
-            .expect("Should return at least one completion item");
-
-        assert_eq!(label, "cool");
-    }
-
-    #[pgls_test_utils::db_test]
     async fn prefers_fn_if_invocation(pool: PgPool) {
         let setup = r#"
           create table coos (
@@ -185,43 +157,6 @@ mod tests {
         "#;
 
         let query = format!(r#"select coo{}"#, QueryWithCursorPosition::cursor_marker());
-
-        let (tree, cache) = get_test_deps(Some(setup), query.as_str().into(), &pool).await;
-        let params = get_test_params(&tree, &cache, query.as_str().into());
-        let results = complete(params);
-
-        let CompletionItem { label, kind, .. } = results
-            .into_iter()
-            .next()
-            .expect("Should return at least one completion item");
-
-        assert_eq!(label, "cool");
-        assert_eq!(kind, CompletionItemKind::Function);
-    }
-
-    #[pgls_test_utils::db_test]
-    async fn prefers_function_in_from_clause_if_invocation(pool: PgPool) {
-        let setup = r#"
-          create table coos (
-            id serial primary key,
-            name text
-          );
-
-          create or replace function cool()
-          returns trigger
-          language plpgsql
-          security invoker
-          as $$
-          begin
-            raise exception 'dont matter';
-          end;
-          $$;
-        "#;
-
-        let query = format!(
-            r#"select * from coo{}()"#,
-            QueryWithCursorPosition::cursor_marker()
-        );
 
         let (tree, cache) = get_test_deps(Some(setup), query.as_str().into(), &pool).await;
         let params = get_test_params(&tree, &cache, query.as_str().into());

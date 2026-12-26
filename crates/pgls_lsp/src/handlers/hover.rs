@@ -25,7 +25,7 @@ pub(crate) fn on_hover(
         position: get_cursor_position(session, doc, position)?,
         generation: doc.generation,
     };
-    match catalog_wait::without_waiting(|| session.workspace.on_hover(params)) {
+    match catalog_wait::unless_outdated(|| session.workspace.on_hover(params)) {
         Ok(result) => {
             tracing::trace!("Found hover items: {:#?}", result);
 
@@ -52,10 +52,7 @@ pub(crate) fn on_hover(
             // Hover loads the schema of the database, which fails either because the database
             // can't be reached or because one of its queries fails, e.g. for a missing permission.
             WorkspaceError::DatabaseConnectionError(error) => {
-                let value = if error.is_loading() {
-                    session.load_catalog(&url);
-                    error.message().to_string()
-                } else if error.is_connection_failure() {
+                let value = if error.is_connection_failure() {
                     format!("Cannot connect to the database: {}", error.message())
                 } else {
                     format!("Cannot load the database schema: {}", error.message())

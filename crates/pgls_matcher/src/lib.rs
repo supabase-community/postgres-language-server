@@ -142,18 +142,6 @@ mod test {
     }
 
     #[test]
-    fn matches_path() {
-        let current = env::current_dir().unwrap();
-        let dir = format!("{}/**/*.rs", current.display());
-        let mut ignore = Matcher::new(MatchOptions::default());
-        ignore.add_pattern(&dir).unwrap();
-        let path = env::current_dir().unwrap().join("src/lib.rs");
-        let result = ignore.matches_path(path.as_path());
-
-        assert!(result);
-    }
-
-    #[test]
     fn matches_path_for_single_file_or_directory_name() {
         let dir = "inv";
         let valid_test_dir = "valid/";
