@@ -195,7 +195,12 @@ mod tests {
     fn completes_in_random_text() {
         const TEXTS: usize = 150;
         const PIECES: &[&str] = &[
-            "é.", "数.", "😀.", "au.", "us.a", "é",
+            "é.",
+            "数.",
+            "😀.",
+            "au.",
+            "us.a",
+            "é",
             "数",
             "😀",
             "größe",
@@ -241,6 +246,12 @@ mod tests {
         .expect("a catalog");
         // Names that match what is typed, with characters of several bytes.
         snapshot.functions.truncate(50);
+        let public = snapshot.schemas.first().expect("a schema").clone();
+        for name in ["é_app", "数_app", "😀_app", "auth", "us_app"] {
+            let mut schema = public.clone();
+            schema.name = name.to_owned();
+            snapshot.schemas.push(schema);
+        }
         for (table, name) in snapshot
             .tables
             .iter_mut()
