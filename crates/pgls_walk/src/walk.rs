@@ -54,6 +54,15 @@ pub const STOP_CHECK_INTERVAL: usize = 64;
 /// The state of a walk before a top-level statement: the catalog and the session after the
 /// statements before it. It only depends on the text before the statement, the section the
 /// statement is in, and the parameters of the walk other than the statements.
+///
+/// That also holds after statements that look at the statements after them, see
+/// [`crate::Lookahead`]. Only two things of the walk itself do: the row and the transition tables
+/// of the triggers of a PL/pgSQL trigger function ([`AnalysedFileContext::begin_body`]), and the
+/// findings of a statement of a PL/pgSQL function body ([`AnalysedFileContext::resolution`]). They
+/// end up in the references, the findings and the output of the statements of the body, and the
+/// output only in the catalog that the later statements of the body see, which is dropped after
+/// the body. The state takes nothing of a PL/pgSQL function body but its text, and a `DO` block
+/// neither has triggers nor looks ahead. What the rules look at doesn't change the state.
 #[derive(Clone)]
 pub struct WalkState {
     at: TextSize,
@@ -75,6 +84,37 @@ impl WalkState {
     /// The start of the statement before which the walk stopped.
     pub fn at(&self) -> TextSize {
         self.at
+    }
+
+    /// The whole state as text, which is the same for two walks over the same text before
+    /// [`Self::at`], for the self-checks of builds with debug assertions.
+    ///
+    /// Cost: see [`Catalog::debug_state`].
+    #[cfg(debug_assertions)]
+    pub fn debug_state(&self) -> String {
+        // No rest pattern, so that a new field has to be added here.
+        let Self {
+            at,
+            section_start,
+            catalog,
+            session,
+            up_catalog,
+            implicit_block,
+            catalog_functions: CatalogFunctions { names, body },
+        } = self;
+        let mut names: Vec<&String> = names.iter().collect();
+        names.sort_unstable();
+        format!(
+            "at {at:?}, section {section_start:?}, implicit block {implicit_block:?}\nfunctions {names:?} {body:?}\nsession {session:?}\n{}up {:?}",
+            catalog.debug_state(),
+            up_catalog.as_ref().map(Catalog::debug_state)
+        )
+    }
+
+    /// [`Catalog::debug_state`] of the catalog that the statement at [`Self::at`] sees.
+    #[cfg(debug_assertions)]
+    pub fn debug_catalog(&self) -> String {
+        self.catalog.debug_state()
     }
 
     /// Whether `sections` put the statement at [`Self::at`] in the section it was in when the
@@ -459,7 +499,7 @@ struct CatalogFunctions {
 }
 
 /// The statements so far of the body of a SQL function.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct FunctionBody {
     name: String,
     /// Whether a statement may change the catalog, or calls a function that may.
