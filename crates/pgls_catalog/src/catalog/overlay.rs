@@ -303,7 +303,8 @@ impl Catalog {
             .collect()
     }
 
-    /// Moves a relation to a new schema or name.
+    /// Moves a relation to a new schema or name. If the catalog doesn't know whether it exists,
+    /// like a foreign table of the database, the target becomes unknown.
     pub(super) fn move_relation(
         &mut self,
         range_var: &protobuf::RangeVar,
@@ -311,8 +312,26 @@ impl Catalog {
         new_name: Option<&str>,
         search_path: &[String],
     ) {
-        let Some(mut relation) = self.relation_of(range_var, search_path).found() else {
-            return;
+        let mut relation = match self.relation_of(range_var, search_path) {
+            Lookup::Found(relation) => relation,
+            Lookup::Missing => return,
+            Lookup::Unknown => {
+                let name = QualifiedName::of_range_var(range_var);
+                // It may be in any of the schemas that may have it.
+                let schemas: Vec<String> = match (new_schema, name.schema) {
+                    (Some(schema), _) | (None, Some(schema)) => vec![schema.to_owned()],
+                    (None, None) => super::relation_search_path(search_path)
+                        .filter(|schema| !self.relation_in(schema, name.name).is_missing())
+                        .collect(),
+                };
+                for schema in schemas {
+                    let target = key(&schema, new_name.unwrap_or(name.name));
+                    if self.relation_in(&target.0, &target.1).is_missing() {
+                        self.mark_relation_unknown(target);
+                    }
+                }
+                return;
+            }
         };
         let old_key = key(&relation.schema, &relation.name);
         if let Some(schema) = new_schema {
@@ -922,17 +941,31 @@ impl Catalog {
         self.functions.insert(key, entry);
     }
 
+    /// Whether at most one schema can hold the functions that `name` refers to.
+    fn is_only_schema_with_function(&self, name: QualifiedName, search_path: &[String]) -> bool {
+        name.schema.is_some()
+            || super::function_search_path(search_path)
+                .filter(|schema| !self.functions_in(schema, name.name).is_missing())
+                .nth(1)
+                .is_none()
+    }
+
     /// Removes the overload of `object` from its function set and returns it, if it can be
-    /// identified. If it can't, the function set becomes unknown.
+    /// identified. If it can't, the function set becomes unknown. If no overload has the
+    /// signature, Postgres rejects or skips the statement, and the function set stays.
     pub(super) fn take_function(
         &mut self,
         object: &protobuf::ObjectWithArgs,
         search_path: &[String],
-    ) -> Option<Arc<FunctionInfo>> {
-        let name = QualifiedName::of(&object.objname)?;
-        let key = self.function_key(name.schema, name.name, search_path)?;
+    ) -> Lookup<Arc<FunctionInfo>> {
+        let Some(name) = QualifiedName::of(&object.objname) else {
+            return Lookup::Unknown;
+        };
+        let Some(key) = self.function_key(name.schema, name.name, search_path) else {
+            return Lookup::Unknown;
+        };
         let Lookup::Found(mut overloads) = self.functions_in(&key.0, &key.1) else {
-            return None;
+            return Lookup::Unknown;
         };
 
         let arg_count = object.objargs.len();
@@ -964,6 +997,21 @@ impl Catalog {
                 _ => None,
             }
         });
+        if let Some(arguments) = &argument_types
+            && self.is_only_schema_with_function(name, search_path)
+            && overloads.iter().all(|overload| {
+                // The arguments that name a procedure or an aggregate can differ from its input
+                // types, e.g. include the output arguments of a procedure.
+                matches!(overload.kind, FunctionKind::Function | FunctionKind::Window)
+                    && overload
+                        .signature
+                        .as_ref()
+                        .and_then(FunctionSignature::input_types)
+                        .is_some_and(|types| !types.iter().copied().eq(arguments.iter()))
+            })
+        {
+            return Lookup::Missing;
+        }
         let position = if object.args_unspecified || overloads.len() == 1 {
             (overloads.len() == 1).then_some(0)
         } else if let Some(position) = typed_position {
@@ -989,7 +1037,7 @@ impl Catalog {
 
         let Some(position) = position else {
             self.functions.insert(key, Entry::Unknown);
-            return None;
+            return Lookup::Unknown;
         };
         let function = overloads.remove(position);
         let entry = if overloads.is_empty() {
@@ -998,7 +1046,7 @@ impl Catalog {
             Entry::defined(overloads)
         };
         self.functions.insert(key, entry);
-        Some(function)
+        Lookup::Found(function)
     }
 
     /// Moves a function to a new schema or name. If the function can't be identified, the
@@ -1012,7 +1060,8 @@ impl Catalog {
     ) {
         let function = self.take_function(object, search_path);
         match function {
-            Some(function) => {
+            Lookup::Missing => {}
+            Lookup::Found(function) => {
                 let mut function = Arc::unwrap_or_clone(function);
                 if let Some(schema) = new_schema {
                     function.schema = schema.to_owned();
@@ -1023,7 +1072,7 @@ impl Catalog {
                 function.origin = Origin::File;
                 self.add_function(function);
             }
-            None => {
+            Lookup::Unknown => {
                 let Some(name) = QualifiedName::of(&object.objname) else {
                     return;
                 };

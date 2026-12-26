@@ -23,9 +23,11 @@ pub(super) fn apply_rename_stmt(c: &mut Catalog, n: &RenameStmt, search_path: &[
         | ObjectType::ObjectSequence => {
             if let Some(range_var) = &n.relation {
                 // `ALTER TABLE` can rename indexes too.
-                if c.relation_of(range_var, search_path).found().is_some() {
+                let relation = c.relation_of(range_var, search_path);
+                if !relation.is_missing() {
                     c.move_relation(range_var, None, Some(&n.newname), search_path);
-                } else {
+                }
+                if relation.found().is_none() {
                     c.rename_index(range_var, &n.newname, search_path);
                 }
             }
