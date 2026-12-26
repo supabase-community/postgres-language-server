@@ -126,6 +126,8 @@ enum Load {
     /// A query failed on a working connection.
     QueryFailed,
     ConnectionFailed,
+    /// The server rejected the login.
+    LoginRejected,
 }
 
 impl Load {
@@ -150,6 +152,14 @@ impl Load {
                 Err(CatalogError::Unavailable),
                 Err(Self::connection_failure()),
             ),
+            Self::LoginRejected => {
+                let error = DatabaseConnectionError {
+                    message: "password authentication failed".to_string(),
+                    code: Some("28P01".to_string()),
+                    connection_failure: true,
+                };
+                (Err(CatalogError::Unavailable), Err(error))
+            }
         }
     }
 
@@ -342,8 +352,13 @@ impl World {
             match request.phase {
                 Phase::Checking => choices.push(Choice::Catalog(r)),
                 Phase::Loading { .. } => choices.extend(
-                    [Load::Loaded, Load::QueryFailed, Load::ConnectionFailed]
-                        .map(|load| Choice::Loaded(r, load)),
+                    [
+                        Load::Loaded,
+                        Load::QueryFailed,
+                        Load::ConnectionFailed,
+                        Load::LoginRejected,
+                    ]
+                    .map(|load| Choice::Loaded(r, load)),
                 ),
                 Phase::Waiting | Phase::Done => {}
             }
@@ -488,7 +503,7 @@ impl World {
         let mut request = None;
         for effect in effects {
             match effect {
-                Effect::DropConnection { .. } => self.pools = false,
+                Effect::DropConnection { .. } | Effect::ForgetPools { .. } => self.pools = false,
                 effect => {
                     assert!(request.is_none(), "two effects for a request");
                     request = Some(effect);

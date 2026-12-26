@@ -1,5 +1,11 @@
 use std::time::Duration;
 
+/// How long the workspace waits before it logs in again by itself after the server rejected the
+/// login. The same password is most likely rejected again, and servers ban an address after a few
+/// failed logins: Supabase after about three, and then it refuses the corrected password too.
+/// Corrected settings and `pgls.invalidateSnapshot` log in at once.
+pub(crate) const REJECTED_LOGIN_RETRY: Duration = Duration::from_secs(10 * 60);
+
 /// How long the workspace waits before it retries a database operation that failed: `initial`
 /// after the first failure, doubling with every failure in a row, up to `max`.
 ///
@@ -49,6 +55,16 @@ impl Backoff {
             attempts,
             delay,
             next_retry_at: now.saturating_add(delay),
+        }
+    }
+
+    /// The backoff after the server rejected a login at `now`. Another kind of failure after it
+    /// starts at the initial delay again.
+    pub(crate) fn after_rejected_login(now: Duration) -> Self {
+        Self {
+            attempts: 0,
+            delay: REJECTED_LOGIN_RETRY,
+            next_retry_at: now.saturating_add(REJECTED_LOGIN_RETRY),
         }
     }
 
