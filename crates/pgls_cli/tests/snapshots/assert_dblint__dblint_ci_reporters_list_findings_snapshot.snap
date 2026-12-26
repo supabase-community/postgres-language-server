@@ -1,0 +1,51 @@
+---
+source: crates/pgls_cli/tests/assert_dblint.rs
+expression: "normalize_junit_time(&outputs.join(\"\\n\"))"
+---
+status: success
+stdout:
+[
+  {
+    "description": "Table `public.no_pk_a` does not have a primary key",
+    "check_name": "splinter/performance/noPrimaryKey",
+    "fingerprint": "16110741864444023575",
+    "severity": "minor",
+    "location": {
+      "path": "",
+      "lines": {
+        "begin": 1
+      }
+    }
+  },
+  {
+    "description": "Table `public.no_pk_b` does not have a primary key",
+    "check_name": "splinter/performance/noPrimaryKey",
+    "fingerprint": "17365226204983283562",
+    "severity": "minor",
+    "location": {
+      "path": "",
+      "lines": {
+        "begin": 1
+      }
+    }
+  }
+]
+stderr:
+
+
+status: success
+stdout:
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="dblint" tests="2" failures="2" errors="0" time="<duration>">
+    <testsuite name="dblint" tests="1" disabled="0" errors="0" failures="1" package="org.pgls">
+        <testcase name="org.pgls.splinter.performance.noPrimaryKey">
+            <failure message="Table `public.no_pk_a` does not have a primary key">Table `public.no_pk_a` does not have a primary key</failure>
+        </testcase>
+    </testsuite>
+    <testsuite name="dblint" tests="1" disabled="0" errors="0" failures="1" package="org.pgls">
+        <testcase name="org.pgls.splinter.performance.noPrimaryKey">
+            <failure message="Table `public.no_pk_b` does not have a primary key">Table `public.no_pk_b` does not have a primary key</failure>
+        </testcase>
+    </testsuite>
+</testsuites>
+stderr:

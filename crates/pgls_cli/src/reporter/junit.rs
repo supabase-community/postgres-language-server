@@ -40,46 +40,53 @@ fn append_diagnostics(
         status.set_message(message.clone());
 
         let location = diagnostic.location();
+        let start = match (location.span, location.source_code) {
+            (Some(span), Some(source_code)) => Some(
+                SourceFile::new(source_code)
+                    .location(span.start())
+                    .map_err(CliDiagnostic::io_error)?,
+            ),
+            _ => None,
+        };
 
-        if let (Some(span), Some(source_code), Some(resource)) =
-            (location.span, location.source_code, location.resource)
-        {
-            let source = SourceFile::new(source_code);
-            let start = source
-                .location(span.start())
-                .map_err(CliDiagnostic::io_error)?;
-
-            status.set_description(format!(
+        status.set_description(match &start {
+            Some(start) => format!(
                 "line {row:?}, col {col:?}, {body}",
                 row = start.line_number.to_zero_indexed(),
                 col = start.column_number.to_zero_indexed(),
                 body = message
-            ));
-            let mut case = TestCase::new(
-                format!(
-                    "org.pgls.{}",
-                    diagnostic
-                        .category()
-                        .map(|c| c.name())
-                        .unwrap_or_default()
-                        .replace('/', ".")
-                ),
-                status,
+            ),
+            None => message,
+        });
+        let mut case = TestCase::new(
+            format!(
+                "org.pgls.{}",
+                diagnostic
+                    .category()
+                    .map(|c| c.name())
+                    .unwrap_or_default()
+                    .replace('/', ".")
+            ),
+            status,
+        );
+        if let Some(start) = start {
+            case.extra
+                .insert("line".into(), start.line_number.get().to_string().into());
+            case.extra.insert(
+                "column".into(),
+                start.column_number.get().to_string().into(),
             );
-
-            if let Resource::File(path) = resource {
-                let mut test_suite = TestSuite::new(path);
-                case.extra
-                    .insert("line".into(), start.line_number.get().to_string().into());
-                case.extra.insert(
-                    "column".into(),
-                    start.column_number.get().to_string().into(),
-                );
-                test_suite.extra.insert("package".into(), "org.pgls".into());
-                test_suite.add_test_case(case);
-                report.add_test_suite(test_suite);
-            }
         }
+
+        // A diagnostic without a file, like a finding of `dblint` or a failed database
+        // connection, is in the suite of the command.
+        let mut test_suite = match location.resource {
+            Some(Resource::File(path)) => TestSuite::new(path),
+            _ => TestSuite::new(report.name.clone()),
+        };
+        test_suite.extra.insert("package".into(), "org.pgls".into());
+        test_suite.add_test_case(case);
+        report.add_test_suite(test_suite);
     }
 
     Ok(())
