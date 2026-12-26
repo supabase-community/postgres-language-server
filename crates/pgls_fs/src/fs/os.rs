@@ -495,10 +495,13 @@ fn follow_link<'scope>(
     found: &Arc<Found<'scope>>,
     link: Entry,
 ) {
-    if !ctx.can_handle(&PgLSPath::new(&link.path)) || !ctx.interner().intern_path(link.real_path) {
+    if !ctx.can_handle(&PgLSPath::new(&link.path))
+        || !ctx.interner().intern_path(link.real_path.clone())
+    {
         return;
     }
-    let file_type = match link.path.metadata() {
+    // By its real path: Windows applies the `..` of a relative link to the path as it is written.
+    let file_type = match link.real_path.metadata() {
         Ok(meta) => meta.file_type(),
         Err(err) => {
             let path = link.path.to_string_lossy().to_string();
@@ -514,7 +517,7 @@ fn follow_link<'scope>(
             return;
         }
     };
-    let real_path = fs.real_path(&link.path);
+    let real_path = fs.real_path(&link.real_path);
     let is_dir = file_type.is_dir();
     if is_dir && !ctx.interner().intern_path(real_path.clone()) {
         return;
