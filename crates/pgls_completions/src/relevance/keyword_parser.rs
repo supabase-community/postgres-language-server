@@ -34,6 +34,13 @@ use crate::providers::helper::word_at_cursor;
 /// only tells of the error in its log, which costs more than parsing the rest of a shorter text.
 const LOGGED_BYTES_MIN: usize = 100;
 
+/// How many versions of its stack [`ParseLog`] follows from one step to the next. tree-sitter keeps
+/// 6, and a few more within a step.
+const VERSIONS_MAX: usize = 16;
+
+/// The state in which tree-sitter starts to parse.
+const START_STATE: u16 = 1;
+
 /// The most keywords that a state of the grammar reads, except for the one of the error recovery,
 /// which reads all. A test checks it.
 const STATE_KEYWORDS_MAX: usize = 111;
@@ -314,10 +321,10 @@ impl Accepted {
         accepted
     }
 
-    /// `Unknown` if the log has no states, or says neither that the parser reached the end nor
+    /// `Unknown` if the log has no states or isn't trusted, or says neither that the parser reached the end nor
     /// that it failed before.
     fn from_log(log: &ParseLog) -> Self {
-        if !log.understood {
+        if !log.understood || log.garbled {
             Self::Unknown
         } else if log.reached_end() {
             Self::in_states(&log.states)
@@ -369,12 +376,10 @@ fn keyword_of_symbol(symbol: &str) -> Option<&str> {
 
 /// What the log of a parse says about its states and errors, which the tree doesn't.
 ///
-/// The messages aren't an API of tree-sitter. If an upgrade rewords one of them, more keywords are
-/// parsed or parses stop later, but no keyword gets lost:
-///
-/// - `process`: no states are known, so every keyword is parsed.
-/// - `lexed_lookahead sym:end` or `accept`: the position also tells that the end is reached.
-/// - `resume`: no parse stops early, and the states of the recovery are added to the others.
+/// The messages aren't an API of tree-sitter, so its version is pinned in `Cargo.toml`, and a log
+/// that isn't like that of this version isn't trusted, see [`Self::add`]: then no parse stops
+/// early and every keyword is parsed, which is slower and offers the same keywords. Whatever the
+/// log says, no keyword is added, since each one offered was parsed.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ParseLog {
     /// The states in which the parser is at `position`, the furthest one so far.
@@ -382,6 +387,8 @@ struct ParseLog {
     position: (usize, usize),
     /// Where the last token of the text ends at the latest.
     end: (usize, usize),
+    /// Where the text ends.
+    text_end: (usize, usize),
     /// Whether the parser read the end of the text as a token.
     lexed_end: bool,
     /// Whether the parser finished a tree.
@@ -394,13 +401,43 @@ struct ParseLog {
     resumed: bool,
     /// Whether the log had a state at all.
     understood: bool,
+    /// Whether a message isn't one of this version of tree-sitter, or out of place.
+    garbled: bool,
+    /// The last `process` message.
+    step: Step,
+    /// Whether its step can go on.
+    in_step: bool,
+    /// Whether the lexer skipped a character in it, and so moved on from its position.
+    skipped: bool,
+    /// Whether the parser reused a node of the old tree in it, or broke one apart. Then the log
+    /// doesn't tell the state it goes to.
+    reused: bool,
+    /// The state that the next step of each version has to be in, where the log tells it.
+    next_states: Vec<Option<u16>>,
+    /// Whether a version of the stack went on since then.
+    went_on: bool,
+    /// Whether a version of the stack got stuck since the last step of the first one.
+    stuck: bool,
+}
+
+/// `process version:0, version_count:1, state:12, row:0, col:7`: the parser goes on with a version
+/// of its stack.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Step {
+    version: usize,
+    version_count: usize,
+    state: u16,
+    position: (usize, usize),
 }
 
 impl ParseLog {
     fn of(text: &str) -> Self {
         let end = point_at(text, text.trim_end().len());
+        let text_end = point_at(text, text.len());
         Self {
             end: (end.row, end.column),
+            text_end: (text_end.row, text_end.column),
+            next_states: vec![Some(START_STATE)],
             ..Self::default()
         }
     }
@@ -412,47 +449,150 @@ impl ParseLog {
 
     /// Whether the parser got stuck before the end, so that the tree has an error for certain.
     fn failed(&self) -> bool {
-        self.resumed && !self.reached_end()
+        self.resumed && !self.garbled && !self.reached_end()
     }
 
-    /// Reads a message, see the `LOG` calls in tree-sitter's `parser.c`.
+    /// Reads a message, see the `LOG` calls in tree-sitter's [`parser.c`].
+    ///
+    /// The parser takes a [step] with each version of its stack in turn: a `process` message with
+    /// its state, then what it reads and reduces, and at most one message that ends the step. One
+    /// of these without a step before it means that a `process` message, and a state, is missing.
+    /// The numbers are checked where the log has them twice.
+    ///
+    /// [`parser.c`]: https://github.com/tree-sitter/tree-sitter/blob/v0.27.2/lib/src/parser.c
+    /// [step]: https://github.com/tree-sitter/tree-sitter/blob/v0.27.2/lib/src/parser.c#L1598
     fn add(&mut self, message: &str) {
         // From there on, the parser recovers from an error.
         if self.resumed {
             return;
         }
-        if let Some(process) = message.strip_prefix("process ") {
-            let Some((state, position)) = parse_process(process) else {
-                return;
-            };
-            self.understood = true;
-            if position > self.position {
-                self.position = position;
-                self.states.clear();
+        let kind = message.split([' ', ':']).next().unwrap_or_default();
+        match kind {
+            "process" => {
+                let Some(step) = parse_process(message) else {
+                    self.garbled = true;
+                    return;
+                };
+                // The last step ended without a message, so its version is gone and the numbers
+                // of the others change.
+                if self.in_step {
+                    self.next_states.clear();
+                }
+                let expected = self
+                    .next_states
+                    .get_mut(step.version)
+                    .and_then(Option::take);
+                self.garbled |= expected.is_some_and(|state| state != step.state);
+                self.garbled |= step.position > self.text_end;
+                if step.version == 0 {
+                    self.stuck = false;
+                    self.went_on = false;
+                }
+                self.understood = true;
+                self.step = step;
+                self.in_step = true;
+                self.skipped = false;
+                self.reused = false;
+                if step.position > self.position {
+                    self.position = step.position;
+                    self.states.clear();
+                }
+                if step.position == self.position && !self.states.contains(&step.state) {
+                    self.states.push(step.state);
+                }
             }
-            if position == self.position && !self.states.contains(&state) {
-                self.states.push(state);
+            "shift" | "shift_extra" | "accept" | "detect_error" => {
+                self.garbled |= !self.in_step;
+                self.in_step = false;
+                self.accepted |= kind == "accept";
+                self.stuck |= kind == "detect_error";
+                let next_state = match kind {
+                    _ if self.reused => None,
+                    "shift" => message
+                        .strip_prefix("shift state:")
+                        .and_then(|state| state.parse().ok()),
+                    "shift_extra" => Some(self.step.state),
+                    _ => None,
+                };
+                self.went_on |= kind.starts_with("shift");
+                if self.step.version < VERSIONS_MAX {
+                    if self.next_states.len() <= self.step.version {
+                        self.next_states.resize(self.step.version + 1, None);
+                    }
+                    self.next_states[self.step.version] = next_state;
+                }
             }
-        } else if message.starts_with("lexed_lookahead sym:end,") {
-            self.lexed_end = true;
-        } else if message == "accept" {
-            self.accepted = true;
-        } else if message.starts_with("resume ") {
-            self.resumed = true;
+            "lexed_lookahead"
+            | "no_lookahead_after_non_terminal_extra"
+            | "ignore_empty_external_token"
+            | "reduce"
+            | "switch"
+            | "aborting" => {
+                self.garbled |= !self.in_step;
+                self.lexed_end |= message.starts_with("lexed_lookahead sym:end,");
+            }
+            "lex_external" | "lex_internal" => {
+                let here = parse_lex(message) == Some(self.step.position);
+                self.garbled |= !self.in_step || !(here || self.skipped);
+            }
+            "skip_unrecognized_character" => {
+                self.garbled |= !self.in_step;
+                self.skipped = true;
+            }
+            // Only if all versions are stuck, after a step of the last one.
+            "resume" => {
+                self.garbled |= !self.stuck
+                    || self.went_on
+                    || self.step.version.checked_add(1) != Some(self.step.version_count);
+                self.resumed = true;
+            }
+            "new_parse"
+            | "parse_after_edit"
+            | "different_included_range"
+            | "before_reusable_node"
+            | "past_reusable_node"
+            | "reusable_node_has_different_external_scanner_state"
+            | "cant_reuse_node"
+            | "cant_reuse_node_has_changes"
+            | "cant_reuse_node_is_error"
+            | "cant_reuse_node_is_missing"
+            | "cant_reuse_node_is_fragile"
+            | "cant_reuse_node_contains_different_included_range"
+            | "state_mismatch"
+            | "select_smaller_error"
+            | "select_higher_precedence"
+            | "select_earlier"
+            | "select_existing"
+            | "done" => {}
+            "reuse_node" | "breakdown_top_of_stack" => {
+                self.garbled |= !self.in_step;
+                self.reused = true;
+            }
+            // Versions were merged, swapped or dropped.
+            "condense" => self.next_states.clear(),
+            _ => self.garbled = true,
         }
     }
 }
 
-/// The state and the row and column of `version:0, version_count:1, state:12, row:0, col:7`.
-fn parse_process(message: &str) -> Option<(u16, (usize, usize))> {
-    let mut fields = message
-        .split(", ")
-        .filter_map(|field| field.split_once(':'));
-    let mut field = |name: &str| fields.find(|(n, _)| *n == name).map(|(_, value)| value);
-    let state = field("state")?.parse().ok()?;
-    let row = field("row")?.parse().ok()?;
-    let col = field("col")?.parse().ok()?;
-    Some((state, (row, col)))
+/// Reads a `process` message, if it is exactly like the one at [`Step`].
+fn parse_process(message: &str) -> Option<Step> {
+    let mut fields = message.strip_prefix("process ")?.split(", ");
+    let mut field = |name: &str| fields.next()?.strip_prefix(name)?.strip_prefix(':');
+    let step = Step {
+        version: field("version")?.parse().ok()?,
+        version_count: field("version_count")?.parse().ok()?,
+        state: field("state")?.parse().ok()?,
+        position: (field("row")?.parse().ok()?, field("col")?.parse().ok()?),
+    };
+    fields.next().is_none().then_some(step)
+}
+
+/// The row and column of `lex_internal state:3, row:0, column:7`.
+fn parse_lex(message: &str) -> Option<(usize, usize)> {
+    let (_, position) = message.split_once(", row:")?;
+    let (row, column) = position.split_once(", column:")?;
+    Some((row.parse().ok()?, column.parse().ok()?))
 }
 
 /// The row and the byte column of `byte` in `text`. Rows end at `\n` only, as in tree-sitter.
@@ -471,6 +611,8 @@ fn point_at(text: &str, byte: usize) -> Point {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use pgls_treesitter::goto_node_at_position;
     use pgls_treesitter::{TreeSitterContextParams, context::TreesitterContext};
     use tree_sitter::{InputEdit, Parser, Tree};
@@ -599,6 +741,20 @@ mod tests {
                 continue;
             };
             parses_max = parses_max.max(check(sql, *cursor));
+            // With characters of 2 to 4 bytes in its words.
+            let mixed: String = sql
+                .char_indices()
+                .map(|(at, c)| match at % 9 {
+                    3 if c.is_ascii_lowercase() => 'é',
+                    5 if c.is_ascii_lowercase() => '日',
+                    7 if c.is_ascii_lowercase() => '😀',
+                    _ => c,
+                })
+                .collect();
+            let words = sql[..*cursor].chars().count();
+            if let Some((mixed_cursor, _)) = mixed.char_indices().nth(words) {
+                parses_max = parses_max.max(check(&mixed, mixed_cursor));
+            }
             // The user is typing the statement: nothing follows.
             parses_max = parses_max.max(check(&format!("{}x", &sql[..*cursor]), *cursor));
             // The end of a word right before punctuation, and after that.
@@ -658,6 +814,10 @@ mod tests {
             expected.add(&message);
         }
         assert_eq!(log, expected, "{text:?}");
+        assert!(
+            !log.garbled,
+            "tree-sitter logs its parse differently: {text:?}"
+        );
         assert_eq!(tree.is_none(), log.failed(), "{text:?}");
         if let Some(tree) = tree {
             assert_eq!(
@@ -687,82 +847,107 @@ mod tests {
         }
     }
 
+    const PIECES: &[&str] = &[
+        "é",
+        "€",
+        "😀",
+        "ü",
+        "日本",
+        "🦀🦀",
+        "x",
+        "a1",
+        " ",
+        " ",
+        " ",
+        "\n",
+        "\t",
+        ")",
+        "(",
+        "'",
+        "\"",
+        "$$",
+        "$é$",
+        ";",
+        ",",
+        ".",
+        "::",
+        "--",
+        "/*",
+        "*/",
+        "\\",
+        "=",
+        "1",
+        "1.",
+        "select ",
+        "from ",
+        "where ",
+        "insert into ",
+        "values ",
+        "create table ",
+        "int ",
+        "create function f() returns int as ",
+        "begin ",
+        "end",
+        "primary key",
+        "as ",
+        "and ",
+    ];
+
+    /// SQL that the grammar reads up to its end, with characters of 1 to 4 bytes.
+    const SQL: &[&str] = &[
+        "select u.é, count(*) as \"数\" from users u join t on t.id = u.id where u.a > 1 and ",
+        "select a, (select max(b) from t2 where t2.a = t.a) from t group by a order by b desc ",
+        "insert into t (id, größe) values (1, '😀'), (2, null) on conflict (id) do update set a = ",
+        "create table t (id bigint primary key, a text not null default '€', check (a <> '')) ",
+        "create or replace function f(a int, b text default '日本') returns int language sql as $$ ",
+        "grant select, update on table a.b to bob; revoke usage on schema s from ",
+        "with x as (select 1 as a) update t set a = x.a from x where t.id between 1 and ",
+        "alter table only t add column b numeric(10, 2), drop column if exists c cascade ",
+        "merge into t using s on t.a = s.a when matched and s.b then update set b = 1 when not ",
+        "create index concurrently i on t using gin (a, lower(b)) where a is not null ",
+    ];
+
+    /// splitmix64
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, end: usize) -> usize {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            usize::try_from((z ^ (z >> 31)) % end as u64).expect("small")
+        }
+
+        /// Text of up to 24 [`PIECES`].
+        fn text(&mut self) -> String {
+            (0..1 + self.below(24))
+                .map(|_| PIECES[self.below(PIECES.len())])
+                .collect()
+        }
+    }
+
     /// Random text with characters of 1 to 4 bytes, up to every position and with a keyword at
     /// it, from scratch and with the tree of the text. `PGLS_KEYWORD_PARSER_CASES` sets how many
     /// parses to check, and `PGLS_KEYWORD_PARSER_SEED` the random text.
     #[test]
     fn stops_at_errors_in_random_text() {
-        const PIECES: &[&str] = &[
-            "é",
-            "€",
-            "😀",
-            "ü",
-            "日本",
-            "🦀🦀",
-            "x",
-            "a1",
-            " ",
-            " ",
-            " ",
-            "\n",
-            "\t",
-            ")",
-            "(",
-            "'",
-            "\"",
-            "$$",
-            "$é$",
-            ";",
-            ",",
-            ".",
-            "::",
-            "--",
-            "/*",
-            "*/",
-            "\\",
-            "=",
-            "1",
-            "1.",
-            "select ",
-            "from ",
-            "where ",
-            "insert into ",
-            "values ",
-            "create table ",
-            "int ",
-            "create function f() returns int as ",
-            "begin ",
-            "end",
-            "primary key",
-            "as ",
-            "and ",
-        ];
         let setting = |name: &str, default: u64| {
             std::env::var(name).map_or(default, |value| value.parse().expect("a number"))
         };
         let cases = setting("PGLS_KEYWORD_PARSER_CASES", 4_000);
-        let mut state = setting("PGLS_KEYWORD_PARSER_SEED", 1);
-        // splitmix64
-        let mut random = |below: usize| {
-            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            usize::try_from((z ^ (z >> 31)) % below as u64).expect("small")
-        };
+        let mut random = Random(setting("PGLS_KEYWORD_PARSER_SEED", 1));
 
         let mut checked = 0;
         while checked < cases {
-            let text: String = (0..1 + random(24))
-                .map(|_| PIECES[random(PIECES.len())])
-                .collect();
+            let text = random.text();
             let tree = parse(&text);
             for (at, _) in text.char_indices().chain([(text.len(), ' ')]) {
                 let (before, after) = text.split_at(at);
                 check_parse_until_error(before, None);
 
                 let word = after.len() - after.trim_start_matches(is_word).len();
-                let keyword = ALL_KEYWORDS[random(ALL_KEYWORDS.len())].name;
+                let keyword = ALL_KEYWORDS[random.below(ALL_KEYWORDS.len())].name;
                 let replaced = format!("{before}{keyword}{}", &after[word..]);
                 let mut edited = tree.clone();
                 edited.edit(&InputEdit {
@@ -883,6 +1068,97 @@ mod tests {
         let mut log = ParseLog::of("select 1");
         log.add("process version:0, version_count:1, state:1, row:0, col:0");
         assert_eq!(Accepted::from_log(&log), Accepted::Unknown);
+    }
+
+    /// `line` with one of its digits, if any, changed to another.
+    fn other_digit(line: &str, random: &mut Random) -> String {
+        let digits: Vec<usize> = line
+            .match_indices(|c: char| c.is_ascii_digit())
+            .map(|(at, _)| at)
+            .collect();
+        let mut line = line.to_owned();
+        if !digits.is_empty() {
+            let at = digits[random.below(digits.len())];
+            line.replace_range(at..=at, &random.below(10).to_string());
+        }
+        line
+    }
+
+    /// A log with any one line lost, repeated, reworded, cut off or swapped with the one before
+    /// it loses no keyword: the reader doesn't trust it, or knows the same from another line. A
+    /// changed digit or a line moved elsewhere can go unnoticed where the log says something only
+    /// once, for about one log in 50,000. None of them adds a keyword, since each one offered is
+    /// parsed. `PGLS_KEYWORD_PARSER_CASES` sets how many logs to check.
+    #[test]
+    fn a_damaged_log_loses_no_keyword() {
+        let cases = std::env::var("PGLS_KEYWORD_PARSER_CASES")
+            .map_or(100_000, |cases| cases.parse().expect("a number"));
+        let mut random = Random(7);
+        let mut checked = 0;
+        let mut lost = BTreeMap::<String, (usize, String)>::new();
+        while checked < cases {
+            // Text that mostly fails soon, and SQL up to some position, which mostly doesn't.
+            let text = if random.below(4) == 0 {
+                random.text()
+            } else {
+                let sql = SQL[random.below(SQL.len())];
+                let end = random.below(sql.len() + 1);
+                sql[..sql.floor_char_boundary(end)].to_owned()
+            };
+            let messages = messages(&text);
+            let read = |messages: &[String]| {
+                let mut log = ParseLog::of(&text);
+                messages.iter().for_each(|message| log.add(message));
+                Accepted::from_log(&log)
+            };
+            let Accepted::Only(expected) = read(&messages) else {
+                panic!("the log isn't trusted: {text:?}");
+            };
+            for (at, line) in messages.iter().enumerate() {
+                let cut = line.floor_char_boundary(random.below(line.len()));
+                let replaced = [
+                    ("dropped", vec![]),
+                    ("repeated", vec![line.clone(), line.clone()]),
+                    ("reworded", vec![format!("re{line}")]),
+                    ("cut off", vec![line[..cut].to_owned()]),
+                    ("miscounted", vec![other_digit(line, &mut random)]),
+                ];
+                let mut damages = Vec::new();
+                for (damage, lines) in replaced {
+                    let mut damaged = messages.clone();
+                    damaged.splice(at..=at, lines);
+                    damages.push((damage, damaged));
+                }
+                let mut swapped = messages.clone();
+                swapped.swap(at, at.saturating_sub(1));
+                damages.push(("swapped", swapped));
+                let mut moved = messages.clone();
+                let taken = moved.remove(at);
+                moved.insert(random.below(messages.len()), taken);
+                damages.push(("moved", moved));
+
+                for (damage, damaged) in damages {
+                    checked += 1;
+                    if let Accepted::Only(accepted) = read(&damaged)
+                        && !expected.is_subset(&accepted)
+                    {
+                        let kind = line.split([' ', ':']).next().unwrap_or_default();
+                        let entry = lost.entry(format!("{damage} {kind}")).or_default();
+                        entry.0 += 1;
+                        entry.1 = format!("{line} in {text:?}");
+                    }
+                }
+            }
+        }
+        let (unnoticed, lost): (Vec<_>, Vec<_>) = lost.into_iter().partition(|(damage, _)| {
+            damage.starts_with("miscounted") || damage.starts_with("moved")
+        });
+        assert!(lost.is_empty(), "of {checked} logs: {lost:#?}");
+        let count: usize = unnoticed.iter().map(|(_, (count, _))| count).sum();
+        assert!(
+            count <= checked / 10_000,
+            "of {checked} logs: {unnoticed:#?}"
+        );
     }
 
     /// The grammar reads few keywords in any of its states, which bounds the parses.
