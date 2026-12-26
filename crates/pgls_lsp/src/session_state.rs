@@ -410,28 +410,10 @@ impl Analyse {
 }
 
 /// Tells the diagnostics of two runs apart without keeping them: a hash of what the client gets.
-fn fingerprint(diagnostics: &[lsp::Diagnostic]) -> u64 {
-    struct HashWriter(FxHasher);
-
-    impl std::io::Write for HashWriter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.write(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut writer = std::io::BufWriter::new(HashWriter(FxHasher::default()));
-    if let Err(err) = serde_json::to_writer(&mut writer, diagnostics) {
-        error!("failed to hash diagnostics: {err}");
-    }
-    match writer.into_inner() {
-        Ok(writer) => writer.0.finish(),
-        Err(_) => 0,
-    }
+fn fingerprint(diagnostics: &[lsp::Diagnostic]) -> Option<u64> {
+    let mut hasher = FxHasher::default();
+    hasher.write(&serde_json::to_vec(diagnostics).ok()?);
+    Some(hasher.finish())
 }
 
 impl SessionState {
@@ -645,8 +627,8 @@ impl SessionState {
                     })
                     .collect();
                 let version = Some(s.doc.version);
-                let found = Some((version, fingerprint(&diagnostics)));
-                if provisional && s.shown == found {
+                let found = fingerprint(&diagnostics).map(|found| (version, found));
+                if provisional && found.is_some() && s.shown == found {
                     debug!("run {run} of {} found nothing new", uri.as_str());
                 } else {
                     s.shown = found;

@@ -4362,24 +4362,12 @@ async fn the_first_diagnostics_do_not_wait_for_the_database() -> Result<()> {
     const TIMEOUT_SECS: u16 = 5;
     // Accepts connections, but never answers.
     let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let mut conf = PartialConfiguration::init();
-    conf.merge_with(PartialConfiguration {
-        db: Some(PartialDatabaseConfiguration {
-            host: Some("127.0.0.1".to_string()),
-            port: Some(silent.local_addr()?.port()),
-            conn_timeout_secs: Some(TIMEOUT_SECS),
-            ..Default::default()
-        }),
+    let fs = configured(PartialDatabaseConfiguration {
+        host: Some("127.0.0.1".to_string()),
+        port: Some(silent.local_addr()?.port()),
+        conn_timeout_secs: Some(TIMEOUT_SECS),
         ..Default::default()
     });
-    let mut fs = MemoryFileSystem::default();
-    fs.insert(
-        Server::uri("postgres-language-server.jsonc")
-            .to_file_path()
-            .unwrap()
-            .into_owned(),
-        serde_json::to_string_pretty(&conf).unwrap(),
-    );
     let (service, client) = ServerFactory::default()
         .create_with_fs(None, DynRef::Owned(Box::new(fs)))
         .into_inner();
@@ -4795,6 +4783,22 @@ async fn the_first_answers_are_those_of_a_server_that_waits(test_db: PgPool) -> 
     Ok(())
 }
 
+/// A file system whose configuration file has the database configuration `db`.
+fn configured(db: PartialDatabaseConfiguration) -> MemoryFileSystem {
+    let mut configuration = PartialConfiguration::init();
+    configuration.merge_with(PartialConfiguration {
+        db: Some(db),
+        ..Default::default()
+    });
+    let path = Server::uri("postgres-language-server.jsonc")
+        .to_file_path()
+        .unwrap()
+        .into_owned();
+    let mut fs = MemoryFileSystem::default();
+    fs.insert(path, serde_json::to_string_pretty(&configuration).unwrap());
+    fs
+}
+
 /// A server of `test_db` with its notifications, initialized and configured.
 async fn server_of_database(
     test_db: &PgPool,
@@ -4817,23 +4821,11 @@ async fn server_of_database_at(
     tokio::task::JoinHandle<Result<()>>,
 )> {
     let database = test_db.connect_options().get_database().map(String::from);
-    let mut conf = PartialConfiguration::init();
-    conf.merge_with(PartialConfiguration {
-        db: Some(PartialDatabaseConfiguration {
-            database,
-            port,
-            ..Default::default()
-        }),
+    let fs = configured(PartialDatabaseConfiguration {
+        database,
+        port,
         ..Default::default()
     });
-    let mut fs = MemoryFileSystem::default();
-    fs.insert(
-        Server::uri("postgres-language-server.jsonc")
-            .to_file_path()
-            .unwrap()
-            .into_owned(),
-        serde_json::to_string_pretty(&conf).unwrap(),
-    );
     let (service, client) = factory
         .create_with_fs(None, DynRef::Owned(Box::new(fs)))
         .into_inner();
@@ -4892,24 +4884,12 @@ async fn requests_that_wait_hold_back_no_edit() -> Result<()> {
     const REQUESTS: u64 = 8;
     // Accepts connections, but never answers. The requests wait far longer than the test takes.
     let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let mut conf = PartialConfiguration::init();
-    conf.merge_with(PartialConfiguration {
-        db: Some(PartialDatabaseConfiguration {
-            host: Some("127.0.0.1".to_string()),
-            port: Some(silent.local_addr()?.port()),
-            conn_timeout_secs: Some(30),
-            ..Default::default()
-        }),
+    let fs = configured(PartialDatabaseConfiguration {
+        host: Some("127.0.0.1".to_string()),
+        port: Some(silent.local_addr()?.port()),
+        conn_timeout_secs: Some(30),
         ..Default::default()
     });
-    let mut fs = MemoryFileSystem::default();
-    fs.insert(
-        Server::uri("postgres-language-server.jsonc")
-            .to_file_path()
-            .unwrap()
-            .into_owned(),
-        serde_json::to_string_pretty(&conf).unwrap(),
-    );
     let connection = ServerFactory::default().create_with_fs(None, DynRef::Owned(Box::new(fs)));
     let (mut client_write, server_read) = tokio::io::duplex(64 * 1024);
     let (server_write, client_read) = tokio::io::duplex(64 * 1024);
