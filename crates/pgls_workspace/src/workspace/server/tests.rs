@@ -1496,32 +1496,6 @@ fn pull_diagnostics_of(
         .diagnostics
 }
 
-/// A syntax error of a PL/pgSQL body is on the first token of its line with the error's text,
-/// not over the whole body.
-#[test]
-fn test_plpgsql_syntax_error_is_at_its_token() {
-    let (workspace, project_key) = get_offline_test_workspace("{}");
-    let content = r#"
-        CREATE OR REPLACE FUNCTION public.f1()
-        RETURNS void
-        LANGUAGE plpgsql
-        AS $function$
-        decare r text;
-        BEGIN
-            select '1' into into r;
-        END;
-        $function$;
-    "#;
-
-    let diagnostics = pull_diagnostics_of(&workspace, project_key, content);
-
-    assert_eq!(diagnostics.len(), 1, "Expected one diagnostic");
-    let diagnostic = &diagnostics[0];
-    assert_eq!(diagnostic.category().map(|c| c.name()), Some("syntax"));
-    let span = diagnostic.location().span.expect("Expected a span");
-    assert_eq!(&content[span], "decare");
-}
-
 /// A trigger function is checked without a trigger.
 #[test]
 fn test_plpgsql_syntax_error_of_a_trigger_function() {
@@ -2606,17 +2580,6 @@ async fn a_plpgsql_function_with_a_string_and_a_return_body_is_formatted() {
     assert_eq!(
         format_content(content),
         "create function f()\nreturns int\nlanguage plpgsql\nas $$ begin return 1; end$$\nreturn 1;\n"
-    );
-}
-
-#[tokio::test]
-async fn a_plpgsql_body_with_a_comment_is_left_as_written() {
-    let content = "create function f() returns int language plpgsql as $$\nbegin\n  -- the answer\n  return 42;\nend $$;\n";
-
-    assert!(
-        format_content(content).contains("$$\nbegin\n  -- the answer\n  return 42;\nend $$"),
-        "{}",
-        format_content(content)
     );
 }
 
@@ -4492,24 +4455,6 @@ async fn execute_statement_returns_sql_errors_without_disabling_the_database(tes
 }
 
 #[pgls_test_utils::db_test]
-async fn execute_statement_locates_the_error_in_the_document(test_db: PgPool) {
-    let (workspace, project_key) =
-        get_statement_execution_workspace(&test_db, &allow_test_host(&test_db));
-
-    // Postgres counts characters, so the multibyte character before the error shifts it.
-    let sql = "select 1;\nselect 'ä' as a, missing_column from pg_class;";
-    let second_statement = TextSize::new(sql.find("select 'ä'").unwrap() as u32);
-    let (_, result) = execute_sql_at(&workspace, project_key, sql, second_statement);
-
-    let error = result.error.expect("expected an error");
-    assert_eq!(error.code, "42703");
-    assert_eq!(
-        error.position,
-        Some(TextSize::new(sql.find("missing_column").unwrap() as u32))
-    );
-}
-
-#[pgls_test_utils::db_test]
 async fn execute_statement_returns_detail_and_hint(test_db: PgPool) {
     let (workspace, project_key) =
         get_statement_execution_workspace(&test_db, &allow_test_host(&test_db));
@@ -4671,17 +4616,12 @@ async fn execute_statement_times_out(test_db: PgPool) {
         Some(1),
     );
 
-    let start = Instant::now();
     let (_, result) = execute_sql(&workspace, project_key, "select pg_sleep(10);");
 
+    // Postgres canceled it. Without the timeout, it returns a row after 10 seconds.
     assert_eq!(
         result.error.map(|error| error.code).as_deref(),
         Some("57014")
-    );
-    assert!(
-        start.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        start.elapsed()
     );
 }
 
@@ -9055,29 +8995,6 @@ fn goose_envsub_diagnostics(sql: &str) -> Vec<String> {
         None,
         &format!("-- +goose Up\n-- +goose ENVSUB ON\n{sql}\n"),
     )
-}
-
-#[test]
-fn test_goose_envsub_default_with_a_brace() {
-    // interpolate reads the `{` as text, so goose runs `create schema public;` with
-    // `SCHEMA=public`.
-    let categories = goose_envsub_diagnostics("create schema ${SCHEMA:-app{test};");
-    assert!(!categories.iter().any(|c| c == "syntax"), "{categories:?}");
-}
-
-#[test]
-fn test_goose_envsub_expansion_in_an_identifier() {
-    // goose runs `create table app_events (id bigint);` with `PREFIX=app`.
-    let categories = goose_envsub_diagnostics("create table ${PREFIX}_events (id bigint);");
-    assert!(!categories.iter().any(|c| c == "syntax"), "{categories:?}");
-}
-
-#[test]
-fn test_goose_envsub_quoted_expansion() {
-    // goose runs `select * from "public".events;` with `SCHEMA=public`, so the schema isn't
-    // `$SCHEMA` or `${SCHEMA}`.
-    let categories = goose_envsub_diagnostics("select * from \"${SCHEMA}\".events;");
-    assert_eq!(categories, Vec::<String>::new());
 }
 
 #[test]

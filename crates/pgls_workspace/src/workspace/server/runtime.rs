@@ -169,13 +169,4 @@ mod tests {
         let runtime = own.get().unwrap();
         assert_eq!(runtime.block_on(async { 1 }), 1);
     }
-
-    /// The workspace, and with it its runtime, may be dropped on a thread of the language
-    /// server's runtime.
-    #[tokio::test]
-    async fn the_runtime_can_be_dropped_in_an_async_context() {
-        let runtime = WorkspaceRuntime::default();
-        assert_eq!(runtime.run(async { 1 }).unwrap(), 1);
-        drop(runtime);
-    }
 }

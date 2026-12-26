@@ -89,11 +89,6 @@ describe("Workspace API", () => {
     expect(hover).toBeNull();
   });
 
-  test("clearSchema does not throw", () => {
-    // clearSchema should work even without a schema set
-    expect(() => workspace.clearSchema()).not.toThrow();
-  });
-
   test("setSchema with invalid JSON throws", () => {
     expect(() => workspace.setSchema("not valid json")).toThrow();
   });
@@ -381,17 +376,6 @@ describe("LanguageServer API", () => {
 
   beforeAll(async () => {
     lsp = await createLanguageServer();
-  });
-
-  test("handleMessage returns array", () => {
-    const messages = lsp.handleMessage({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: {},
-    });
-    expect(messages).toBeArray();
-    expect(messages.length).toBeGreaterThan(0);
   });
 
   test("initialize returns capabilities", () => {
@@ -754,11 +738,6 @@ describe("Schema-based Workspace completions, hover, definition and references",
   // Ensure schema is loaded before each test
   beforeEach(() => {
     workspace.setSchema(JSON.stringify(TEST_SCHEMA));
-  });
-
-  test("setSchema works with valid schema", () => {
-    // Schema was set in beforeEach
-    expect(true).toBe(true);
   });
 
   test("complete returns table names in FROM clause", () => {

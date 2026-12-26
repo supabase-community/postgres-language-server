@@ -1559,7 +1559,8 @@ mod tests {
     #[test]
     fn walks_a_deep_tree_on_a_small_stack() {
         // `a + a + ... + a` nests one level per operator, and the last `a` is the deepest node.
-        let operands_max = 10_000;
+        // The time grows with the square of the depth: 10,000 took a minute on Windows.
+        let operands_max = 3_000;
         let query = format!("select {}a from t;", "a + ".repeat(operands_max));
         let last_operand = query.len() - " from t;".len() - 1;
 
