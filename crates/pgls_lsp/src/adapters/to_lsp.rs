@@ -27,11 +27,19 @@ pub(crate) fn range(
     Ok(ls_types::Range::new(start, end))
 }
 
+/// The number of edits from which the edits on the same line are joined, see [`text_edits`]. The
+/// formatting of a file of 60,000 lines has 180,000 edits, about 25 MB of JSON. One of 36,000 lines
+/// may stay below it.
+const EDITS_MAX: usize = 50_000;
+
 /// Convert a TextEdit diff of `old`, the text of `line_index`, to a list of LSP TextEdits.
 ///
 /// A position can't point between the `\r` and the `\n` of a line break, so an edit that starts
 /// or ends there takes in the half of the line break next to it, and keeps it, like
 /// [`pgls_line_index::changed_range`].
+///
+/// More than [`EDITS_MAX`] edits are joined with the others on their line, see
+/// [`join_edits_on_a_line`]. Then there are at most two per line of `old`.
 pub(crate) fn text_edits(
     diff: &TextEdit,
     old: &str,
@@ -80,6 +88,11 @@ pub(crate) fn text_edits(
         line_index.len(),
         "the diff doesn't cover the whole text"
     );
+    if edits.len() > EDITS_MAX {
+        let count = edits.len();
+        edits = join_edits_on_a_line(edits, old);
+        tracing::debug!("Joined {count} edits on the same line to {}", edits.len());
+    }
 
     edits
         .into_iter()
@@ -102,6 +115,36 @@ pub(crate) fn text_edits(
         .collect()
 }
 
+/// Joins an edit of `old` with the ones before it on the same line, and with the text between them.
+/// An edit with a line break ends the joined one, so that rewrapped lines don't add up to one long
+/// edit. `edits` are in order and don't overlap.
+///
+/// Cost: one pass over the edits and the text between them.
+fn join_edits_on_a_line(edits: Vec<(TextRange, String)>, old: &str) -> Vec<(TextRange, String)> {
+    let has_line_break = |start: TextSize, end: TextSize| {
+        old.get(usize::from(start)..usize::from(end))
+            .is_none_or(|text| text.contains(['\n', '\r']))
+    };
+    let mut joined: Vec<(TextRange, String)> = Vec::new();
+    let mut last_has_line_break = false;
+    for (range, new_text) in edits {
+        let joins = !last_has_line_break;
+        last_has_line_break = has_line_break(range.start(), range.end());
+        if joins
+            && let Some((last, text)) = joined.last_mut()
+            && !has_line_break(last.end(), range.start())
+            && let Some(between) = old.get(usize::from(last.end())..usize::from(range.start()))
+        {
+            text.push_str(between);
+            text.push_str(&new_text);
+            *last = last.cover(range);
+        } else {
+            joined.push((range, new_text));
+        }
+    }
+    joined
+}
+
 #[cfg(test)]
 mod tests {
     use pgls_line_index::LineIndex;
@@ -112,6 +155,7 @@ mod tests {
     use crate::adapters::from_lsp;
     use pgls_line_index::{PositionEncoding, WideEncoding};
     use pgls_text_edit::RangeEdit;
+    use pgls_text_size::{TextRange, TextSize};
 
     #[test]
     fn test_diff_1() {
@@ -251,6 +295,67 @@ line 7 new";
             let applied = RangeEdit::apply_all(old, 0u32.into(), &edits);
             assert_eq!(applied.as_deref(), Some(new), "{edits:?}");
         }
+    }
+
+    /// Past the limit, a line has one edit, which stays on it.
+    #[test]
+    fn many_edits_are_joined_on_their_line() {
+        let lines = super::EDITS_MAX / 2;
+        let old = "é  b  c  d\r\n".repeat(lines);
+        let new = "é b c d\n".repeat(lines);
+        for (count, expected) in [(lines / 4, 4), (lines, 1)] {
+            let line = |text: &str| text.len() / lines * count;
+            let (old, new) = (&old[..line(&old)], &new[..line(&new)]);
+            let index = LineIndex::new(old);
+            let encoding = PositionEncoding::Wide(WideEncoding::Utf16);
+            let diff = TextEdit::from_unicode_words(old, new);
+            let edits = text_edits(&diff, old, &index, encoding).unwrap();
+            assert_eq!(edits.len(), expected * count);
+            assert!(
+                edits
+                    .iter()
+                    .all(|edit| edit.range.end.line - edit.range.start.line <= 1)
+            );
+            let edits: Vec<RangeEdit> = edits
+                .into_iter()
+                .map(|edit| {
+                    let range = from_lsp::text_range(&index, edit.range, encoding).unwrap();
+                    RangeEdit::new(range, edit.new_text)
+                })
+                .collect();
+            assert_eq!(
+                RangeEdit::apply_all(old, 0u32.into(), &edits).as_deref(),
+                Some(new)
+            );
+        }
+    }
+
+    /// Lines that are joined to one don't get one edit over all of them.
+    #[test]
+    fn joined_edits_stay_short_when_line_breaks_go() {
+        let old = "a  b\n".repeat(100);
+        let new = "a b ".repeat(100);
+        let edits: Vec<(TextRange, String)> = (0..100u32)
+            .flat_map(|line| {
+                [1, 4].map(|column| {
+                    let start = TextSize::from(line * 5 + column);
+                    let len = TextSize::from(if column == 1 { 2 } else { 1 });
+                    (TextRange::at(start, len), " ".to_string())
+                })
+            })
+            .collect();
+        let joined = super::join_edits_on_a_line(edits, &old);
+        assert_eq!(joined.len(), 100);
+        assert!(
+            joined
+                .iter()
+                .all(|(range, text)| old[*range].matches('\n').count() == 1 && text == " b ")
+        );
+        let edits: Vec<RangeEdit> = joined
+            .into_iter()
+            .map(|(range, text)| RangeEdit::new(range, text))
+            .collect();
+        assert_eq!(RangeEdit::apply_all(&old, 0u32.into(), &edits), Some(new));
     }
 
     /// The diff collapses the lines of a long unchanged stretch, which end at `\n` only. A lone
