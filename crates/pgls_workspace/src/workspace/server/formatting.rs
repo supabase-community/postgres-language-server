@@ -1,20 +1,20 @@
 //! Formatting of a document. Each statement is printed on its own, and the text between the
 //! statements is kept, since the parser drops comments.
 
-use std::{collections::HashSet, sync::Arc};
+use std::collections::HashSet;
 
 use pgls_analyser::STOP_CHECK_INTERVAL;
 use pgls_diagnostics::{DiagnosticExt, serde::Diagnostic as SDiagnostic};
-use pgls_pretty_print::{FormatConfig, FormatStatementParams, PlpgsqlRefusal, Terminator};
+use pgls_pretty_print::{FormatConfig, Terminator};
 use pgls_text_size::{TextRange, TextSize};
 
 use pgls_query_ext::diagnostics::SyntaxDiagnostic;
 use pgls_templating::Template;
 
 use super::{
-    document::{Document, DocumentStatement},
-    document_cache::{FormatStyle, ParseResult},
-    sql_function,
+    document::Document,
+    document_cache::FormatStyle,
+    statement_printer::{self, PrintFailure, PrintInput},
 };
 use crate::{
     WorkspaceError,
@@ -23,26 +23,51 @@ use crate::{
     settings::FormatterSettings,
 };
 
-fn format_config(settings: &FormatterSettings) -> FormatConfig {
-    FormatConfig {
-        line_width: settings.line_width as usize,
-        indent_size: settings.indent_size as usize,
-        indent_style: settings.indent_style.into(),
-        keyword_case: settings.keyword_case.into(),
-        constant_case: settings.constant_case.into(),
-        type_case: settings.type_case.into(),
-        comma_style: settings.comma_style.into(),
-        logical_operator_placement: settings.logical_operator_placement.into(),
-        layout: settings.layout.into(),
-        values_row_layout: settings.values_row_layout.into(),
-        cast_style: settings.cast_style.into(),
-        clause_body_style: settings.clause_body_style.into(),
-        isolate_semicolon: settings.isolate_semicolon,
-        function_argument_groups: settings
-            .function_argument_groups
-            .iter()
-            .map(|(name, size)| (name.to_lowercase(), usize::from(size.get())))
-            .collect(),
+impl FormatStyle {
+    /// The style of `settings`. Every setting is named, so that a new one can't be left out.
+    fn of(settings: &FormatterSettings) -> Self {
+        let FormatterSettings {
+            // Which files are formatted.
+            enabled: _,
+            paths: _,
+            line_width,
+            indent_size,
+            indent_style,
+            keyword_case,
+            constant_case,
+            type_case,
+            comma_style,
+            logical_operator_placement,
+            layout,
+            values_row_layout,
+            cast_style,
+            clause_body_style,
+            isolate_semicolon,
+            function_argument_groups,
+            skip_fn_bodies,
+        } = settings;
+        Self {
+            config: FormatConfig {
+                line_width: usize::from(*line_width),
+                indent_size: usize::from(*indent_size),
+                indent_style: (*indent_style).into(),
+                keyword_case: (*keyword_case).into(),
+                constant_case: (*constant_case).into(),
+                type_case: (*type_case).into(),
+                comma_style: (*comma_style).into(),
+                logical_operator_placement: (*logical_operator_placement).into(),
+                layout: (*layout).into(),
+                values_row_layout: (*values_row_layout).into(),
+                cast_style: (*cast_style).into(),
+                clause_body_style: (*clause_body_style).into(),
+                isolate_semicolon: *isolate_semicolon,
+                function_argument_groups: function_argument_groups
+                    .iter()
+                    .map(|(name, size)| (name.to_lowercase(), usize::from(size.get())))
+                    .collect(),
+            },
+            skip_fn_bodies: *skip_fn_bodies,
+        }
     }
 }
 
@@ -71,12 +96,7 @@ pub(super) fn format_document(
         });
     }
 
-    let style = FormatStyle {
-        config: format_config(settings),
-        skip_fn_bodies: settings.skip_fn_bodies,
-    };
-    let style_id = doc.cache().format_style(&style);
-    let config = &style.config;
+    let style = doc.cache().format_style(FormatStyle::of(settings));
     let mut visited = 0usize;
     let mut stops = || {
         visited += 1;
@@ -88,8 +108,7 @@ pub(super) fn format_document(
     let mut formatted_output = String::new();
 
     let mut format_candidates = Vec::new();
-    // The statements of PL/pgSQL bodies are left as written.
-    for stmt in doc.statements().filter(|stmt| !stmt.is_plpgsql()) {
+    for stmt in doc.statements().filter(|stmt| !stmt.is_embedded()) {
         if stops() {
             return None;
         }
@@ -115,10 +134,7 @@ pub(super) fn format_document(
         ends_in_block_comment: false,
     };
 
-    for (index, (stmt, ast_result)) in format_candidates.iter().enumerate() {
-        if stmt.is_embedded() {
-            continue;
-        }
+    for (stmt, ast_result) in &format_candidates {
         let (stmt_range, text) = (stmt.range(), doc.sql(stmt));
         if stops() {
             return None;
@@ -174,7 +190,7 @@ pub(super) fn format_document(
         }
 
         match &**ast_result {
-            Ok(ast) => {
+            Ok(_) => {
                 if as_written {
                     formatted_output.push_str(written);
                     continue;
@@ -185,125 +201,82 @@ pub(super) fn format_document(
                     formatted_output.push_str(written);
                     continue;
                 };
+                let input = || PrintInput::of(doc.cache(), stmt.id(), doc.generation());
                 let has_placeholders = doc.touches_placeholder(stmt_range);
-                // Without placeholders, the output depends on the text of the statement, the style
-                // and the terminator. A statement that a meta-command ends is printed every time.
-                let is_cacheable =
-                    !has_placeholders && terminator == Terminator::Semicolon && written == text;
-                if is_cacheable && doc.cache().is_formatted(stmt.id(), style_id) {
+                let printed = if has_placeholders {
+                    // A statement with placeholders of the host, like a goose `ENVSUB` expansion
+                    // or a template directive, is printed with a tag for each placeholder, see
+                    // [`pgls_templating::Tagged`].
+                    let tagged = doc
+                        .preprocessed()
+                        .and_then(|preprocessed| preprocessed.tag(source, stmt_range));
+                    let input = tagged.as_ref().and_then(|tagged| {
+                        input()?.with_placeholders(tagged, |range| {
+                            doc.touches_placeholder(range + stmt_range.start())
+                        })
+                    });
+                    let Some(input) = input else {
+                        diagnostics.push(unrestorable("Placeholders"));
+                        formatted_output.push_str(written);
+                        continue;
+                    };
+                    Some(statement_printer::print(input, &style.style, terminator))
+                } else if terminator == Terminator::Semicolon && written == text {
+                    statement_printer::print_unless_formatted(
+                        doc.cache(),
+                        stmt.id(),
+                        doc.generation(),
+                        &style,
+                    )
+                } else {
+                    // A statement that a meta-command ends.
+                    input().map(|input| statement_printer::print(input, &style.style, terminator))
+                };
+                // The statement is formatted.
+                let Some(printed) = printed else {
                     formatted_output.push_str(written);
                     continue;
+                };
+                if let Some(reason) = printed.body_left_as_written {
+                    diagnostics.push(SDiagnostic::new(
+                        pgls_diagnostics::Error::from(PlpgsqlBodyLeftAsWritten { reason })
+                            .with_file_path(path)
+                            .with_file_span(stmt_range),
+                    ));
                 }
-                #[cfg(test)]
-                doc.cache().count_printed_statement();
-                let diagnostics_before = diagnostics.len();
-                // A statement with placeholders of the host, like a goose `ENVSUB` expansion or
-                // a template directive, is printed with a tag for each placeholder, see
-                // [`pgls_templating::Tagged`].
-                let tagged = if has_placeholders {
-                    match doc
-                        .preprocessed()
-                        .and_then(|preprocessed| preprocessed.tag(source, stmt_range))
-                        .and_then(|tagged| {
-                            let converted = pgls_lexer::convert_to_positional_params(&tagged.text);
-                            let ast = pgls_query::parse(&converted).ok()?.into_root()?;
-                            Some((tagged, Arc::new(ast)))
-                        }) {
-                        Some(tagged) => Some(tagged),
-                        None => {
-                            diagnostics.push(unrestorable("Placeholders"));
-                            formatted_output.push_str(written);
-                            continue;
+                // The printer may write the directive of a template, like the `% c` of
+                // `timest % cast(...)` for `timest%amptz '...'`, also in a statement without one,
+                // which would change what the host writes. A statement that prints as written
+                // keeps its directives, so this doesn't matter to one known to be formatted.
+                let formatted = printed.text.and_then(|formatted| {
+                    if doc.template().keeps_directives(written, &formatted) {
+                        Ok(formatted)
+                    } else {
+                        Err(PrintFailure::Unrestorable)
+                    }
+                });
+                match formatted {
+                    Ok(formatted) => {
+                        formatted_output.push_str(&formatted);
+                        if written != formatted {
+                            statements.push(StatementFormatResult {
+                                original: written.to_owned(),
+                                formatted,
+                                range: stmt_range,
+                            });
                         }
                     }
-                } else {
-                    None
-                };
-                let (mut ast, text) = match &tagged {
-                    Some((tagged, ast)) => (Arc::clone(ast), tagged.text.as_str()),
-                    None => (Arc::clone(ast), text),
-                };
-                let embedded = format_candidates.get(index + 1..).unwrap_or_default();
-                if !settings.skip_fn_bodies
-                    && let Some(formatted_sql_fn_body) = format_sql_fn_body(doc, embedded, config)
-                {
-                    // Copies the tree only for the functions whose body is replaced.
-                    sql_function::set_formatted_fn_body(
-                        Arc::make_mut(&mut ast),
-                        &formatted_sql_fn_body,
-                    );
-                } else if !settings.skip_fn_bodies
-                    // The body the linter reads, which isn't compiled again.
-                    && let Some(body) = doc.plpgsql_body(stmt)
-                {
-                    // Left as written when it can't be formatted safely, see `PlpgsqlRefusal`,
-                    // with an information that says why.
-                    let reason = match &tagged {
-                        Some(_) => Some(
-                            "the statement has template placeholders, which the formatter can't \
-                             place in a PL/pgSQL body yet"
-                                .to_string(),
-                        ),
-                        None => match pgls_pretty_print::format_plpgsql_body(&ast, &body, config) {
-                            Ok(formatted) => {
-                                sql_function::set_formatted_fn_body(
-                                    Arc::make_mut(&mut ast),
-                                    &formatted,
-                                );
-                                None
-                            }
-                            Err(PlpgsqlRefusal::NotPlpgsql) => None,
-                            Err(refusal) => Some(refusal.to_string()),
-                        },
-                    };
-                    if let Some(reason) = reason {
-                        diagnostics.push(SDiagnostic::new(
-                            pgls_diagnostics::Error::from(PlpgsqlBodyLeftAsWritten { reason })
-                                .with_file_path(path)
-                                .with_file_span(stmt_range),
+                    Err(PrintFailure::Unrestorable) => {
+                        diagnostics.push(unrestorable(
+                            if has_placeholders || doc.template() != Template::None {
+                                "Placeholders"
+                            } else {
+                                "Named parameters"
+                            },
                         ));
+                        formatted_output.push_str(written);
                     }
-                }
-
-                match pgls_pretty_print::format_statement(FormatStatementParams {
-                    terminator,
-                    ..FormatStatementParams::new(&ast, text, config)
-                }) {
-                    // The printer may write the directive of a template, like the `% c` of
-                    // `timest % cast(...)` for `timest%amptz '...'`, also in a statement without
-                    // one, which would change what the host writes.
-                    Ok(result) => match restore_named_parameters(
-                        text,
-                        &result.formatted,
-                        &ast,
-                        tagged.as_ref().map(|(tagged, _)| tagged),
-                    )
-                    .filter(|formatted| doc.template().keeps_directives(written, formatted))
-                    {
-                        Some(formatted) => {
-                            if written != formatted {
-                                statements.push(StatementFormatResult {
-                                    original: written.to_owned(),
-                                    formatted: formatted.clone(),
-                                    range: stmt_range,
-                                });
-                            } else if is_cacheable && diagnostics.len() == diagnostics_before {
-                                doc.cache().mark_formatted(stmt.id(), style_id);
-                            }
-                            formatted_output.push_str(&formatted);
-                        }
-                        None => {
-                            diagnostics.push(unrestorable(
-                                if tagged.is_some() || doc.template() != Template::None {
-                                    "Placeholders"
-                                } else {
-                                    "Named parameters"
-                                },
-                            ));
-                            formatted_output.push_str(written);
-                        }
-                    },
-                    Err(err) => {
+                    Err(PrintFailure::Format(err)) => {
                         diagnostics.push(SDiagnostic::new(
                             pgls_diagnostics::Error::from(WorkspaceError::format_error(
                                 err.to_string(),
@@ -311,7 +284,6 @@ pub(super) fn format_document(
                             .with_file_path(path)
                             .with_file_span(stmt_range),
                         ));
-
                         formatted_output.push_str(written);
                     }
                 }
@@ -360,33 +332,6 @@ pub(super) fn format_document(
         statements,
         diagnostics,
     })
-}
-
-/// The formatted body of the SQL function that the statement before `following` creates.
-/// `following` starts with the statements of its body. `None` if it isn't a SQL function, and for
-/// a body that is left as written, like one with several statements.
-///
-/// Cost: prints the body.
-fn format_sql_fn_body(
-    doc: &Document,
-    following: &[(DocumentStatement, Arc<ParseResult>)],
-    config: &FormatConfig,
-) -> Option<String> {
-    let (body, parsed) = following.first().filter(|(stmt, _)| stmt.is_embedded())?;
-    if following.get(1).is_some_and(|(stmt, _)| stmt.is_embedded()) {
-        return None;
-    }
-    // A body with placeholders is kept as written, so that the strings with them stay the same.
-    if doc.touches_placeholder(body.range()) {
-        return None;
-    }
-    let Ok(ast) = &**parsed else {
-        return None;
-    };
-    let text = doc.sql(body);
-    let result =
-        pgls_pretty_print::format_statement(FormatStatementParams::new(ast, text, config)).ok()?;
-    restore_named_parameters(text, &result.formatted, ast, None)
 }
 
 /// Whether psql reads the data of the statement from the lines after it: `COPY … FROM STDIN`, whose
@@ -592,7 +537,7 @@ fn collapse_blank_lines(text: &str, block_comments: &[TextRange]) -> String {
 /// converting it back and comparing the normalized ASTs and the string placeholders, and the ASTs
 /// of the text as written when that parses too: a statement that does not survive that round
 /// trip is reported as unrestorable and kept as it was written.
-fn restore_named_parameters(
+pub(super) fn restore_named_parameters(
     original: &str,
     formatted: &str,
     original_ast: &pgls_query::NodeEnum,
@@ -753,6 +698,8 @@ fn restore_named_parameters(
 
 #[cfg(test)]
 mod tests {
+    use std::{path::PathBuf, sync::LazyLock};
+
     use pgls_configuration::PartialConfiguration;
     use pgls_fs::PgLSPath;
     use proptest::prelude::*;
@@ -899,6 +846,31 @@ mod tests {
         assert_eq!(twice.formatted, once.repeat(2));
     }
 
+    /// The information is about the file, so it is reported also when every statement is known to be
+    /// formatted.
+    #[test]
+    fn a_rest_left_as_written_is_reported_on_every_format() {
+        for content in [
+            "select 1;\n\ncopy t from stdin;\n\n\n\nselect   2;\n",
+            "select 1;\n\n\\copy t from stdin\n\n\n\nselect   2;\n",
+        ] {
+            let mut file = OpenFile::new(DEFAULT, content);
+            let first = file.format(None);
+            assert_eq!(first.formatted, content);
+            assert_eq!(first.diagnostics.len(), 1, "{:?}", first.diagnostics);
+            assert!(format!("{:?}", first.diagnostics).contains("rest of the file"));
+            let printed = file.printed();
+            for _ in 0..3 {
+                assert_eq!(format!("{:?}", file.format(None)), format!("{first:?}"));
+            }
+            assert_eq!(file.printed(), printed, "every statement is known");
+
+            // It goes with the reason, also when no statement changed.
+            file.change(&format!("{content}\\.\n"));
+            assert!(file.format(None).diagnostics.is_empty());
+        }
+    }
+
     const SETTINGS: &[&str] = &[
         DEFAULT,
         r#""format": { "enabled": true, "keywordCase": "upper" }"#,
@@ -947,6 +919,47 @@ mod tests {
         "-- migrate:down",
     ];
 
+    /// Up to three statements in a row of the regression tests of the newest Postgres, with the text
+    /// between them, like comments and COPY data, and of the `.sql` files below the folder
+    /// `PGLS_FORMAT_SQL`, if set. Up to 4 KB each, so that a session stays fast.
+    static CHUNKS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+        const CHUNK_BYTES_MAX: usize = 4 * 1024;
+        const FILE_BYTES_MAX: usize = 4 * 1024 * 1024;
+        let mut texts: Vec<String> = pgls_postgres_regress::versions()
+            .last()
+            .unwrap()
+            .upstream_files()
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        let mut folders: Vec<PathBuf> = std::env::var_os("PGLS_FORMAT_SQL")
+            .map(PathBuf::from)
+            .into_iter()
+            .collect();
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|extension| extension == "sql") {
+                    texts.push(std::fs::read_to_string(path).unwrap());
+                }
+            }
+        }
+        let mut chunks = Vec::new();
+        for text in texts.iter().filter(|text| text.len() <= FILE_BYTES_MAX) {
+            let ranges = pgls_statement_splitter::split(text).ranges;
+            for (index, first) in ranges.iter().enumerate() {
+                let last = ranges.get(index + index % 3).unwrap_or(first);
+                let chunk = &text[first.cover(*last)];
+                if chunk.len() <= CHUNK_BYTES_MAX {
+                    chunks.push(&*String::from(chunk).leak());
+                }
+            }
+        }
+        chunks
+    });
+
     const SEPARATORS: &[&str] = &["\n", " ", "\n\n", "\n\n\n\n"];
 
     type Part = (&'static str, &'static str);
@@ -958,16 +971,64 @@ mod tests {
         Remove(prop::sample::Index),
         /// Saves the formatted text.
         Save,
-        Configure(&'static str),
+        Configure(String),
         /// Formats a range, which also learns what is formatted.
         FormatRange(prop::sample::Index, prop::sample::Index),
     }
 
     fn part() -> impl Strategy<Value = Part> {
         (
-            prop::sample::select(PARTS),
+            prop_oneof![
+                prop::sample::select(PARTS),
+                any::<prop::sample::Index>().prop_map(|index| *index.get(&CHUNKS)),
+            ],
             prop::sample::select(SEPARATORS),
         )
+    }
+
+    /// One of [`SETTINGS`], or any formatter settings for any host and migration tool.
+    fn settings() -> impl Strategy<Value = String> {
+        let style = (
+            prop::sample::select(vec![20, 40, 80, 100, 200]),
+            1..=8,
+            prop::collection::vec(any::<bool>(), 12),
+        );
+        let hosts = (
+            prop::sample::select(vec!["none", "go-printf", "rust-fmt"]),
+            prop::sample::select(vec!["goose", "dbmate", "supabase"]),
+        );
+        let any_settings = (style, hosts).prop_map(
+            |((line_width, indent_size, choices), (template, tool))| {
+                let options = [
+                    ("indentStyle", "\"tabs\""),
+                    ("keywordCase", "\"upper\""),
+                    ("constantCase", "\"upper\""),
+                    ("typeCase", "\"upper\""),
+                    ("commaStyle", "\"leading\""),
+                    ("logicalOperatorPlacement", "\"leading\""),
+                    ("layout", "\"expanded\""),
+                    ("valuesRowLayout", "\"expanded\""),
+                    ("castStyle", "\"operator\""),
+                    ("clauseBodyStyle", "\"compact\""),
+                    ("isolateSemicolon", "true"),
+                    ("skipFnBodies", "true"),
+                ];
+                assert_eq!(options.len(), choices.len());
+                let options: String = options
+                    .iter()
+                    .zip(choices)
+                    .filter(|(_, chosen)| *chosen)
+                    .map(|((name, value), _)| format!(r#", "{name}": {value}"#))
+                    .collect();
+                format!(
+                    r#""format": {{ "enabled": true, "lineWidth": {line_width}, "indentSize": {indent_size}, "functionArgumentGroups": {{ "json_build_object": 2 }}{options} }}, "templating": {{ "syntax": "{template}" }}, "migrations": {{ "tool": "{tool}" }}"#
+                )
+            },
+        );
+        prop_oneof![
+            prop::sample::select(SETTINGS).prop_map(String::from),
+            any_settings,
+        ]
     }
 
     fn step() -> impl Strategy<Value = Step> {
@@ -977,7 +1038,7 @@ mod tests {
             2 => (index(), part()).prop_map(|(at, part)| Step::Insert(at, part)),
             2 => index().prop_map(Step::Remove),
             2 => Just(Step::Save),
-            2 => prop::sample::select(SETTINGS).prop_map(Step::Configure),
+            2 => settings().prop_map(Step::Configure),
             1 => (index(), index()).prop_map(|(a, b)| Step::FormatRange(a, b)),
         ]
     }
@@ -1014,10 +1075,10 @@ mod tests {
             let render = |parts: &[Part]| -> String {
                 parts.iter().flat_map(|(text, separator)| [*text, *separator]).collect()
             };
-            let mut settings = DEFAULT;
+            let mut settings = DEFAULT.to_string();
             let mut content = render(&parts);
-            let mut file = OpenFile::new(settings, &content);
-            check(&file, settings, &content, None)?;
+            let mut file = OpenFile::new(&settings, &content);
+            check(&file, &settings, &content, None)?;
             for step in steps {
                 match step {
                     Step::Replace(at, part) if !parts.is_empty() => {
@@ -1044,12 +1105,12 @@ mod tests {
                         file.change(&content);
                     }
                     Step::Save => {
-                        content = check(&file, settings, &content, None)?.formatted;
+                        content = check(&file, &settings, &content, None)?.formatted;
                         file.change(&content);
                     }
                     Step::Configure(new) => {
                         settings = new;
-                        file.configure(settings);
+                        file.configure(&settings);
                     }
                     Step::FormatRange(a, b) => {
                         let offset = |index: prop::sample::Index| {
@@ -1057,10 +1118,10 @@ mod tests {
                         };
                         let (a, b) = (offset(a), offset(b));
                         let range = TextRange::new(a.min(b), a.max(b));
-                        check(&file, settings, &content, Some(range))?;
+                        check(&file, &settings, &content, Some(range))?;
                     }
                 }
-                check(&file, settings, &content, None)?;
+                check(&file, &settings, &content, None)?;
             }
         }
     }

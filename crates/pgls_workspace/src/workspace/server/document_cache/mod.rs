@@ -13,12 +13,9 @@
 //! the workspace drops the caches of the least recently used documents when all of them keep more
 //! than [`DOCUMENT_CACHE_ENTRIES_MAX`], see [`CacheBudget`].
 
-use std::{
-    num::NonZeroU32,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
 use parking_lot::{Mutex, MutexGuard};
@@ -202,6 +199,12 @@ pub(crate) struct FormatStyle {
     pub(crate) skip_fn_bodies: bool,
 }
 
+/// A style with its id, which stands for it in the marks of [`DocumentCache::mark_formatted`].
+pub(crate) struct DocumentStyle {
+    pub(crate) id: StyleId,
+    pub(crate) style: FormatStyle,
+}
+
 /// The caches of a document.
 pub(crate) struct DocumentCache {
     /// The generation of the document's content that the caches are for, see
@@ -218,7 +221,7 @@ pub(crate) struct DocumentCache {
     parses: PgQueryStore,
     trees: TreeSitterStore,
     /// The style the document was last formatted in, see [`Self::format_style`].
-    style: Mutex<Option<(StyleId, FormatStyle)>>,
+    style: Mutex<Option<Arc<DocumentStyle>>>,
     /// How many statements were printed, to test that formatted ones aren't printed again.
     #[cfg(test)]
     printed_statements: AtomicU64,
@@ -499,19 +502,20 @@ impl DocumentCache {
             .get_or_cache_ast(id, || self.is_current(generation))
     }
 
-    /// The id of `style`, for [`Self::mark_formatted`] and [`Self::is_formatted`]. Another style
+    /// `style` with its id, for [`Self::mark_formatted`] and [`Self::is_formatted`]. Another style
     /// than the last one gets a new id, also one that the document had before, so what was marked
     /// for the others no longer counts. An id would only be used again after 2^32 changes of the
     /// style.
-    pub(crate) fn format_style(&self, style: &FormatStyle) -> StyleId {
+    pub(crate) fn format_style(&self, style: FormatStyle) -> Arc<DocumentStyle> {
         let mut current = self.style.lock();
-        let next = match &*current {
-            Some((id, current)) if current == style => return *id,
-            Some((StyleId(id), _)) => id.checked_add(1).unwrap_or(NonZeroU32::MIN),
-            None => NonZeroU32::MIN,
+        let id = match &*current {
+            Some(current) if current.style == style => return Arc::clone(current),
+            Some(current) => current.id.next(),
+            None => StyleId::FIRST,
         };
-        *current = Some((StyleId(next), style.clone()));
-        StyleId(next)
+        let style = Arc::new(DocumentStyle { id, style });
+        *current = Some(Arc::clone(&style));
+        style
     }
 
     /// Remembers that the statement `id` is formatted, see [`PgQueryStore::mark_formatted`]. It

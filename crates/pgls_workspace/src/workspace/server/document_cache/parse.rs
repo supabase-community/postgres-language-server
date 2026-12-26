@@ -41,7 +41,15 @@ struct Parsed {
 ///
 /// [`DocumentCache::format_style`]: super::DocumentCache::format_style
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StyleId(pub(super) NonZeroU32);
+pub(crate) struct StyleId(NonZeroU32);
+
+impl StyleId {
+    pub(super) const FIRST: Self = Self(NonZeroU32::MIN);
+
+    pub(super) fn next(self) -> Self {
+        Self(self.0.checked_add(1).unwrap_or(NonZeroU32::MIN))
+    }
+}
 
 /// A statement embedded in a top-level statement, with the context of the function whose body
 /// it is in: its parameters, and in a PL/pgSQL body the names in scope at it. `None` where the
