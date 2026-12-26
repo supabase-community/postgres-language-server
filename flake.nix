@@ -32,20 +32,20 @@
         # release binaries: its flake builds it from source, which took four minutes of the first `nix develop`. The
         # wrapper is the one of its flake (`postInstall`). After changing the version, update the hashes, which are
         # the digests of the release's assets.
-        mbxVersion = "2.4.0";
+        mbxVersion = "2.6.0";
         mbxRelease =
           {
             x86_64-linux = {
               target = "x86_64-unknown-linux-musl";
-              sha256 = "882ca1c8a2ffe9000ce98048bd4f38b08299a14b84130fb02b972e1b9abae1f5";
+              sha256 = "7e27db6a951cafbc25940716825b7e1c147d730d3144a29b2b0a6039312adb9e";
             };
             aarch64-linux = {
               target = "aarch64-unknown-linux-musl";
-              sha256 = "4bbe93b9b5692f461a262c4559d3b3a7458593b125e8f15521793983bb4849f6";
+              sha256 = "738b7463678876792866ac1480ffbe56ce519cc5591b947e7918d2f551658ddb";
             };
             aarch64-darwin = {
               target = "aarch64-apple-darwin";
-              sha256 = "0e666dbad163e381c0be7e39170ed3bd8f132f284dfb064bcb0a68ecb6b975c8";
+              sha256 = "d847e58dfbe6c5948a5b5595c937d7660aed541d1da28b623a76b2db1e8f40cd";
             };
           }
           .${system};
