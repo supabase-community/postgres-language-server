@@ -1816,14 +1816,11 @@ impl Workspace for WorkspaceServer {
                         refused_by = Some(format!("{}:{}", db.host, db.port));
                     }
                     let err = WorkspaceError::DatabaseConnectionError(error);
-                    // A check that failed just now started the backoff, one during it found it. If
-                    // that ended since the check started, the database can be tried again now.
-                    let checked_at = self.now();
-                    let retry = self
-                        .state
-                        .lock()
-                        .retry_at(&ConnectionKey::from(db), now)
-                        .map(|at| at.saturating_sub(checked_at));
+                    // A check that failed just now started the backoff, one during it found it.
+                    let retry =
+                        self.state
+                            .lock()
+                            .retry_after(&ConnectionKey::from(db), now, self.now());
                     retry_after = match (retry_after, retry) {
                         (Some(first), Some(retry)) => Some(first.min(retry)),
                         (first, retry) => first.or(retry),

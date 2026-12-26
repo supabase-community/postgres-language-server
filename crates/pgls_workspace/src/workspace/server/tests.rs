@@ -813,7 +813,8 @@ fn test_unreachable_database_diagnostics_keep_static_results_and_back_off() {
             connection_string: Some(format!(
                 "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
             )),
-            conn_timeout_secs: Some(1),
+            // Windows takes two seconds to report a refused connection.
+            conn_timeout_secs: Some(30),
             ..Default::default()
         }),
         ..Default::default()
@@ -909,7 +910,8 @@ fn the_connection_check_says_when_a_backed_off_database_is_tried_again() {
             connection_string: Some(format!(
                 "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
             )),
-            conn_timeout_secs: Some(1),
+            // Windows takes two seconds to report a refused connection.
+            conn_timeout_secs: Some(30),
             ..Default::default()
         }),
         ..Default::default()
@@ -945,6 +947,10 @@ fn the_connection_check_says_when_a_backed_off_database_is_tried_again() {
 /// A check that starts right before the end of a backoff finds the database unusable without
 /// connecting, and is done after the end. It still says to try again: the language server
 /// doesn't check again without a time.
+///
+/// Not on Windows, where each of the refused connections takes two seconds, so the checks would take
+/// an hour. `a_backoff_that_ends_during_a_check_is_tried_again_now` tests the times everywhere.
+#[cfg(not(windows))]
 #[test]
 fn the_connection_check_says_to_try_again_at_the_end_of_a_backoff() {
     // A port that refuses connections.
