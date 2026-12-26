@@ -236,6 +236,21 @@ pub struct PlpgsqlBodyLeftAsWritten {
     pub reason: String,
 }
 
+/// A `COPY … FROM STDIN` after which the formatter leaves the rest of the file as written, and
+/// why. An information, like [`PlpgsqlBodyLeftAsWritten`].
+#[derive(Debug, Serialize, Deserialize, Diagnostic)]
+#[diagnostic(
+    category = "format",
+    severity = Information,
+    message(
+        message("The rest of the file is left as written: "{self.reason}"."),
+        description = "The rest of the file is left as written: {reason}."
+    )
+)]
+pub struct RestOfFileLeftAsWritten {
+    pub reason: String,
+}
+
 #[cfg(feature = "db")]
 impl From<JoinError> for WorkspaceError {
     fn from(err: JoinError) -> Self {

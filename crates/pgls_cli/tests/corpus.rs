@@ -79,6 +79,10 @@ const FORMAT_DIFF_MESSAGE: &str = "could be formatted using `--write`";
 /// The start of the message of the information on a PL/pgSQL body that `format` leaves as written.
 const PLPGSQL_LEFT_AS_WRITTEN_MESSAGE: &str = "The PL/pgSQL body is left as written";
 
+/// The start of the message of the information on a `COPY … FROM STDIN` after which `format` leaves
+/// the rest of the file as written.
+const REST_LEFT_AS_WRITTEN_MESSAGE: &str = "The rest of the file is left as written";
+
 /// The kinds of `format` errors, by a part of their message: the report has no other field that
 /// tells them apart. An error that matches none is listed by its message.
 const FORMAT_ERROR_KINDS: [(&str, &str); 8] = [
@@ -161,8 +165,8 @@ struct Summary {
     /// Diagnostics per category of `check`.
     check: BTreeMap<String, usize>,
     /// Diagnostics per category of `format`, with the diffs as `would reformat`, the PL/pgSQL
-    /// bodies left as written as `plpgsql body left as written` and the errors in
-    /// `format_errors`.
+    /// bodies left as written as `plpgsql body left as written`, the files left as written after a
+    /// COPY as `rest of file left as written` and the errors in `format_errors`.
     format: BTreeMap<String, usize>,
     /// The files `format` would change.
     reformatted: BTreeSet<String>,
@@ -498,6 +502,8 @@ impl Summary {
                     .starts_with(PLPGSQL_LEFT_AS_WRITTEN_MESSAGE)
                 {
                     category = "plpgsql body left as written".to_string();
+                } else if diagnostic.message.starts_with(REST_LEFT_AS_WRITTEN_MESSAGE) {
+                    category = "rest of file left as written".to_string();
                 } else {
                     self.format_errors
                         .entry(diagnostic.format_error_kind())

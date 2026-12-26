@@ -278,6 +278,11 @@ pub fn split(sql: &str) -> SplitResult {
 }
 
 impl SplitResult {
+    /// The ranges of the COPY data blocks, in file order, each up to and including its `\.`.
+    pub fn copy_data(&self) -> &[TextRange] {
+        &self.copy_data
+    }
+
     /// Whether the statement that starts at `start` was cut out of a longer range of the first
     /// pass, see [`SplitResult::recovered_starts`].
     fn is_recovered(&self, start: TextSize) -> bool {

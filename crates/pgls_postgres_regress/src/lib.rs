@@ -285,6 +285,26 @@ impl Version {
         json
     }
 
+    /// The names and the text of the upstream files, sorted by name, with the meta-commands and
+    /// the COPY data that [`preprocess`] removes.
+    pub fn upstream_files(&self) -> Vec<(String, String)> {
+        let dir = self.dir.join("sql");
+        let mut files = fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|x| x == "sql"))
+            .filter_map(|path| {
+                let name = path.file_stem()?.to_string_lossy().into_owned();
+                let text = fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+                Some((name, text))
+            })
+            .collect::<Vec<_>>();
+        files.sort();
+        files
+    }
+
     /// Loads every file of this version, sorted by name.
     ///
     /// Panics if a verdict, output types or objects file is missing or doesn't fit its SQL

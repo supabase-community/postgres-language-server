@@ -2068,7 +2068,7 @@ create table rc_test (
   b int
 );
 
-copy rc_test from stdout;
+copy rc_test from stdin;
 
 create function return_unnamed_refcursor()
 returns refcursor
