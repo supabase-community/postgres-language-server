@@ -627,9 +627,18 @@ jobs:
       # A snapshot that changed is written next to the old one as `.snap.new` and kept as an
       # artifact, so that a snapshot of a Postgres major the developer doesn't run can be updated
       # from it, like `plpgsql_function_rules_<major>`.
+      # The packages listed here never open a database, so only the jobs with Postgres 15 test them. `db_test` expands
+      # to `::sqlx`, which none of them depends on (`pgls_postgres_regress` only for its `record` feature, which is
+      # off): a database test in one doesn't compile until sqlx is added to it, and then the package leaves this list.
+      # Not with `--exclude`, which can change the features the other packages are built with.
       - name: Run tests
         id: tests
-        run: cargo nextest run --workspace --profile ci -E 'not binary_id(pgls_analyser::rules_tests)'
+        run: >-
+          cargo nextest run --workspace --profile ci
+          -E 'not binary_id(pgls_analyser::rules_tests)${{ matrix.postgres != 15 && '
+          and not (package(pgls_postgres_regress) | package(pgls_pretty_print) | package(pgls_query)
+          | package(pgls_query_ext) | package(pgls_statement_splitter) | package(pgls_treesitter)
+          | package(pgls_walk))' || '' }}'
         env:
           INSTA_UPDATE: new
 
