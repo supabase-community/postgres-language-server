@@ -105,7 +105,7 @@ impl Catalog {
         );
         map(&mut out, "renamed", renamed_schemas);
         map(&mut out, "relation", relations);
-        map(&mut out, "type", types);
+        map(&mut out, "type", types.iter());
         map(&mut out, "function", functions);
         map(&mut out, "operator", operators);
         map(&mut out, "children", children.iter());
