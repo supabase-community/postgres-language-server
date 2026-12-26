@@ -97,6 +97,28 @@ impl<K: Eq + Hash + Clone, V: Clone> JournaledMap<K, V> {
     }
 }
 
+#[cfg(debug_assertions)]
+impl<K: std::fmt::Debug, V: std::fmt::Debug> JournaledMap<K, V> {
+    /// The writes that a rollback undoes, for [`super::Catalog::debug_state`].
+    pub(super) fn undo_log(&self) -> Vec<String> {
+        self.undo.iter().map(|write| format!("{write:?}")).collect()
+    }
+}
+
+#[cfg(debug_assertions)]
+impl<K: std::fmt::Debug> JournaledSet<K> {
+    pub(super) fn undo_log(&self) -> Vec<String> {
+        self.map.undo_log()
+    }
+}
+
+#[cfg(debug_assertions)]
+impl JournaledChildren {
+    pub(super) fn undo_log(&self) -> Vec<String> {
+        self.undo.iter().map(|edit| format!("{edit:?}")).collect()
+    }
+}
+
 impl<V: Clone> JournaledMap<Key, V> {
     /// Moves the entries of schema `from` to schema `to`, for a schema rename. `change` updates
     /// the schema of an entry's value. O(entries).

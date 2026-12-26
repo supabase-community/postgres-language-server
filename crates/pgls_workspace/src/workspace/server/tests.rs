@@ -10024,6 +10024,84 @@ create trigger resumed_later before update on {table}
     );
 }
 
+/// A statement that looks at the statements after it, like a trigger function at its triggers,
+/// keeps the checkpoints and the snapshot after it: an edit at the end of the file walks from
+/// there, and only what the trigger function resolved is resolved again.
+#[pgls_test_utils::db_test]
+async fn walks_after_a_trigger_function_resume_at_the_edit(test_db: PgPool) {
+    use std::sync::atomic::Ordering;
+
+    let (workspace, project_key) = get_test_workspace_with_database(&test_db);
+    let path = PgLSPath::new("test.sql");
+    let tables: String = (0..100)
+        .map(|i| format!("create table ahead_t{i} (id int, price int);\n"))
+        .collect();
+    let file = |trigger_table: &str, value: &str| {
+        format!(
+            "create function ahead() returns trigger language plpgsql as $$ begin new.price := 1; return new; end $$;
+{tables}create trigger ahead before update on {trigger_table} for each row execute function ahead();
+select price from ahead_t7 where id = {value};
+"
+        )
+    };
+    let version = std::cell::Cell::new(1);
+    let change = |content: &str| {
+        version.set(version.get() + 1);
+        workspace
+            .change_file(crate::workspace::ChangeFileParams {
+                project_key,
+                path: path.clone(),
+                content: content.into(),
+                version: version.get(),
+            })
+            .expect("Unable to change test file");
+    };
+    // The statements that hover on the first `needle` walked, and its result.
+    let hover = |content: &str, needle: &str| {
+        let before = workspace.walked_statements.load(Ordering::Relaxed);
+        let offset = content.find(needle).expect("needle in content");
+        let blocks = workspace
+            .on_hover(OnHoverParams {
+                generation: None,
+                project_key,
+                path: path.clone(),
+                position: u32::try_from(offset).unwrap().into(),
+            })
+            .expect("Unable to hover")
+            .markdown_blocks;
+        let walked = workspace.walked_statements.load(Ordering::Relaxed) - before;
+        (walked, blocks.join("\n"))
+    };
+
+    let content = file("ahead_t1", "1");
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.clone(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    let (_, blocks) = hover(&content, "price := 1");
+    assert!(blocks.contains("ahead_t1.price`"), "{blocks}");
+    let (walked, _) = hover(&content, "price from");
+    assert!(walked > 100, "{walked}");
+
+    // The statement of the edit.
+    let content = file("ahead_t1", "12");
+    change(&content);
+    let (walked, blocks) = hover(&content, "price from");
+    assert_eq!(walked, 1);
+    assert!(blocks.contains("ahead_t7.price`"), "{blocks}");
+
+    // The trigger function is resolved again with the table that its trigger is on now.
+    let content = file("ahead_t2", "12");
+    change(&content);
+    let (walked, blocks) = hover(&content, "price := 1");
+    assert!(walked < 10, "{walked}");
+    assert!(blocks.contains("ahead_t2.price`"), "{blocks}");
+}
+
 /// The analysis and the editor walks of a content share what they take of its statements: it
 /// is built once per edit, by whichever request comes first.
 #[pgls_test_utils::db_test]
@@ -10227,6 +10305,32 @@ fn analyses_after_an_edit_resume_at_its_statement() {
             .any(|diagnostic| diagnostic.contains("banUncommittedTransaction")),
         "{diagnostics:?}"
     );
+
+    // A trigger function looks for its triggers and their tables in the statements after it. An
+    // edit of another statement resumes at the edit; one of a statement that it looked for
+    // resumes before the function.
+    let ahead = format!(
+        "create function ahead() returns trigger language plpgsql as $$ begin new.id := 1; return new; end $$;\n{typed}"
+    );
+    analysed(&ahead);
+    let ahead = ahead.replace("ab int", "abc int");
+    analysed(&ahead);
+    let ahead = ahead.replace("abc int", "abcd int");
+    assert_eq!(analysed(&ahead).0, 20);
+    let trigger =
+        "create trigger ahead before insert on t1 for each row execute function ahead();\n";
+    let ahead = format!("{ahead}{trigger}");
+    assert!(analysed(&ahead).0 > 200);
+    // The table of the trigger, whose name it looks for now.
+    let ahead = format!("{ahead}select 1;\n");
+    analysed(&ahead);
+    let ahead = format!("{ahead}select 2;\n");
+    assert!(analysed(&ahead).0 < 5);
+    let ahead = format!("{ahead}alter table t1 add column late int;\n");
+    assert!(analysed(&ahead).0 > 200);
+    // Without the trigger again.
+    let ahead = ahead.replace(trigger, "");
+    assert!(analysed(&ahead).0 > 200);
 }
 
 /// After edits anywhere in the file, hover and inlay hints that resume from checkpoints give

@@ -3,16 +3,24 @@
 //! statement sees them.
 //!
 //! All of it depends on the text before its top-level statement, and the resolved references
-//! also on the statement itself. An edit keeps what comes before it, see [`ContentChange`]. It
+//! also on the statement itself, and for a statement that looks at the statements after it, like
+//! a trigger function at its triggers, on those. An edit keeps what comes before it, see
+//! [`ContentChange`], but not the references of the statements that looked ahead. It
 //! also depends on the migration sections before it, and on whether the queries it is in run in
 //! an implicit transaction block, which text after it can change, see [`MigrationContext`].
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use pgls_catalog::{Catalog, Snapshot};
 use pgls_resolve::{FunctionContext, Reference};
 use pgls_text_size::{TextRange, TextSize};
 use pgls_walk::{AnalysableStatement, Direction, Unit, WalkState};
+
+#[cfg(debug_assertions)]
+use crate::workspace::server::self_check::ScratchWalk;
 
 /// The states a document keeps to resume walks from. Each holds a copy of the catalog's maps of
 /// the objects that the file changed before it (the objects themselves are shared), so they are
@@ -139,11 +147,19 @@ pub(crate) struct WalkCache {
     snapshot: Option<SnapshotBefore>,
     /// The context of the document that the entries were computed in.
     context: MigrationContext,
-    /// The start of the first top-level statement that a walk saw look at the statements after
-    /// it, like a trigger function at its triggers, see [`pgls_walk::Lookahead`]. What it
-    /// resolved, and the entries after it, then depend on the text after it too, see
-    /// [`Self::content_changed`].
-    lookahead: Option<TextSize>,
+    /// The starts of the top-level statements that a walk saw look at the statements after
+    /// them, like a trigger function at its triggers, see [`pgls_walk::Lookahead`]. What they
+    /// resolved depends on the text after them too, see [`Self::take_resolved`]. The
+    /// checkpoints and the snapshots after them don't, see [`pgls_walk::WalkState`].
+    looked_ahead: BTreeSet<TextSize>,
+    /// Whether an edit kept some of the entries.
+    #[cfg(debug_assertions)]
+    outlived_an_edit: bool,
+    /// The walk that the entries are checked against, see [`WorkspaceServer::check_walk_cache`].
+    ///
+    /// [`WorkspaceServer::check_walk_cache`]: crate::workspace::server::WorkspaceServer::check_walk_cache
+    #[cfg(debug_assertions)]
+    pub(crate) scratch: Option<ScratchWalk>,
 }
 
 /// The catalog as a statement sees it, and the explicit search path of the session there, which
@@ -195,16 +211,22 @@ impl WalkCache {
         self.checkpoints.push(state);
     }
 
-    /// A walk saw the top-level statement at `at` look at the statements after it.
-    pub(crate) fn record_lookahead(&mut self, at: TextSize) {
-        self.lookahead = Some(self.lookahead.map_or(at, |first| first.min(at)));
+    /// A walk saw the top-level statements at `starts` look at the statements after them.
+    pub(crate) fn record_looked_ahead(&mut self, starts: impl IntoIterator<Item = TextSize>) {
+        self.looked_ahead.extend(starts);
     }
 
-    /// Whether an entry at the top-level statement at `at` depends on the text after the first
-    /// statement that looks ahead, see [`Self::lookahead`]: the state before that statement
-    /// doesn't, but what it resolved, its function body, and everything after it do.
-    fn after_lookahead(lookahead: Option<TextSize>, at: TextSize, of_statement: bool) -> bool {
-        lookahead.is_some_and(|first| at > first || (of_statement && at == first))
+    /// Takes out what the statements resolved that start at `changed` or after it, or that
+    /// looked at the statements after them: the text from `changed` on changed.
+    ///
+    /// Cost: O(log statements) for each statement that looked ahead.
+    fn take_resolved(&mut self, changed: TextSize) -> BTreeMap<TextSize, Arc<[ResolvedStatement]>> {
+        let mut invalid = self.resolved.split_off(&changed);
+        // Nothing that depends on the statements after it is left.
+        for at in std::mem::take(&mut self.looked_ahead) {
+            invalid.extend(self.resolved.remove_entry(&at));
+        }
+        invalid
     }
 
     /// The resolved statements of the top-level statement that starts at `at`.
@@ -214,6 +236,10 @@ impl WalkCache {
 
     pub(crate) fn record_resolved(&mut self, at: TextSize, statements: Arc<[ResolvedStatement]>) {
         self.resolved.insert(at, statements);
+        #[cfg(debug_assertions)]
+        if let Some(scratch) = &mut self.scratch {
+            scratch.uncheck_resolved(at);
+        }
     }
 
     /// The snapshot and the catalog as the statements of the top-level statement at `at` see
@@ -251,70 +277,54 @@ impl WalkCache {
             return WalkCache::default();
         };
         self.context = context.clone();
-        let lookahead = self.lookahead;
-        let (checkpoints, invalid) =
-            std::mem::take(&mut self.checkpoints)
-                .into_iter()
-                .partition(|checkpoint| {
-                    checkpoint.at() < changed
-                        && !Self::after_lookahead(lookahead, checkpoint.at(), false)
-                });
+        self.outlives_an_edit();
+        let (checkpoints, invalid) = std::mem::take(&mut self.checkpoints)
+            .into_iter()
+            .partition(|checkpoint| checkpoint.at() < changed);
         self.checkpoints = checkpoints;
-        let resolved_from = self.lookahead.map_or(changed, |first| first.min(changed));
-        let snapshot = self.snapshot.take_if(|cached| {
-            cached.at >= changed || Self::after_lookahead(lookahead, cached.at, cached.in_body)
-        });
-        // Nothing that depends on the statements after it is left.
-        self.lookahead = None;
         WalkCache {
             checkpoints: invalid,
-            resolved: self.resolved.split_off(&resolved_from),
-            snapshot,
-            context: MigrationContext::default(),
-            lookahead: None,
+            resolved: self.take_resolved(changed),
+            snapshot: self.snapshot.take_if(|cached| cached.at >= changed),
+            ..WalkCache::default()
         }
     }
 
     /// Takes out what `change` invalidates, and returns it. A checkpoint, and the snapshot of a
     /// top-level statement, stay valid while the text before their statement and the statements
     /// before it are the same. The resolved statements, and the snapshot of a function body,
-    /// also need their statement to be the same. After the first statement that looks at the
-    /// statements after it, what it resolved and everything after it is taken out too, see
-    /// [`Self::lookahead`]: the change is after it, or the rest is taken out anyway.
+    /// also need their statement to be the same. What the statements before the change that
+    /// looked at the statements after them resolved is taken out too, see
+    /// [`Self::looked_ahead`].
     pub(crate) fn content_changed(&mut self, change: ContentChange) -> WalkCache {
         let before_statement =
             |at: TextSize| at <= change.unchanged && at <= change.first_changed_statement;
-        let lookahead = self.lookahead;
-        let (checkpoints, invalid) =
-            std::mem::take(&mut self.checkpoints)
-                .into_iter()
-                .partition(|checkpoint| {
-                    before_statement(checkpoint.at())
-                        && !Self::after_lookahead(lookahead, checkpoint.at(), false)
-                });
+        self.outlives_an_edit();
+        let (checkpoints, invalid) = std::mem::take(&mut self.checkpoints)
+            .into_iter()
+            .partition(|checkpoint| before_statement(checkpoint.at()));
         self.checkpoints = checkpoints;
-        let resolved_from = self
-            .lookahead
-            .map_or(change.first_changed_statement, |first| {
-                first.min(change.first_changed_statement)
-            });
-        let resolved = self.resolved.split_off(&resolved_from);
         let snapshot = self.snapshot.take_if(|cached| {
-            Self::after_lookahead(lookahead, cached.at, cached.in_body)
-                || if cached.in_body {
-                    cached.at >= change.first_changed_statement
-                } else {
-                    !before_statement(cached.at)
-                }
+            if cached.in_body {
+                cached.at >= change.first_changed_statement
+            } else {
+                !before_statement(cached.at)
+            }
         });
-        // Nothing that depends on the statements after it is left.
-        self.lookahead = None;
         WalkCache {
             checkpoints: invalid,
-            resolved,
+            resolved: self.take_resolved(change.first_changed_statement),
             snapshot,
-            context: MigrationContext::default(),
-            lookahead: None,
+            ..WalkCache::default()
+        }
+    }
+
+    /// The entries are checked again after the change that is made now.
+    fn outlives_an_edit(&mut self) {
+        #[cfg(debug_assertions)]
+        {
+            self.outlived_an_edit = true;
+            self.scratch = None;
         }
     }
 
@@ -331,5 +341,32 @@ impl WalkCache {
                 .sum(),
             self.checkpoints.len(),
         )
+    }
+}
+
+/// What the self-checks read, see [`super::super::self_check`].
+#[cfg(debug_assertions)]
+impl WalkCache {
+    pub(crate) fn outlived_an_edit(&self) -> bool {
+        self.outlived_an_edit
+    }
+
+    pub(crate) fn checkpoints(&self) -> &[WalkState] {
+        &self.checkpoints
+    }
+
+    pub(crate) fn all_resolved(
+        &self,
+    ) -> impl Iterator<Item = (TextSize, &Arc<[ResolvedStatement]>)> {
+        self.resolved.iter().map(|(at, resolved)| (*at, resolved))
+    }
+
+    /// The start of the top-level statement that the snapshot is of, and its catalog, unless it
+    /// is the snapshot of a function body.
+    pub(crate) fn statement_snapshot(&self) -> Option<(TextSize, Arc<Catalog>)> {
+        self.snapshot
+            .as_ref()
+            .filter(|cached| !cached.in_body)
+            .map(|cached| (cached.at, Arc::clone(&cached.catalog)))
     }
 }

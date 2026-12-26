@@ -5,7 +5,8 @@ use pgls_query_ext::plpgsql_compile::PlpgsqlCompiled;
 use pgls_text_size::{TextRange, TextSize};
 
 use crate::{
-    AnalysableStatement, AnalysedFileContext, Direction, ResolveOptions, Unit, UnparsableStatement,
+    AnalysableStatement, AnalysedFileContext, Direction, Lookahead, ResolveOptions, Unit,
+    UnparsableStatement,
 };
 
 pub struct WalkParams<'a> {
@@ -54,6 +55,15 @@ pub const STOP_CHECK_INTERVAL: usize = 64;
 /// The state of a walk before a top-level statement: the catalog and the session after the
 /// statements before it. It only depends on the text before the statement, the section the
 /// statement is in, and the parameters of the walk other than the statements.
+///
+/// That also holds after statements that look at the statements after them, see
+/// [`crate::Lookahead`]. Only two things of the walk itself do: the row and the transition tables
+/// of the triggers of a PL/pgSQL trigger function ([`AnalysedFileContext::begin_body`]), and the
+/// findings of a statement of a PL/pgSQL function body ([`AnalysedFileContext::resolution`]). They
+/// end up in the references, the findings and the output of the statements of the body, and the
+/// output only in the catalog that the later statements of the body see, which is dropped after
+/// the body. The state takes nothing of a PL/pgSQL function body but its text, and a `DO` block
+/// neither has triggers nor looks ahead. What the rules look at doesn't change the state.
 #[derive(Clone)]
 pub struct WalkState {
     at: TextSize,
@@ -75,6 +85,37 @@ impl WalkState {
     /// The start of the statement before which the walk stopped.
     pub fn at(&self) -> TextSize {
         self.at
+    }
+
+    /// The whole state as text, which is the same for two walks over the same text before
+    /// [`Self::at`], for the self-checks of builds with debug assertions.
+    ///
+    /// Cost: see [`Catalog::debug_state`].
+    #[cfg(debug_assertions)]
+    pub fn debug_state(&self) -> String {
+        // No rest pattern, so that a new field has to be added here.
+        let Self {
+            at,
+            section_start,
+            catalog,
+            session,
+            up_catalog,
+            implicit_block,
+            catalog_functions: CatalogFunctions { names, body },
+        } = self;
+        let mut names: Vec<&String> = names.iter().collect();
+        names.sort_unstable();
+        format!(
+            "at {at:?}, section {section_start:?}, implicit block {implicit_block:?}\nfunctions {names:?} {body:?}\nsession {session:?}\n{}up {:?}",
+            catalog.debug_state(),
+            up_catalog.as_ref().map(Catalog::debug_state)
+        )
+    }
+
+    /// [`Catalog::debug_state`] of the catalog that the statement at [`Self::at`] sees.
+    #[cfg(debug_assertions)]
+    pub fn debug_catalog(&self) -> String {
+        self.catalog.debug_state()
     }
 
     /// Whether `sections` put the statement at [`Self::at`] in the section it was in when the
@@ -99,6 +140,11 @@ pub struct Walk {
     /// first statement that starts at or after it. Resuming from it walks like walking from the
     /// start of the file, as long as the text before it doesn't change.
     pub checkpoints: Vec<WalkState>,
+    /// The top-level statements that looked at the statements after them, by their start, in file
+    /// order, with the statements of their function body and what the walk itself looked at for
+    /// them, like the triggers of a trigger function. An edit after them can change their
+    /// diagnostics and references, see [`Lookahead`].
+    pub looked_ahead: Vec<(TextSize, Lookahead)>,
     /// Set when [`WalkParams::should_stop`] stopped the walk before `end`. The catalog is then
     /// that of where it stopped.
     pub stopped: bool,
@@ -158,6 +204,9 @@ pub fn walk_statements(
         .filter(|at| *at >= resumes_at)
         .peekable();
     let mut checkpoints = Vec::new();
+    let mut looked_ahead: Vec<(TextSize, Lookahead)> = Vec::new();
+    // The start of the top-level statement that the current statement is or is in.
+    let mut top = resumes_at;
     let mut catalog_functions = from
         .as_ref()
         .map(|from| from.catalog_functions.clone())
@@ -296,12 +345,14 @@ pub fn walk_statements(
                     search_path: file_context.session().search_path().to_vec(),
                     catalog: file_context.into_catalog(),
                     checkpoints,
+                    looked_ahead,
                     stopped: true,
                 };
             }
             let runs = stmt.function.is_none();
             if runs {
                 file_context.end_body();
+                top = stmt.range.start();
             }
             while let Some(at) = checkpoint_at.next_if(|at| stmt.range.start() >= *at) {
                 skip_unparsable(&mut unparsable, at, &mut file_context);
@@ -368,6 +419,14 @@ pub fn walk_statements(
                         &DatabaseCalls::of(&file_context),
                     ));
             file_context.next(runs, updates_catalog);
+            // After everything that was done for the statement, by the walk and by `visit`.
+            let lookahead = file_context.take_lookahead();
+            if lookahead.any() {
+                match looked_ahead.last_mut() {
+                    Some((start, seen)) if *start == top => seen.merge(lookahead),
+                    _ => looked_ahead.push((top, lookahead)),
+                }
+            }
 
             if runs {
                 // Reading the bodies of the functions it calls can't taint it any more.
@@ -404,6 +463,7 @@ pub fn walk_statements(
                 search_path: file_context.session().search_path().to_vec(),
                 catalog: file_context.into_catalog(),
                 checkpoints,
+                looked_ahead,
                 stopped: false,
             };
         }
@@ -416,6 +476,7 @@ pub fn walk_statements(
         catalog,
         search_path,
         checkpoints,
+        looked_ahead,
         stopped: false,
     }
 }
@@ -466,7 +527,7 @@ struct CatalogFunctions {
 }
 
 /// The statements so far of the body of a SQL function.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct FunctionBody {
     name: String,
     /// Whether a statement may change the catalog, or calls a function that may.
@@ -1232,7 +1293,7 @@ mod tests {
             }
         }
         let at = TextSize::try_from(sql.find("alter table").unwrap()).unwrap();
-        type Seen = (String, usize, bool, Option<bool>, bool);
+        type Seen = (String, usize, bool, Option<bool>);
         let walk = |from: Option<super::WalkState>, seen: &mut Vec<Seen>| {
             walk_statements(
                 WalkParams {
@@ -1250,31 +1311,41 @@ mod tests {
                     should_stop: &|| false,
                 },
                 |stmt, file_context| {
-                    let looked_ahead = stmt
+                    if stmt
                         .sql
                         .as_deref()
                         .is_some_and(|sql| sql.contains("b from"))
-                        && !file_context.later_stmts().is_empty();
+                    {
+                        assert!(!file_context.later_stmts().is_empty());
+                    }
                     seen.push((
                         stmt.sql.clone().unwrap_or_default(),
                         file_context.previous_stmts().len(),
                         file_context.catalog().is_tainted(),
                         file_context.session().in_transaction(),
-                        looked_ahead && file_context.take_lookahead().later_statements,
                     ));
                 },
             )
         };
         let mut full = Vec::new();
-        let checkpoint = walk(None, &mut full).checkpoints.pop().unwrap();
+        let mut full_walk = walk(None, &mut full);
+        let checkpoint = full_walk.checkpoints.pop().unwrap();
         assert_eq!(checkpoint.at(), at);
         let mut resumed = Vec::new();
-        walk(Some(checkpoint), &mut resumed);
+        let resumed_walk = walk(Some(checkpoint), &mut resumed);
+        let looked_ahead_at = TextSize::try_from(sql.find("select b").unwrap()).unwrap();
+        for walk in [&full_walk, &resumed_walk] {
+            let [(at, lookahead)] = walk.looked_ahead.as_slice() else {
+                panic!("one statement looked ahead: {:?}", walk.looked_ahead);
+            };
+            assert_eq!(*at, looked_ahead_at);
+            assert!(lookahead.later_statements);
+        }
         assert_eq!(resumed.as_slice(), &full[2..]);
         assert_eq!(
             resumed
                 .first()
-                .map(|(sql, previous, tainted, transaction, _)| (
+                .map(|(sql, previous, tainted, transaction)| (
                     sql.as_str(),
                     *previous,
                     *tainted,
@@ -1282,7 +1353,6 @@ mod tests {
                 )),
             Some(("alter table t add column b int;", 2, true, Some(true)))
         );
-        assert!(resumed.iter().any(|(.., looked_ahead)| *looked_ahead));
     }
 
     /// A state before the first section doesn't fit a section that starts at the same offset,

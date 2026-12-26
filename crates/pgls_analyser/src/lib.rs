@@ -159,6 +159,13 @@ impl AnalysisCheckpoint {
         self.walk.at()
     }
 
+    /// The whole state as text, for the self-checks of builds with debug assertions, see
+    /// [`WalkState::debug_state`].
+    #[cfg(debug_assertions)]
+    pub fn debug_state(&self) -> String {
+        format!("typecheck {}\n{}", self.typecheck, self.walk.debug_state())
+    }
+
     /// See [`WalkState::fits`].
     pub fn fits(&self, sections: &[Unit]) -> bool {
         self.walk.fits(sections)
@@ -238,7 +245,7 @@ impl AnalysisResult {
             .get(..lookahead)
             .unwrap_or_default()
             .iter()
-            .copied()
+            .cloned()
             .chain(self.lookahead)
             .collect();
         self
@@ -506,19 +513,9 @@ impl<'a> Analyser<'a> {
                         diagnostic
                     }));
             }
-            // What the rules and the resolution of the statement looked at.
-            let lookahead = file_context.take_lookahead();
-            if lookahead.any() {
-                match result.lookahead.last_mut() {
-                    Some((start, seen)) if *start == top_start => {
-                        seen.later_statements |= lookahead.later_statements;
-                        seen.statement_count |= lookahead.statement_count;
-                    }
-                    _ => result.lookahead.push((top_start, lookahead)),
-                }
-            }
         });
         result.stopped = walk.stopped;
+        result.lookahead = walk.looked_ahead;
         result.checkpoints = walk
             .checkpoints
             .into_iter()

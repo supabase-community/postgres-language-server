@@ -299,13 +299,24 @@ impl DocumentCache {
         let (analysis, checkpoints) = analyse(resumption, checkpoints)?;
         let analysis = Arc::new(analysis);
         // Unless the content or the key changed meanwhile.
+        let mut replaced = None;
         let mut keyed = self.keyed.lock();
         if self.is_current(generation) && keyed.key.as_ref() == Some(key) {
             keyed.analysis = Some(Arc::clone(&analysis));
-            keyed.lint.record(Arc::clone(&analysis), checkpoints);
+            replaced = keyed.lint.record(Arc::clone(&analysis), checkpoints);
         }
         drop(keyed);
         drop(analysing);
+        // It holds the statements of the content before the edit.
+        StaleEntries {
+            analysis: replaced,
+            walk_input: None,
+            walk: WalkCache::default(),
+            lint: LintCache::default(),
+            parses: ParseEntries::default(),
+            trees: FxHashMap::default(),
+        }
+        .drop_in_background();
         Some(analysis)
     }
 
