@@ -163,7 +163,8 @@ function copyBinaryToNativePackage(platform, arch, os) {
       break;
     }
     case "windows": {
-      libc = "msvc";
+      // npm only knows the libc of Linux, and skips a package that names one on another OS.
+      libc = undefined;
       npm_os = "win32";
       break;
     }
