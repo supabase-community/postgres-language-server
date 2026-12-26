@@ -111,14 +111,16 @@ async fn run(mut connection: LoadConnection, query: LoadQuery) -> Step {
 /// no query is left, the workers close their connections, so that others can use the slots, e.g.
 /// the next in line at a session pooler. Only the last one leaves its connection to the pool.
 ///
-/// A connection that can't be opened fails the load only if no other can: the rest runs all the
-/// queries. A query that fails, also because its connection died, fails the load at once.
+/// The other workers log in once the first one has, which starts its queries meanwhile. Rejected
+/// logins get a client banned, e.g. by Supabase after about three, so a wrong password must cost
+/// one and not one per worker. If the first worker can't connect, the load fails with its error. If
+/// another can't, the rest runs all the queries. A query that fails, also because its connection
+/// died, fails the load at once.
 pub(super) async fn load(pool: &PgPool) -> Result<Snapshot, sqlx::Error> {
     let workers_max = LOAD_CONNECTIONS_MAX.min(pool.options().get_max_connections());
     let mut steps: FuturesUnordered<BoxFuture<'_, Step>> = FuturesUnordered::new();
-    for _ in 0..workers_max {
-        steps.push(Box::pin(connect(pool)));
-    }
+    steps.push(Box::pin(connect(pool)));
+    let mut other_workers = 1..workers_max;
 
     let mut queue = LOAD_QUERIES.into_iter();
     let mut running = 0_usize;
@@ -126,7 +128,12 @@ pub(super) async fn load(pool: &PgPool) -> Result<Snapshot, sqlx::Error> {
     let mut connect_error = None;
     while let Some(step) = steps.next().await {
         let connection = match step {
-            Step::Connected(Ok(connection)) => connection,
+            Step::Connected(Ok(connection)) => {
+                for _ in other_workers.by_ref() {
+                    steps.push(Box::pin(connect(pool)));
+                }
+                connection
+            }
             Step::Connected(Err(error)) => {
                 tracing::debug!("Loading the snapshot with a connection less: {error}");
                 connect_error.get_or_insert(error);
@@ -149,17 +156,20 @@ pub(super) async fn load(pool: &PgPool) -> Result<Snapshot, sqlx::Error> {
             return Ok(snapshot);
         }
     }
-    // Every worker failed to connect: one that connects goes on until the queue is empty.
+    // The first worker failed to connect: one that connects goes on until the queue is empty.
     Err(connect_error.unwrap_or(sqlx::Error::PoolTimedOut))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use futures_util::future::{join, join3};
-    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
     use sqlx::{AssertSqlSafe, Executor, PgPool, Postgres, Transaction};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     use super::{LOAD_CONNECTIONS_MAX, Snapshot};
 
@@ -243,6 +253,48 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("{open} connections are open instead of {expected}");
+    }
+
+    /// Answers every login on `listener` with the error `code`, and counts them in `logins`.
+    async fn reject_logins(listener: TcpListener, code: &str, logins: &AtomicUsize) {
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            // The startup message: its length, which includes itself, and the parameters.
+            let length = client.read_u32().await.unwrap();
+            let mut parameters = vec![0; length as usize - 4];
+            client.read_exact(&mut parameters).await.unwrap();
+            logins.fetch_add(1, Ordering::Relaxed);
+
+            let fields = format!("SFATAL\0VFATAL\0C{code}\0Mrejected\0\0");
+            client.write_u8(b'E').await.unwrap();
+            client.write_u32(fields.len() as u32 + 4).await.unwrap();
+            client.write_all(fields.as_bytes()).await.unwrap();
+        }
+    }
+
+    /// Several rejected logins get the client banned, so one has to be enough.
+    #[tokio::test]
+    async fn a_rejected_login_is_the_only_one() {
+        // A wrong password, a refused role and a missing database.
+        for code in ["28P01", "28000", "3D000"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let options = PgConnectOptions::new_without_pgpass()
+                .host("127.0.0.1")
+                .port(listener.local_addr().unwrap().port())
+                .username("postgres")
+                .password("wrong")
+                .ssl_mode(PgSslMode::Disable);
+            let pool = client(options, "rejected");
+            let logins = AtomicUsize::new(0);
+
+            let error = tokio::select! {
+                loaded = Snapshot::load(&pool) => loaded.unwrap_err(),
+                () = reject_logins(listener, code, &logins) => unreachable!(),
+            };
+            let rejected = error.as_database_error().and_then(|error| error.code());
+            assert_eq!(rejected.as_deref(), Some(code), "{error}");
+            assert_eq!(logins.into_inner(), 1, "{code}");
+        }
     }
 
     #[pgls_test_utils::db_test]
