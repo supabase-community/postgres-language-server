@@ -1,0 +1,156 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "with\n  available_tables as (\n    select\n      c.relname as table_name,\n      c.oid as table_oid,\n      c.relkind as class_kind,\n      n.nspname as schema_name\n    from\n      pg_catalog.pg_class c\n      join pg_catalog.pg_namespace n on n.oid = c.relnamespace\n    where\n      -- r: normal tables\n      -- v: views\n      -- m: materialized views\n      -- f: foreign tables\n      -- p: partitioned tables\n      c.relkind in ('r', 'v', 'm', 'f', 'p')\n  ),\n  available_indexes as (\n    select\n      keys.attnum,\n      bool_or(ix.indisprimary) as is_primary,\n      -- a column is only unique by itself if it's the only key of an index of all rows\n      bool_or(ix.indisunique and ix.indnkeyatts = 1 and ix.indpred is null) as is_unique,\n      ix.indrelid as table_oid\n    from\n      pg_catalog.pg_class c\n      join pg_catalog.pg_index ix on c.oid = ix.indexrelid\n      cross join lateral unnest (ix.indkey) with ordinality as keys (attnum, position)\n    where\n      c.relkind = 'i'\n      -- the columns of `include` follow the keys\n      and keys.position <= ix.indnkeyatts\n    group by ix.indrelid, keys.attnum\n  )\nselect\n  atts.attname as name,\n  atts.attnum as number,\n  ts.table_name,\n  ts.table_oid :: int8 as \"table_oid!\",\n  ts.class_kind :: char as \"class_kind!\",\n  ts.schema_name,\n  atts.atttypid :: int8 as \"type_id!\",\n  tps.typname as \"type_name\",\n  not atts.attnotnull as \"is_nullable!\",\n  nullif(\n    information_schema._pg_char_max_length (atts.atttypid, atts.atttypmod),\n    -1\n  ) as varchar_length,\n  -- with a relation, `pg_get_expr` locks the table and waits for an open migration on it. without one, it\n  -- opens no table and only fails if the expression contains a column:\n  -- https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ruleutils.c#L2748-L2772\n  -- only a generated column's can, `cookDefault` rejects columns in an ordinary default:\n  -- https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/heap.c#L3357\n  pg_get_expr (\n    def.adbin,\n    case when atts.attgenerated = '' then 0 else def.adrelid end\n  ) as default_expr,\n  atts.attgenerated :: text as \"generated!\",\n  atts.attidentity :: text as \"identity!\",\n  coalesce(ix.is_primary, false) as \"is_primary_key!\",\n  coalesce(ix.is_unique, false) as \"is_unique!\",\n  -- keep the `?`: `description` is `not null`, and sqlx can miss that the left join makes it\n  -- nullable, depending on the plan. every load would then fail with `UnexpectedNullError`\n  descr.description as \"comment?\"\nfrom\n  pg_catalog.pg_attribute atts\n  join available_tables ts on atts.attrelid = ts.table_oid\n  left join available_indexes ix on atts.attrelid = ix.table_oid\n  and atts.attnum = ix.attnum\n  left join pg_catalog.pg_attrdef def on atts.attrelid = def.adrelid\n  and atts.attnum = def.adnum\n  left join pg_catalog.pg_type tps on atts.atttypid = tps.oid\n  left join pg_catalog.pg_description descr on descr.objoid = atts.attrelid\n  and descr.classoid = 'pg_catalog.pg_class'::regclass\n  and descr.objsubid = atts.attnum\nwhere\n  -- system columns, such as `cmax` or `tableoid`, have negative `attnum`s\n  atts.attnum >= 0 and atts.atttypid is not null and tps.oid is not null\norder by\n  schema_name desc,\n  table_name,\n  atts.attnum;",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Name",
+        "origin": {
+          "Table": {
+            "table": "pg_attribute",
+            "name": "attname"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "number",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "pg_attribute",
+            "name": "attnum"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "table_name",
+        "type_info": "Name",
+        "origin": {
+          "Table": {
+            "table": "pg_class",
+            "name": "relname"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "table_oid!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "class_kind!",
+        "type_info": "Bpchar",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "schema_name",
+        "type_info": "Name",
+        "origin": {
+          "Table": {
+            "table": "pg_namespace",
+            "name": "nspname"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "type_id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "type_name",
+        "type_info": "Name",
+        "origin": {
+          "Table": {
+            "table": "pg_type",
+            "name": "typname"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "is_nullable!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "varchar_length",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "default_expr",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "generated!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "identity!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "is_primary_key!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "is_unique!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "comment?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "pg_description",
+            "name": "description"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null,
+      null,
+      false,
+      null,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "cc56500fb2bf8db5676ae5409bbda9fa1d75eb36632af27c18a242bc27ec6798"
+}
