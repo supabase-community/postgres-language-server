@@ -14,7 +14,7 @@ use tokio::runtime::Runtime;
 use tracing::{Instrument, debug_span};
 use tracing_appender::rolling::Rotation;
 use tracing_bunyan_formatter::{BunyanFormattingLayer, JsonStorageLayer};
-use tracing_subscriber::{prelude::*, registry};
+use tracing_subscriber::{fmt::MakeWriter, prelude::*, registry};
 use tracing_tree::{HierarchicalLayer, time::UtcDateTime};
 
 pub(crate) fn start(
@@ -202,19 +202,153 @@ fn setup_tracing_subscriber(log_options: &LogOptions, log_level: LoggingLevel, l
         }
 
         _ => registry()
-            .with(
-                HierarchicalLayer::default()
-                    .with_indent_lines(true)
-                    .with_indent_amount(2)
-                    .with_bracketed_fields(true)
-                    .with_targets(true)
-                    .with_ansi(false)
-                    .with_timer(UtcDateTime {
-                        higher_precision: false,
-                    })
-                    .with_writer(file_appender)
-                    .with_filter(filter),
-            )
+            .with(hierarchical_layer(file_appender).with_filter(filter))
             .init(),
+    }
+}
+
+/// The layer of the default log format, which writes to `writer`.
+fn hierarchical_layer<W>(writer: W) -> HierarchicalLayer<IgnoreWriteErrors<W>, UtcDateTime>
+where
+    W: for<'writer> MakeWriter<'writer> + 'static,
+{
+    HierarchicalLayer::default()
+        .with_indent_lines(true)
+        .with_indent_amount(2)
+        .with_bracketed_fields(true)
+        .with_targets(true)
+        .with_ansi(false)
+        .with_timer(UtcDateTime {
+            higher_precision: false,
+        })
+        .with_writer(IgnoreWriteErrors(writer))
+}
+
+/// Drops the text that `W` fails to write, e.g. to a full disk.
+///
+/// [HierarchicalLayer] unwraps the result of a write while it holds the lock of its buffers: one
+/// failed write would panic, and every later span and event would panic on the poisoned lock. The
+/// loss isn't reported, as there is nowhere to: the layer ignores events logged during a write,
+/// and the daemon's stderr is `/dev/null`.
+struct IgnoreWriteErrors<W>(W);
+
+impl<'writer, W: MakeWriter<'writer>> MakeWriter<'writer> for IgnoreWriteErrors<W> {
+    type Writer = IgnoreWriteErrors<W::Writer>;
+
+    fn make_writer(&'writer self) -> Self::Writer {
+        IgnoreWriteErrors(self.0.make_writer())
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for IgnoreWriteErrors<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let _ = self.0.write_all(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let _ = self.0.flush();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    /// A log file on a disk with `free_bytes` left.
+    struct Disk {
+        free_bytes: usize,
+        file: Vec<u8>,
+        writes_failed: usize,
+    }
+
+    #[derive(Clone)]
+    struct LogFile(Arc<Mutex<Disk>>);
+
+    impl LogFile {
+        fn new(free_bytes: usize) -> Self {
+            Self(Arc::new(Mutex::new(Disk {
+                free_bytes,
+                file: Vec::new(),
+                writes_failed: 0,
+            })))
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap().file).into_owned()
+        }
+
+        fn writes_failed(&self) -> usize {
+            self.0.lock().unwrap().writes_failed
+        }
+
+        /// Runs `log` with the daemon's layer writing to this file.
+        fn with_layer(&self, log: impl FnOnce()) {
+            let file = self.clone();
+            let layer = hierarchical_layer(move || file.clone());
+            tracing::subscriber::with_default(registry().with(layer), log);
+        }
+    }
+
+    impl Write for LogFile {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut disk = self.0.lock().unwrap();
+            let written = buf.len().min(disk.free_bytes);
+            if written == 0 {
+                disk.writes_failed += 1;
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            disk.free_bytes -= written;
+            disk.file.extend_from_slice(&buf[..written]);
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::StorageFull.into())
+        }
+    }
+
+    #[test]
+    fn logging_survives_a_full_disk() {
+        let file = LogFile::new(0);
+        file.with_layer(|| {
+            tracing::info!("first");
+            tracing::info_span!("span").in_scope(|| tracing::info!("inside"));
+            // Would panic on a lock that an earlier write poisoned.
+            tracing::info!("last");
+        });
+
+        assert!(file.writes_failed() >= 4, "{}", file.writes_failed());
+        assert_eq!(file.text(), "");
+    }
+
+    #[test]
+    fn logging_survives_a_disk_that_fills_up_within_a_line() {
+        let file = LogFile::new(10);
+        file.with_layer(|| {
+            tracing::info!("first");
+            tracing::info!("last");
+        });
+
+        assert_eq!(file.writes_failed(), 2);
+        assert_eq!(file.text().len(), 10);
+    }
+
+    #[test]
+    fn logging_resumes_when_the_disk_has_space_again() {
+        let file = LogFile::new(0);
+        file.with_layer(|| {
+            tracing::info!("lost");
+            file.0.lock().unwrap().free_bytes = usize::MAX;
+            tracing::info!("kept");
+        });
+
+        let text = file.text();
+        assert_eq!(file.writes_failed(), 1);
+        assert!(!text.contains("lost"), "{text}");
+        assert!(text.contains("kept"), "{text}");
     }
 }

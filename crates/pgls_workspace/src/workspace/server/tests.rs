@@ -4870,7 +4870,11 @@ async fn executed_ddl_refreshes_the_snapshot(test_db: PgPool) {
 #[pgls_test_utils::db_test]
 async fn only_executed_statements_that_may_change_the_schema_drop_the_snapshot(test_db: PgPool) {
     sqlx::raw_sql(
-        "create table refreshed (id int); create materialized view refreshed_view as select id from refreshed;",
+        "create table refreshed (id int); create materialized view refreshed_view as select id from refreshed;
+        create table duplicated (id int); insert into duplicated values (1), (1);
+        create procedure commit_and_fail() language plpgsql as $$
+            begin create table created_by_call (id int); commit; raise exception 'failed'; end
+        $$;",
     )
     .execute(&test_db)
     .await
@@ -4916,6 +4920,40 @@ async fn only_executed_statements_that_may_change_the_schema_drop_the_snapshot(t
     assert!(!Arc::ptr_eq(&analyzed, &after));
     assert!(analyzed.find_tables("created_by_explain", None).is_empty());
     assert_eq!(after.find_tables("created_by_explain", None).len(), 1);
+
+    let fail = |sql: &str| {
+        let (_, result) = execute_sql(&workspace, project_key, sql);
+        assert!(result.error.is_some(), "{sql}");
+    };
+
+    for sql in [
+        "create table not_created (id intt);",
+        "create unique index not_created on duplicated (id);",
+    ] {
+        fail(sql);
+        assert!(Arc::ptr_eq(&after, &snapshot()), "{sql}");
+    }
+
+    // These commit the table before they fail.
+    fail("call commit_and_fail();");
+    assert_eq!(snapshot().find_tables("created_by_call", None).len(), 1);
+    fail(
+        "do $$ begin create table created_by_do (id int); commit; raise exception 'failed'; end $$;",
+    );
+    assert_eq!(snapshot().find_tables("created_by_do", None).len(), 1);
+
+    // Leaves an invalid index.
+    let before = snapshot();
+    fail("create unique index concurrently invalid_index on duplicated (id);");
+    let after = snapshot();
+    let has_index = |snapshot: &pgls_catalog::Snapshot| {
+        snapshot
+            .indexes
+            .iter()
+            .any(|index| index.name == "invalid_index")
+    };
+    assert!(!has_index(&before));
+    assert!(has_index(&after));
 }
 
 /// A workspace with the section markers of a migration tool.
