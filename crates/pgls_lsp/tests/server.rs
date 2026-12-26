@@ -55,9 +55,9 @@ use tower_lsp_server::ls_types::WorkDoneProgressParams;
 use tower_lsp_server::ls_types::WorkspaceFolder;
 use tower_lsp_server::ls_types::{
     ClientCapabilities, DidChangeConfigurationParams, DidChangeWatchedFilesParams,
-    DidChangeWorkspaceFoldersParams, DidCloseTextDocumentParams, FileChangeType, FileEvent,
-    PublishDiagnosticsParams, TextDocumentContentChangeEvent, TextDocumentIdentifier, Uri,
-    WorkspaceFoldersChangeEvent,
+    DidChangeWorkspaceFoldersParams, DidCloseTextDocumentParams, DidSaveTextDocumentParams,
+    FileChangeType, FileEvent, PublishDiagnosticsParams, TextDocumentContentChangeEvent,
+    TextDocumentIdentifier, Uri, WorkspaceFoldersChangeEvent,
 };
 
 /// How long a test waits for a message of the server. A passing test doesn't wait for it, and 5
@@ -5114,6 +5114,155 @@ async fn configuration_changes_are_coalesced() -> Result<()> {
 
     server.shutdown().await?;
     reader.abort();
+    Ok(())
+}
+
+/// Starts a server in `root` whose client can register file watchers if `watches`.
+async fn server_of_client(
+    root: &Path,
+    watches: bool,
+) -> Result<(
+    Server,
+    Receiver<ServerNotification>,
+    tokio::task::JoinHandle<Result<()>>,
+)> {
+    let factory = ServerFactory::default();
+    let (service, client) = factory
+        .create_with_fs(
+            None,
+            DynRef::Owned(Box::new(OsFileSystem::new(root.to_path_buf()))),
+        )
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    let capabilities = ClientCapabilities {
+        workspace: Some(lsp::WorkspaceClientCapabilities {
+            did_change_watched_files: Some(lsp::DidChangeWatchedFilesClientCapabilities {
+                dynamic_registration: Some(watches),
+                relative_pattern_support: None,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    server
+        .initialize_with_options(Uri::from_file_path(root), None, capabilities)
+        .await?;
+    server.initialized().await?;
+    Ok((server, receiver, reader))
+}
+
+fn saved(uri: &Uri) -> DidSaveTextDocumentParams {
+    DidSaveTextDocumentParams {
+        text_document: TextDocumentIdentifier { uri: uri.clone() },
+        text: None,
+    }
+}
+
+/// A client that can't watch files, like Neovim on Linux, sends no change of the configuration
+/// files: they are looked at when a document is opened or saved.
+#[tokio::test]
+async fn changed_configuration_files_are_found_without_file_watching() -> Result<()> {
+    const WARNING: &[lsp::DiagnosticSeverity] = &[lsp::DiagnosticSeverity::WARNING];
+    const ERROR: &[lsp::DiagnosticSeverity] = &[lsp::DiagnosticSeverity::ERROR];
+    const DISABLED: &str = r#"{ "linter": { "enabled": false } }"#;
+    let error_rule = r#"{ "linter": { "rules": { "banDropColumn": "error" } } }"#;
+
+    let root = tempfile::tempdir()?;
+    let config = root.path().join(ConfigName::pgls_jsonc());
+    let nested = root.path().join("db1").join(ConfigName::pgls_jsonc());
+    let extended = root.path().join("base.jsonc");
+    std::fs::create_dir_all(root.path().join("db1"))?;
+    std::fs::write(&extended, "{}")?;
+    std::fs::write(&config, r#"{ "extends": ["./base.jsonc"] }"#)?;
+    let (mut server, mut receiver, reader) = server_of_client(root.path(), false).await?;
+    let document = Uri::from_file_path(root.path().join("db1/a.sql")).unwrap();
+    assert_eq!(
+        open_and_check(&mut server, &mut receiver, document.clone()).await?,
+        WARNING
+    );
+
+    // Each file is written, or deleted, and then the document saved: an extended file, a new
+    // nested one, the nested one deleted again, a broken root file, which changes nothing, and
+    // the root file fixed.
+    for (path, content, expected) in [
+        (&extended, Some(DISABLED), Some(&[][..])),
+        (&nested, Some(error_rule), Some(ERROR)),
+        (&nested, None, Some(&[][..])),
+        (&config, Some("{ this is not json"), None),
+        (&config, Some("{}"), Some(WARNING)),
+    ] {
+        match content {
+            Some(content) => std::fs::write(path, content)?,
+            None => std::fs::remove_file(path)?,
+        }
+        server
+            .notify("textDocument/didSave", saved(&document))
+            .await?;
+        match expected {
+            Some(expected) => wait_for_severities(&mut receiver, &document, expected).await?,
+            None => {
+                server.wait_until_idle(NOTIFICATION_TIMEOUT).await?;
+                drain_notifications(&mut receiver);
+            }
+        }
+    }
+
+    // The configuration file is saved in the editor, which sends only that.
+    std::fs::write(&config, DISABLED)?;
+    server
+        .notify(
+            "textDocument/didSave",
+            saved(&Uri::from_file_path(&config).unwrap()),
+        )
+        .await?;
+    wait_for_severities(&mut receiver, &document, &[]).await?;
+
+    // Another document is opened.
+    std::fs::write(&config, "{}")?;
+    let other = Uri::from_file_path(root.path().join("b.sql")).unwrap();
+    server
+        .open_named_document("select 1;", other, "sql")
+        .await?;
+    wait_for_severities(&mut receiver, &document, WARNING).await?;
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// Nothing is reloaded if the client watches files, or if no configuration file changed.
+#[tokio::test]
+async fn saves_reload_nothing_with_file_watching_or_without_a_change() -> Result<()> {
+    for watches in [true, false] {
+        let root = tempfile::tempdir()?;
+        let config = root.path().join(ConfigName::pgls_jsonc());
+        std::fs::write(&config, "{}")?;
+        let nested = root.path().join("db1").join(ConfigName::pgls_jsonc());
+        std::fs::create_dir_all(root.path().join("db1"))?;
+        std::fs::write(&nested, "{}")?;
+        let (mut server, mut receiver, reader) = server_of_client(root.path(), watches).await?;
+        let document = Uri::from_file_path(root.path().join("db1/a.sql")).unwrap();
+        open_and_check(&mut server, &mut receiver, document.clone()).await?;
+        let before = server.wait_until_idle(NOTIFICATION_TIMEOUT).await?;
+
+        if watches {
+            std::fs::write(&config, r#"{ "linter": { "enabled": false } }"#)?;
+        }
+        server
+            .notify("textDocument/didSave", saved(&document))
+            .await?;
+        let after = server.wait_until_idle(NOTIFICATION_TIMEOUT).await?;
+        assert_eq!(
+            after.diagnostics_published, before.diagnostics_published,
+            "watches files: {watches}"
+        );
+
+        server.shutdown().await?;
+        reader.abort();
+    }
     Ok(())
 }
 

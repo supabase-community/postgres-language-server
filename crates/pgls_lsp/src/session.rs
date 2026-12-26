@@ -1,6 +1,7 @@
 use crate::activity::{Activity, Job};
 use crate::adapters::negotiated_encoding;
 use crate::documents::Document;
+use crate::file_stamps::{FILES_MAX, FileStamps};
 use crate::session_state::{Analyse, Effect, Event, SessionState, Write};
 use crate::utils::apply_document_changes;
 use anyhow::Result;
@@ -142,6 +143,18 @@ pub(crate) struct Session {
     /// Whether a reload for changed configuration files is scheduled and hasn't started yet.
     reload_scheduled: AtomicBool,
 
+    /// The configuration files when they were looked at last, if the client can't watch files, see
+    /// [`Session::check_configuration_files`]. `None` until the configuration was loaded.
+    file_stamps: Mutex<Option<FileStamps>>,
+
+    /// The folders of the documents opened or saved since the last check of the configuration
+    /// files started. A check is scheduled or waits exactly while there is one.
+    unchecked_folders: Mutex<FxHashSet<PathBuf>>,
+
+    /// Whether the client sent a change of a watched file, so that it watches them although it
+    /// can't register watchers, e.g. because the user configured them in the editor.
+    client_watches_files: AtomicBool,
+
     /// Serialises a whole configuration transition: storing the layer, reloading the settings and
     /// refreshing the diagnostics of all open documents.
     ///
@@ -269,6 +282,9 @@ impl Session {
             root_files: parking_lot::RwLock::default(),
             configuration_files: parking_lot::RwLock::default(),
             reload_scheduled: AtomicBool::new(false),
+            file_stamps: Mutex::default(),
+            unchecked_folders: Mutex::default(),
+            client_watches_files: AtomicBool::new(false),
             configuration_transition: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             running_transitions: std::sync::atomic::AtomicUsize::new(0),
@@ -386,6 +402,17 @@ impl Session {
             })
             .collect();
 
+        let files = self.single_configuration_files();
+        watchers.extend(files.iter().filter_map(|file| {
+            let file_name = file.file_name()?.to_str()?;
+            Some(watcher(file.parent()?, &escape_glob(Path::new(file_name))))
+        }));
+        watchers
+    }
+
+    /// The files the configuration comes from besides those in the workspace folders: the loaded
+    /// ones and those they extend, the explicit configuration file and the user configuration.
+    fn single_configuration_files(&self) -> Vec<PathBuf> {
         let mut files: Vec<PathBuf> =
             self.configuration_files
                 .read()
@@ -408,11 +435,114 @@ impl Session {
                 .collect();
         files.sort();
         files.dedup();
-        watchers.extend(files.iter().filter_map(|file| {
-            let file_name = file.file_name()?.to_str()?;
-            Some(watcher(file.parent()?, &escape_glob(Path::new(file_name))))
-        }));
-        watchers
+        files
+    }
+
+    /// Whether the client tells the server about changed files.
+    fn client_watches_files(&self) -> bool {
+        self.client_watches_files.load(Ordering::Relaxed)
+            || self
+                .client_capabilities()
+                .and_then(|capabilities| capabilities.workspace.as_ref())
+                .and_then(|workspace| workspace.did_change_watched_files)
+                .and_then(|watched_files| watched_files.dynamic_registration)
+                == Some(true)
+    }
+
+    /// The client sent a change of a watched file.
+    pub(crate) fn set_client_watches_files(&self) {
+        self.client_watches_files.store(true, Ordering::Relaxed);
+    }
+
+    /// Reloads the configuration if one of its files changed, for a client that can't watch
+    /// files, after it opened or saved the document `uri`: also the configuration file itself, if
+    /// the client sends those. The configuration files in the folders above the document are
+    /// looked for too, so a new one is found.
+    ///
+    /// It returns at once. The files are looked at on the blocking thread pool, by one check at a
+    /// time, and another one waits at most: on a slow network file system, a burst of saves costs
+    /// two checks.
+    pub(crate) fn check_configuration_files(self: &Arc<Self>, uri: &Uri) {
+        if self.client_watches_files() {
+            return;
+        }
+        let path = document_path(uri);
+        let Some(folder) = path.parent() else {
+            return;
+        };
+        {
+            let mut folders = self.unchecked_folders.lock();
+            let scheduled = !folders.is_empty();
+            if folders.len() < FILES_MAX {
+                folders.insert(folder.to_path_buf());
+            } else {
+                debug!(
+                    "not looking for configuration files above {}: {FILES_MAX} folders wait",
+                    folder.display()
+                );
+            }
+            if scheduled {
+                return;
+            }
+        }
+        let session = Arc::clone(self);
+        self.spawn(async move {
+            // The files of a load in progress are remembered at its end.
+            let _transition = session.configuration_transition.lock().await;
+            let folders = std::mem::take(&mut *session.unchecked_folders.lock());
+            let checked = Arc::clone(&session);
+            let changed =
+                session.spawn_blocking(move || checked.has_changed_configuration_files(&folders));
+            if changed.await.unwrap_or(false) {
+                session.schedule_configuration_reload();
+            }
+        });
+    }
+
+    /// Whether a configuration file changed since the last check: one of the
+    /// [`Self::single_configuration_files`], a nested one that was loaded, or one in or above
+    /// `folders`, up to their workspace folder. Takes a `stat` per file.
+    fn has_changed_configuration_files(&self, folders: &FxHashSet<PathBuf>) -> bool {
+        let single = self.single_configuration_files();
+        let mut candidates = single.clone();
+        // A configuration file chosen by the user applies to everything.
+        if self.config_path.is_none() {
+            let projects = self.projects.read();
+            for folder in folders {
+                let Some((project, _)) = projects
+                    .iter()
+                    .find(|(project, _)| folder.starts_with(project))
+                else {
+                    continue;
+                };
+                candidates.extend(
+                    folder
+                        .ancestors()
+                        .take_while(|ancestor| ancestor.starts_with(project))
+                        .flat_map(configuration_files_in),
+                );
+            }
+        }
+        // Only a check takes it for long, and those run one at a time.
+        let changed = match self.file_stamps.lock().as_mut() {
+            Some(stamps) => stamps.changed(candidates),
+            None => return false,
+        };
+        changed
+            .iter()
+            .any(|path| single.contains(path) || self.is_configuration_change(path))
+    }
+
+    /// Remembers the configuration files after a load, `nested` besides the
+    /// [`Self::single_configuration_files`], for [`Self::check_configuration_files`].
+    fn remember_configuration_files(&self, nested: impl Iterator<Item = PathBuf>) {
+        if !self.client_watches_files() {
+            let files = self.single_configuration_files().into_iter().chain(nested);
+            self.file_stamps
+                .lock()
+                .get_or_insert_default()
+                .remember(files);
+        }
     }
 
     /// Whether a change of the file at `path` changes the configuration: a configuration file at
@@ -901,6 +1031,7 @@ impl Session {
             // A broken file can't tell what it extends, so keep watching what it did before.
             self.configuration_files.write().extend(previous_files);
         }
+        self.remember_configuration_files(std::iter::empty());
         self.set_configuration_status(status);
     }
 
@@ -1078,6 +1209,12 @@ impl Session {
                 .log_message(MessageType::WARNING, incomplete.to_string())
                 .await;
         }
+        self.remember_configuration_files(
+            nested
+                .configurations
+                .iter()
+                .flat_map(|nested| configuration_files_in(&nested.directory)),
+        );
         let mut status = ConfigurationStatus::Loaded;
         for NestedConfiguration {
             directory,
@@ -1347,6 +1484,13 @@ impl CoreTask {
             Effect::RefreshEditorFeatures => session.refresh_editor_features(),
         }
     }
+}
+
+/// The paths of the configuration files that `folder` can have.
+fn configuration_files_in(folder: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    ConfigName::file_names()
+        .map(|name| folder.join(name))
+        .into_iter()
 }
 
 /// A path as a glob pattern that matches only it: with `/` as the separator, and the characters
