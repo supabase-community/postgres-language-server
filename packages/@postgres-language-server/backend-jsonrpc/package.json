@@ -18,6 +18,7 @@
     "dist/",
     "README.md"
   ],
+  "type": "module",
   "main": "dist/index.js",
   "publishConfig": {
     "provenance": true
