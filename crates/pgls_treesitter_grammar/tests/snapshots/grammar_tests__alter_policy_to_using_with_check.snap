@@ -1,0 +1,33 @@
+---
+source: crates/pgls_treesitter_grammar/tests/grammar_tests.rs
+expression: writer
+---
+alter policy p on t to public using (a) with check (b);
+-----------------------
+program [0..55] 'alter policy p on t to public using (a) with check (b);'
+  statement [0..54] 'alter policy p on t to public using (a) with check (b)'
+    alter_policy [0..54] 'alter policy p on t to public using (a) with check (b)'
+      keyword_alter [0..5] 'alter'
+      keyword_policy [6..12] 'policy'
+      policy_identifier [13..14] 'p'
+      keyword_on [15..17] 'on'
+      table_reference [18..19] 't'
+        any_identifier [18..19] 't' (@table_reference_1of1)
+      policy_to_role [20..29] 'to public'
+        keyword_to [20..22] 'to'
+        role_specification [23..29] 'public'
+          keyword_public [23..29] 'public' (@end)
+      check_or_using_clause [30..39] 'using (a)'
+        keyword_using [30..35] 'using'
+        ( [36..37] '('
+        object_reference [37..38] 'a'
+          any_identifier [37..38] 'a' (@object_reference_1of1)
+        ) [38..39] ')' (@end)
+      check_or_using_clause [40..54] 'with check (b)'
+        keyword_with [40..44] 'with'
+        keyword_check [45..50] 'check'
+        ( [51..52] '('
+        object_reference [52..53] 'b'
+          any_identifier [52..53] 'b' (@object_reference_1of1)
+        ) [53..54] ')' (@end)
+  ; [54..55] ';'

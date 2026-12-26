@@ -1,0 +1,22 @@
+---
+source: crates/pgls_treesitter_grammar/tests/grammar_tests.rs
+expression: writer
+---
+alter policy p on t using (a);
+-----------------------
+program [0..30] 'alter policy p on t using (a);'
+  statement [0..29] 'alter policy p on t using (a)'
+    alter_policy [0..29] 'alter policy p on t using (a)'
+      keyword_alter [0..5] 'alter'
+      keyword_policy [6..12] 'policy'
+      policy_identifier [13..14] 'p'
+      keyword_on [15..17] 'on'
+      table_reference [18..19] 't'
+        any_identifier [18..19] 't' (@table_reference_1of1)
+      check_or_using_clause [20..29] 'using (a)'
+        keyword_using [20..25] 'using'
+        ( [26..27] '('
+        object_reference [27..28] 'a'
+          any_identifier [27..28] 'a' (@object_reference_1of1)
+        ) [28..29] ')' (@end)
+  ; [29..30] ';'

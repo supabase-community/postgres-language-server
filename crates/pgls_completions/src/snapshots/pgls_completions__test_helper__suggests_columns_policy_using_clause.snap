@@ -1,7 +1,6 @@
 ---
 source: crates/pgls_completions/src/test_helper.rs
 expression: final_snapshot
-snapshot_kind: text
 ---
 ***Setup***
 
@@ -179,3 +178,85 @@ checksum - public._sqlx_migrations.checksum (Column)
 
 create policy "my_pol" on public.instruments for insert with check (id = 1 and created_at > '|)
 create policy "my_pol" on public.instruments for insert with check (id = 1 and created_at > '2025-01-01' |)
+
+
+
+
+***Case 3:***
+
+create policy "my_pol" on public.instruments for update using (true) with check (|)
+
+Results:
+created_at - public.instruments.created_at (Column)
+id - public.instruments.id (Column)
+name - public.instruments.name (Column)
+z - public.instruments.z (Column)
+checksum - public._sqlx_migrations.checksum (Column)
+
+--------------
+
+create policy "my_pol" on public.instruments for update using (true) with check (i|)
+
+Results:
+id - public.instruments.id (Column)
+interval - interval (Keyword)
+installed_on - public._sqlx_migrations.installed_on (Column)
+description - public._sqlx_migrations.description (Column)
+execution_time - public._sqlx_migrations.execution_time (Column)
+
+--------------
+
+create policy "my_pol" on public.instruments for update using (true) with check (id |)
+create policy "my_pol" on public.instruments for update using (true) with check (id = |)
+
+Results:
+created_at - public.instruments.created_at (Column)
+id - public.instruments.id (Column)
+name - public.instruments.name (Column)
+z - public.instruments.z (Column)
+checksum - public._sqlx_migrations.checksum (Column)
+
+--------------
+
+create policy "my_pol" on public.instruments for update using (true) with check (id = 1 |)
+
+
+
+
+***Case 4:***
+
+alter policy "my_pol" on public.instruments to public using (|)
+
+Results:
+created_at - public.instruments.created_at (Column)
+id - public.instruments.id (Column)
+name - public.instruments.name (Column)
+z - public.instruments.z (Column)
+checksum - public._sqlx_migrations.checksum (Column)
+
+--------------
+
+alter policy "my_pol" on public.instruments to public using (i|)
+
+Results:
+id - public.instruments.id (Column)
+installed_on - public._sqlx_migrations.installed_on (Column)
+description - public._sqlx_migrations.description (Column)
+execution_time - public._sqlx_migrations.execution_time (Column)
+version - public._sqlx_migrations.version (Column)
+
+--------------
+
+alter policy "my_pol" on public.instruments to public using (id |)
+alter policy "my_pol" on public.instruments to public using (id = |)
+
+Results:
+created_at - public.instruments.created_at (Column)
+id - public.instruments.id (Column)
+name - public.instruments.name (Column)
+z - public.instruments.z (Column)
+checksum - public._sqlx_migrations.checksum (Column)
+
+--------------
+
+alter policy "my_pol" on public.instruments to public using (id = 1 |)
