@@ -162,6 +162,8 @@ enum Choice {
     DatabaseUp,
     /// A probe in flight finds its database reachable or not.
     Probed(usize),
+    /// A look at the schema in flight answers.
+    SchemaChecked(usize),
     /// A request reads the workspace with its snapshot's generation, and converts what it read.
     Read(usize),
     /// The client, the configuration, the database or the clock of [`faults`] do something.
@@ -390,7 +392,9 @@ impl Workspaces {
                 Effect::Send { diagnostics, .. } => {
                     published = Some(ClientDocument::sorted(&diagnostics));
                 }
-                Effect::Probe { .. } | Effect::RefreshEditorFeatures => {}
+                Effect::Probe { .. }
+                | Effect::CheckSchema { .. }
+                | Effect::RefreshEditorFeatures => {}
             }
         }
         let diagnostics = published.expect("a fresh session publishes");
@@ -427,6 +431,8 @@ struct World {
     /// The probes in flight, the documents whose databases they check, and with [`faults`] which
     /// database that is.
     probes: Vec<(usize, Uri, Option<usize>)>,
+    /// The looks at the schema in flight, like `probes`.
+    checking: Vec<(u64, Uri, Option<usize>)>,
     /// Whether a probe finds the database as soon as it starts: when the database can't go
     /// down, the order of the probes only multiplies the states.
     probes_at_once: bool,
@@ -474,6 +480,7 @@ impl World {
             database: true,
             backoff: false,
             probes: Vec::new(),
+            checking: Vec::new(),
             probes_at_once: false,
             unrefreshed: vec![false; documents],
             ran_without: vec![false; documents],
@@ -547,6 +554,7 @@ impl World {
         }
         (self.linter, self.configured).hash(&mut state);
         (self.database, self.backoff, &self.probes).hash(&mut state);
+        self.checking.hash(&mut state);
         let ran_without = (&self.ran_without, &self.provisional);
         let checked_without = (&self.unrefreshed, ran_without, &self.answered_without);
         (checked_without, self.probed).hash(&mut state);
@@ -574,18 +582,25 @@ impl World {
             Event::DidClose { uri } => format!("close {}", doc(uri)),
             Event::Timer => "timer".to_string(),
             Event::Refresh => "refresh".to_string(),
-            Event::Analysed { slot, run, found } => format!(
-                "run {run} in slot {slot} found {:?} without database {} provisional {}",
-                found.diagnostics.as_ref().map(Vec::len),
-                found.without_database,
-                found.provisional
-            ),
+            Event::Analysed { slot, run, found } => {
+                format!(
+                    "run {run} in slot {slot} found {:?} without database {} provisional {}",
+                    found.diagnostics.as_ref().map(Vec::len),
+                    found.without_database,
+                    found.provisional
+                ) + &format!(" catalog {:?}", found.catalog)
+            }
             Event::Sent => "sent".to_string(),
             Event::Probed {
                 probe,
                 reachable,
                 retry_after,
             } => format!("probe {probe} found reachable {reachable} retry {retry_after:?}"),
+            Event::SchemaChecked {
+                check,
+                catalog,
+                retry_after,
+            } => format!("look {check} found {catalog:?} retry {retry_after:?}"),
             Event::AnsweredWithoutDatabase { uri } => {
                 format!("answered without the database {}", doc(uri))
             }
@@ -612,6 +627,7 @@ impl World {
             choices.push(Choice::AdvanceTo);
         }
         choices.extend((0..self.probes.len()).map(Choice::Probed));
+        choices.extend((0..self.checking.len()).map(Choice::SchemaChecked));
         for (index, request) in self.requests.iter().enumerate() {
             let Some(request) = request else {
                 continue;
@@ -796,6 +812,11 @@ impl World {
                 let probed = workspaces.probe(probe, &uri);
                 self.probed_with(&uri, probed, workspaces);
             }
+            Choice::SchemaChecked(index) => {
+                let (check, uri, _) = self.checking.remove(index);
+                let checked = workspaces.check_schema(&uri, check);
+                self.schema_checked(checked, workspaces);
+            }
             Choice::Read(index) if workspaces.faults.is_some() => {
                 let request = self.requests[index].take().unwrap();
                 if self.start_read(&request) {
@@ -952,6 +973,9 @@ impl World {
                     Effect::Send { uri, version, .. } => {
                         format!("send {version:?} of {}", workspaces.doc(uri))
                     }
+                    Effect::CheckSchema { check, uri } => {
+                        format!("look {check} at the schema of {}", workspaces.doc(uri))
+                    }
                     Effect::Probe { probe, uri } => {
                         format!("probe {probe} of {}", workspaces.doc(uri))
                     }
@@ -1001,6 +1025,12 @@ impl World {
                     let database = faults.and_then(|faults| faults.database_of(doc));
                     self.probes.push((probe, uri, database));
                     assert!(self.probes.len() <= PROBES_IN_FLIGHT_MAX);
+                }
+                Effect::CheckSchema { check, uri } => {
+                    let doc = workspaces.doc(&uri);
+                    let faults = workspaces.faults.as_ref();
+                    let index = faults.and_then(|faults| faults.database_of(doc));
+                    self.checking.push((check, uri, index));
                 }
                 Effect::RefreshEditorFeatures => self.answered_without.fill(false),
             }
@@ -1069,6 +1099,7 @@ impl World {
             && self.in_flight.is_empty()
             && self.core.next_deadline().is_none()
             && self.probes.is_empty()
+            && self.checking.is_empty()
             && self.requests.iter().all(Option::is_none)
     }
 

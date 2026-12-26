@@ -8,7 +8,7 @@ use super::code::Code;
 use crate::{CastMethod, typing::CoercionContext};
 
 /// A cast present in pg_cast.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PostgresCast {
     pub source: i64,

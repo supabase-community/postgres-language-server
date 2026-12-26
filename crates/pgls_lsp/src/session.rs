@@ -73,6 +73,9 @@ pub struct DebounceDurations {
     /// How long the server waits after a configuration file changed before it reloads the
     /// configuration, so that a burst of changes causes one reload.
     pub configuration_reload: Duration,
+    /// While a document is edited, how often the server looks whether the schema of its database
+    /// changed elsewhere. It also looks when a document is opened or saved.
+    pub schema_check: Duration,
 }
 
 impl Default for DebounceDurations {
@@ -81,6 +84,7 @@ impl Default for DebounceDurations {
             diagnostics_min: Duration::from_millis(50),
             diagnostics_max: Duration::from_millis(300),
             configuration_reload: Duration::from_millis(200),
+            schema_check: Duration::from_secs(3),
         }
     }
 }
@@ -695,6 +699,26 @@ impl Session {
         );
         let gave_up = Err(WorkspaceError::runtime("the catalog is still loading"));
         self.send(Event::probed(probe, gave_up).into());
+    }
+
+    /// Looks on the blocking thread pool whether the schema of the database of `uri` changed, see
+    /// [`Effect::CheckSchema`].
+    async fn check_schema(self: Arc<Self>, check: u64, uri: Uri) {
+        let workspace = Arc::clone(&self.workspace);
+        let path = PgLSPath::new(document_path(&uri));
+        let params = features::diagnostics::CheckSchemaParams {
+            project_key: self.project_key(&path),
+            path,
+        };
+        let checked = self
+            .spawn_blocking(move || workspace.check_schema(params))
+            .await
+            .unwrap_or_else(|_| Err(WorkspaceError::runtime("the schema check panicked")))
+            .unwrap_or_else(|err| {
+                error!("Couldn't check the schema: {err}");
+                Default::default()
+            });
+        self.send(Event::schema_checked(check, checked).into());
     }
 
     /// Checks the connection to the database of `uri` on the blocking thread pool, and loads its
@@ -1425,6 +1449,9 @@ impl CoreTask {
             }
             Effect::Probe { probe, uri } => {
                 session.spawn(Arc::clone(session).probe(probe, uri));
+            }
+            Effect::CheckSchema { check, uri } => {
+                session.spawn(Arc::clone(session).check_schema(check, uri));
             }
             Effect::RefreshEditorFeatures => session.refresh_editor_features(),
         }

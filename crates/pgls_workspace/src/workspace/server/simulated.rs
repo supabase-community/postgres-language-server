@@ -15,9 +15,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use pgls_catalog::Snapshot;
+use pgls_catalog::{CatalogMark, Snapshot};
 use serde::{Deserialize, Serialize};
 
+use super::catalogs::{CatalogChange, LoadedCatalog};
 use super::{BackoffDurations, Clock};
 use crate::WorkspaceError;
 use crate::diagnostics::DatabaseConnectionError;
@@ -36,7 +37,16 @@ pub struct Recording {
     /// [`SimulatedDatabase::catalog_base`].
     #[serde(skip)]
     bases: Mutex<Vec<Arc<pgls_catalog::CatalogBase>>>,
+    /// The catalogs of each database, by its name, schema and [`Database::changes`]: like those that a
+    /// workspace loads, they have different revisions, also if a database has the schema of another
+    /// one or gets one again that it had before.
+    #[serde(skip)]
+    loaded: Mutex<HashMap<(String, usize, usize), Arc<Snapshot>>>,
 }
+
+/// After how many changes of its schema a database has the same revision again. More changes than
+/// that between two settles are rare, and each catalog is copied and indexed once.
+const REVISIONS: usize = 8;
 
 /// What breaks a database of the simulation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -57,6 +67,8 @@ pub enum Fault {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Io {
     LoadCatalog(String),
+    /// Looks whether the schema changed, and loads it if so.
+    CheckCatalog(String),
     Execute(String),
 }
 
@@ -64,7 +76,12 @@ pub enum Io {
 #[derive(Clone, Copy, Debug, Default)]
 struct Database {
     schema: usize,
+    /// How often the schema changed, modulo [`REVISIONS`].
+    changes: usize,
     fault: Fault,
+    /// Whether something else than the workspace changed the schema, and no load or look has seen
+    /// it since.
+    migrated: bool,
 }
 
 /// What the simulation does while an operation is in flight, see [`SimulatedDatabase::set_hook`].
@@ -132,17 +149,49 @@ impl SimulatedDatabase {
 
     /// The catalog `database` has now, the same `Arc` for each schema.
     pub fn catalog(&self, database: &str) -> Option<Arc<Snapshot>> {
-        self.recording.catalogs.get(self.schema(database)).cloned()
+        let Database {
+            schema, changes, ..
+        } = self.database(database);
+        let recorded = self.recording.catalogs.get(schema)?;
+        let mut loaded = self.recording.loaded.lock();
+        let revision = loaded.len() as u64 + 1;
+        let catalog = loaded
+            .entry((database.to_string(), schema, changes))
+            .or_insert_with(|| {
+                let mut catalog = Snapshot::clone(recorded);
+                catalog.revision = revision;
+                Arc::new(catalog)
+            });
+        Some(Arc::clone(catalog))
     }
 
     /// Gives `database` the schema `schema`, e.g. to make a fresh workspace see what another
     /// executed.
     pub fn set_schema(&self, database: &str, schema: usize) {
-        self.databases
-            .lock()
-            .entry(database.to_string())
-            .or_default()
-            .schema = schema;
+        let mut databases = self.databases.lock();
+        let database = databases.entry(database.to_string()).or_default();
+        if database.schema != schema {
+            database.schema = schema;
+            database.changes = (database.changes + 1) % REVISIONS;
+        }
+    }
+
+    /// Gives `database` the schema `schema` as a migration outside of the workspace does, which the
+    /// workspace has to find out itself.
+    pub fn migrate(&self, database: &str, schema: usize) {
+        self.set_schema(database, schema);
+        if let Some(database) = self.databases.lock().get_mut(database) {
+            database.migrated = true;
+        }
+    }
+
+    /// The workspace saw `database` as it was at `then`.
+    fn seen(&self, database: &str, then: Database) {
+        if let Some(database) = self.databases.lock().get_mut(database)
+            && (database.schema, database.changes) == (then.schema, then.changes)
+        {
+            database.migrated = false;
+        }
     }
 
     fn database(&self, database: &str) -> Database {
@@ -165,7 +214,7 @@ impl SimulatedDatabase {
                 *slot = Some(hook);
             }
         }
-        let (Io::LoadCatalog(name) | Io::Execute(name)) = io;
+        let (Io::LoadCatalog(name) | Io::CheckCatalog(name) | Io::Execute(name)) = io;
         let mut databases = self.databases.lock();
         let database = databases.entry(name.clone()).or_default();
         let error = |message: &str, code: Option<&str>, connection_failure| {
@@ -189,7 +238,7 @@ impl SimulatedDatabase {
                     true,
                 )
             }
-            Fault::Denied if matches!(io, Io::LoadCatalog(_)) => {
+            Fault::Denied if !matches!(io, Io::Execute(_)) => {
                 error("permission denied for table pg_proc", Some("42501"), false)
             }
             Fault::Denied => Ok(()),
@@ -203,12 +252,7 @@ impl SimulatedDatabase {
         &self,
         snapshot: &Arc<Snapshot>,
     ) -> Option<Arc<pgls_catalog::CatalogBase>> {
-        if !self
-            .recording
-            .catalogs
-            .iter()
-            .any(|catalog| Arc::ptr_eq(catalog, snapshot))
-        {
+        if !(self.recording.loaded.lock().values()).any(|catalog| Arc::ptr_eq(catalog, snapshot)) {
             return None;
         }
         let mut bases = self.recording.bases.lock();
@@ -225,7 +269,7 @@ impl SimulatedDatabase {
     pub(super) fn load_catalog(
         &self,
         settings: &DatabaseSettings,
-    ) -> Result<Arc<Snapshot>, WorkspaceError> {
+    ) -> Result<LoadedCatalog, WorkspaceError> {
         let name = &settings.database;
         {
             let mut loading = self.loading.lock();
@@ -235,11 +279,44 @@ impl SimulatedDatabase {
             );
             loading.push(name.clone());
         }
+        let then = self.database(name);
         let catalog = self.catalog(name);
         let loaded = self.io(&Io::LoadCatalog(name.clone()));
         self.loading.lock().retain(|loading| loading != name);
         loaded?;
-        catalog.ok_or_else(|| WorkspaceError::runtime("The recording has no catalog."))
+        self.seen(name, then);
+        let catalog =
+            catalog.ok_or_else(|| WorkspaceError::runtime("The recording has no catalog."))?;
+        Ok(LoadedCatalog {
+            catalog,
+            mark: Some(CatalogMark::default()),
+        })
+    }
+
+    /// Compares `loaded` with the catalog of the schema that the database of `settings` had when
+    /// the look started.
+    pub(super) fn check_catalog(
+        &self,
+        settings: &DatabaseSettings,
+        loaded: &Arc<Snapshot>,
+    ) -> CatalogChange {
+        let name = &settings.database;
+        let then = self.database(name);
+        let catalog = self.catalog(name);
+        let checked = self.io(&Io::CheckCatalog(name.clone()));
+        let (Ok(()), Some(catalog)) = (checked, catalog) else {
+            return CatalogChange::Unknown;
+        };
+        self.seen(name, then);
+        let mark = CatalogMark::default();
+        if Arc::ptr_eq(&catalog, loaded) {
+            CatalogChange::None(mark)
+        } else {
+            CatalogChange::Reloaded(LoadedCatalog {
+                catalog,
+                mark: Some(mark),
+            })
+        }
     }
 
     /// Executes `sql` on the database of `settings`. A statement that the recording knows changes
@@ -298,6 +375,7 @@ impl Recording {
             catalogs: Vec::new(),
             executions,
             bases: Mutex::default(),
+            loaded: Mutex::default(),
         };
         for schema in schemas {
             for statement in *schema {
@@ -323,8 +401,8 @@ pub struct CoreChecks {
 impl super::WorkspaceServer {
     /// Checks the invariants of its core that hold after every step of a simulation: no document
     /// gets older settings than it had (W1), and the catalog the core keeps of each connection is
-    /// the one its simulated database has now (W3). The simulated database changes its schema
-    /// only when the workspace executes a statement, which steps the schema change right after.
+    /// the one its simulated database has now (W3), unless something else than the workspace changed
+    /// the schema. A statement that the workspace executes steps the schema change right after.
     pub fn check_core(&self, checks: &mut CoreChecks) {
         let Some(simulated) = &self.database.simulated else {
             return;
@@ -332,9 +410,10 @@ impl super::WorkspaceServer {
         let state = self.state.lock();
         state.check_settings_only_get_newer(&mut checks.settings_versions);
         state.check_catalogs(|key, catalog| {
-            simulated
-                .catalog(&key.database)
-                .is_some_and(|current| Arc::ptr_eq(&current, catalog))
+            simulated.database(&key.database).migrated
+                || simulated
+                    .catalog(&key.database)
+                    .is_some_and(|current| Arc::ptr_eq(&current, catalog))
         });
     }
 

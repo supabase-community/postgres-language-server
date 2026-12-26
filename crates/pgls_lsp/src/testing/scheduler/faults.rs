@@ -8,7 +8,7 @@
 //! Beyond the client of the scheduler's random mode, on more documents, the walk changes the
 //! settings of two projects and of a nested folder, removes and adds one project, points them at
 //! two databases, breaks and repairs those, executes statements that change their schema,
-//! invalidates the catalogs, sets and clears the catalog from JSON, and lets time pass across the
+//! changes their schema without the server, invalidates the catalogs, sets and clears the catalog from JSON, and lets time pass across the
 //! backoffs and idle deadlines. While the shell waits for a database, the walk does up to
 //! [`INTERLEAVED_MAX`] other choices (see [`SimulatedDatabase::set_hook`]): a run, a request or
 //! the session's steps in the middle of a catalog load or a statement.
@@ -51,7 +51,7 @@ use pgls_workspace::WorkspaceError;
 use pgls_workspace::catalog_wait;
 use pgls_workspace::features::code_actions::ExecuteStatementParams;
 use pgls_workspace::features::completions::GetCompletionsParams;
-use pgls_workspace::features::diagnostics::CheckDatabaseConnectionParams;
+use pgls_workspace::features::diagnostics::{CheckDatabaseConnectionParams, CheckSchemaParams};
 use pgls_workspace::features::inlay_hints::PullInlayHintsParams;
 use pgls_workspace::workspace::server::simulated::{
     CoreChecks, Fault, Recording, SimulatedDatabase,
@@ -198,6 +198,9 @@ const EDIT_LENGTH_MAX: usize = 8;
 /// for the operations they start, so they don't nest further.
 const INTERLEAVED_MAX: usize = 3;
 
+/// How often [`Walk::migrate_and_save_one`] closes a document or changes the databases again.
+const QUIET_ACTS_MAX: usize = 4;
+
 /// The most choices of a settle until nothing is left to do. A settle starts at most a run and
 /// a publish per document and two probes per refresh, so a few hundred suffice.
 const SETTLE_STEPS_MAX: usize = 10_000;
@@ -246,6 +249,12 @@ pub(super) enum Act {
     Invalidate(SnapshotScope),
     /// Sets or clears the catalog from JSON.
     SchemaJson(bool),
+    /// Another client of a database changes its schema, which the server only notices when it
+    /// looks: at the saves of the next settle at the latest.
+    Migrate {
+        database: usize,
+        schema: usize,
+    },
 }
 
 /// Where the choices of the walk come from: a seed, or the bytes of a fuzz input, after which
@@ -283,7 +292,7 @@ impl Picker {
     fn act(&mut self, documents: usize, statements: usize) -> Act {
         let doc = self.pick(documents);
         // Edits are the most frequent.
-        match self.pick(20) {
+        match self.pick(21) {
             0..=2 => Act::Open {
                 doc,
                 statements: std::array::from_fn(|_| self.pick(statements) as u8),
@@ -317,6 +326,10 @@ impl Picker {
             18 => Act::Execute {
                 doc,
                 execution: self.pick(EXECUTIONS.len()),
+            },
+            19 => Act::Migrate {
+                database: self.pick(DATABASES.len()),
+                schema: self.pick(SCHEMAS.len()),
             },
             _ => match self.pick(3) {
                 0 => Act::Invalidate(SnapshotScope::Connections),
@@ -609,6 +622,25 @@ impl Workspaces {
         )
     }
 
+    /// Looks at the schema of the database of `uri`, as the session does.
+    fn check_schema_with(
+        live: &WorkspaceServer,
+        fallback: ProjectKey,
+        uri: &Uri,
+        check: u64,
+    ) -> Event {
+        let params = CheckSchemaParams {
+            project_key: Self::project_key(live, fallback, uri),
+            path: PgLSPath::new(document_path(uri)),
+        };
+        Event::schema_checked(check, live.check_schema(params).unwrap())
+    }
+
+    pub(super) fn check_schema(&self, uri: &Uri, check: u64) -> Event {
+        let (live, key) = self.live.as_ref().unwrap();
+        Self::check_schema_with(live, *key, uri, check)
+    }
+
     /// Reads the inlay hints of the whole document of `request`, pinned to its snapshot's
     /// generation, as the handler does. `Some` if it answered without the database: whether its
     /// catalog was still loading.
@@ -825,6 +857,17 @@ impl World {
         self.check_refreshed(doc);
     }
 
+    /// Steps the answer of a look at the schema. If the workspace dropped the catalog, the documents
+    /// that show it are checked again after a probe.
+    pub(super) fn schema_checked(&mut self, checked: Event, workspaces: &mut Workspaces) {
+        if let Event::SchemaChecked { catalog: None, .. } = checked {
+            for (uri, _) in self.core.catalogs() {
+                self.unrefreshed[workspaces.doc(uri)] = true;
+            }
+        }
+        self.step(checked, workspaces);
+    }
+
     /// Whether `request` reads the workspace, which checks what it reads (I9, I10).
     pub(super) fn start_read(&self, request: &Request) -> bool {
         request.read(self.workspace[request.doc].as_ref()).is_some()
@@ -918,7 +961,21 @@ impl World {
                 self.send(Message::Refresh);
             }
             Act::SchemaJson(set) => workspaces.schema_json(set),
+            Act::Migrate { database, schema } => {
+                let database = DATABASES[database % DATABASES.len()];
+                let live = &workspaces.faults().live;
+                live.migrate(database, schema % SCHEMAS.len());
+            }
             Act::Edit { .. } | Act::Save(_) | Act::Close(_) | Act::Request(_) => {}
+        }
+    }
+
+    /// The client saves every open document.
+    fn save_all(&mut self) {
+        for doc in 0..self.client.len() {
+            if self.is_open(doc) {
+                self.send(Message::Save { doc });
+            }
         }
     }
 
@@ -1024,6 +1081,12 @@ impl Walk {
                 let mut world = self.world.lock();
                 world.probed_with(&uri, probed, &mut self.workspaces.lock());
             }
+            Choice::SchemaChecked(index) => {
+                let (check, uri, _) = self.world.lock().checking.remove(index);
+                let checked = Workspaces::check_schema_with(&workspace, fallback, &uri, check);
+                let mut world = self.world.lock();
+                world.schema_checked(checked, &mut self.workspaces.lock());
+            }
             Choice::Read(index) => {
                 let request = {
                     let mut world = self.world.lock();
@@ -1064,6 +1127,9 @@ impl Walk {
     /// Repairs the databases, saves every open document, and does the server's choices until
     /// nothing is left to do, before and after the longest backoff passes. Then checks I5 and
     /// W5.
+    ///
+    /// Every other time, [`Self::migrate_and_save_one`] follows: migrations that only one document of
+    /// each database tells the server about.
     fn settle(&self) {
         {
             let mut world = self.world.lock();
@@ -1073,11 +1139,7 @@ impl Walk {
             for database in DATABASES {
                 faults.live.set_fault(database, Fault::None);
             }
-            for doc in 0..world.client.len() {
-                if world.client[doc].is_open {
-                    world.send(Message::Save { doc });
-                }
-            }
+            world.save_all();
         }
         self.run_until_quiescent(None);
         {
@@ -1086,8 +1148,99 @@ impl Walk {
             world.advance_to(at, &self.workspaces.lock());
         }
         self.run_until_quiescent(None);
+        self.check_settled();
+        if self.picker.lock().pick(2) == 1 {
+            self.migrate_and_save_one();
+            self.check_settled();
+        }
+        self.interleaving.store(true, Ordering::Relaxed);
+    }
+
+    /// Changes both databases without the server, one time in four after the workspace dropped
+    /// their catalogs, and saves one document of each. Saving all of them would repair each document on
+    /// its own. Until nothing is left to do, up to [`QUIET_ACTS_MAX`] times, a document is closed, or
+    /// the databases change again and one document of each is saved: between any two steps, so also
+    /// during a look, or while the documents are still checked with the schema before.
+    fn migrate_and_save_one(&self) {
+        if self.picker.lock().pick(4) == 0 {
+            let mut world = self.world.lock();
+            let at = world.now + WAITS[WAITS.len() - 1];
+            world.advance_to(at, &self.workspaces.lock());
+        }
+        self.migrate();
+        let mut acts = 0;
+        for _ in 0..SETTLE_STEPS_MAX {
+            let choices = self.world.lock().server_choices();
+            if choices.is_empty() {
+                return;
+            }
+            if acts < QUIET_ACTS_MAX && self.picker.lock().pick(4) == 0 {
+                acts += 1;
+                let doc = {
+                    let world = self.world.lock();
+                    let mut picker = self.picker.lock();
+                    // The document of a look in flight, to close it before the answer.
+                    let looked_at = world.checking.first().map(|(_, uri, _)| uri.clone());
+                    match (picker.pick(3), looked_at) {
+                        (0, _) => None,
+                        (1, Some(uri)) => Some(self.workspaces.lock().doc(&uri)),
+                        _ => Some(picker.pick(world.client.len())),
+                    }
+                };
+                match doc {
+                    None => self.migrate(),
+                    Some(doc) => {
+                        let mut world = self.world.lock();
+                        if world.is_open(doc) {
+                            world.close(doc);
+                        }
+                    }
+                }
+                continue;
+            }
+            let choice = choices[self.picker.lock().pick(choices.len())];
+            self.apply(choice);
+        }
+        panic!("the server didn't settle within {SETTLE_STEPS_MAX} choices");
+    }
+
+    /// Changes both databases without the server, and saves an open document of each.
+    fn migrate(&self) {
         let mut world = self.world.lock();
         let mut workspaces = self.workspaces.lock();
+        let live = &workspaces.faults().live;
+        for database in DATABASES {
+            live.migrate(database, (live.schema(database) + 1) % SCHEMAS.len());
+        }
+        for database in 0..DATABASES.len() {
+            let faults = workspaces.faults();
+            let uses = |doc: &usize| faults.database_of(*doc) == Some(database);
+            let open: Vec<usize> = (0..world.client.len())
+                .filter(|doc| world.is_open(*doc) && uses(doc))
+                .collect();
+            if !open.is_empty() {
+                let doc = open[self.picker.lock().pick(open.len())];
+                world.send(Message::Save { doc });
+            }
+        }
+    }
+
+    /// Checks I5 and W5, once nothing is left to do, and that every open document shows the
+    /// catalog that its database has now, also if its diagnostics don't depend on it.
+    fn check_settled(&self) {
+        let mut world = self.world.lock();
+        let mut workspaces = self.workspaces.lock();
+        let live = Arc::clone(&workspaces.faults().live);
+        let current = DATABASES.map(|database| live.catalog(database).map(|now| now.revision));
+        for (uri, catalog) in world.core.catalogs() {
+            if catalog.is_some() && !current.contains(&catalog) {
+                eprintln!("the last steps: {:#?}", world.log);
+                panic!(
+                    "document {} shows catalog {catalog:?}, but the databases have {current:?}",
+                    workspaces.doc(uri)
+                );
+            }
+        }
         let converged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             world.check_converged(&mut workspaces);
         }));
@@ -1103,7 +1256,6 @@ impl Walk {
             std::panic::resume_unwind(panic);
         }
         workspaces.live.as_ref().unwrap().0.check_quiescent_core();
-        self.interleaving.store(true, Ordering::Relaxed);
     }
 
     /// One database doesn't answer: its probes stay in flight, and its documents' requests wait.
@@ -1121,11 +1273,7 @@ impl Walk {
                     workspaces.faults().live.set_fault(database, Fault::None);
                 }
             }
-            for doc in 0..world.client.len() {
-                if world.client[doc].is_open {
-                    world.send(Message::Save { doc });
-                }
-            }
+            world.save_all();
         }
         self.run_until_quiescent(Some(hangs));
         let world = self.world.lock();
@@ -1151,6 +1299,7 @@ impl Walk {
                 choices.retain(|choice| {
                     let database = match choice {
                         Choice::Probed(index) => world.probes[*index].2,
+                        Choice::SchemaChecked(index) => world.checking[*index].2,
                         Choice::Read(index) => {
                             let doc = world.requests[*index].as_ref().unwrap().doc;
                             workspaces.faults().database_of(doc)

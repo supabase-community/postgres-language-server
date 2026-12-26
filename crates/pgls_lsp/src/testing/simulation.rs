@@ -1220,6 +1220,7 @@ impl Connection {
                 diagnostics_min: DEBOUNCE,
                 diagnostics_max: DEBOUNCE,
                 configuration_reload: DEBOUNCE,
+                schema_check: DEBOUNCE,
             });
         let mut configuration = PartialConfiguration::init();
         configuration.merge_with(PartialConfiguration {

@@ -5,6 +5,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use sqlx::pool::PoolConnection;
 use sqlx::{PgConnection, PgPool, Postgres};
 
+use super::changes::CatalogMark;
 use super::{
     Column, Extension, Function, Index, Policy, PostgresCast, PostgresOperator, PostgresType, Role,
     Schema, Sequence, Snapshot, SnapshotItem, Table, Trigger, Version,
@@ -89,6 +90,7 @@ impl Drop for LoadConnection {
 /// What a worker did last.
 enum Step {
     Connected(Result<LoadConnection, sqlx::Error>),
+    Marked(LoadConnection, Option<CatalogMark>),
     Queried(LoadConnection, Result<Store, sqlx::Error>),
 }
 
@@ -104,6 +106,18 @@ async fn run(mut connection: LoadConnection, query: LoadQuery) -> Step {
     Step::Queried(connection, result)
 }
 
+/// Reads the state of the catalogs at the start of the load. If that fails, the load goes on without
+/// it; if it failed because the connection died, the next query on it fails the load.
+async fn mark(mut connection: LoadConnection) -> Step {
+    let mark = CatalogMark::take_at_load(&mut connection.connection)
+        .await
+        .inspect_err(|error| {
+            tracing::debug!("Loading the snapshot without a way to notice changes: {error}");
+        })
+        .ok();
+    Step::Marked(connection, mark)
+}
+
 /// Loads the snapshot with up to [`LOAD_CONNECTIONS_MAX`] workers, fewer if the pool is smaller.
 ///
 /// Each worker holds a connection of the pool and runs one query after the other on it, because
@@ -113,7 +127,14 @@ async fn run(mut connection: LoadConnection, query: LoadQuery) -> Step {
 ///
 /// A connection that can't be opened fails the load only if no other can: the rest runs all the
 /// queries. A query that fails, also because its connection died, fails the load at once.
-pub(super) async fn load(pool: &PgPool) -> Result<Snapshot, sqlx::Error> {
+///
+/// If `with_mark`, the connection that opens first starts with the [`CatalogMark`]. The queries on
+/// the others don't wait for it, but still read the catalogs after it: they are sent later, and
+/// take a round trip to prepare before they run.
+pub(super) async fn load(
+    pool: &PgPool,
+    with_mark: bool,
+) -> Result<(Snapshot, Option<CatalogMark>), sqlx::Error> {
     let workers_max = LOAD_CONNECTIONS_MAX.min(pool.options().get_max_connections());
     let mut steps: FuturesUnordered<BoxFuture<'_, Step>> = FuturesUnordered::new();
     for _ in 0..workers_max {
@@ -124,9 +145,22 @@ pub(super) async fn load(pool: &PgPool) -> Result<Snapshot, sqlx::Error> {
     let mut running = 0_usize;
     let mut snapshot = Snapshot::default();
     let mut connect_error = None;
+    let mut to_mark = with_mark;
+    let mut taken_mark = None;
     while let Some(step) = steps.next().await {
         let connection = match step {
+            Step::Connected(Ok(connection)) if to_mark => {
+                to_mark = false;
+                running += 1;
+                steps.push(Box::pin(mark(connection)));
+                continue;
+            }
             Step::Connected(Ok(connection)) => connection,
+            Step::Marked(connection, mark) => {
+                taken_mark = mark;
+                running -= 1;
+                connection
+            }
             Step::Connected(Err(error)) => {
                 tracing::debug!("Loading the snapshot with a connection less: {error}");
                 connect_error.get_or_insert(error);
@@ -146,7 +180,7 @@ pub(super) async fn load(pool: &PgPool) -> Result<Snapshot, sqlx::Error> {
             drop(steps);
             connection.keep().await;
             snapshot.typing_metadata = true;
-            return Ok(snapshot);
+            return Ok((snapshot, taken_mark));
         }
     }
     // Every worker failed to connect: one that connects goes on until the queue is empty.

@@ -2,6 +2,8 @@
 //! `queries/`.
 
 mod casts;
+#[cfg(feature = "db")]
+mod changes;
 mod code;
 mod columns;
 mod extensions;
@@ -23,6 +25,8 @@ mod types;
 mod versions;
 
 pub use casts::PostgresCast;
+#[cfg(feature = "db")]
+pub use changes::{CatalogComparison, CatalogMark};
 pub use code::{CatalogCode, Code};
 pub use columns::*;
 pub use extensions::Extension;
@@ -69,6 +73,10 @@ pub struct Snapshot {
     /// without it, exported by a version before 0.27, doesn't load.
     #[serde(default)]
     pub typing_metadata: bool,
+    /// Tells the snapshots that a workspace loaded apart: another number for each. 0 for one
+    /// that isn't from a database connection of a workspace.
+    #[serde(skip)]
+    pub revision: u64,
 }
 
 impl Snapshot {
@@ -76,7 +84,17 @@ impl Snapshot {
     /// one of them open.
     #[cfg(feature = "db")]
     pub async fn load(pool: &PgPool) -> Result<Snapshot, sqlx::Error> {
-        load::load(pool).await
+        Ok(load::load(pool, false).await?.0)
+    }
+
+    /// Like [`Self::load`], with the state of the catalogs at the start of the load, to tell later
+    /// whether the schema changed since. `None` if the server doesn't tell it, e.g. because a role
+    /// may not read one of the catalogs; that doesn't fail the load.
+    #[cfg(feature = "db")]
+    pub async fn load_with_mark(
+        pool: &PgPool,
+    ) -> Result<(Snapshot, Option<CatalogMark>), sqlx::Error> {
+        load::load(pool, true).await
     }
 
     /// Reads a snapshot that `postgres-language-server schema-export` wrote. A snapshot without

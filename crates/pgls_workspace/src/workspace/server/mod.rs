@@ -15,7 +15,7 @@ use crate::features::code_actions::execute_statement::{
 use analyser::AnalyserVisitorBuilder;
 use analysis::AnalysisRequest;
 #[cfg(feature = "db")]
-use catalogs::{CatalogError, CatalogStatus, LoadId};
+use catalogs::{CatalogChange, CatalogError, CatalogStatus, LoadId, LoadedCatalog};
 #[cfg(feature = "db")]
 use database::Database;
 use document::Document;
@@ -48,8 +48,8 @@ use crate::{
         },
         completions::{CompletionsResult, GetCompletionsParams, get_statement_for_completions},
         diagnostics::{
-            CheckDatabaseConnectionParams, CheckDatabaseConnectionResult, PullDiagnosticsResult,
-            PullFileDiagnosticsParams,
+            CheckDatabaseConnectionParams, CheckDatabaseConnectionResult, CheckSchemaParams,
+            CheckSchemaResult, PullDiagnosticsResult, PullFileDiagnosticsParams,
         },
         format::{PullFileFormattingParams, PullFormattingResult},
         goto_definition::{GoToDefinitionParams, GoToDefinitionResult},
@@ -523,7 +523,7 @@ impl WorkspaceServer {
 
     /// Does the effects of a step while the state is still locked. A [`Effect::DropConnection`]
     /// closes the pools then, which doesn't wait for anything, so that no request takes the pools
-    /// of a connection the state dropped. A [`Effect::LoadCatalog`] is returned, for the request
+    /// of a connection the state dropped. A [`Effect::LoadCatalog`] or [`Effect::CheckCatalog`] is returned, for the request
     /// that stepped it to do without the lock.
     #[cfg(feature = "db")]
     fn run(&self, effects: Vec<Effect>) -> Option<Effect> {
@@ -531,7 +531,7 @@ impl WorkspaceServer {
         for effect in effects {
             match effect {
                 Effect::DropConnection { key } => self.database.drop_connection(&key),
-                Effect::LoadCatalog { .. } => request = Some(effect),
+                Effect::LoadCatalog { .. } | Effect::CheckCatalog { .. } => request = Some(effect),
             }
         }
         request
@@ -717,7 +717,7 @@ impl WorkspaceServer {
         let loaded = self
             .database
             .pools(settings)
-            .map(|pools| pools.map(|pools| self.database.load_catalog(&pools).map(Arc::new)));
+            .map(|pools| pools.map(|pools| self.database.load_catalog(&pools)));
         #[cfg(feature = "testing")]
         let loaded = match &self.database.simulated {
             Some(simulated) => Ok(Some(simulated.load_catalog(settings))),
@@ -730,7 +730,7 @@ impl WorkspaceServer {
         };
 
         let result = match &loaded {
-            Some(Ok(catalog)) => Ok(Arc::clone(catalog)),
+            Some(Ok(loaded)) => Ok(loaded.clone()),
             Some(Err(WorkspaceError::DatabaseConnectionError(error)))
                 if !error.connection_failure =>
             {
@@ -756,7 +756,30 @@ impl WorkspaceServer {
         }
         drop(state);
         self.catalog_loaded.notify_all();
-        loaded
+        loaded.map(|loaded| loaded.map(|LoadedCatalog { catalog, .. }| catalog))
+    }
+
+    /// Looks whether the schema of the database of `settings` changed since `loaded`, see
+    /// [`Database::check_catalog`].
+    #[cfg(feature = "db")]
+    fn look_for_change(
+        &self,
+        settings: &DatabaseSettings,
+        loaded: &LoadedCatalog,
+    ) -> (CatalogChange, Duration) {
+        #[cfg(feature = "testing")]
+        if let Some(simulated) = &self.database.simulated {
+            return (
+                simulated.check_catalog(settings, &loaded.catalog),
+                Duration::ZERO,
+            );
+        }
+        match (self.database.pools(settings), &loaded.mark) {
+            (Ok(Some(pools)), Some(mark)) => {
+                self.database.check_catalog(&pools, &loaded.catalog, mark)
+            }
+            _ => (CatalogChange::Unknown, Duration::ZERO),
+        }
     }
 
     /// Steps the result of an operation on the connection of `key` with the settings of
@@ -1562,6 +1585,7 @@ impl Workspace for WorkspaceServer {
             version: Some(doc.version()),
             without_database: settings.db.enable_connection && !analysis.with_database(),
             provisional: analysis.is_provisional(),
+            catalog: analysis.catalog_revision(),
             #[cfg(feature = "db")]
             database: ConnectionKey::id(&settings.db),
             ..PullDiagnosticsResult::limited(diagnostics, params.max_diagnostics)
@@ -1858,6 +1882,64 @@ impl Workspace for WorkspaceServer {
                 .map(|retry| u64::try_from(retry.as_millis()).unwrap_or(u64::MAX)),
             loading,
         })
+    }
+
+    #[cfg(feature = "db")]
+    fn check_schema(&self, params: CheckSchemaParams) -> Result<CheckSchemaResult, WorkspaceError> {
+        let now = self.now();
+        let settings = self.settings();
+        let Some(db) = settings
+            .get_settings_for_path(params.project_key, params.path.as_path())
+            .map(|settings| settings.db.clone())
+            .filter(|db| db.enable_connection)
+        else {
+            return Ok(CheckSchemaResult::default());
+        };
+        // The settings can change meanwhile.
+        drop(settings);
+
+        let key = ConnectionKey::from(&db);
+        let mut state = self.lock_state(now);
+        let check = self.step(&mut state, now, Event::CheckCatalog { key: key.clone() });
+        let loaded = state.loaded_catalog(&key).cloned();
+        let (Some(loaded), Some(_)) = (loaded.as_ref(), check) else {
+            return Ok(CheckSchemaResult {
+                catalog: loaded.map(|loaded| loaded.catalog.revision),
+                retry_after_ms: state
+                    .check_retry_after(now, &key)
+                    .map(|retry| u64::try_from(retry.as_millis()).unwrap_or(u64::MAX).max(1)),
+            });
+        };
+        drop(state);
+
+        let (change, took) = self.look_for_change(&db, loaded);
+        if let CatalogChange::Reloaded(reloaded) = &change {
+            // The first request with the new catalog doesn't have to index it.
+            self.catalog_base(&reloaded.catalog);
+        }
+        let checked_at = self.now();
+        let mut state = self.state.lock();
+        let checked = Event::CatalogChecked {
+            key: key.clone(),
+            revision: loaded.catalog.revision,
+            took,
+            change,
+        };
+        self.step(&mut state, checked_at, checked);
+        Ok(CheckSchemaResult {
+            catalog: state
+                .loaded_catalog(&key)
+                .map(|loaded| loaded.catalog.revision),
+            retry_after_ms: None,
+        })
+    }
+
+    #[cfg(not(feature = "db"))]
+    fn check_schema(
+        &self,
+        _params: CheckSchemaParams,
+    ) -> Result<CheckSchemaResult, WorkspaceError> {
+        Ok(CheckSchemaResult::default())
     }
 
     #[cfg(not(feature = "db"))]

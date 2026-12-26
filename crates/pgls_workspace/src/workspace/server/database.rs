@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::str::FromStr;
-#[cfg(feature = "testing")]
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
-use pgls_catalog::{LOAD_CONNECTIONS_MAX, Snapshot};
+use pgls_catalog::{CatalogComparison, CatalogMark, LOAD_CONNECTIONS_MAX, Snapshot};
 use sqlx::{Connection, PgPool, Postgres, pool::PoolOptions, postgres::PgConnectOptions};
 
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
     settings::{DEFAULT_DATABASE_PASSWORD, DatabaseSettings},
 };
 
-use super::catalogs::POOL_IDLE_TIMEOUT;
+use super::catalogs::{CatalogChange, LoadedCatalog, POOL_IDLE_TIMEOUT};
 use super::connection_key::ConnectionKey;
 use super::pgpass::{PassfileTarget, password_from_passfile};
 use super::refusal::DatabaseAddress;
@@ -37,6 +37,40 @@ const IDLE_PING_TIMEOUT_MAX: Duration = Duration::from_secs(2);
 /// most half of it, so that a short one leaves time to open a new connection as well.
 fn idle_ping_timeout(acquire_timeout: Duration) -> Duration {
     IDLE_PING_TIMEOUT_MAX.min(acquire_timeout / 2)
+}
+
+/// The longest look whether the schema changed, once it has a connection. It takes tens of
+/// milliseconds with thousands of tables; one that takes this long waits for a lock on a catalog or
+/// for a silent connection, and holds one of the few connections of the pool.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The longest load after the schema changed elsewhere. Far more than a large schema takes over a
+/// slow link. No request waits for it, but while it runs, nothing looks for the next change.
+const RELOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Compares the schema with `mark` on a connection of `pool`, which closes if that takes longer than
+/// [`CHECK_TIMEOUT`]. Returns how long it took once it had the connection.
+async fn compare_schema(
+    pool: &PgPool,
+    mark: &CatalogMark,
+) -> Result<(CatalogComparison, Duration), sqlx::Error> {
+    let mut connection = pool.acquire().await?;
+    let started = Instant::now();
+    match tokio::time::timeout(CHECK_TIMEOUT, mark.compare(&mut connection)).await {
+        Ok(compared) => {
+            let compared = compared?;
+            let took = started.elapsed();
+            // Before the load after it, not with the task that dropping it starts: with a role that
+            // may only open this connection, the load would try to open others until its timeout.
+            let _ = tokio::time::timeout(CHECK_TIMEOUT, connection.return_to_pool()).await;
+            Ok((compared, took))
+        }
+        Err(_) => {
+            // Closes the socket at once: returning the connection waits for the database.
+            drop(connection.detach());
+            Err(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into()))
+        }
+    }
 }
 
 /// The connection pools of one database.
@@ -83,6 +117,9 @@ pub(super) struct Database {
 
     /// Where the database queries run.
     pub(super) runtime: WorkspaceRuntime,
+
+    /// The number of the last catalog that was loaded, see [`Snapshot::revision`].
+    revisions: AtomicU64,
 
     /// The database of a simulation that answers instead of Postgres, see
     /// [`super::WorkspaceServer::simulated`]. The operations that it doesn't answer find no pools.
@@ -178,11 +215,74 @@ impl Database {
     }
 
     /// Loads the catalog of the database of `pools` on the runtime.
-    pub(super) fn load_catalog(&self, pools: &DatabasePools) -> Result<Snapshot, WorkspaceError> {
+    pub(super) fn load_catalog(
+        &self,
+        pools: &DatabasePools,
+    ) -> Result<LoadedCatalog, WorkspaceError> {
         let DatabasePools { pool, address, .. } = pools.clone();
         self.runtime
-            .run(async move { address.unless_refused(Snapshot::load(&pool)).await })
+            .run(async move {
+                address
+                    .unless_refused(Snapshot::load_with_mark(&pool))
+                    .await
+            })
             .and_then(|loaded| loaded.map_err(WorkspaceError::from))
+            .map(|(catalog, mark)| self.loaded_catalog(catalog, mark))
+    }
+
+    fn loaded_catalog(&self, mut catalog: Snapshot, mark: Option<CatalogMark>) -> LoadedCatalog {
+        catalog.revision = self.revisions.fetch_add(1, Ordering::Relaxed) + 1;
+        LoadedCatalog {
+            catalog: Arc::new(catalog),
+            mark,
+        }
+    }
+
+    /// Looks whether the schema of the database of `pools` changed since `loaded`, and loads it
+    /// again if so, on the runtime. Every failure is logged only: what was loaded stays in use.
+    ///
+    /// Cost: a round trip on a connection of the pool. If something was committed since the last
+    /// look, a second one with the fingerprint of the catalogs, see [`CatalogMark`]. A load if
+    /// that differs. Returns how long the look took, without the login, or the load if there was one.
+    pub(super) fn check_catalog(
+        &self,
+        pools: &DatabasePools,
+        loaded: &Snapshot,
+        mark: &CatalogMark,
+    ) -> (CatalogChange, Duration) {
+        let DatabasePools { pool, address, .. } = pools.clone();
+        let mark = mark.clone();
+        let checked = self.runtime.run(async move {
+            let (compared, took) = address.unless_refused(compare_schema(&pool, &mark)).await?;
+            let mark = match compared {
+                CatalogComparison::Same(mark) => return Ok((mark, None, took)),
+                CatalogComparison::Changed(mark) => mark,
+            };
+            let started = Instant::now();
+            let load = address.unless_refused(Snapshot::load(&pool));
+            // Dropping the load closes its connections.
+            let catalog = tokio::time::timeout(RELOAD_TIMEOUT, load)
+                .await
+                .map_err(|_| sqlx::Error::Io(std::io::ErrorKind::TimedOut.into()))??;
+            Ok::<_, sqlx::Error>((mark, Some(catalog), started.elapsed()))
+        });
+        let failed = |error: &dyn std::fmt::Display| {
+            tracing::debug!("Couldn't look whether the schema changed: {error}");
+            (CatalogChange::Unknown, Duration::ZERO)
+        };
+        match checked {
+            Ok(Ok((mark, None, took))) => (CatalogChange::None(mark), took),
+            Ok(Ok((mark, Some(catalog), took))) => {
+                let change = if catalog.has_same_schema(loaded) {
+                    CatalogChange::SameSchema(mark)
+                } else {
+                    CatalogChange::Reloaded(self.loaded_catalog(catalog, Some(mark)))
+                };
+                (change, took)
+            }
+            Ok(Err(error)) => failed(&error),
+            Err(error) => failed(&error),
+        }
     }
 
     /// Closes and drops the pools of the connection of `key`, including the one for executed
@@ -289,8 +389,6 @@ impl Database {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Instant};
-
     use pgls_configuration::database::PartialDatabaseConfiguration;
     use sqlx::Executor;
 
@@ -320,6 +418,60 @@ mod tests {
             connection_string: Some(url.to_string()),
             ..Default::default()
         })
+    }
+
+    /// A role that may only open one connection: the load after a schema change gets the one of the
+    /// look, instead of trying to open others until its timeout.
+    #[pgls_test_utils::db_test]
+    async fn one_connection_is_enough_to_notice_a_change(test_db: PgPool) {
+        let role = format!("{}_one", test_db.connect_options().get_database().unwrap());
+        let run = async |sql: String| {
+            test_db.execute(sqlx::AssertSqlSafe(sql)).await.unwrap();
+        };
+        run(format!("drop role if exists \"{role}\"")).await;
+        run(format!(
+            "create role \"{role}\" login password 'one' connection limit 1"
+        ))
+        .await;
+        let mut url = url::Url::parse(
+            test_db_settings(&test_db, None)
+                .connection_string
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        url.set_username(&role).unwrap();
+        url.set_password(Some("one")).unwrap();
+        let settings = DatabaseSettings::from(PartialDatabaseConfiguration {
+            connection_string: Some(url.to_string()),
+            ..Default::default()
+        });
+
+        let look = tokio::task::spawn_blocking(move || {
+            let database = Database::default();
+            let pools = database.pools(&settings).unwrap().unwrap();
+            let loaded = database.load_catalog(&pools).unwrap();
+            (database, pools, loaded)
+        });
+        let (database, pools, loaded) = look.await.unwrap();
+        run("create table public.migrated (id int)".to_string()).await;
+        let change = tokio::task::spawn_blocking(move || {
+            let mark = loaded.mark.unwrap();
+            let (change, _) = database.check_catalog(&pools, &loaded.catalog, &mark);
+            pools.close();
+            change
+        });
+        let change = change.await.unwrap();
+        assert!(matches!(change, CatalogChange::Reloaded(_)), "{change:?}");
+
+        // Until the server noticed that the connection is closed.
+        for _ in 0..100 {
+            let drop = format!("drop role if exists \"{role}\"");
+            if test_db.execute(sqlx::AssertSqlSafe(drop)).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// The pools are created on the workspace's runtime, without one around them.
@@ -862,7 +1014,7 @@ mod tests {
             let loaded = Event::CatalogLoaded {
                 key,
                 load,
-                result: Ok(Arc::new(Snapshot::default())),
+                result: Ok(Arc::new(Snapshot::default()).into()),
             };
             state.step(START, loaded, &mut Vec::new());
         }

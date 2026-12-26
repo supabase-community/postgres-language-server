@@ -6422,3 +6422,75 @@ async fn files_opened_by_their_real_path_belong_to_a_symlinked_folder() -> Resul
     reader.abort();
     Ok(())
 }
+
+/// A migration runs outside of the editor. The next save notices it: the error about the missing table
+/// goes away, and completions know its columns. The same for an edit, and nothing is published
+/// again for a schema that didn't change.
+#[pgls_test_utils::db_test]
+async fn a_migration_elsewhere_is_noticed(test_db: PgPool) -> Result<()> {
+    let (mut server, mut receiver, reader) = server_of_database(&test_db).await?;
+    let text = "select id from public.users;\nselect id from public.posts;\n";
+    server.open_document(text).await?;
+    let before = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    let shown = receive_diagnostics(&mut receiver, before.diagnostics_published).await?;
+    let missing = |published: &PublishDiagnosticsParams| -> Vec<&'static str> {
+        ["users", "posts"]
+            .into_iter()
+            .filter(|table| {
+                let is_missing = |diagnostic: &lsp::Diagnostic| diagnostic.message.contains(table);
+                published.diagnostics.iter().any(is_missing)
+            })
+            .collect()
+    };
+    assert_eq!(
+        missing(shown.last().context("diagnostics")?),
+        ["users", "posts"]
+    );
+    async fn save(server: &mut Server) -> Result<()> {
+        let uri = Server::uri("document.sql");
+        let text_document = TextDocumentIdentifier { uri };
+        let params = serde_json::json!({ "textDocument": text_document });
+        server.notify("textDocument/didSave", params).await
+    }
+
+    test_db
+        .execute("create table users (id int, zebra int)")
+        .await?;
+    save(&mut server).await?;
+    let saved = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    let count = saved.diagnostics_published - before.diagnostics_published;
+    let shown = receive_diagnostics(&mut receiver, count).await?;
+    assert_eq!(missing(shown.last().context("diagnostics")?), ["posts"]);
+
+    // Writes that don't change the schema.
+    let mut same = saved;
+    for attempt in 1.. {
+        let write = "insert into users values (1, 1); truncate users; \
+             create temp table if not exists t (id int);";
+        test_db.execute(write).await?;
+        save(&mut server).await?;
+        let published = same.diagnostics_published;
+        same = server.wait_until_idle(IDLE_TIMEOUT).await?;
+        if same.diagnostics_published == published {
+            break;
+        }
+        // Tests on other databases of the server changed its roles.
+        receive_diagnostics(&mut receiver, same.diagnostics_published - published).await?;
+        assert!(
+            attempt < 10,
+            "documents are checked again without a schema change"
+        );
+    }
+
+    test_db.execute("create table posts (id int)").await?;
+    server.replace_document(1, format!("{text}\n")).await?;
+    let edited = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    let count = edited.diagnostics_published - same.diagnostics_published;
+    let shown = receive_diagnostics(&mut receiver, count).await?;
+    let shown = shown.last().context("diagnostics")?;
+    assert_eq!((shown.version, missing(shown)), (Some(1), vec![]));
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}

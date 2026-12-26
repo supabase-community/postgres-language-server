@@ -32,6 +32,10 @@ export interface ProjectKey {
 }
 export type RuleCategory = "Lint";
 export interface PullDiagnosticsResult {
+  /**
+   * Which loaded catalog of the database the diagnostics are from, as in [`CheckSchemaResult::catalog`]. `None` without one.
+   */
+  catalog?: number;
   diagnostics: Diagnostic[];
   /**
    * Whether the catalog of the database is still loading, see [`crate::catalog_wait`]. After a schema change, the diagnostics are those with the catalog from before it. Otherwise (`without_database`) they are only those that are the same with any catalog, and a pull once it's loaded has these and more.
@@ -438,6 +442,23 @@ export interface CheckDatabaseConnectionResult {
   loading: boolean;
   /**
    * In how many milliseconds the first of the databases that can't be used is tried again, if they are backed off. A check before then finds them unusable without connecting.
+   */
+  retry_after_ms?: number;
+}
+export interface CheckSchemaParams {
+  /**
+   * The file whose database is checked: the one of the settings that apply to it.
+   */
+  path: PgLSPath;
+  project_key: ProjectKey;
+}
+export interface CheckSchemaResult {
+  /**
+   * Which loaded catalog requests use now: another number for each that was loaded. Results of another one are outdated. `None` if none is loaded.
+   */
+  catalog?: number;
+  /**
+   * Set if this request didn't check the database, because another one is doing so or did a moment ago: in how many milliseconds it can be checked.
    */
   retry_after_ms?: number;
 }
@@ -2290,6 +2311,7 @@ export interface Workspace {
   checkDatabaseConnection(
     params: CheckDatabaseConnectionParams,
   ): Promise<CheckDatabaseConnectionResult>;
+  checkSchema(params: CheckSchemaParams): Promise<CheckSchemaResult>;
   pullCodeActions(params: CodeActionsParams): Promise<CodeActionsResult>;
   fixFile(params: FixFileParams): Promise<FixFileResult>;
   getCompletions(params: GetCompletionsParams): Promise<CompletionsResult>;
@@ -2326,6 +2348,9 @@ export function createWorkspace(transport: Transport): Workspace {
     },
     checkDatabaseConnection(params) {
       return transport.request("pgls/check_database_connection", params);
+    },
+    checkSchema(params) {
+      return transport.request("pgls/check_schema", params);
     },
     pullCodeActions(params) {
       return transport.request("pgls/pull_code_actions", params);

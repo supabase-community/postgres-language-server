@@ -25,7 +25,7 @@ use super::catalogs::Catalogs;
 #[cfg(feature = "db")]
 use super::{
     backoff::BackoffDurations,
-    catalogs::{CatalogError, CatalogStatus, LoadId},
+    catalogs::{CatalogChange, CatalogError, CatalogStatus, LoadId, LoadedCatalog},
     connection_key::ConnectionKey,
 };
 use super::{
@@ -48,7 +48,19 @@ pub(super) enum Event {
     CatalogLoaded {
         key: ConnectionKey,
         load: LoadId,
-        result: Result<Arc<Snapshot>, CatalogError>,
+        result: Result<LoadedCatalog, CatalogError>,
+    },
+    /// A session wants to know whether the schema of the connection of `key` changed since its
+    /// catalog was loaded.
+    #[cfg(feature = "db")]
+    CheckCatalog { key: ConnectionKey },
+    /// The look of [`Effect::CheckCatalog`] at the catalog of `revision` returned after `took`.
+    #[cfg(feature = "db")]
+    CatalogChecked {
+        key: ConnectionKey,
+        revision: u64,
+        took: Duration,
+        change: CatalogChange,
     },
     /// An operation on the connection of `key` with the settings of `fingerprint` returned.
     #[cfg(feature = "db")]
@@ -76,6 +88,12 @@ pub(super) enum Effect {
     /// one load of a connection is in flight: the requests that need it meanwhile wait for it.
     #[cfg(feature = "db")]
     LoadCatalog { key: ConnectionKey, load: LoadId },
+    /// Look whether the schema of the connection of `key` changed since its catalog
+    /// ([`WorkspaceState::loaded_catalog`]) was loaded, load it again if so, and step
+    /// [`Event::CatalogChecked`]. At most one of a connection is in flight. No request waits for
+    /// it.
+    #[cfg(feature = "db")]
+    CheckCatalog { key: ConnectionKey },
     /// Close the pools of the connection of `key`: no settings use it, or it was idle.
     #[cfg(feature = "db")]
     DropConnection { key: ConnectionKey },
@@ -173,6 +191,19 @@ impl WorkspaceState {
                 self.drop_unused_connections(effects);
             }
             #[cfg(feature = "db")]
+            Event::CheckCatalog { key } => self.catalogs.check(now, key, effects),
+            #[cfg(feature = "db")]
+            Event::CatalogChecked {
+                key,
+                revision,
+                took,
+                change,
+            } => {
+                self.catalogs
+                    .checked(now, key, revision, took, change, effects);
+                self.drop_unused_connections(effects);
+            }
+            #[cfg(feature = "db")]
             Event::ConnectionResult {
                 key,
                 fingerprint,
@@ -224,6 +255,18 @@ impl WorkspaceState {
         key: &ConnectionKey,
     ) -> Option<super::catalogs::Outdated> {
         self.catalogs.outdated(key)
+    }
+
+    /// The loaded catalog of the connection of `key`.
+    #[cfg(feature = "db")]
+    pub(super) fn loaded_catalog(&self, key: &ConnectionKey) -> Option<&LoadedCatalog> {
+        self.catalogs.loaded_catalog(key)
+    }
+
+    /// See [`Catalogs::check_retry_after`].
+    #[cfg(feature = "db")]
+    pub(super) fn check_retry_after(&self, now: Duration, key: &ConnectionKey) -> Option<Duration> {
+        self.catalogs.check_retry_after(now, key)
     }
 
     /// When a request at `now` may use the connection of `key` again, if it is backed off.

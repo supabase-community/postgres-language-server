@@ -226,6 +226,12 @@ macro_rules! for_each_workspace_method {
                 $crate::features::diagnostics::CheckDatabaseConnectionParams
             ) -> $crate::features::diagnostics::CheckDatabaseConnectionResult;
 
+            /// Looks whether the schema of a file's database changed since it was loaded, e.g. by a
+            /// migration, and loads it again if so. Other requests use the loaded one until then. Does
+            /// nothing if none is loaded, and never fails because of the database.
+            fn check_schema($crate::features::diagnostics::CheckSchemaParams)
+                -> $crate::features::diagnostics::CheckSchemaResult;
+
             /// Retrieves a list of available code_actions for a file/cursor_position
             fn pull_code_actions($crate::features::code_actions::CodeActionsParams)
                 -> $crate::features::code_actions::CodeActionsResult;
