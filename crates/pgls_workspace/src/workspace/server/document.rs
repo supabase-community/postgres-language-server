@@ -556,7 +556,8 @@ impl Document {
     /// from a missing `;`: Postgres reads the next statement as part of it, e.g. a `SET` after a
     /// `CREATE FUNCTION` as an option of the function, so a `;` would change what runs. The
     /// statement is kept as written, since its printed text could read differently in front of
-    /// the next one.
+    /// the next one. So does one before text that is no statement, like a stray quote or a
+    /// comment that nothing closes, for which Postgres refuses it.
     ///
     /// Cost: lexes the text between the statement and the next one.
     pub(crate) fn terminator(&self, range: TextRange) -> Option<Terminator> {
@@ -573,17 +574,14 @@ impl Document {
         let Some(gap) = content.get(usize::from(range.end())..gap_end) else {
             return Some(Terminator::Semicolon);
         };
-        let ends_at_meta_command = pgls_lexer::Lexer::without_copy_data(gap)
-            .lex()
+        let lexed = pgls_lexer::Lexer::without_copy_data(gap).lex();
+        match lexed
             .tokens()
-            .find(|kind| !kind.is_trivia())
-            .is_some_and(|kind| kind == SyntaxKind::META_COMMAND);
-        if ends_at_meta_command {
-            Some(Terminator::Omitted)
-        } else if next.is_some() {
-            None
-        } else {
-            Some(Terminator::Semicolon)
+            .find(|kind| !kind.is_trivia() && *kind != SyntaxKind::EOF)
+        {
+            Some(SyntaxKind::META_COMMAND) => Some(Terminator::Omitted),
+            None if next.is_none() && lexed.errors().is_empty() => Some(Terminator::Semicolon),
+            _ => None,
         }
     }
 
