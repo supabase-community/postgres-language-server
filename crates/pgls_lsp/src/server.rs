@@ -567,7 +567,7 @@ macro_rules! workspace_method {
 /// a slow network. With tower-lsp's four, a few of them held back the edits that came after them, and
 /// so the diagnostics. A client that cancels frees the place at once; this leaves room for one that
 /// doesn't, and asks with every keystroke.
-const MESSAGES_CONCURRENT_MAX: usize = 32;
+pub(crate) const MESSAGES_CONCURRENT_MAX: usize = 32;
 
 /// Factory data structure responsible for creating [ServerConnection] handles
 /// for each incoming connection accepted by the server
@@ -706,7 +706,11 @@ impl ServerFactory {
         pgls_workspace::for_each_workspace_method!(register_workspace_methods[builder]);
 
         let (service, socket) = builder.finish();
-        ServerConnection { socket, service }
+        ServerConnection {
+            socket,
+            service,
+            messages_concurrent_max: MESSAGES_CONCURRENT_MAX,
+        }
     }
 
     /// Return a handle to the cancellation token for this server process
@@ -719,9 +723,18 @@ impl ServerFactory {
 pub struct ServerConnection {
     socket: ClientSocket,
     service: LspService<LSPServer>,
+    /// See [`MESSAGES_CONCURRENT_MAX`].
+    messages_concurrent_max: usize,
 }
 
 impl ServerConnection {
+    /// Handles up to `max` messages at once.
+    #[cfg(feature = "testing")]
+    pub fn with_messages_concurrent_max(mut self, max: usize) -> Self {
+        self.messages_concurrent_max = max;
+        self
+    }
+
     /// What the server of this connection is still doing, which a test waits for.
     #[cfg(feature = "testing")]
     pub fn activity(&self) -> crate::Activity {
@@ -741,7 +754,7 @@ impl ServerConnection {
         O: AsyncWrite,
     {
         Server::new(stdin, stdout, self.socket)
-            .concurrency_level(MESSAGES_CONCURRENT_MAX)
+            .concurrency_level(self.messages_concurrent_max)
             .serve(self.service)
             .await;
     }
