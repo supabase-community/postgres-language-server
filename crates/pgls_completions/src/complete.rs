@@ -54,7 +54,7 @@ pub fn complete(params: CompletionParams) -> Vec<CompletionItem> {
     );
     let sanitized_params = SanitizedCompletionParams::from(params);
 
-    let ctx = TreesitterContext::new(TreeSitterContextParams {
+    let ctx = TreesitterContext::to_complete(TreeSitterContextParams {
         position: sanitized_params.position,
         text: &sanitized_params.text,
         tree: &sanitized_params.tree,
@@ -83,4 +83,102 @@ pub fn complete(params: CompletionParams) -> Vec<CompletionItem> {
     }
 
     builder.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use pgls_test_utils::QueryWithCursorPosition;
+    use pgls_text_size::TextRange;
+    use sqlx::{Executor, PgPool};
+
+    use crate::{
+        CompletionItemKind, complete,
+        test_helper::{get_test_deps, get_test_params},
+    };
+
+    /// A word right before a dot or another token is completed, and accepting an item replaces
+    /// only the word.
+    #[pgls_test_utils::db_test]
+    async fn completes_the_word_before_punctuation(pool: PgPool) {
+        let setup = r#"
+            create schema auth;
+            create table auth.users (id int, email text, tags text[]);
+            create table nodes (id int, parent_id int);
+        "#;
+        pool.execute(setup).await.unwrap();
+
+        for (sql, label, applied) in [
+            (
+                "select * from au|.users",
+                "auth",
+                "select * from auth.users",
+            ),
+            (
+                "select auth.us|.id from auth.users",
+                "users",
+                "select auth.users.id from auth.users",
+            ),
+            (
+                "select * from nodes where id = no|.parent_id",
+                "nodes",
+                "select * from nodes where id = nodes.parent_id",
+            ),
+            (
+                "select ta|[1] from auth.users",
+                "tags",
+                "select tags[1] from auth.users",
+            ),
+            (
+                "select em|||'x' from auth.users",
+                "email",
+                "select email||'x' from auth.users",
+            ),
+        ] {
+            let query = sql.replacen(
+                '|',
+                &QueryWithCursorPosition::cursor_marker().to_string(),
+                1,
+            );
+            let text = sql.replacen('|', "", 1);
+            let (tree, snapshot) = get_test_deps(None, query.as_str().into(), &pool).await;
+            let items = complete(get_test_params(&tree, &snapshot, query.as_str().into()));
+            let item = items
+                .iter()
+                .find(|item| item.label == label)
+                .unwrap_or_else(|| panic!("no {label} in {items:?} at {sql}"));
+            let edit = item.completion_text.as_ref().expect("an edit");
+            let mut result = text.clone();
+            result.replace_range(std::ops::Range::<usize>::from(edit.range), &edit.text);
+            assert_eq!(result, applied, "{sql}");
+
+            // Only schemas qualify a relation, and no function or column qualifies a value.
+            if text[usize::from(edit.range.end())..].starts_with('.') {
+                for item in &items {
+                    let qualifies = match item.kind {
+                        CompletionItemKind::Schema => true,
+                        CompletionItemKind::Table => !sql.contains("from au|"),
+                        _ => false,
+                    };
+                    assert!(qualifies, "{item:?} at {sql}");
+                }
+            }
+
+            // Every item replaces the word, and nothing after it.
+            let cursor = u32::try_from(sql.find('|').expect("a cursor")).expect("short");
+            let start = u32::try_from(
+                text[..cursor as usize]
+                    .rfind(['.', ' '])
+                    .map_or(0, |at| at + 1),
+            )
+            .expect("short");
+            for item in &items {
+                assert_eq!(
+                    item.completion_text.as_ref().map(|edit| edit.range),
+                    Some(TextRange::new(start.into(), cursor.into())),
+                    "{} at {sql}",
+                    item.label
+                );
+            }
+        }
+    }
 }

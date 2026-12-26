@@ -36,6 +36,7 @@ impl CompletionFilter<'_> {
             Some(())
         } else {
             self.completable_context(ctx)?;
+            self.check_qualifier(ctx)?;
 
             self.check_specific_node_type(ctx)
                 // we want to rely on treesitter more, so checking the clause is a fallback
@@ -151,6 +152,33 @@ impl CompletionFilter<'_> {
         }
 
         Some(())
+    }
+
+    /// Right before a dot, a schema qualifies the name of a relation, and a schema, a table or a
+    /// variable that of a value. A function or a column can't.
+    fn check_qualifier(&self, ctx: &TreesitterContext) -> Option<()> {
+        if !ctx.completes_qualifier() {
+            return Some(());
+        }
+        let names_relation = ctx.wrapping_node_kind == Some(WrappingNode::Relation)
+            || matches!(
+                ctx.wrapping_clause_type,
+                Some(
+                    WrappingClause::AlterTable
+                        | WrappingClause::DropTable
+                        | WrappingClause::CreatePolicy
+                        | WrappingClause::AlterPolicy
+                        | WrappingClause::DropPolicy
+                        | WrappingClause::GrantStatement
+                        | WrappingClause::RevokeStatement
+                )
+            );
+        let qualifies = match self.data {
+            CompletionRelevanceData::Function(_) | CompletionRelevanceData::Column(_) => false,
+            CompletionRelevanceData::Table(_) => !names_relation,
+            _ => true,
+        };
+        qualifies.then_some(())
     }
 
     fn check_specific_node_type(&self, ctx: &TreesitterContext) -> Option<()> {
