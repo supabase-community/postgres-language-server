@@ -54,8 +54,9 @@ select
     (
       select
         jsonb_agg(
-          jsonb_build_object(
-            'mode',
+          -- An array and not an object, whose keys would repeat for every argument.
+          -- `FunctionArgs` in `functions.rs` reads the values by position: keep the order in sync.
+          jsonb_build_array(
             case arg.mode
               when 'i' then 'in'
               when 'o' then 'out'
@@ -63,11 +64,8 @@ select
               when 'v' then 'variadic'
               else 'table'
             end,
-            'name',
             arg.name,
-            'type_id',
             arg.type_id :: int8,
-            'has_default',
             arg.has_default
           )
           order by
