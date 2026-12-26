@@ -2,6 +2,11 @@ name: Pull Request
 
 on:
   workflow_dispatch:
+    inputs:
+      retest:
+        description: Run every test job, even if these files already passed them
+        type: boolean
+        default: false
   pull_request:
     paths:
       - "crates/**"
@@ -64,12 +69,21 @@ jobs:
     name: Detect Changes
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      # Lists the artifacts of "Record Tested Files".
+      actions: read
     outputs:
       code: ${{ github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' }}
       workflows: ${{ github.event_name != 'pull_request' || steps.filter.outputs.workflows == 'true' }}
       docs: ${{ github.event_name != 'pull_request' || steps.filter.outputs.docs == 'true' }}
       formatter: ${{ github.event_name != 'pull_request' || steps.filter.outputs.formatter == 'true' }}
       scaling: ${{ steps.scaling.outputs.args }}
+      platforms: ${{ steps.platforms.outputs.platforms }}
+      full: ${{ steps.platforms.outputs.full }}
+      tree: ${{ steps.platforms.outputs.tree }}
+      caches: ${{ steps.platforms.outputs.caches }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -148,6 +162,53 @@ jobs:
           targets=$(sed -E -e 's#^crates/[^/]+/src/.*#--lib#' -e 's#^crates/[^/]+/tests/([^/]+)\.rs$#--test \1#' <<<"$files" | sort -u)
           args=$(printf '%s\n' "$packages" "$targets" | xargs)
           echo "args=$args" | tee -a "$GITHUB_OUTPUT"
+      # A dispatched run usually tests files that already passed: `main` after a merge has the tree that the pull
+      # request or an integration branch was tested with. "Record Tested Files" leaves an artifact named after the git
+      # tree of a run that passed every test job. If there is one, only Linux with Postgres 15 runs again.
+      # `main` also fills the build caches of the other platforms, whose keys change with the files hashed here, so its
+      # first run with new ones is a full one. Without an answer from the API, every job runs.
+      - name: Choose the test jobs
+        id: platforms
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SKIP_TESTED: ${{ github.event_name == 'workflow_dispatch' && !inputs.retest }}
+          CACHES: ${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', '.tree-sitter-cli-version', 'crates/pgls_treesitter_grammar/grammar.js', 'crates/pgls_treesitter_grammar/tree-sitter.json', '.github/workflows/pull_request.yml', '.github/actions/**') }}
+          # `os` names the job: branch protection requires "Test (ubuntu-24.04)", "Test (windows-2025)" and
+          # "Test (macos-15)" by name, so a new name needs the protection and "test-skipped" updated too. `runner` is
+          # where it runs. Windows sets how long the run takes (~8 min), so Linux needs no more than 8 cores to finish
+          # before it. On 16 cores Windows takes ~6 min, but costs twice as much per minute.
+          PLATFORMS: |
+            [
+              { "os": "windows-2025", "runner": "blacksmith-8vcpu-windows-2025", "postgres": 15 },
+              { "os": "ubuntu-24.04", "runner": "blacksmith-8vcpu-ubuntu-2404", "postgres": 15 },
+              { "os": "ubuntu-24.04", "runner": "blacksmith-8vcpu-ubuntu-2404", "postgres": 16 },
+              { "os": "ubuntu-24.04", "runner": "blacksmith-8vcpu-ubuntu-2404", "postgres": 17 },
+              { "os": "ubuntu-24.04", "runner": "blacksmith-8vcpu-ubuntu-2404", "postgres": 18 },
+              { "os": "macos-15", "runner": "blacksmith-6vcpu-macos-15", "postgres": 15 }
+            ]
+        run: |
+          # Whether a run of this repository, not of a fork, recorded the artifact. $2 filters by its branch.
+          recorded() {
+            local found
+            found=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$1&per_page=100" --jq \
+              "[.artifacts[] | select(.expired | not) | .workflow_run | select(.head_repository_id == .repository_id) | select($2)] | length") || return 1
+            [ "$found" -gt 0 ]
+          }
+          tree=$(git rev-parse 'HEAD^{tree}')
+          full=true
+          if [ "$SKIP_TESTED" = true ] && recorded "tests-passed-$tree" true; then
+            if [ "$GITHUB_REF" != refs/heads/main ] || recorded "caches-filled-$CACHES" '.head_branch == "main"'; then
+              full=false
+              PLATFORMS=$(jq 'map(select(.os == "ubuntu-24.04" and .postgres == 15))' <<<"$PLATFORMS")
+              echo "The tree $tree already passed every test job, so only Linux with Postgres 15 runs." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          {
+            echo "platforms=$(jq -c . <<<"$PLATFORMS")"
+            echo "full=$full"
+            echo "tree=$tree"
+            echo "caches=$CACHES"
+          } | tee -a "$GITHUB_OUTPUT"
 
   format:
     name: Format
@@ -484,7 +545,8 @@ jobs:
           cargo-nextest nextest run --archive-file release-tests.tar.zst --workspace-remap . \
             --profile ci --run-ignored only
 
-  # Linux runs the tests against every supported major of Postgres; the other platforms against 15.
+  # Linux runs the tests against every supported major of Postgres; the other platforms against 15. "Detect Changes"
+  # lists them, and leaves out all but one if the files already passed.
   test:
     name: Test (${{ matrix.os }}${{ matrix.postgres != 15 && format(', Postgres {0}', matrix.postgres) || '' }})
     needs: changes
@@ -497,30 +559,8 @@ jobs:
     strategy:
       # A failure on one platform or major doesn't cancel the others, so it shows where it fails.
       fail-fast: false
-      # `os` names the job: branch protection requires "Test (ubuntu-24.04)", "Test (windows-2025)" and
-      # "Test (macos-15)" by name, so a new name needs the protection and "test-skipped" updated too. `runner` is where
-      # it runs. Windows sets how long the run takes (~8 min), so Linux needs no more than 8 cores to finish before it.
-      # On 16 cores Windows takes ~6 min, but costs twice as much per minute.
       matrix:
-        include:
-          - os: windows-2025
-            runner: blacksmith-8vcpu-windows-2025
-            postgres: 15
-          - os: ubuntu-24.04
-            runner: blacksmith-8vcpu-ubuntu-2404
-            postgres: 15
-          - os: ubuntu-24.04
-            runner: blacksmith-8vcpu-ubuntu-2404
-            postgres: 16
-          - os: ubuntu-24.04
-            runner: blacksmith-8vcpu-ubuntu-2404
-            postgres: 17
-          - os: ubuntu-24.04
-            runner: blacksmith-8vcpu-ubuntu-2404
-            postgres: 18
-          - os: macos-15
-            runner: blacksmith-6vcpu-macos-15
-            postgres: 15
+        include: ${{ fromJSON(needs.changes.outputs.platforms) }}
     steps:
       - name: Checkout PR branch
         uses: actions/checkout@v4
@@ -620,6 +660,30 @@ jobs:
           cargo metadata --no-deps --format-version 1 \
             | jq -r '.packages[] | select(any(.targets[]; .doctest)) | "-p", .name' \
             | xargs cargo test --doc
+
+  # Names the git tree that passed every test job, for "Choose the test jobs" of a later run. They are kept for a week,
+  # which bounds how long a change of the runner images can go unnoticed.
+  record-tested:
+    name: Record Tested Files
+    needs: [changes, test]
+    if: needs.changes.outputs.full == 'true'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - run: echo "$GITHUB_SHA" > tested-commit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tests-passed-${{ needs.changes.outputs.tree }}
+          path: tested-commit
+          retention-days: 7
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: caches-filled-${{ needs.changes.outputs.caches }}
+          path: tested-commit
+          retention-days: 7
+          overwrite: true
 
   # A skipped matrix job reports one check under its unexpanded name, never "Test (ubuntu-24.04)" and the other names
   # that branch protection requires. When "test" is skipped, this reports them as passed instead.
