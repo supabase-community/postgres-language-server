@@ -14,7 +14,7 @@ use tracing::debug;
 use crate::diagnostics::DatabaseConnectionError;
 use crate::{
     WorkspaceError,
-    settings::{PathSettings, SchemaFiles, Settings, WorkspaceSettings},
+    settings::{NestedSettings, PathSettings, SchemaFiles, Settings, WorkspaceSettings},
     workspace::{
         NestedSettingsError, ProjectKey, SnapshotScope, UpdateNestedSettingsParams,
         UpdateNestedSettingsResult, UpdateSettingsParams,
@@ -418,7 +418,7 @@ impl WorkspaceState {
         });
 
         let mut result = UpdateNestedSettingsResult::default();
-        let mut nested: Vec<(PathBuf, Settings)> = Vec::new();
+        let mut nested = NestedSettings::default();
         let workspace = &self.settings;
         let project_path = workspace
             .get_project_path(params.project_key)
@@ -431,15 +431,11 @@ impl WorkspaceState {
             let directory = entry.directory;
             if directory == project_path.as_path()
                 || !directory.starts_with(project_path.as_path())
-                || nested.iter().any(|(applied, _)| applied == &directory)
+                || nested.contains(&directory)
             {
                 continue;
             }
-            let above = nested
-                .iter()
-                .rev()
-                .find(|(applied, _)| directory.starts_with(applied))
-                .map_or(root, |(_, settings)| settings);
+            let above = nested.nearest(&directory).unwrap_or(root);
             if above.files.is_ignored(&directory) {
                 continue;
             }
@@ -467,11 +463,11 @@ impl WorkspaceState {
                 settings = Settings::default();
             }
             result.applied.push(directory.clone());
-            nested.push((directory, settings));
+            nested.insert(directory, settings);
         }
 
         self.settings_mut()
-            .set_nested_settings(params.project_key, nested);
+            .set_nested_settings(params.project_key, nested.into_entries());
         self.drop_unused_connections(effects);
         Ok(result)
     }
