@@ -2607,6 +2607,7 @@ dependencies = [
 name = "pgls_treesitter"
 version = "0.0.0"
 dependencies = [
+ "pgls_postgres_regress",
  "pgls_query",
  "pgls_test_utils",
  "pgls_text_size",

@@ -1,23 +1,6 @@
-use std::sync::LazyLock;
-
-use crate::queries::{Query, QueryResult};
-
-use tree_sitter::StreamingIterator;
+use crate::queries::{Query, QueryResult, nodes_of_kinds};
 
 use super::QueryTryFrom;
-
-static TS_QUERY: LazyLock<Option<tree_sitter::Query>> = LazyLock::new(|| {
-    static QUERY_STR: &str = r#"
-[
-  (object_reference) @reference
-
-  (parameter) @parameter
-]
-"#;
-    tree_sitter::Query::new(&pgls_treesitter_grammar::LANGUAGE.into(), QUERY_STR)
-        // A query that doesn't compile fails the tests of this module.
-        .ok()
-});
 
 #[derive(Debug)]
 pub struct ParameterMatch<'a> {
@@ -60,32 +43,10 @@ impl<'a> QueryTryFrom<'a> for ParameterMatch<'a> {
 }
 
 impl<'a> Query<'a> for ParameterMatch<'a> {
-    fn execute(root_node: tree_sitter::Node<'a>, stmt: &'a str) -> Vec<QueryResult<'a>> {
-        let mut cursor = tree_sitter::QueryCursor::new();
-
-        let Some(query) = TS_QUERY.as_ref() else {
-            return vec![];
-        };
-        let matches = cursor.matches(query, root_node, stmt.as_bytes());
-
-        let mut result = vec![];
-
-        matches.for_each(|m| {
-            let captures = m.captures();
-
-            // We expect exactly one capture for a parameter
-            if let [capture] = captures {
-                result.push(QueryResult::Parameter(ParameterMatch {
-                    node: capture.node,
-                }))
-            }
-        });
-
-        result
+    fn execute(root_node: tree_sitter::Node<'a>, _stmt: &'a str) -> Vec<QueryResult<'a>> {
+        nodes_of_kinds(root_node, &["object_reference", "parameter"])
+            .into_iter()
+            .map(|node| QueryResult::Parameter(ParameterMatch { node }))
+            .collect()
     }
-}
-
-/// Compiles the queries of this module, see [`super::compile_queries`]. Whether they compiled.
-pub(super) fn compile() -> bool {
-    TS_QUERY.is_some()
 }

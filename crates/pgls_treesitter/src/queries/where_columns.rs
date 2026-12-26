@@ -1,19 +1,12 @@
 use std::sync::LazyLock;
 
-use crate::queries::{Query, QueryResult, object_references::parts_of_reference_query};
+use crate::queries::{
+    Query, QueryResult, nodes_of_kinds, object_references::parts_of_reference_query,
+};
 
 use tree_sitter::StreamingIterator;
 
 use super::QueryTryFrom;
-
-static WHERE_QUERY: LazyLock<Option<tree_sitter::Query>> = LazyLock::new(|| {
-    static QUERY_STR: &str = r#"
-    (where) @where
-"#;
-    tree_sitter::Query::new(&pgls_treesitter_grammar::LANGUAGE.into(), QUERY_STR)
-        // A query that doesn't compile fails the tests of this module.
-        .ok()
-});
 
 /**
  * The binary expressions can be nested inside a @where clause, e.g. (where user_id = 1 or (email = 2 and user_id = 3));
@@ -74,25 +67,16 @@ impl<'a> QueryTryFrom<'a> for WhereColumnMatch<'a> {
 
 impl<'a> Query<'a> for WhereColumnMatch<'a> {
     fn execute(root_node: tree_sitter::Node<'a>, stmt: &'a str) -> Vec<QueryResult<'a>> {
-        let mut cursor = tree_sitter::QueryCursor::new();
-
-        let (Some(where_query), Some(binary_expr_query)) =
-            (WHERE_QUERY.as_ref(), BINARY_EXPR_QUERY.as_ref())
-        else {
+        let Some(binary_expr_query) = BINARY_EXPR_QUERY.as_ref() else {
             return vec![];
         };
-        let where_matches = cursor.matches(where_query, root_node, stmt.as_bytes());
-
         let mut to_return = vec![];
 
-        where_matches.for_each(|where_match| {
-            let Some(where_clause) = where_match.captures().first() else {
-                return;
-            };
+        for where_clause in nodes_of_kinds(root_node, &["where"]) {
             let mut binary_cursor = tree_sitter::QueryCursor::new();
 
             let binary_expr_matches =
-                binary_cursor.matches(binary_expr_query, where_clause.node, stmt.as_bytes());
+                binary_cursor.matches(binary_expr_query, where_clause, stmt.as_bytes());
 
             binary_expr_matches.for_each(|m| {
                 if let [capture] = m.captures() {
@@ -105,8 +89,8 @@ impl<'a> Query<'a> for WhereColumnMatch<'a> {
                         }));
                     }
                 }
-            })
-        });
+            });
+        }
 
         to_return
     }
@@ -114,11 +98,6 @@ impl<'a> Query<'a> for WhereColumnMatch<'a> {
 
 /// Compiles the queries of this module, see [`super::compile_queries`]. Whether they compiled.
 pub(super) fn compile() -> bool {
-    WHERE_QUERY.is_some()
-}
-
-/// Like [`compile`], for the second query of this module.
-pub(super) fn compile_binary_expressions() -> bool {
     BINARY_EXPR_QUERY.is_some()
 }
 

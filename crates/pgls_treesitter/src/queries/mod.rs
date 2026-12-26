@@ -10,22 +10,48 @@ mod where_columns;
 
 use std::slice::Iter;
 
+/// The named nodes of `kinds` at and below `root`, in file order, a node before the ones in it.
+///
+/// It finds what the query `[(kind_1) (kind_2)] @node` does, which would take 13 ms to compile:
+/// tree-sitter reads the whole parse table of the grammar for every query.
+///
+/// Cost: O(nodes of the tree), like running a query. A loop, since trees can be deep.
+fn nodes_of_kinds<'a>(root: tree_sitter::Node<'a>, kinds: &[&str]) -> Vec<tree_sitter::Node<'a>> {
+    let language = root.language();
+    let ids: Vec<u16> = kinds
+        .iter()
+        .map(|kind| language.id_for_node_kind(kind, true))
+        .collect();
+    let mut nodes = vec![];
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if ids.contains(&node.kind_id()) {
+            nodes.push(node);
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return nodes;
+            }
+        }
+    }
+}
+
 /// Compiles one query each, for [`compile_queries`] and [`compile_query`].
-const COMPILERS: [fn() -> bool; 10] = [
+const COMPILERS: [fn() -> bool; 6] = [
     derived_relations::compile,
     insert_columns::compile,
     object_references::compile,
-    parameters::compile,
-    relations::compile,
-    returning_aliases::compile,
     select_columns::compile,
     table_aliases::compile,
     where_columns::compile,
-    where_columns::compile_binary_expressions,
 ];
 
 /// Compiles all the queries, which otherwise compile on their first use: the first completion
-/// would pay for it, about 170 ms in all. The LSP calls it on a blocking thread at startup. A
+/// would pay for it, about 85 ms in all. The LSP calls it on a blocking thread at startup. A
 /// use of a query while it compiles waits for it, as on a first use. Returns whether all of them
 /// compiled: a query that doesn't finds nothing.
 pub fn compile_queries() -> bool {
@@ -205,10 +231,99 @@ impl<'a> Iterator for QueryResultIter<'a> {
 
 #[cfg(test)]
 mod tests {
+    use tree_sitter::StreamingIterator;
 
     use crate::queries::{
         ParameterMatch, RelationMatch, TableAliasMatch, TreeSitterQueriesExecutor,
     };
+
+    /// The query whose `@target`s `returning_aliases::targets` finds. It takes 42 ms to compile.
+    const RETURNING_QUERY: &str = r#"
+    [
+        (statement (insert (table_reference) @target) (returning) @returning)
+        (statement (update (update_target (table_reference) @target)) (returning) @returning)
+        (delete_statement (from (table_reference) @target) (returning) @returning)
+        (statement (merge (keyword_into) . (table_reference) @target) (returning) @returning)
+    ]
+"#;
+
+    /// The walks find the same nodes, in the same order, as the queries they replace, in Postgres'
+    /// regression SQL: in every statement, and in those with RETURNING also while they are typed,
+    /// with a word missing, and in a file with the next statement.
+    #[test]
+    fn walks_find_what_queries_find() {
+        let language = pgls_treesitter_grammar::LANGUAGE.into();
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&language).unwrap();
+        let query = |text: &str| tree_sitter::Query::new(&language, text).unwrap();
+        let kinds: [(&[&str], _); 3] = [
+            (&["table_reference"], query("(table_reference) @node")),
+            (&["where"], query("(where) @node")),
+            (
+                &["object_reference", "parameter"],
+                query("[(object_reference) (parameter)] @node"),
+            ),
+        ];
+        let returning = query(RETURNING_QUERY);
+
+        let mut texts = 0;
+        let mut found = [0; 4];
+        let mut check = |sql: &str| {
+            let tree = parser.parse(sql, None).unwrap();
+            let root = tree.root_node();
+            let matches = |query: &tree_sitter::Query| {
+                let mut cursor = tree_sitter::QueryCursor::new();
+                let mut matches = cursor.matches(query, root, sql.as_bytes());
+                let mut nodes = vec![];
+                while let Some(m) = matches.next() {
+                    nodes.push(m.captures().iter().map(|c| c.node).collect::<Vec<_>>());
+                }
+                nodes
+            };
+            for ((kinds, query), found) in kinds.iter().zip(&mut found) {
+                let nodes = super::nodes_of_kinds(root, kinds);
+                assert_eq!(nodes, matches(query).concat(), "{kinds:?} in {sql}");
+                *found += nodes.len();
+            }
+            let mut targets = vec![];
+            for clause in super::nodes_of_kinds(root, &["returning"]) {
+                for target in super::returning_aliases::targets(clause) {
+                    targets.push(vec![target, clause]);
+                }
+            }
+            assert_eq!(targets, matches(&returning), "{sql}");
+            found[3] += targets.len();
+            texts += 1;
+        };
+
+        let version = pgls_postgres_regress::versions().pop().unwrap();
+        for file in version.files() {
+            let statements: Vec<&str> = file.statements.iter().map(|s| file.sql(s)).collect();
+            for (i, sql) in statements.iter().enumerate() {
+                check(sql);
+                if !sql.to_lowercase().contains("returning") || sql.len() > 1_000 {
+                    continue;
+                }
+                for (at, _) in sql.char_indices().step_by(3) {
+                    check(&sql[..at]);
+                }
+                let words: Vec<&str> = sql.split(' ').collect();
+                for missing in 0..words.len() {
+                    check(
+                        &[&words[..missing], &words[missing + 1..]]
+                            .concat()
+                            .join(" "),
+                    );
+                }
+                if let Some(next) = statements.get(i + 1) {
+                    check(&format!("{sql}\n{next}"));
+                }
+            }
+        }
+        println!("{texts} texts, {found:?} nodes");
+        assert!(texts > 50_000, "{texts} texts");
+        assert!(found.iter().all(|found| *found > 5_000), "{found:?} nodes");
+    }
 
     #[test]
     fn all_queries_compile() {
