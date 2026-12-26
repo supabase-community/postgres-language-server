@@ -57,7 +57,14 @@ async fn compare_schema(
     let mut connection = pool.acquire().await?;
     let started = Instant::now();
     match tokio::time::timeout(CHECK_TIMEOUT, mark.compare(&mut connection)).await {
-        Ok(compared) => Ok((compared?, started.elapsed())),
+        Ok(compared) => {
+            let compared = compared?;
+            let took = started.elapsed();
+            // Before the load after it, not with the task that dropping it starts: with a role that
+            // may only open this connection, the load would try to open others until its timeout.
+            let _ = tokio::time::timeout(CHECK_TIMEOUT, connection.return_to_pool()).await;
+            Ok((compared, took))
+        }
         Err(_) => {
             // Closes the socket at once: returning the connection waits for the database.
             drop(connection.detach());
@@ -411,6 +418,60 @@ mod tests {
             connection_string: Some(url.to_string()),
             ..Default::default()
         })
+    }
+
+    /// A role that may only open one connection: the load after a schema change gets the one of the
+    /// look, instead of trying to open others until its timeout.
+    #[pgls_test_utils::db_test]
+    async fn one_connection_is_enough_to_notice_a_change(test_db: PgPool) {
+        let role = format!("{}_one", test_db.connect_options().get_database().unwrap());
+        let run = async |sql: String| {
+            test_db.execute(sqlx::AssertSqlSafe(sql)).await.unwrap();
+        };
+        run(format!("drop role if exists \"{role}\"")).await;
+        run(format!(
+            "create role \"{role}\" login password 'one' connection limit 1"
+        ))
+        .await;
+        let mut url = url::Url::parse(
+            test_db_settings(&test_db, None)
+                .connection_string
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        url.set_username(&role).unwrap();
+        url.set_password(Some("one")).unwrap();
+        let settings = DatabaseSettings::from(PartialDatabaseConfiguration {
+            connection_string: Some(url.to_string()),
+            ..Default::default()
+        });
+
+        let look = tokio::task::spawn_blocking(move || {
+            let database = Database::default();
+            let pools = database.pools(&settings).unwrap().unwrap();
+            let loaded = database.load_catalog(&pools).unwrap();
+            (database, pools, loaded)
+        });
+        let (database, pools, loaded) = look.await.unwrap();
+        run("create table public.migrated (id int)".to_string()).await;
+        let change = tokio::task::spawn_blocking(move || {
+            let mark = loaded.mark.unwrap();
+            let (change, _) = database.check_catalog(&pools, &loaded.catalog, &mark);
+            pools.close();
+            change
+        });
+        let change = change.await.unwrap();
+        assert!(matches!(change, CatalogChange::Reloaded(_)), "{change:?}");
+
+        // Until the server noticed that the connection is closed.
+        for _ in 0..100 {
+            let drop = format!("drop role if exists \"{role}\"");
+            if test_db.execute(sqlx::AssertSqlSafe(drop)).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// The pools are created on the workspace's runtime, without one around them.

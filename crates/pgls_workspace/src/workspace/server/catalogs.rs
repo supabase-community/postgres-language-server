@@ -652,14 +652,14 @@ impl Catalogs {
         change: CatalogChange,
         effects: &mut Vec<Effect>,
     ) {
-        let Some(connection) = self
-            .connections
-            .get_mut(&key)
-            .filter(|connection| connection.used_at.is_some())
-        else {
+        let Some(connection) = self.connections.get_mut(&key) else {
             effects.push(Effect::DropConnection { key });
             return;
         };
+        // It was idle for longer than its pools are kept. Its catalog may be kept still.
+        if connection.used_at.is_none() {
+            effects.push(Effect::DropConnection { key: key.clone() });
+        }
         let changes = &mut connection.changes;
         // The connection was dropped and used again meanwhile, and another look may run.
         if changes.running != Some(revision) {
@@ -1606,7 +1606,13 @@ mod tests {
             took: millis(1),
             change: CatalogChange::Unknown,
         };
-        let effects = core.step(secs(2) + POOL_IDLE_TIMEOUT, checked);
+        let returned = secs(2) + POOL_IDLE_TIMEOUT;
+        let effects = core.step(returned, checked);
         assert_eq!(effects, [Effect::DropConnection { key: key() }]);
+        // The catalog is still there, and once the user is back, its schema can be looked at.
+        assert!(core.check(returned + secs(60)));
+        let change = CatalogChange::Reloaded(catalog(2).into());
+        core.checked(returned + secs(61), 1, secs(1), change);
+        assert_eq!(core.revision(), Some(2));
     }
 }
