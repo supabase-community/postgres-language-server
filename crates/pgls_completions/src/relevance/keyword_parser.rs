@@ -12,7 +12,7 @@
 //! Cost: a request parses the text before the cursor once, and then the statement at most once
 //! per keyword that the grammar can read at the cursor, each reusing the tree before the cursor.
 //! Of the 350 keywords, no state of the grammar reads more than 111, and most read fewer than 30.
-//! Only right after a character that the keyword could belong to, like `é`, it is one parse per
+//! Only where the keyword could belong to the token before it, as after `\`, it is one parse per
 //! keyword. The tests guard the bound. A completion in the signature of a function of 10,000 lines
 //! takes 0.23 s, most of it outside of this module.
 
@@ -32,6 +32,10 @@ use crate::providers::helper::word_at_cursor;
 /// error in its log, which costs more than parsing the rest of a shorter text.
 const LOGGED_BYTES_MIN: usize = 500;
 
+/// The most keywords that a state of the grammar reads, except for the one of the error recovery,
+/// which reads all. A test checks it.
+const STATE_KEYWORDS_MAX: usize = 111;
+
 pub(crate) struct KeywordParser<'a> {
     text: &'a str,
     /// The word at the cursor, which the keywords replace.
@@ -40,6 +44,8 @@ pub(crate) struct KeywordParser<'a> {
     tree: Tree,
     /// `None` if the grammar can't be loaded; then no keyword is offered.
     parser: Option<Parser>,
+    /// Whether the keywords to try are already those of the state at the cursor.
+    tries_state: bool,
     /// Which keywords to parse. Found out for the first keyword: many completions have none.
     accepted: Option<Accepted>,
     /// The statement with a keyword. Its buffer is reused.
@@ -60,6 +66,9 @@ impl<'a> KeywordParser<'a> {
             word: word_at_cursor(ctx),
             tree: ctx.tree.clone(),
             parser,
+            // At the root of the tree there is no such state, and every keyword is tried.
+            tries_state: !ctx.tree.root_node().has_error()
+                && ctx.possible_keywords_at_position.len() <= STATE_KEYWORDS_MAX,
             accepted: None,
             replaced: String::new(),
             parses: 0,
@@ -82,8 +91,11 @@ impl<'a> KeywordParser<'a> {
 
         let parses = &mut self.parses;
         let accepted = self.accepted.get_or_insert_with(|| {
-            // Without an error, `complete_keywords` only tries those of the state at the cursor.
-            if !self.tree.root_node().has_error() || !Accepted::is_known_after(before) {
+            if before.chars().next_back().is_some_and(is_word) {
+                // The keyword would only make the word before it longer.
+                return Accepted::Only(HashSet::new());
+            }
+            if self.tries_state || !Accepted::is_known_after(before) {
                 return Accepted::Unknown;
             }
             *parses += 1;
@@ -182,16 +194,17 @@ enum Accepted {
 
 impl Accepted {
     /// Whether the token before the cursor certainly ends at the end of `before`, whatever
-    /// follows it. The next letter could belong to a name like `é`, a number like `1.` in `1.e5`,
-    /// the tag of a dollar quote or a psql command. No other token goes on with a letter after
-    /// whitespace or punctuation.
+    /// follows it. The next letter could belong to the tag of a dollar quote or a psql command. No
+    /// other token goes on with a keyword after whitespace or punctuation, also not the number
+    /// `1.`: in `1.e5` a digit follows the `e`.
     fn is_known_after(before: &str) -> bool {
-        let mut bytes = before.bytes().rev();
-        match bytes.next() {
+        let mut chars = before.chars();
+        match chars.next_back() {
             None => true,
-            Some(b'.') => bytes.next().is_some_and(|b| !b.is_ascii_digit()),
-            Some(b'$' | b'\\' | b'_') => false,
-            Some(b) => b.is_ascii_whitespace() || b.is_ascii_punctuation(),
+            // The end of a whole tag, `$$` or `$body$`.
+            Some('$') => chars.as_str().trim_end_matches(is_word).ends_with('$'),
+            Some('\\') => false,
+            Some(c) => c.is_ascii_whitespace() || c.is_ascii_punctuation(),
         }
     }
 
@@ -249,6 +262,11 @@ impl Accepted {
                 .any(|accepted| keyword.starts_with(accepted.as_str())),
         }
     }
+}
+
+/// Whether `c` can be in a name, so that a letter after it belongs to the same token.
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 /// The keyword that a symbol of the grammar is for: `from` for `keyword_from`. A keyword with
@@ -367,7 +385,7 @@ mod tests {
     use pgls_treesitter::{TreeSitterContextParams, context::TreesitterContext};
     use tree_sitter::{Parser, Tree};
 
-    use super::{Accepted, KeywordParser, LogType, ParseLog};
+    use super::{Accepted, KeywordParser, LogType, ParseLog, STATE_KEYWORDS_MAX, is_word};
     use crate::providers::{ALL_KEYWORDS, keywords_to_try};
 
     /// The bound on the parses of a request: the text before the cursor, and the keywords the
@@ -402,6 +420,9 @@ mod tests {
     fn check(text: &str, cursor: usize) -> usize {
         with_parser(text, cursor, |ctx, parser| {
             let word = parser.word.clone();
+            // The grammar reads some keywords in the middle of a word, like `null` and `check` in
+            // `nullcheck`, which Postgres doesn't.
+            let in_word = text[..word.start].chars().next_back().is_some_and(is_word);
             for keyword in keywords_to_try(ctx) {
                 let replaced = format!(
                     "{}{}{}",
@@ -414,7 +435,7 @@ mod tests {
                         .is_none_or(|node| node.kind().starts_with("keyword_"))
                 };
                 let expected = Some(parse(&replaced))
-                    .filter(|tree| !tree.root_node().has_error() && is_keyword(tree))
+                    .filter(|tree| !in_word && !tree.root_node().has_error() && is_keyword(tree))
                     .map(|tree| tree.root_node().to_sexp());
                 let actual = parser
                     .parse(keyword.name)
@@ -442,6 +463,8 @@ mod tests {
             "select ) from",
             "insert into t values (1) on conflict do nothing",
             "explain (analyze, ver) select 1",
+            "select a1.b, é.c, \"x\".d, $1.e, a.b[1] from t1 a1",
+            "create function f() returns int as $a$ select 1 $a$; select $$x$$, $b$y$b$",
         ];
         for text in statements {
             let mut boundaries: Vec<usize> = pgls_query::scan(text)
@@ -485,6 +508,17 @@ mod tests {
             parses_max = parses_max.max(check(sql, *cursor));
             // The user is typing the statement: nothing follows.
             parses_max = parses_max.max(check(&format!("{}x", &sql[..*cursor]), *cursor));
+            // The end of a word right before punctuation, and after that.
+            let ends: Vec<usize> = sql
+                .char_indices()
+                .zip(sql.chars().skip(1))
+                .filter(|((_, c), next)| is_word(*c) && next.is_ascii_punctuation())
+                .map(|((at, c), _)| at + c.len_utf8())
+                .collect();
+            if let Some(end) = ends.get(i % ends.len().max(1)) {
+                parses_max = parses_max.max(check(sql, *end));
+                parses_max = parses_max.max(check(sql, *end + 1));
+            }
             checked += 2;
         }
         assert!(checked > 100, "{checked}");
@@ -506,6 +540,30 @@ mod tests {
         parser.parse(text, None);
         drop(parser);
         messages.iter().collect()
+    }
+
+    /// The cursor touches punctuation after a word or a dollar quote, or is at the end of a
+    /// statement without an error.
+    #[test]
+    fn parses_few_keywords_next_to_punctuation() {
+        for text in [
+            "create table t (a int not null,| b int)",
+            "create table t (a bigint|[] default null, b int)",
+            "select * from t p where p.id = n a|.parent_id",
+            "select * from o join c ord on ord a|.customer_id = c.id",
+            "select a1.| from t a1",
+            "select 1.| from t",
+            "select inet '192.|168.0.1'",
+            "select é|.a from t é",
+            "create function f() returns int language sql as $$ select 1 $$;|",
+            "create function f() returns int language sql as $body$ selec 1 $body$;|",
+            "select a, b from t |",
+            "create view v as select a from t\n|",
+        ] {
+            let cursor = text.find('|').expect("a cursor");
+            let parses = check(&text.replace('|', ""), cursor);
+            assert!(parses <= PARSES_MAX, "{parses} at {text}");
+        }
     }
 
     /// If a new version of tree-sitter rewords a message, no keyword gets lost, and this test
@@ -576,11 +634,14 @@ mod tests {
         for state in 1..language.parse_state_count() {
             let state = u16::try_from(state).expect("a state");
             let accepted = Accepted::in_states(&[state]);
-            let parses = 1 + ALL_KEYWORDS
+            let keywords = ALL_KEYWORDS
                 .iter()
                 .filter(|keyword| accepted.contains(keyword.name))
                 .count();
-            assert!(parses <= PARSES_MAX, "{parses} in state {state}");
+            assert!(
+                keywords <= STATE_KEYWORDS_MAX,
+                "{keywords} in state {state}"
+            );
         }
     }
 
