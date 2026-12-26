@@ -40,7 +40,7 @@ To try the language server in an editor, build it with `cargo build -p pgls_cli`
 
 ```bash
 just test                   # all tests
-just test-crate pgls_lsp    # a single crate
+just test-crate pgls_lsp    # a single crate, stopped after 15 minutes (PGLS_TEST_LIMIT)
 just test-doc               # doc tests
 ```
 

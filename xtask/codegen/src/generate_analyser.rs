@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::{collections::BTreeMap, path::Path};
 
-use crate::{glue::fs2, project_root};
+use crate::{glue::fs2, project_root, update, Mode};
 use anyhow::{Context, Ok, Result};
 use convert_case::{Case, Casing};
 use proc_macro2::TokenStream;
@@ -60,7 +60,7 @@ fn generate_options(base_path: &Path) -> Result<()> {
 
         #( #rules_options )*
     })?;
-    fs2::write(base_path.join("options.rs"), tokens)?;
+    update(&base_path.join("options.rs"), &tokens, &Mode::Overwrite)?;
 
     Ok(())
 }
@@ -136,7 +136,11 @@ fn generate_category(
         }
     })?;
 
-    fs2::write(base_path.join(name).join("mod.rs"), tokens)?;
+    update(
+        &base_path.join(name).join("mod.rs"),
+        &tokens,
+        &Mode::Overwrite,
+    )?;
 
     Ok(())
 }
@@ -223,7 +227,11 @@ fn generate_group(
         }
     })?;
 
-    fs2::write(base_path.join(category).join(group).join("mod.rs"), tokens)?;
+    update(
+        &base_path.join(category).join(group).join("mod.rs"),
+        &tokens,
+        &Mode::Overwrite,
+    )?;
 
     Ok(())
 }
@@ -263,7 +271,7 @@ fn update_linter_registry_builder(
         }
     })?;
 
-    fs2::write(path, tokens)?;
+    update(&path, &tokens, &Mode::Overwrite)?;
 
     Ok(())
 }
