@@ -296,15 +296,11 @@ mod tests {
                 });
                 // Not where the text gets a token at the cursor before it is completed.
                 let before_dot = ctx.completes_qualifier() && !text[..cursor].contains('"');
+                let marker = QueryWithCursorPosition::cursor_marker().to_string();
                 let items = complete(CompletionParams {
                     position,
-                    schema: &snapshot,
-                    catalog: None,
-                    search_path: &[],
                     text: text.clone(),
-                    tree: &tree,
-                    function: None,
-                    plpgsql_slot: None,
+                    ..get_test_params(&tree, &snapshot, marker.as_str().into())
                 });
                 for item in items {
                     let Some(edit) = item.completion_text else {
