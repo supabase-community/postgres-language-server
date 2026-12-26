@@ -20,6 +20,10 @@ pub struct OnHoverResult {
     /// Can contain multiple blocks of markdown
     /// if the hovered-on item is ambiguous.
     pub(crate) markdown_blocks: Vec<String>,
+    /// Whether these are from the catalog from before a schema change, because the new one is
+    /// still loading and the request doesn't wait for it, see [`crate::catalog_wait`].
+    #[serde(default)]
+    pub provisional: bool,
 }
 
 impl IntoIterator for OnHoverResult {

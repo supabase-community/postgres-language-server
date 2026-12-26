@@ -615,6 +615,8 @@ impl Workspaces {
         }
         match result {
             Err(WorkspaceError::DatabaseConnectionError(error)) => Some(error.is_loading()),
+            // With the catalog from before a schema change, the client requests them again too.
+            Ok(result) if result.provisional => Some(true),
             _ => None,
         }
     }

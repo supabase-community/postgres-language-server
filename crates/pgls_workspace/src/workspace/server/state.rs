@@ -183,8 +183,8 @@ impl WorkspaceState {
                 self.drop_unused_connections(effects);
             }
             #[cfg(feature = "db")]
-            Event::SchemaMayHaveChanged { key } => self.catalogs.schema_may_have_changed(&key),
-            Event::InvalidateCatalog { scope } => self.catalogs.invalidate(scope),
+            Event::SchemaMayHaveChanged { key } => self.catalogs.schema_may_have_changed(now, &key),
+            Event::InvalidateCatalog { scope } => self.catalogs.invalidate(now, scope),
             Event::SchemaJson(json) => self.catalogs.set_json(json),
             #[cfg(feature = "db")]
             Event::Timer => self.catalogs.expire(now, effects),
@@ -219,7 +219,10 @@ impl WorkspaceState {
     /// The catalog of the connection of `key` from before a schema change, see
     /// [`Catalogs::outdated`].
     #[cfg(feature = "db")]
-    pub(super) fn outdated_catalog(&self, key: &ConnectionKey) -> Option<Arc<Snapshot>> {
+    pub(super) fn outdated_catalog(
+        &self,
+        key: &ConnectionKey,
+    ) -> Option<super::catalogs::Outdated> {
         self.catalogs.outdated(key)
     }
 

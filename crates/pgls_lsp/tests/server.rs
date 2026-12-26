@@ -4569,6 +4569,95 @@ async fn a_reload_of_the_catalog_takes_no_findings_away(test_db: PgPool) -> Resu
     Ok(())
 }
 
+/// While a changed schema takes long to load, here as it waits for the lock of a migration, answers
+/// come from the old one and say so: hover has a note, completions are incomplete, and nothing is
+/// published again. Once it's loaded, they are current.
+#[pgls_test_utils::db_test]
+async fn answers_from_an_old_schema_say_so(test_db: PgPool) -> Result<()> {
+    const NOTE: &str = "The schema changed and is loading again";
+    test_db
+        .execute("create table public.users (id int, name text);")
+        .await?;
+    let (mut server, mut receiver, reader) = server_of_database(&test_db).await?;
+    server
+        .open_document("select id from public.users;\n")
+        .await?;
+    let loaded = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    receive_diagnostics(&mut receiver, loaded.diagnostics_published).await?;
+
+    async fn hover(server: &mut Server) -> Result<String> {
+        let hover: Option<lsp::Hover> = server
+            .request(
+                "textDocument/hover",
+                "hover",
+                lsp::HoverParams {
+                    text_document_position_params: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier {
+                            uri: Server::uri("document.sql"),
+                        },
+                        position: Position::new(0, 7),
+                    },
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                },
+            )
+            .await?;
+        Ok(format!("{:?}", hover.context("expected a hover")?.contents))
+    }
+    async fn is_incomplete(server: &mut Server) -> Result<bool> {
+        let completions = server
+            .get_completion(CompletionParams {
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+                context: None,
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier {
+                        uri: Server::uri("document.sql"),
+                    },
+                    // In the name of the table, where the list isn't cut off at its limit.
+                    position: Position::new(0, 24),
+                },
+            })
+            .await?;
+        match completions {
+            Some(CompletionResponse::List(list)) => Ok(list.is_incomplete),
+            other => bail!("expected a list, got {other:?}"),
+        }
+    }
+    assert!(!hover(&mut server).await?.contains(NOTE));
+    assert!(!is_incomplete(&mut server).await?);
+
+    let mut locked = test_db.begin().await?;
+    locked
+        .execute("lock table pg_catalog.pg_description in access exclusive mode")
+        .await?;
+    server
+        .request::<_, ()>(
+            "pgls/invalidate_snapshot",
+            "_invalidate",
+            serde_json::json!({ "scope": "connections" }),
+        )
+        .await?;
+    let outdated = hover(&mut server).await?;
+    assert!(
+        outdated.contains(NOTE) && outdated.contains("users"),
+        "{outdated}"
+    );
+    assert!(is_incomplete(&mut server).await?);
+    locked.commit().await?;
+
+    let reloaded = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    assert_eq!(
+        reloaded.diagnostics_published - loaded.diagnostics_published,
+        1
+    );
+    assert!(!hover(&mut server).await?.contains(NOTE));
+    assert!(!is_incomplete(&mut server).await?);
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
 /// A server of `test_db` with its notifications, initialized and configured.
 async fn server_of_database(
     test_db: &PgPool,

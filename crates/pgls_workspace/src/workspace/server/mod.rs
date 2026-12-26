@@ -118,6 +118,13 @@ use state::{Effect, Event, FileSnapshot, WorkspaceState};
 #[cfg(feature = "db")]
 const CATALOG_WAIT_CONNECTION_TIMEOUTS_MAX: u32 = 2;
 
+/// How long after a schema change a request waits for the new catalog before it answers with the one
+/// from before the change. A local database is loaded again by then, with 5,000 tables too, so that
+/// most people never see an old answer. With a slow one, only the requests right after the change
+/// wait, and not every one until it's loaded.
+#[cfg(feature = "db")]
+const RELOAD_WAIT_MAX: Duration = Duration::from_millis(500);
+
 pub struct WorkspaceServer {
     /// The settings, the open documents and the catalogs. Every change holds the lock for the
     /// whole change; requests take a [`FileSnapshot`] under it and work without it, so that an
@@ -387,19 +394,20 @@ impl WorkspaceServer {
     }
 
     /// Like [`Self::request_catalog`], but a request that doesn't wait for the catalog that is
-    /// loading gets the one from before a schema change, if there is one.
+    /// loading gets the one from before a schema change, if there is one. The second value is
+    /// whether it did.
     fn request_catalog_or_outdated(
         &self,
         settings: Option<&Settings>,
         now: Duration,
         report_backoff: bool,
-    ) -> Result<Option<Arc<Snapshot>>, WorkspaceError> {
+    ) -> Result<Option<(Arc<Snapshot>, bool)>, WorkspaceError> {
         match self.request_catalog(settings, now, report_backoff) {
             Err(error) if Self::is_catalog_loading(&error) => settings
                 .and_then(|settings| self.outdated_catalog(settings))
-                .map(Some)
+                .map(|outdated| Some((outdated, true)))
                 .ok_or(error),
-            result => result,
+            result => Ok(result?.map(|catalog| (catalog, false))),
         }
     }
 
@@ -408,7 +416,8 @@ impl WorkspaceServer {
     #[cfg(feature = "db")]
     fn outdated_catalog(&self, settings: &Settings) -> Option<Arc<Snapshot>> {
         let key = ConnectionKey::from(&settings.db);
-        self.state.lock().outdated_catalog(&key)
+        let outdated = self.state.lock().outdated_catalog(&key)?;
+        Some(outdated.catalog)
     }
 
     #[cfg(not(feature = "db"))]
@@ -590,10 +599,11 @@ impl WorkspaceServer {
         let waiting_since = Instant::now();
 
         let mut state = self.lock_state(now);
-        if !crate::catalog_wait::waits() {
+        // A loop for the wait after a schema change only.
+        while !crate::catalog_wait::waits() {
             match state.catalog_without_waiting(&key, fingerprint) {
                 // The loop returns it, after noting the use.
-                CatalogStatus::Loaded(_) => {}
+                CatalogStatus::Loaded(_) => break,
                 CatalogStatus::Unavailable(error) => {
                     return report_backoff
                         .then_some(Err(WorkspaceError::DatabaseConnectionError(error)));
@@ -602,6 +612,11 @@ impl WorkspaceServer {
                     return Some(Err(WorkspaceError::DatabaseConnectionError(error)));
                 }
                 CatalogStatus::Loading => {
+                    let remaining = self.reload_wait(&state, &key, waiting_since.elapsed());
+                    if !remaining.is_zero() {
+                        self.catalog_loaded.wait_for(&mut state, remaining);
+                        continue;
+                    }
                     return Some(Err(WorkspaceError::DatabaseConnectionError(
                         DatabaseConnectionError::still_loading(),
                     )));
@@ -650,6 +665,28 @@ impl WorkspaceServer {
                 )));
             }
         }
+    }
+
+    /// How long a request that doesn't wait for a catalog still waits for the one after a schema
+    /// change, when it `waited` already: until [`RELOAD_WAIT_MAX`] after the change. Zero if there
+    /// is none from before it, as at the first load.
+    #[cfg(feature = "db")]
+    fn reload_wait(
+        &self,
+        state: &WorkspaceState,
+        key: &ConnectionKey,
+        waited: Duration,
+    ) -> Duration {
+        // The simulation loads catalogs between the requests, never during one.
+        #[cfg(feature = "testing")]
+        if self.database.simulated.is_some() {
+            return Duration::ZERO;
+        }
+        let Some(outdated) = state.outdated_catalog(key) else {
+            return Duration::ZERO;
+        };
+        let passed = self.now().saturating_sub(outdated.since).max(waited);
+        RELOAD_WAIT_MAX.saturating_sub(passed)
     }
 
     /// Does the [`Effect::LoadCatalog`] `load` that a request for the database of `settings`
@@ -893,11 +930,8 @@ impl WorkspaceServer {
             return Vec::new();
         }
 
-        let Some(snapshot) = self
-            .request_catalog_or_outdated(settings, now, false)
-            .ok()
-            .flatten()
-        else {
+        // Not with the catalog from before a schema change: the edit would miss a new column.
+        let Some(snapshot) = self.request_catalog(settings, now, false).ok().flatten() else {
             return Vec::new();
         };
         let request = self.editor_request(project_key, path, settings, snapshot, doc);
@@ -1898,7 +1932,9 @@ impl Workspace for WorkspaceServer {
             .settings_for(params.project_key, params.path.as_path())
             .map(|settings| settings.settings());
 
-        let Some(snapshot) = self.request_catalog_or_outdated(settings, self.now(), false)? else {
+        let Some((snapshot, provisional)) =
+            self.request_catalog_or_outdated(settings, self.now(), false)?
+        else {
             tracing::debug!("No database connection or schema file available. Skipping hover.");
             return Ok(OnHoverResult::default());
         };
@@ -1953,9 +1989,15 @@ impl Workspace for WorkspaceServer {
                 .unwrap_or_default();
 
                 self.charge_document_caches(&params.path, doc);
-                Ok(OnHoverResult { markdown_blocks })
+                Ok(OnHoverResult {
+                    markdown_blocks,
+                    provisional,
+                })
             }
-            None => Ok(OnHoverResult::default()),
+            None => Ok(OnHoverResult {
+                provisional,
+                ..Default::default()
+            }),
         }
     }
 
@@ -2064,7 +2106,9 @@ impl Workspace for WorkspaceServer {
         // During the reconnect backoff this returns the connection error too, unless a schema
         // file stands in, so that the client is asked to request them again once the database is
         // reachable.
-        let Some(snapshot) = self.request_catalog_or_outdated(settings, self.now(), true)? else {
+        let Some((snapshot, provisional)) =
+            self.request_catalog_or_outdated(settings, self.now(), true)?
+        else {
             tracing::debug!(
                 "No database connection or schema file available. Skipping inlay hints."
             );
@@ -2101,7 +2145,7 @@ impl Workspace for WorkspaceServer {
 
         hints.sort_by_key(|hint| hint.offset);
         self.charge_document_caches(&params.path, doc);
-        Ok(PullInlayHintsResult { hints })
+        Ok(PullInlayHintsResult { hints, provisional })
     }
 
     #[ignored_path(project=params.project_key, path=&params.path)]
@@ -2127,7 +2171,9 @@ impl Workspace for WorkspaceServer {
         // During the reconnect backoff this returns the connection error too, unless a schema
         // file stands in, so that the client is asked to request them again once the database is
         // reachable.
-        let Some(snapshot) = self.request_catalog_or_outdated(settings, self.now(), true)? else {
+        let Some((snapshot, provisional)) =
+            self.request_catalog_or_outdated(settings, self.now(), true)?
+        else {
             tracing::debug!(
                 "No database connection or schema file available. Skipping semantic tokens."
             );
@@ -2201,7 +2247,10 @@ impl Workspace for WorkspaceServer {
             keep
         });
         self.charge_document_caches(&params.path, doc);
-        Ok(PullSemanticTokensResult { tokens })
+        Ok(PullSemanticTokensResult {
+            tokens,
+            provisional,
+        })
     }
 }
 

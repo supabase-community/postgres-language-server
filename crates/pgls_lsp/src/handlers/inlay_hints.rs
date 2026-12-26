@@ -37,7 +37,12 @@ pub(crate) fn pull_inlay_hints(
         pull()
     };
     match pulled {
-        Ok(result) => Ok(Some(result)),
+        Ok(result) => {
+            if result.provisional {
+                session.answered_while_loading(&url);
+            }
+            Ok(Some(result))
+        }
         Err(WorkspaceError::DatabaseConnectionError(error)) => {
             session.answered_without_database(&url, &error);
             Ok(None)

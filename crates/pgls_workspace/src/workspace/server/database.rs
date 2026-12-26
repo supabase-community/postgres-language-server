@@ -584,6 +584,60 @@ mod tests {
         assert!(is_loading(result));
     }
 
+    /// After a schema change, a request that doesn't wait still waits for the new catalog for a
+    /// moment, and then takes the one from before it and says so. It waits once for each change, not
+    /// once for each request, and not at all at the first load.
+    #[pgls_test_utils::db_test]
+    async fn a_request_waits_a_moment_for_a_changed_schema(test_db: PgPool) {
+        use super::super::RELOAD_WAIT_MAX;
+        use crate::catalog_wait::without_waiting;
+        use sqlx::Executor;
+
+        let settings = test_db_settings(&test_db, None);
+        let workspace = WorkspaceServer::new();
+        workspace.state.lock().use_database(&settings);
+        let ask = || {
+            let start = Instant::now();
+            let answer = without_waiting(|| workspace.try_catalog(&settings, workspace.now()));
+            (answer.unwrap().ok(), start.elapsed())
+        };
+        let change = || {
+            let key = ConnectionKey::from(&settings);
+            let event = super::super::state::Event::SchemaMayHaveChanged { key };
+            workspace.step(&mut workspace.state.lock(), workspace.now(), event);
+        };
+        let (none, waited) = ask();
+        assert!(none.is_none() && waited < RELOAD_WAIT_MAX, "{waited:?}");
+        workspace.catalog(&settings, START).unwrap().unwrap();
+
+        // The new catalog arrives in time.
+        test_db
+            .execute("create table added (id int)")
+            .await
+            .unwrap();
+        change();
+        let (answer, _) = std::thread::scope(|scope| {
+            let asked = scope.spawn(ask);
+            workspace
+                .catalog(&settings, workspace.now())
+                .unwrap()
+                .unwrap();
+            asked.join().unwrap()
+        });
+        let catalog = answer.expect("the new catalog");
+        assert!(catalog.tables.iter().any(|table| table.name == "added"));
+
+        // Nobody loads it.
+        change();
+        let (none, waited) = ask();
+        assert!(
+            none.is_none() && waited >= RELOAD_WAIT_MAX / 2,
+            "{waited:?}"
+        );
+        let (none, waited) = ask();
+        assert!(none.is_none() && waited < RELOAD_WAIT_MAX / 2, "{waited:?}");
+    }
+
     /// An analysis that started without the catalog starts again when it arrives, so a large file
     /// isn't analysed to its end twice.
     #[pgls_test_utils::db_test]

@@ -17,6 +17,7 @@
 //! [`Event::Timer`].
 
 use std::collections::VecDeque;
+use std::hash::Hasher;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,7 +32,7 @@ use pgls_workspace::features::diagnostics::{
     CheckDatabaseConnectionResult, PullFileDiagnosticsParams,
 };
 use pgls_workspace::workspace::{ChangeFileParams, CloseFileParams, OpenFileParams, ProjectKey};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 use tower_lsp_server::ls_types::{self as lsp, Uri};
 use tracing::{debug, error};
 
@@ -100,6 +101,9 @@ struct Slot {
     /// The version and diagnostics the client gets next for the document, no version and none
     /// for the clear of a close. It is in the outbox exactly when it is `Some`.
     pending: Option<(Option<i32>, Vec<lsp::Diagnostic>)>,
+    /// The version and [`fingerprint`] of the diagnostics that were published last, or wait to be.
+    /// A provisional run that finds them again publishes nothing: another run follows it.
+    shown: Option<(Option<i32>, u64)>,
     /// When the database of the document is probed again, after a probe of it found it
     /// unreachable: once the workspace's backoff of the database ends, so that a document checked
     /// without it is checked again when it is back, also if nothing else happens until then. Only
@@ -366,6 +370,31 @@ impl Analyse {
     }
 }
 
+/// Tells the diagnostics of two runs apart without keeping them: a hash of what the client gets.
+fn fingerprint(diagnostics: &[lsp::Diagnostic]) -> u64 {
+    struct HashWriter(FxHasher);
+
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.write(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = std::io::BufWriter::new(HashWriter(FxHasher::default()));
+    if let Err(err) = serde_json::to_writer(&mut writer, diagnostics) {
+        error!("failed to hash diagnostics: {err}");
+    }
+    match writer.into_inner() {
+        Ok(writer) => writer.0.finish(),
+        Err(_) => 0,
+    }
+}
+
 impl SessionState {
     /// A state whose diagnostics have positions in `encoding`.
     pub(crate) fn new(debounce: DebounceDurations, encoding: PositionEncoding) -> Self {
@@ -466,6 +495,7 @@ impl SessionState {
                     s.retry = None;
                     s.retries = 0;
                     s.forget_database();
+                    s.shown = None;
                 }
                 self.waiting.retain(|waiting| *waiting != uri);
                 write(Write::Close { uri });
@@ -539,7 +569,7 @@ impl SessionState {
                     return;
                 };
                 let uri = s.uri.clone();
-                let diagnostics = diagnostics
+                let diagnostics: Vec<lsp::Diagnostic> = diagnostics
                     .into_iter()
                     .filter_map(|diagnostic| {
                         utils::diagnostic_to_lsp(
@@ -554,7 +584,13 @@ impl SessionState {
                     })
                     .collect();
                 let version = Some(s.doc.version);
-                self.publish(slot, (version, diagnostics), effects);
+                let found = Some((version, fingerprint(&diagnostics)));
+                if provisional && s.shown == found {
+                    debug!("run {run} of {} found nothing new", uri.as_str());
+                } else {
+                    s.shown = found;
+                    self.publish(slot, (version, diagnostics), effects);
+                }
                 // A run lacks what needs the catalog of a database it can't reach, and only an
                 // edit or a refresh would run it again. The probe after it refreshes once it
                 // finds the database, also if the backoff that kept the run from it has ended
@@ -701,6 +737,7 @@ impl SessionState {
             run: None,
             wanted: None,
             pending: None,
+            shown: None,
             retry: None,
             retries: 0,
             checked_without_database: false,
@@ -895,7 +932,7 @@ impl SessionState {
             s.analysis.hash(state);
             s.wanted.map(|at| at.saturating_sub(now)).hash(state);
             let retry = s.retry.map(|at| at.saturating_sub(now));
-            (retry, s.retries, s.provisional).hash(state);
+            (retry, s.retries, s.provisional, s.shown).hash(state);
             // `found_database` only decides whether the task loads the catalog early.
             (s.checked_without_database, s.answered_while_loading).hash(state);
             if let Some((version, diagnostics)) = &s.pending {
@@ -1662,6 +1699,39 @@ mod tests {
         assert!(matches!(completed.as_slice(), [Effect::Analyse(_)]));
         found(&mut state, run_of(&completed), true, false);
         assert!(step(&mut state, down()).is_empty());
+    }
+
+    /// The runs of a document that is opened while the configuration loads find the same without the
+    /// catalog, as does one after a schema change with the old catalog: the client gets it once. A
+    /// complete run, another text and a reopened document are always published.
+    #[test]
+    fn a_provisional_run_that_finds_nothing_new_publishes_nothing() {
+        let mut state = state();
+        let sends = |effects: &[Effect]| {
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Send { .. }))
+        };
+        let opened = open(&mut state, 0);
+        assert!(sends(&found(&mut state, opened, true, true)));
+        step(&mut state, Event::Sent);
+
+        let again = run_of(&step(&mut state, Event::Refresh));
+        assert!(!sends(&found(&mut state, again, true, true)));
+        let complete = run_of(&step(&mut state, Event::Refresh));
+        assert!(sends(&found(&mut state, complete, false, false)));
+        step(&mut state, Event::Sent);
+        let outdated = run_of(&step(&mut state, Event::Refresh));
+        assert!(!sends(&found(&mut state, outdated, false, true)));
+
+        change(&mut state, 1);
+        let changed = run_of(&timer(&mut state));
+        assert!(sends(&found(&mut state, changed, true, true)));
+        step(&mut state, Event::Sent);
+        close(&mut state);
+        step(&mut state, Event::Sent);
+        let reopened = open(&mut state, 1);
+        assert!(sends(&found(&mut state, reopened, true, true)));
     }
 
     /// Requests of inlay hints that raced the load of the catalog refresh those, but don't check a

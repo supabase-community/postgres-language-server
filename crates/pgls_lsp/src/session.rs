@@ -762,11 +762,20 @@ impl Session {
     /// back. `error` says whether it's unreachable or its catalog is still loading.
     pub(crate) fn answered_without_database(&self, uri: &Uri, error: &DatabaseConnectionError) {
         let uri = uri.clone();
-        let event = if error.is_loading() {
+        self.answered(if error.is_loading() {
             Event::AnsweredWhileLoading { uri }
         } else {
             Event::AnsweredWithoutDatabase { uri }
-        };
+        });
+    }
+
+    /// Like [`Self::answered_without_database`], for an answer with the catalog from before a
+    /// schema change while the new one loads.
+    pub(crate) fn answered_while_loading(&self, uri: &Uri) {
+        self.answered(Event::AnsweredWhileLoading { uri: uri.clone() });
+    }
+
+    fn answered(&self, event: Event) {
         let event = event.into();
         if self
             .core

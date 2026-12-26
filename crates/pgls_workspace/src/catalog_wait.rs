@@ -3,7 +3,8 @@
 //! A load takes seconds for a large schema or a slow network, and as long as the connection
 //! timeout if the database doesn't answer. The CLI waits for it, since it reports once. The language
 //! server answers with what it knows without the catalog, loads the catalog in the background, and
-//! refreshes the answer once it's there.
+//! refreshes the answer once it's there. After a schema change, it answers with the catalog from
+//! before it, but waits for the new one for a moment first (`RELOAD_WAIT_MAX`).
 //!
 //! Like [`crate::cancellation`], this is a property of the thread that runs the request: the
 //! language server runs the workspace in its own process, and the requests of the CLI that reach

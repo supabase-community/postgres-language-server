@@ -626,6 +626,10 @@ export interface OnHoverResult {
    * Can contain multiple blocks of markdown if the hovered-on item is ambiguous.
    */
   markdown_blocks: string[];
+  /**
+   * Whether these are from the catalog from before a schema change, because the new one is still loading and the request doesn't wait for it, see [`crate::catalog_wait`].
+   */
+  provisional?: boolean;
 }
 export interface GoToDefinitionParams {
   /**
@@ -675,6 +679,10 @@ export interface PullInlayHintsParams {
 }
 export interface PullInlayHintsResult {
   hints: InlayHint[];
+  /**
+   * Whether these are from the catalog from before a schema change, because the new one is still loading and the request doesn't wait for it, see [`crate::catalog_wait`].
+   */
+  provisional?: boolean;
 }
 export interface InlayHint {
   kind: InlayHintKind;
@@ -698,6 +706,10 @@ export interface PullSemanticTokensParams {
   range?: TextRange;
 }
 export interface PullSemanticTokensResult {
+  /**
+   * Whether these are from the catalog from before a schema change, because the new one is still loading and the request doesn't wait for it, see [`crate::catalog_wait`].
+   */
+  provisional?: boolean;
   /**
    * The tokens, ordered by their start. Tokens don't overlap, and each is on a single line.
    */
