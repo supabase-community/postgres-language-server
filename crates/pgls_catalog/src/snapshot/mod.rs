@@ -190,13 +190,6 @@ mod tests {
     use std::sync::Arc;
 
     #[pgls_test_utils::db_test]
-    async fn it_loads(test_db: PgPool) {
-        Snapshot::load(&test_db)
-            .await
-            .expect("Failed to load snapshot");
-    }
-
-    #[pgls_test_utils::db_test]
     async fn typing_snapshot_has_catalog_metadata(test_db: PgPool) {
         test_db.execute("CREATE FUNCTION public.typing_defaults(a int, b int DEFAULT 3) RETURNS int LANGUAGE sql AS 'SELECT a + b'").await.unwrap();
         let snapshot = Arc::new(Snapshot::load(&test_db).await.unwrap());

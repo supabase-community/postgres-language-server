@@ -25,7 +25,7 @@ use super::runtime::WorkspaceRuntime;
 /// lints and cancels of executed statements. The acquire timeout also bounds the wait for a free
 /// connection, so they would fail if a slow load used up the pool. The pool opens connections
 /// only as needed.
-const POOL_CONNECTIONS_MAX: u32 = 2 * LOAD_CONNECTIONS_MAX;
+pub(super) const POOL_CONNECTIONS_MAX: u32 = 2 * LOAD_CONNECTIONS_MAX;
 
 /// The connection pools of one database.
 #[derive(Clone)]

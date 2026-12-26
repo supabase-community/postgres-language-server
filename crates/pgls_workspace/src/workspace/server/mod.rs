@@ -1,11 +1,11 @@
+#[cfg(feature = "db")]
+use std::{collections::HashSet, path::PathBuf, time::Instant};
 use std::{
     panic::RefUnwindSafe,
     path::Path,
     sync::{Arc, LazyLock},
     time::Duration,
 };
-#[cfg(feature = "db")]
-use std::{path::PathBuf, time::Instant};
 
 #[cfg(feature = "db")]
 use crate::catalog_wait::{BRIEF_WAIT_MAX, CatalogWait};
@@ -83,6 +83,8 @@ mod backoff;
 pub use backoff::BackoffDurations;
 #[cfg(feature = "db")]
 mod connection_key;
+#[cfg(feature = "db")]
+use crate::features::diagnostics::CONNECTION_CHECK_PATHS_MAX;
 #[cfg(feature = "db")]
 use crate::settings::DatabaseSettings;
 #[cfg(feature = "db")]
@@ -839,7 +841,7 @@ impl WorkspaceServer {
 
     /// Runs `operation` on the connection of the database in `settings` for a request that came
     /// in at `now`, and steps its result. `None` if connections are disabled, the connection
-    /// failed recently, or `operation` didn't run.
+    /// failed recently, or `operation` has no result yet or didn't run.
     #[cfg(feature = "db")]
     fn with_connection<T>(
         &self,
@@ -1752,19 +1754,38 @@ impl Workspace for WorkspaceServer {
     ) -> Result<CheckDatabaseConnectionResult, WorkspaceError> {
         let now = self.now();
         let all_settings = self.settings();
-        // A file uses the settings of one configuration file.
-        let settings_of_path = params.path.as_ref().map(|path| {
-            all_settings
-                .get_settings_for_path(params.project_key, path.as_path())
-                .map(|settings| settings.settings())
-        });
+        // The settings of the configuration files that the paths use, or `None` for all of them.
+        let paths_count = params.paths.as_ref().map_or(0, Vec::len);
+        let used_settings: Option<HashSet<*const Settings>> = if params.path.is_none()
+            && params.paths.is_none()
+        {
+            None
+        } else if paths_count > CONNECTION_CHECK_PATHS_MAX {
+            tracing::warn!(
+                "Checking every database of the project: the connection check got more than {CONNECTION_CHECK_PATHS_MAX} paths."
+            );
+            None
+        } else {
+            Some(
+                params
+                    .path
+                    .iter()
+                    .chain(params.paths.iter().flatten())
+                    .filter_map(|path| {
+                        all_settings.get_settings_for_path(params.project_key, path.as_path())
+                    })
+                    .map(|settings| std::ptr::from_ref(settings.settings()))
+                    .collect(),
+            )
+        };
         // Every configuration file of the project can have its own database, so check each of
         // them once, with the folders that use it.
         let mut connections: Vec<(DatabaseSettings, Vec<PathBuf>)> = Vec::new();
         let mut errors = Vec::new();
         for (folder, settings) in all_settings.get_all_settings(params.project_key) {
-            if settings_of_path
-                .is_some_and(|only| !only.is_some_and(|only| std::ptr::eq(only, settings)))
+            if used_settings
+                .as_ref()
+                .is_some_and(|used| !used.contains(&std::ptr::from_ref(settings)))
             {
                 continue;
             }
@@ -1995,7 +2016,8 @@ impl Workspace for WorkspaceServer {
                     .map(|settings| settings.db.search_path.as_slice())
                     .unwrap_or_default();
                 // The sizes come from the database, if hover can reach it: one small query for
-                // each table or schema it shows that isn't cached, see `relation_sizes`.
+                // each table or schema it shows that isn't cached, which hover waits for only
+                // shortly, see `relation_sizes`.
                 #[cfg(feature = "db")]
                 let database_sizes = settings.map(|settings| relation_sizes::DatabaseSizes {
                     workspace: self,

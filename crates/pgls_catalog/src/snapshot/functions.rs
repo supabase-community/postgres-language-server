@@ -199,9 +199,6 @@ pub struct Function {
 
     pub kind: ProcKind,
 
-    /// The body of the function – the `declare [..] begin [..] end [..]` block.` Not set for internal functions.
-    pub body: Option<String>,
-
     /// The full definition of the function. Includes the full `CREATE OR REPLACE...` shenanigans. Not set for internal functions.
     pub definition: Option<String>,
 
@@ -418,5 +415,73 @@ mod tests {
         let function = functions.iter().find(|f| f.name == "outbetween").unwrap();
         let names: Vec<_> = function.args.args.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["a", "o", "b", "p", "c"]);
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn definition_contains_the_code(pool: PgPool) {
+        pool.execute(
+            r#"
+            create function in_plpgsql() returns int language plpgsql as $$
+            begin
+              return 41 + 1;
+            end;
+            $$;
+
+            create function in_begin_atomic(a int) returns int language sql
+            begin atomic
+              select a + 42;
+            end;
+
+            create function in_c(internal) returns internal language c
+            as '$libdir/plpgsql', 'plpgsql_call_handler';
+
+            create aggregate an_aggregate(int) (sfunc = int4pl, stype = int);
+            "#,
+        )
+        .await
+        .unwrap();
+
+        let functions = Function::load(&mut pool.acquire().await.unwrap())
+            .await
+            .unwrap();
+        let definition = |name: &str| {
+            let function = functions.iter().find(|f| f.name == name).unwrap();
+            function.definition.as_deref()
+        };
+
+        let plpgsql = definition("in_plpgsql").unwrap();
+        assert!(plpgsql.contains("return 41 + 1;"), "{plpgsql}");
+        let begin_atomic = definition("in_begin_atomic").unwrap();
+        assert!(begin_atomic.contains("BEGIN ATOMIC"), "{begin_atomic}");
+        assert!(begin_atomic.contains("(a + 42)"), "{begin_atomic}");
+        let c = definition("in_c").unwrap();
+        assert!(
+            c.contains("AS '$libdir/plpgsql', $function$plpgsql_call_handler$function$"),
+            "{c}"
+        );
+        assert_eq!(definition("an_aggregate"), None);
+    }
+
+    #[test]
+    fn loads_a_schema_json_with_the_body() {
+        let mut function = serde_json::to_value(Function {
+            name: "greet".into(),
+            definition: Some("create function greet() ...".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        function["body"] = "select 1".into();
+        let mut json = serde_json::to_value(Snapshot::default()).unwrap();
+        json["typing_metadata"] = true.into();
+        json["functions"] = serde_json::json!([function]);
+
+        let snapshot = Snapshot::from_json(&json.to_string()).expect("Failed to load the JSON");
+
+        assert_eq!(snapshot.functions.len(), 1);
+        assert_eq!(snapshot.functions[0].name, "greet");
+        assert_eq!(
+            snapshot.functions[0].definition.as_deref(),
+            Some("create function greet() ...")
+        );
     }
 }

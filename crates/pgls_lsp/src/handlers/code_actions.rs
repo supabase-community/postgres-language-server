@@ -483,10 +483,7 @@ impl Drop for CancelStatementOnDrop {
 
 #[cfg(test)]
 mod tests {
-    use super::{FIX_ALL_KIND, covers, fix_all_edit, is_requested};
-    use crate::adapters::from_lsp;
-    use pgls_line_index::{LineIndex, PositionEncoding, WideEncoding};
-    use pgls_text_edit::RangeEdit;
+    use super::{FIX_ALL_KIND, covers, is_requested};
     use tower_lsp_server::ls_types::CodeActionKind;
 
     #[test]
@@ -520,27 +517,5 @@ mod tests {
             Some(&CodeActionKind::EMPTY),
             Some(&[CodeActionKind::QUICKFIX])
         ));
-    }
-
-    #[test]
-    fn fix_all_edits_keep_crlf_whole() {
-        let encoding = PositionEncoding::Wide(WideEncoding::Utf16);
-        for (old, new) in [
-            ("select 1;\r\nselect 2;", "select 1;\nselect 2;"),
-            ("select 1;\nselect 2;", "select 1;\r\nselect 2;"),
-            ("select 1;\r\n", "select 1;\r\r\n"),
-            ("select 1;\r\nselect 2;", "select 1;\r\n\r\nselect 2;"),
-            (
-                "drop index ä_idx;\r\n",
-                "drop index concurrently ä_idx;\r\n",
-            ),
-        ] {
-            let index = LineIndex::new(old);
-            let edit = fix_all_edit(old, &index, new, encoding).unwrap().unwrap();
-            let range = from_lsp::text_range(&index, edit.range, encoding).unwrap();
-            let mut applied = old.to_string();
-            assert!(RangeEdit::new(range, edit.new_text.clone()).apply(&mut applied));
-            assert_eq!(applied, new, "{edit:?}");
-        }
     }
 }

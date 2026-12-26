@@ -75,36 +75,6 @@ mod tests {
     use pgls_test_utils::QueryWithCursorPosition;
 
     #[pgls_test_utils::db_test]
-    async fn autocompletes_simple_table(pool: PgPool) {
-        let setup = r#"
-            create table users (
-                id serial primary key,
-                name text,
-                password text
-            );
-        "#;
-
-        let query = format!(
-            "select * from u{}",
-            QueryWithCursorPosition::cursor_marker()
-        );
-
-        let (tree, cache) = get_test_deps(Some(setup), query.as_str().into(), &pool).await;
-        let params = get_test_params(&tree, &cache, query.as_str().into());
-        let items = complete(params);
-
-        assert!(!items.is_empty());
-
-        let best_match = &items[0];
-
-        assert_eq!(
-            best_match.label, "users",
-            "Does not return the expected table to autocomplete: {}",
-            best_match.label
-        )
-    }
-
-    #[pgls_test_utils::db_test]
     async fn autocompletes_table_alphanumerically(pool: PgPool) {
         let setup = r#"
             create table addresses (

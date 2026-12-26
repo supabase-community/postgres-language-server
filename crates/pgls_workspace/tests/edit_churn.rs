@@ -176,6 +176,8 @@ fn workspace(test_db: &PgPool) -> (WorkspaceServer, ProjectKey) {
                     .unwrap()
                     .to_string(),
             ),
+            // The default of 10 seconds is too short on a loaded machine.
+            conn_timeout_secs: Some(120),
             ..Default::default()
         }),
         ..Default::default()

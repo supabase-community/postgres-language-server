@@ -503,7 +503,6 @@ mod polymorphic_tests {
         };
         let anyelement = id("anyelement");
         let int4 = id("int4");
-        let int8 = id("int8");
         assert_eq!(
             check_generic_type_consistency(
                 &catalog,
@@ -521,6 +520,5 @@ mod polymorphic_tests {
             ),
             Decision::Known(Some(Type::Named(int4)))
         );
-        let _ = int8;
     }
 }

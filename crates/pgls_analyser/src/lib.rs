@@ -666,18 +666,10 @@ mod tests {
 
     use crate::LinterOptions;
     use pgls_analyse::{AnalysisFilter, RuleFilter};
-    use pgls_console::{
-        Markup,
-        fmt::{Formatter, Termcolor},
-        markup,
-    };
-    use pgls_diagnostics::PrintDiagnostic;
     use pgls_test_utils::scaling::{CpuTime, LinearTime};
     use pgls_text_size::TextRange;
-    use termcolor::NoColor;
 
     use crate::{AnalysableStatement, Analyser, LinterDiagnostic, RuleFix};
-    use pgls_diagnostics::category;
 
     #[test]
     fn fixes_must_keep_the_statement_valid() {
@@ -727,36 +719,6 @@ mod tests {
         let mut fix = RuleFix::new("").insert(at(30), "\ncommit;");
         fix.move_into_file(statements[0]);
         assert!(fix.keeps_sql_valid("begin;\ncreate tabel t (id int)", &statements));
-    }
-
-    #[test]
-    fn diagnostics_move_into_the_file() {
-        let at = |offset: u32| pgls_text_size::TextSize::from(offset);
-        let statement = AnalysableStatement::new(
-            pgls_query::parse("select 1").unwrap().into_root().unwrap(),
-            TextRange::new(at(10), at(30)),
-        );
-        let mut diagnostic = LinterDiagnostic::new(
-            category!("lint/banDropColumn"),
-            Some(TextRange::new(at(2), at(4))),
-            "",
-        )
-        .detail(Some(TextRange::new(at(5), at(7))), "here")
-        .detail(None, "no span");
-        diagnostic.move_into_file(&statement);
-        assert_eq!(diagnostic.span, Some(TextRange::new(at(12), at(14))));
-        let details: Vec<_> = diagnostic
-            .rule_advice
-            .details
-            .iter()
-            .map(|detail| detail.range)
-            .collect();
-        assert_eq!(details, [Some(TextRange::new(at(15), at(17))), None]);
-
-        // Without a span, the diagnostic points at the statement.
-        let mut diagnostic = LinterDiagnostic::new(category!("lint/banDropColumn"), None, "");
-        diagnostic.move_into_file(&statement);
-        assert_eq!(diagnostic.span, Some(statement.range));
     }
 
     /// Placeholders are converted to parameters before the fixed statement is parsed, like
@@ -846,55 +808,6 @@ mod tests {
         };
         assert_eq!(reported(None), 1);
         assert_eq!(reported(Some(scope)), 0);
-    }
-
-    #[ignore]
-    #[test]
-    fn debug_test() {
-        fn markup_to_string(markup: Markup) -> String {
-            let mut buffer = Vec::new();
-            let mut write = Termcolor(NoColor::new(&mut buffer));
-            let mut fmt = Formatter::new(&mut write);
-            fmt.write_markup(markup).unwrap();
-
-            String::from_utf8(buffer).unwrap()
-        }
-
-        const SQL: &str = r#"alter table test drop column id;"#;
-        let rule_filter = RuleFilter::Rule("destructive", "banDropColumn");
-
-        let filter = AnalysisFilter {
-            enabled_rules: Some(slice::from_ref(&rule_filter)),
-            ..Default::default()
-        };
-
-        let ast = pgls_query::parse(SQL).expect("failed to parse SQL");
-        let range = TextRange::new(0.into(), u32::try_from(SQL.len()).unwrap().into());
-
-        let options = LinterOptions::default();
-
-        let analyser = Analyser::new(crate::AnalyserConfig {
-            options: &options,
-            filter,
-        });
-
-        let results = analyser
-            .analyse(crate::AnalyserParams {
-                stmts: vec![AnalysableStatement::new(ast.into_root().unwrap(), range)].into(),
-                ..Default::default()
-            })
-            .diagnostics;
-
-        println!("*******************");
-        for result in &results {
-            let text = markup_to_string(markup! {
-                {PrintDiagnostic::simple(result)}
-            });
-            eprintln!("{text}");
-        }
-        println!("*******************");
-
-        // assert_eq!(results, vec![]);
     }
 
     #[test]

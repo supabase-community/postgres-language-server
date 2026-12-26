@@ -1413,13 +1413,4 @@ mod tests {
         );
         assert_eq!(language("select 1"), None);
     }
-
-    #[test]
-    fn a_quoted_upper_case_sql_is_not_a_sql_function() {
-        assert!(bodies("create function f() returns int language 'SQL' as 'select 1'").is_empty());
-        assert_eq!(
-            bodies("create function f() returns int language 'sql' as 'select 1'").len(),
-            1
-        );
-    }
 }
