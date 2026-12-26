@@ -226,10 +226,16 @@ impl WorkspaceState {
         self.catalogs.outdated(key)
     }
 
-    /// When a request at `now` may use the connection of `key` again, if it is backed off.
+    /// In how long, from `now`, a request that started at `started` may use the connection of `key`
+    /// again, see [`Catalogs::retry_after`].
     #[cfg(feature = "db")]
-    pub(super) fn retry_at(&self, key: &ConnectionKey, now: Duration) -> Option<Duration> {
-        self.catalogs.retry_at(key, now)
+    pub(super) fn retry_after(
+        &self,
+        key: &ConnectionKey,
+        started: Duration,
+        now: Duration,
+    ) -> Option<Duration> {
+        self.catalogs.retry_after(key, started, now)
     }
 
     /// The catalog set from JSON.

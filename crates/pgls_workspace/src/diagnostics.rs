@@ -267,6 +267,10 @@ pub struct DatabaseConnectionError {
     /// the reconnect backoff.
     #[serde(default)]
     pub(crate) connection_failure: bool,
+    /// Whether the connection failure is a refused connection: nothing listens at the address,
+    /// which says so at once. The reconnect backoff tries it again sooner.
+    #[serde(default)]
+    pub(crate) refused: bool,
     /// See [`Self::is_loading`].
     #[serde(default)]
     pub(crate) loading: bool,
@@ -297,6 +301,7 @@ impl DatabaseConnectionError {
             message: "The database schema is still loading.".to_string(),
             code: None,
             connection_failure: false,
+            refused: false,
             loading: true,
         }
     }
@@ -306,12 +311,17 @@ impl DatabaseConnectionError {
 impl From<sqlx::Error> for WorkspaceError {
     fn from(err: sqlx::Error) -> Self {
         let connection_failure = is_connection_failure(&err);
+        let refused = matches!(
+            &err,
+            sqlx::Error::Io(error) if error.kind() == std::io::ErrorKind::ConnectionRefused
+        );
         let db_err = err.as_database_error();
         if let Some(db_err) = db_err {
             Self::DatabaseConnectionError(DatabaseConnectionError {
                 message: db_err.message().to_string(),
                 code: db_err.code().map(|c| c.to_string()),
                 connection_failure,
+                refused,
                 loading: false,
             })
         } else {
@@ -319,6 +329,7 @@ impl From<sqlx::Error> for WorkspaceError {
                 message: err.to_string(),
                 code: None,
                 connection_failure,
+                refused,
                 loading: false,
             })
         }

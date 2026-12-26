@@ -45,6 +45,8 @@ pub enum Fault {
     None,
     /// The connection is refused.
     Refused,
+    /// The connection times out.
+    TimedOut,
     /// A catalog table may not be read, so the catalog's queries fail with 42501 on a working
     /// connection.
     Denied,
@@ -168,12 +170,14 @@ impl SimulatedDatabase {
         let (Io::LoadCatalog(name) | Io::Execute(name)) = io;
         let mut databases = self.databases.lock();
         let database = databases.entry(name.clone()).or_default();
+        let refused = database.fault == Fault::Refused;
         let error = |message: &str, code: Option<&str>, connection_failure| {
             Err(WorkspaceError::DatabaseConnectionError(
                 DatabaseConnectionError {
                     message: message.to_string(),
                     code: code.map(str::to_string),
                     connection_failure,
+                    refused,
                     loading: false,
                 },
             ))
@@ -181,6 +185,7 @@ impl SimulatedDatabase {
         match database.fault {
             Fault::None => Ok(()),
             Fault::Refused => error("connection refused", None, true),
+            Fault::TimedOut => error("pool timed out", None, true),
             Fault::Terminated => {
                 database.fault = Fault::None;
                 error(

@@ -125,6 +125,7 @@ const DEBOUNCE: Duration = Duration::from_millis(5);
 const BACKOFF: BackoffDurations = BackoffDurations {
     initial: Duration::from_millis(20),
     max: Duration::from_millis(80),
+    refused: Duration::from_millis(10),
 };
 
 /// The longest wait of a session.

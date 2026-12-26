@@ -143,6 +143,7 @@ impl Load {
                     message: "permission denied for table pg_proc".to_string(),
                     code: Some("42501".to_string()),
                     connection_failure: false,
+                    refused: false,
                     loading: false,
                 };
                 (Err(CatalogError::Query(error.clone())), Err(error))
@@ -159,6 +160,7 @@ impl Load {
             message: "connection refused".to_string(),
             code: None,
             connection_failure: true,
+            refused: false,
             loading: false,
         }
     }

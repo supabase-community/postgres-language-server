@@ -813,7 +813,8 @@ fn test_unreachable_database_diagnostics_keep_static_results_and_back_off() {
             connection_string: Some(format!(
                 "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
             )),
-            conn_timeout_secs: Some(1),
+            // Windows takes two seconds to report a refused connection.
+            conn_timeout_secs: Some(30),
             ..Default::default()
         }),
         ..Default::default()
@@ -878,17 +879,17 @@ fn test_unreachable_database_diagnostics_keep_static_results_and_back_off() {
     let tick = Duration::from_millis(1);
 
     pull_diagnostics();
-    assert!(backed_off(backoff.initial - tick));
-    assert!(!backed_off(backoff.initial));
-    // A pull during the backoff doesn't connect: a failure would back it off longer.
-    clock.advance(backoff.initial - tick);
+    assert!(backed_off(backoff.refused - tick));
+    assert!(!backed_off(backoff.refused));
+    // A pull during the backoff doesn't connect: a failure would back it off again.
+    clock.advance(backoff.refused - tick);
     pull_diagnostics();
-    assert!(!backed_off(backoff.initial));
+    assert!(!backed_off(backoff.refused));
 
-    // The first pull after it connects again, fails again, and backs off twice as long.
+    // The first pull after it connects again, is refused again, and is backed off as long.
     clock.advance(tick);
     pull_diagnostics();
-    let retry_at = backoff.initial + 2 * backoff.initial;
+    let retry_at = 2 * backoff.refused;
     assert!(backed_off(retry_at - tick));
     assert!(!backed_off(retry_at));
 }
@@ -909,14 +910,15 @@ fn the_connection_check_says_when_a_backed_off_database_is_tried_again() {
             connection_string: Some(format!(
                 "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
             )),
-            conn_timeout_secs: Some(1),
+            // Windows takes two seconds to report a refused connection.
+            conn_timeout_secs: Some(30),
             ..Default::default()
         }),
         ..Default::default()
     });
     let (workspace, project_key) =
         get_test_workspace(Some(conf)).expect("Unable to create test workspace");
-    let initial = u64::try_from(BackoffDurations::default().initial.as_millis()).unwrap();
+    let refused = u64::try_from(BackoffDurations::default().refused.as_millis()).unwrap();
     for _ in 0..2 {
         let checked = workspace
             .check_database_connection(
@@ -928,12 +930,77 @@ fn the_connection_check_says_when_a_backed_off_database_is_tried_again() {
             )
             .unwrap();
         assert_eq!(checked.errors.len(), 1, "{checked:?}");
+        assert_eq!(
+            checked.refused_by,
+            Some(format!("127.0.0.1:{port}")),
+            "{checked:?}"
+        );
         assert!(
             checked
                 .retry_after_ms
-                .is_some_and(|retry| retry > 0 && retry <= initial),
+                .is_some_and(|retry| retry > 0 && retry <= refused),
             "{checked:?}"
         );
+    }
+}
+
+/// A check that starts right before the end of a backoff finds the database unusable without
+/// connecting, and is done after the end. It still says to try again: the language server
+/// doesn't check again without a time.
+///
+/// Not on Windows, where each of the refused connections takes two seconds, so the checks would take
+/// an hour. `a_backoff_that_ends_during_a_check_is_tried_again_now` tests the times everywhere.
+#[cfg(not(windows))]
+#[test]
+fn the_connection_check_says_to_try_again_at_the_end_of_a_backoff() {
+    // A port that refuses connections.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            connection_string: Some(format!(
+                "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
+            )),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    // Short, so that many of the checks are at the end of one.
+    let workspace = WorkspaceServer::with_backoff(BackoffDurations {
+        refused: Duration::from_micros(50),
+        ..Default::default()
+    });
+    let project_key = workspace
+        .register_project_folder(RegisterProjectFolderParams {
+            path: None,
+            real_path: None,
+        })
+        .unwrap();
+    workspace
+        .update_settings(UpdateSettingsParams {
+            project_key,
+            configuration: conf,
+            gitignore_matches: vec![],
+            vcs_base_path: None,
+            workspace_directory: None,
+            replace: false,
+        })
+        .unwrap();
+    for _ in 0..2_000 {
+        let checked = workspace
+            .check_database_connection(
+                crate::features::diagnostics::CheckDatabaseConnectionParams {
+                    project_key,
+                    path: None,
+                    paths: None,
+                },
+            )
+            .unwrap();
+        assert!(checked.retry_after_ms.is_some(), "{checked:?}");
     }
 }
 

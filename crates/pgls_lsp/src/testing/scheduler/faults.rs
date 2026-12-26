@@ -186,6 +186,7 @@ const WAITS: [Duration; 5] = [
 const BACKOFF: BackoffDurations = BackoffDurations {
     initial: Duration::from_secs(5),
     max: Duration::from_secs(60),
+    refused: Duration::from_secs(2),
 };
 
 /// The most statements a document opens with.
@@ -309,9 +310,10 @@ impl Picker {
                 fault: [
                     Fault::None,
                     Fault::Refused,
+                    Fault::TimedOut,
                     Fault::Denied,
                     Fault::Terminated,
-                ][self.pick(4)],
+                ][self.pick(5)],
             },
             16 | 17 => Act::Wait(self.pick(WAITS.len())),
             18 => Act::Execute {
@@ -787,16 +789,17 @@ impl World {
         self.now = at;
     }
 
-    /// Steps the answer of the probe of `uri`, an [`Event::Probed`]. #1692: the probe checks
+    /// Steps the answer of the probe of `uri`, an [`Event::Probed`] or [`Event::Refused`]. #1692: the probe checks
     /// again only its own document, and only if something of it was checked without its database
     /// since it was last checked again.
     pub(super) fn probed_with(&mut self, uri: &Uri, probed: Event, workspaces: &mut Workspaces) {
         let doc = workspaces.doc(uri);
-        let Event::Probed {
-            probe, reachable, ..
-        } = probed
-        else {
-            unreachable!("not the answer of a probe");
+        let (probe, reachable) = match probed {
+            Event::Probed {
+                probe, reachable, ..
+            } => (probe, reachable),
+            Event::Refused { probe, .. } => (probe, false),
+            _ => unreachable!("not the answer of a probe"),
         };
         if !self.core.is_answer_of(probe, uri) {
             let checked = self.step(probed, workspaces);
@@ -1325,7 +1328,7 @@ mod tests {
         // The probes of both documents after the first backoff.
         walk.apply(Choice::AdvanceTo);
         run();
-        assert_eq!(walk.world.lock().now, BACKOFF.initial);
+        assert_eq!(walk.world.lock().now, BACKOFF.refused);
         assert_eq!(ran_without(), [false, true]);
 
         // The other document is checked again too once its database is back.

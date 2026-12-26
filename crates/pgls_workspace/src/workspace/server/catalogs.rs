@@ -156,8 +156,10 @@ impl Failure {
         previous: Option<&Failure>,
         durations: BackoffDurations,
         now: Duration,
+        refused: bool,
     ) -> Backoff {
-        Backoff::after_failure(previous.map(|failure| &failure.backoff), durations, now)
+        let previous = previous.map(|failure| &failure.backoff);
+        Backoff::after_failure(previous, durations, now, refused)
     }
 }
 
@@ -288,11 +290,14 @@ impl Catalogs {
             if *failed_with != fingerprint {
                 connection.health = Health::Healthy;
             } else if failure.backoff.is_active(now) {
-                tracing::debug!(
-                    "Skipping database connection retry during backoff until {:?} after the start: {}",
-                    failure.backoff.next_retry_at(),
-                    failure.error.message
-                );
+                // A refused connection was logged when it was refused first.
+                if !failure.error.refused {
+                    tracing::debug!(
+                        "Skipping database connection retry during backoff until {:?} after the start: {}",
+                        failure.backoff.next_retry_at(),
+                        failure.error.message
+                    );
+                }
                 return;
             }
         }
@@ -388,7 +393,7 @@ impl Catalogs {
                 used_at: now,
             },
             Err(CatalogError::Query(error)) => {
-                let backoff = Failure::next_backoff(failed.as_ref(), self.backoff, now);
+                let backoff = Failure::next_backoff(failed.as_ref(), self.backoff, now, false);
                 tracing::warn!(
                     "Failed to load the schema snapshot. Retrying after {:?}: {}",
                     backoff.delay(),
@@ -444,8 +449,11 @@ impl Catalogs {
                     Health::Failing { failure, .. } => Some(failure),
                     Health::Healthy => None,
                 };
-                let backoff = Failure::next_backoff(previous, self.backoff, now);
-                if previous.is_some() {
+                let backoff = Failure::next_backoff(previous, self.backoff, now, error.refused);
+                if error.refused && previous.is_some_and(|failure| failure.error.refused) {
+                    // Every two seconds for as long as the database is down.
+                    tracing::trace!("Database connection refused again.");
+                } else if previous.is_some() {
                     tracing::debug!(
                         "Database connection failed again. Retrying after {:?}: {}",
                         backoff.delay(),
@@ -633,10 +641,17 @@ impl Catalogs {
         self.connections.get(key)?.outdated.clone()
     }
 
-    /// When a request at `now` may use the connection of `key` again, if its connection or its
-    /// catalog's queries failed and are backed off: the later of the two backoffs.
+    /// In how long, from `now`, a request that started at `started` may use the connection of `key`
+    /// again, if its connection or its catalog's queries failed and it found them backed off: the
+    /// later of the two backoffs. Zero if that ended since the request started: it didn't connect,
+    /// so it can try again now.
     #[cfg(feature = "db")]
-    pub(super) fn retry_at(&self, key: &ConnectionKey, now: Duration) -> Option<Duration> {
+    pub(super) fn retry_after(
+        &self,
+        key: &ConnectionKey,
+        started: Duration,
+        now: Duration,
+    ) -> Option<Duration> {
         let connection = self.connections.get(key)?;
         let health = match &connection.health {
             Health::Failing { failure, .. } => Some(failure),
@@ -649,9 +664,12 @@ impl Catalogs {
         health
             .into_iter()
             .chain(catalog)
-            .filter(|failure| failure.backoff.is_active(now))
-            .map(|failure| failure.backoff.next_retry_at())
+            .map(|failure| &failure.backoff)
+            // Without a backoff, there is nothing to wait for.
+            .filter(|backoff| backoff.is_active(started) && !backoff.delay().is_zero())
+            .map(Backoff::next_retry_at)
             .max()
+            .map(|at| at.saturating_sub(now))
     }
 
     /// The number of connections that are kept.
@@ -778,6 +796,7 @@ mod tests {
             message: "permission denied for table pg_proc".to_string(),
             code: Some("42501".to_string()),
             connection_failure: false,
+            refused: false,
             loading: false,
         })
     }
@@ -787,6 +806,7 @@ mod tests {
             message: "password authentication failed".to_string(),
             code: Some("28P01".to_string()),
             connection_failure: true,
+            refused: false,
             loading: false,
         }
     }
@@ -993,6 +1013,35 @@ mod tests {
         // A corrected password connects right away.
         assert!(core.connect(failed_again_at, FINGERPRINT + 1).is_some());
         assert!(!unavailable(&core, failed_again_at));
+    }
+
+    /// A check that starts during a backoff doesn't connect. If the backoff ends before the check
+    /// asks when to try again, the answer is now, not never: the language server doesn't check
+    /// again without a time.
+    #[test]
+    fn a_backoff_that_ends_during_a_check_is_tried_again_now() {
+        let mut core = Core::new();
+        core.connect(START, FINGERPRINT);
+        let refused = DatabaseConnectionError {
+            refused: true,
+            ..connection_failed()
+        };
+        core.connection_result(START, FINGERPRINT, Err(refused));
+        let end = BackoffDurations::default().refused;
+        let retry_after = |started, now| core.state.retry_after(&key(), started, now);
+
+        assert_eq!(retry_after(START, START), Some(end));
+        assert_eq!(
+            retry_after(end - millis(1), end - millis(1)),
+            Some(millis(1))
+        );
+        assert_eq!(retry_after(end - millis(1), end), Some(Duration::ZERO));
+        assert_eq!(
+            retry_after(end - millis(1), end + secs(1)),
+            Some(Duration::ZERO)
+        );
+        // This one connects.
+        assert_eq!(retry_after(end, end), None);
     }
 
     /// The pools of a connection are dropped [`POOL_IDLE_TIMEOUT`] after its last use, and its
