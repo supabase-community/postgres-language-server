@@ -225,20 +225,21 @@ mod tests {
     }
 
     /// Only the words of a statement count for its diff: one alignment of the whole file reached
-    /// its time limit here, which replaced thousands of lines with one edit.
+    /// its time limit here, which replaced thousands of lines with one edit. The edits of up to four
+    /// lines are joined, see `to_lsp::text_edits`.
     #[test]
-    fn the_edits_of_a_file_with_many_casts_stay_in_their_statements() {
+    fn the_edits_of_a_file_with_many_casts_stay_short() {
         let text: String = (0..1_600)
             .map(|i| format!("SELECT a.id::bigint, a.name_{i}\nFROM t a\nWHERE a.b > 'x'::date;\n"))
             .collect();
         let result = format(&text, None, "");
         let edits = edits(&result, &LineIndex::new(&text), PositionEncoding::Utf8).unwrap();
-        assert!(edits.len() >= result.statements.len(), "{}", edits.len());
+        assert!((1_000..=2_000).contains(&edits.len()), "{}", edits.len());
         let lines = edits
             .iter()
             .map(|edit| edit.range.end.line - edit.range.start.line)
             .max();
-        assert!(lines <= Some(3), "{lines:?}");
+        assert!(lines <= Some(4), "{lines:?}");
     }
 
     const PARTS: &[&str] = &[
