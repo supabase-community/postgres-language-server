@@ -927,6 +927,15 @@ impl World {
         }
     }
 
+    /// The client saves every open document.
+    fn save_all(&mut self) {
+        for doc in 0..self.client.len() {
+            if self.is_open(doc) {
+                self.send(Message::Save { doc });
+            }
+        }
+    }
+
     /// The document and the statement of an [`Act::Execute`], if the document is open. The
     /// workspace finds the statement if the document has it.
     fn start_execute(
@@ -1075,6 +1084,10 @@ impl Walk {
     /// Repairs the databases, saves every open document, and does the server's choices until
     /// nothing is left to do, before and after the longest backoff passes. Then checks I5 and
     /// W5.
+    ///
+    /// Every other time, a migration then changes both databases without the server, and the
+    /// documents are saved again. Nothing else happens that would make the server check them, so
+    /// I5 only holds again if the saves noticed it.
     fn settle(&self) {
         {
             let mut world = self.world.lock();
@@ -1084,11 +1097,7 @@ impl Walk {
             for database in DATABASES {
                 faults.live.set_fault(database, Fault::None);
             }
-            for doc in 0..world.client.len() {
-                if world.client[doc].is_open {
-                    world.send(Message::Save { doc });
-                }
-            }
+            world.save_all();
         }
         self.run_until_quiescent();
         {
@@ -1097,6 +1106,24 @@ impl Walk {
             world.advance_to(at, &self.workspaces.lock());
         }
         self.run_until_quiescent();
+        self.check_settled();
+        if self.picker.lock().pick(2) == 1 {
+            {
+                let mut workspaces = self.workspaces.lock();
+                let live = &workspaces.faults().live;
+                for database in DATABASES {
+                    live.migrate(database, (live.schema(database) + 1) % SCHEMAS.len());
+                }
+                self.world.lock().save_all();
+            }
+            self.run_until_quiescent();
+            self.check_settled();
+        }
+        self.interleaving.store(true, Ordering::Relaxed);
+    }
+
+    /// Checks I5 and W5, once nothing is left to do.
+    fn check_settled(&self) {
         let mut world = self.world.lock();
         let mut workspaces = self.workspaces.lock();
         let converged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1114,7 +1141,6 @@ impl Walk {
             std::panic::resume_unwind(panic);
         }
         workspaces.live.as_ref().unwrap().0.check_quiescent_core();
-        self.interleaving.store(true, Ordering::Relaxed);
     }
 
     fn run_until_quiescent(&self) {
