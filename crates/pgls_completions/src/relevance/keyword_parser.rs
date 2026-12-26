@@ -638,7 +638,7 @@ mod tests {
         f: impl FnOnce(&TreesitterContext, &mut KeywordParser) -> T,
     ) -> T {
         let tree = parse(text);
-        let ctx = TreesitterContext::new(TreeSitterContextParams {
+        let ctx = TreesitterContext::to_complete(TreeSitterContextParams {
             position: u32::try_from(cursor).expect("short").into(),
             text,
             tree: &tree,
