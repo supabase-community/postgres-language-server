@@ -1,8 +1,8 @@
 //! This is the main binary
 
 use pgls_cli::{
-    CliDiagnostic, CliSession, PgLSCommand, open_transport, pg_l_s_command, setup_panic_handler,
-    to_color_mode,
+    CliDiagnostic, CliSession, PgLSCommand, WORKER_STACK_SIZE_BYTES, open_transport,
+    pg_l_s_command, setup_panic_handler, to_color_mode,
 };
 use pgls_configuration::removed::RemovedFlag;
 use pgls_console::{ConsoleExt, EnvConsole, markup};
@@ -27,9 +27,30 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: std::alloc::System = std::alloc::System;
 
+/// Runs the CLI on a thread with a stack of [`WORKER_STACK_SIZE_BYTES`], like the threads of the
+/// workspace: `parse`, `check` and `format` of stdin, and `migrate` run on this one. The stack of
+/// the process' main thread depends on the platform. It is 1 MiB on Windows, where a debug build
+/// overflows it while it decodes the parse tree of 60 terms of `select 1 + 1 + ...`.
 fn main() -> ExitCode {
     setup_panic_handler();
-    set_bottom_frame(main as *const () as usize);
+
+    let cli = std::thread::Builder::new()
+        .name("pgls::main".to_owned())
+        .stack_size(WORKER_STACK_SIZE_BYTES)
+        .spawn(run_cli);
+    match cli {
+        // The panic handler already printed a panic. 101 is the exit code of a Rust program whose
+        // main thread panics.
+        Ok(cli) => cli.join().unwrap_or(ExitCode::from(101)),
+        Err(error) => {
+            eprintln!("Failed to start the main thread: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_cli() -> ExitCode {
+    set_bottom_frame(run_cli as *const () as usize);
 
     let mut console = EnvConsole::default();
     if let Some(flag) = RemovedFlag::find(std::env::args_os().skip(1)) {

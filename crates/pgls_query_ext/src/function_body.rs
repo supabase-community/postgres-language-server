@@ -513,7 +513,9 @@ impl StringBody {
 
     /// Where the statements of the value are in it, split like Postgres splits it
     /// ([`pg_parse_query`]). A value with a single statement, or one that doesn't parse, is a
-    /// single statement over the whole value, so that its syntax error is reported for it.
+    /// single statement over the whole value, so that its syntax error is reported for it. If
+    /// only the depth of a statement keeps us from reading the value, the statement splitter
+    /// splits it, so that the other statements are still checked.
     ///
     /// [`pg_parse_query`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/tcop/postgres.c#L604
     pub(crate) fn statement_ranges(&self) -> Vec<TextRange> {
@@ -527,6 +529,7 @@ impl StringBody {
                 .collect(),
             // An empty body has no statements.
             Ok(parsed) if parsed.protobuf.stmts.is_empty() => Vec::new(),
+            Err(error) if error.is_too_deep() => pgls_statement_splitter::split(&self.value).ranges,
             _ => vec![whole],
         }
     }

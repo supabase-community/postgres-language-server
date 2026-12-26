@@ -1576,6 +1576,27 @@ select * from missing_c;";
         .assert();
     }
 
+    /// A statement that is nested too deeply to be read leaves the catalog as it is if it is a
+    /// query, and taints it if it may change it.
+    #[test]
+    fn deeply_nested_statements_taint_the_catalog_if_they_may_change_it() {
+        let query = format!("select a{} from t", " || a".repeat(60));
+        for (statement, taints) in [
+            (query.clone(), false),
+            (format!("insert into t {query}"), false),
+            (format!("create view v as {query}"), true),
+            (format!("create table u as {query}"), true),
+        ] {
+            assert_eq!(
+                pgls_query::parse(&statement).unwrap_err(),
+                pgls_query::Error::TooDeep
+            );
+            let sql = format!("select 1; {statement}; select 2;");
+            let (tainted, _) = WalkedFile::with_queries(&sql, Vec::new()).tainted();
+            assert_eq!(tainted, [false, taints], "{statement}");
+        }
+    }
+
     #[test]
     fn calls_to_functions_whose_body_changes_the_catalog_taint_it() {
         let sql = "create function create_and_insert() returns void language sql as 'body';

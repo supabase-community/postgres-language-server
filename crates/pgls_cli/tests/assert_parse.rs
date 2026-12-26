@@ -64,6 +64,58 @@ impl ParseRun {
     }
 }
 
+/// There is no tree to write, but the message doesn't call the statement invalid.
+#[test]
+fn parse_says_that_a_statement_is_nested_too_deeply() {
+    let root = tempfile::tempdir().unwrap();
+    let sql = format!("select 1{};", " + 1".repeat(60));
+    let run = ParseRun::new(root.path(), &[], &sql);
+    assert!(!run.success);
+    assert!(run.stderr.contains("nested too deeply"), "{}", run.stderr);
+    assert!(!run.stderr.contains("Invalid statement"), "{}", run.stderr);
+}
+
+/// The commands that read standard input have the stack of the workspace's threads, whatever the
+/// one of the process' main thread, which is 1 MiB on Windows: a debug build overflowed it at 60
+/// terms.
+#[cfg(unix)]
+#[test]
+fn deeply_nested_statements_dont_overflow_a_small_main_stack() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("postgres-language-server.jsonc"),
+        r#"{ "db": { "disableConnection": true } }"#,
+    )
+    .unwrap();
+    let binary = assert_cmd::cargo::cargo_bin!("postgres-language-server");
+    for terms in [60, 5_000] {
+        let sql = format!("select 1{};\n", " + 1".repeat(terms));
+        for (command, code) in [
+            ("parse", 1),
+            ("check --stdin-file-path=a.sql", 0),
+            ("format --stdin-file-path=a.sql", 0),
+        ] {
+            let output = assert_cmd::Command::new("sh")
+                .current_dir(root.path())
+                .args(["-c", &format!("ulimit -s 1024 && exec \"$0\" {command}")])
+                .arg(binary)
+                .write_stdin(sql.as_str())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(code),
+                "{command} {terms}: {stderr}"
+            );
+            assert!(
+                stderr.contains("nested too deeply"),
+                "{command} {terms}: {stderr}"
+            );
+        }
+    }
+}
+
 #[test]
 fn parse_reads_templates_like_check() {
     let root = tempfile::tempdir().unwrap();
