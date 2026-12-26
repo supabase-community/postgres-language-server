@@ -31,8 +31,9 @@ const COMPILERS: [fn() -> bool; 10] = [
 pub fn compile_queries() -> bool {
     // Not short-circuiting: each is compiled.
     COMPILERS
+        .map(|compiler| compiler())
         .iter()
-        .fold(true, |all, compiler| compiler() && all)
+        .all(|compiled| *compiled)
 }
 
 /// Compiles the query at `index`, for a host with a single thread that does other work in between,
