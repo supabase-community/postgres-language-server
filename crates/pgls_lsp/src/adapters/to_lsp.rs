@@ -143,8 +143,9 @@ const VS_CODE_DIFF_CHARS_MAX: usize = 100_000;
 ///
 /// With `touch`, an edit replaces its whole block, so that the edits of neighbouring blocks touch.
 /// VS Code merges those, and doesn't compare the merged one if it is longer than
-/// [`VS_CODE_DIFF_CHARS_MAX`]. Other editors apply them one by one. That is for more than
-/// [`VS_CODE_EDITS_MAX`] edits, which VS Code would make one anyway.
+/// [`VS_CODE_DIFF_CHARS_MAX`]. That is for more than [`VS_CODE_EDITS_MAX`] edits, which VS Code
+/// would make one anyway. Every client gets the same edits, whatever its name: Neovim applies
+/// touching ones like any others.
 ///
 /// Cost: a binary search per edit, a pass over the edits for each block size, at most 32, and a
 /// copy of the text between the joined ones.
@@ -201,13 +202,28 @@ fn join_edits(
         .collect()
 }
 
+/// The edits of `diff` joined to at most `edits_max`, touching or not whatever the size of `old`.
+#[cfg(test)]
+pub(crate) fn joined_text_edits(
+    edits_max: usize,
+    touch: bool,
+    diff: &TextEdit,
+    old: &str,
+    line_index: &LineIndex,
+    encoding: PositionEncoding,
+) -> Vec<ls_types::TextEdit> {
+    let edits = changed_ranges(diff, old, line_index).unwrap();
+    let edits = join_edits(edits, edits_max, touch, old, line_index);
+    to_text_edits(edits, line_index, encoding).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use pgls_line_index::LineIndex;
     use pgls_text_edit::TextEdit;
     use tower_lsp_server::ls_types as lsp;
 
-    use super::{changed_ranges, join_edits, text_edits, to_text_edits};
+    use super::{joined_text_edits, text_edits};
 
     /// A limit that a formatting has, see `handlers::formatting::edits_max`.
     const EDITS_MAX: usize = 1_000;
@@ -538,10 +554,8 @@ line 7 new";
             let applied = apply(&file, &index, encoding, edits);
             prop_assert_eq!(applied.as_deref(), Some(&formatted[..]), "{:?}", file);
             for touch in [false, true] {
-                let edits = changed_ranges(&diff, &file, &index).unwrap();
-                let edits = join_edits(edits, edits_max, touch, &file, &index);
+                let edits = joined_text_edits(edits_max, touch, &diff, &file, &index, encoding);
                 prop_assert!(edits.len() <= edits_max);
-                let edits = to_text_edits(edits, &index, encoding).unwrap();
                 let applied = apply(&file, &index, encoding, edits);
                 prop_assert_eq!(applied.as_deref(), Some(&formatted[..]), "{:?}", file);
             }

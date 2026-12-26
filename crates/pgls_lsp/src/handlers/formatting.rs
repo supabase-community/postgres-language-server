@@ -230,7 +230,7 @@ mod tests {
 
     /// The edits of `result` give the formatted text with every encoding, and are in order and
     /// apart from each other.
-    fn check(result: &PullFormattingResult) -> Result<(), TestCaseError> {
+    fn check(result: &PullFormattingResult, edits_max: usize) -> Result<(), TestCaseError> {
         for statement in &result.statements {
             prop_assert_eq!(&result.original[statement.range], &statement.original);
             prop_assert_eq!(
@@ -243,7 +243,7 @@ mod tests {
             for (changed, edits_max) in [
                 (&[][..], EDITS_MAX),
                 (result.statements.as_slice(), EDITS_MAX),
-                (result.statements.as_slice(), 2),
+                (result.statements.as_slice(), edits_max),
             ] {
                 let edits =
                     edits_of_statements(result, changed, &line_index, encoding, edits_max).unwrap();
@@ -254,6 +254,13 @@ mod tests {
                 let applied = apply(&result.original, &line_index, encoding, &edits);
                 prop_assert_eq!(applied.as_ref(), Some(&result.formatted));
             }
+            // The edits of a long file, which touch.
+            let diff = PglsTextEdit::from_unicode_words(&result.original, &result.formatted);
+            let (old, index) = (&result.original, &line_index);
+            let edits = to_lsp::joined_text_edits(edits_max, true, &diff, old, index, encoding);
+            prop_assert!(edits.len() <= edits_max);
+            let applied = apply(old, index, encoding, &edits);
+            prop_assert_eq!(applied.as_ref(), Some(&result.formatted));
         }
         Ok(())
     }
@@ -315,6 +322,9 @@ mod tests {
         "create function f() returns int language sql as $$SELECT  1::int$$;",
         "create function g() returns void language plpgsql as $$BEGIN perform  1::int; END$$;",
         "",
+        ";",
+        ";;  ;",
+        "SELECT  1;;",
     ];
 
     const SETTINGS: &[&str] = &[
@@ -354,13 +364,14 @@ mod tests {
     }
 
     proptest! {
-        /// The edits give the formatted text, for whole files and ranges, with the line breaks of
-        /// Windows and non-ASCII text.
+        /// The edits give the formatted text whatever their limit, for whole files and ranges, with
+        /// the line breaks of Windows and non-ASCII text.
         #[test]
         fn edits_apply_to_the_formatted_text(
             parts in prop::collection::vec(part(), 0..10),
             crlf in any::<bool>(),
             settings in prop::sample::select(SETTINGS),
+            edits_max in 1usize..=20,
             range in prop::option::of((any::<prop::sample::Index>(), any::<prop::sample::Index>())),
         ) {
             let mut text = parts.concat();
@@ -374,7 +385,7 @@ mod tests {
                 TextRange::new(offset(a).min(offset(b)), offset(a).max(offset(b)))
             });
             let result = format(&text, range, settings);
-            check(&result)?;
+            check(&result, edits_max)?;
         }
     }
 }
