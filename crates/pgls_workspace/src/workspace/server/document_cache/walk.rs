@@ -367,6 +367,6 @@ impl WalkCache {
         self.snapshot
             .as_ref()
             .filter(|cached| !cached.in_body)
-            .map(|cached| (cached.at, Arc::clone(&cached.catalog)))
+            .map(|cached| (cached.at, Arc::clone(&cached.catalog.catalog)))
     }
 }

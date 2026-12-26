@@ -437,7 +437,7 @@ impl WorkspaceServer {
             request.with_walk(doc, |walk| walk.snapshot(top, in_body))
         {
             #[cfg(debug_assertions)]
-            self.check_catalog(request, doc, top, stmt, &catalog);
+            self.check_catalog(request, doc, top, stmt, &catalog.catalog);
             return (snapshot, Some(catalog));
         }
         let Some((catalog, search_path, _)) =
@@ -456,7 +456,7 @@ impl WorkspaceServer {
             walk.record_snapshot(top, in_body, Arc::clone(&snapshot), catalog.clone())
         });
         #[cfg(debug_assertions)]
-        self.check_catalog(request, doc, top, stmt, &catalog);
+        self.check_catalog(request, doc, top, stmt, &catalog.catalog);
         (snapshot, Some(catalog))
     }
 
