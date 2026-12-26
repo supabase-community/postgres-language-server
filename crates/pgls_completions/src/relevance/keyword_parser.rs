@@ -223,15 +223,10 @@ fn parse_until_error(
         }
     })));
 
-    let bytes = text.as_bytes();
     // After an error the text ends for the parser. It then has nothing left to recover with and
     // stops within a few tokens, much sooner than it asks `stop_at_error`.
-    let mut read = |byte: usize, _: Point| match log.lock() {
-        Ok(log) if log.failed() => &[],
-        _ => bytes
-            .get(byte..)
-            .map_or(&[][..], |rest| rest.get(..READ_BYTES_MAX).unwrap_or(rest)),
-    };
+    let mut read =
+        |byte: usize, _: Point| read_at(text, byte, log.lock().is_ok_and(|log| log.failed()));
     // tree-sitter asks this every 100 steps.
     let mut stop_at_error = |_: &ParseState| match log.lock() {
         Ok(log) if log.failed() => ControlFlow::Break(()),
@@ -250,6 +245,29 @@ fn parse_until_error(
     let log = log.lock().map(|mut log| mem::take(&mut *log));
     let log = log.unwrap_or_default();
     (tree.filter(|_| !log.failed()), log)
+}
+
+/// The part of `text` from `byte` on that the parser gets, at most [`READ_BYTES_MAX`] long. It is
+/// empty at the end of `text`, and with `stop` anywhere between two characters.
+///
+/// tree-sitter must never get nothing in the middle of a character. If it can't decode the
+/// character at a position from the bytes it has, it [asks again] for the same position, and
+/// decodes the answer without checking that there is one: an empty one is a null pointer, and the
+/// process dies. That can't happen here, whatever positions it asks for:
+///
+/// - Between two characters, it doesn't ask again: a part ends between characters too, so the
+///   one at `byte` is complete in it, and it decodes, since `text` is valid UTF-8.
+/// - Within a character, the answer isn't empty, also with `stop`.
+///
+/// [asks again]: https://github.com/tree-sitter/tree-sitter/blob/v0.27.2/lib/src/lexer.c#L111
+fn read_at(text: &str, byte: usize, stop: bool) -> &[u8] {
+    // The next character always fits.
+    const { assert!(READ_BYTES_MAX >= char::MAX_LEN_UTF8) };
+    if stop && text.is_char_boundary(byte) {
+        return &[];
+    }
+    let end = text.floor_char_boundary(byte.saturating_add(READ_BYTES_MAX));
+    text.as_bytes().get(byte..end).unwrap_or_default()
 }
 
 /// The keywords that the grammar can read after a text.
@@ -357,7 +375,7 @@ fn keyword_of_symbol(symbol: &str) -> Option<&str> {
 /// - `process`: no states are known, so every keyword is parsed.
 /// - `lexed_lookahead sym:end` or `accept`: the position also tells that the end is reached.
 /// - `resume`: no parse stops early, and the states of the recovery are added to the others.
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct ParseLog {
     /// The states in which the parser is at `position`, the furthest one so far.
     states: Vec<u16>,
@@ -455,9 +473,12 @@ fn point_at(text: &str, byte: usize) -> Point {
 mod tests {
     use pgls_treesitter::goto_node_at_position;
     use pgls_treesitter::{TreeSitterContextParams, context::TreesitterContext};
-    use tree_sitter::{Parser, Tree};
+    use tree_sitter::{InputEdit, Parser, Tree};
 
-    use super::{Accepted, KeywordParser, LogType, ParseLog, STATE_KEYWORDS_MAX, is_word};
+    use super::{
+        Accepted, KeywordParser, LogType, ParseLog, READ_BYTES_MAX, STATE_KEYWORDS_MAX, is_word,
+        parse_until_error, point_at, read_at,
+    };
     use crate::providers::{ALL_KEYWORDS, keywords_to_try};
 
     /// The bound on the parses of a request: the text before the cursor, and the keywords the
@@ -597,8 +618,175 @@ mod tests {
         assert!(parses_max <= PARSES_MAX, "{parses_max}");
     }
 
+    /// The parser gets nothing only at the end of the text or where it is told to stop, and there
+    /// only between two characters. Else it gets whole characters, but for the first.
+    #[test]
+    fn reads_whole_characters() {
+        let text = "aé€😀 ".repeat(8);
+        for byte in 0..text.len() + 3 {
+            let rest = text.as_bytes().get(byte..).unwrap_or_default();
+            let part = read_at(&text, byte, false);
+            assert!(rest.starts_with(part), "{byte}");
+            assert!(part.len() <= READ_BYTES_MAX, "{byte}");
+            assert_eq!(part.is_empty(), rest.is_empty(), "{byte}");
+            assert!(
+                rest.is_empty() || text.is_char_boundary(byte + part.len()),
+                "{byte}"
+            );
+
+            let stopped = read_at(&text, byte, true);
+            if text.is_char_boundary(byte) || byte > text.len() {
+                assert!(stopped.is_empty(), "{byte}");
+            } else {
+                assert_eq!(stopped, part, "{byte}");
+            }
+        }
+    }
+
+    /// Parses `text` in parts and stopping at an error, and compares that with a parse that gets
+    /// all of it.
+    fn check_parse_until_error(text: &str, old_tree: Option<&Tree>) {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
+            .expect("the SQL grammar");
+        let (tree, log) = parse_until_error(&mut parser, text, old_tree);
+
+        let mut expected = ParseLog::of(text);
+        let (expected_tree, messages) = logged_parse(text, old_tree);
+        for message in messages {
+            expected.add(&message);
+        }
+        assert_eq!(log, expected, "{text:?}");
+        assert_eq!(tree.is_none(), log.failed(), "{text:?}");
+        if let Some(tree) = tree {
+            assert_eq!(
+                tree.root_node().to_sexp(),
+                expected_tree.root_node().to_sexp(),
+                "{text:?}"
+            );
+        } else {
+            assert!(expected_tree.root_node().has_error(), "{text:?}");
+        }
+        // Nothing of the parse is left for the next one.
+        let next = parser.parse("select 1", None).expect("a tree");
+        assert!(!next.root_node().has_error(), "{text:?}");
+    }
+
+    /// A character at every offset from the end of a part, after an error: tree-sitter died where
+    /// it crossed that end.
+    #[test]
+    fn stops_at_an_error_before_multibyte_characters() {
+        for error in ["select ) ", "select a from t_c'(id ", "a b "] {
+            for padding in 0..2 * READ_BYTES_MAX {
+                for c in ['é', '€', '😀'] {
+                    let text = format!("{error}{} {c}{c}{c} c", "x".repeat(padding));
+                    check_parse_until_error(&text, None);
+                }
+            }
+        }
+    }
+
+    /// Random text with characters of 1 to 4 bytes, up to every position and with a keyword at
+    /// it, from scratch and with the tree of the text. `PGLS_KEYWORD_PARSER_CASES` sets how many
+    /// parses to check, and `PGLS_KEYWORD_PARSER_SEED` the random text.
+    #[test]
+    fn stops_at_errors_in_random_text() {
+        const PIECES: &[&str] = &[
+            "é",
+            "€",
+            "😀",
+            "ü",
+            "日本",
+            "🦀🦀",
+            "x",
+            "a1",
+            " ",
+            " ",
+            " ",
+            "\n",
+            "\t",
+            ")",
+            "(",
+            "'",
+            "\"",
+            "$$",
+            "$é$",
+            ";",
+            ",",
+            ".",
+            "::",
+            "--",
+            "/*",
+            "*/",
+            "\\",
+            "=",
+            "1",
+            "1.",
+            "select ",
+            "from ",
+            "where ",
+            "insert into ",
+            "values ",
+            "create table ",
+            "int ",
+            "create function f() returns int as ",
+            "begin ",
+            "end",
+            "primary key",
+            "as ",
+            "and ",
+        ];
+        let setting = |name: &str, default: u64| {
+            std::env::var(name).map_or(default, |value| value.parse().expect("a number"))
+        };
+        let cases = setting("PGLS_KEYWORD_PARSER_CASES", 4_000);
+        let mut state = setting("PGLS_KEYWORD_PARSER_SEED", 1);
+        // splitmix64
+        let mut random = |below: usize| {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            usize::try_from((z ^ (z >> 31)) % below as u64).expect("small")
+        };
+
+        let mut checked = 0;
+        while checked < cases {
+            let text: String = (0..1 + random(24))
+                .map(|_| PIECES[random(PIECES.len())])
+                .collect();
+            let tree = parse(&text);
+            for (at, _) in text.char_indices().chain([(text.len(), ' ')]) {
+                let (before, after) = text.split_at(at);
+                check_parse_until_error(before, None);
+
+                let word = after.len() - after.trim_start_matches(is_word).len();
+                let keyword = ALL_KEYWORDS[random(ALL_KEYWORDS.len())].name;
+                let replaced = format!("{before}{keyword}{}", &after[word..]);
+                let mut edited = tree.clone();
+                edited.edit(&InputEdit {
+                    start_byte: at,
+                    old_end_byte: at + word,
+                    new_end_byte: at + keyword.len(),
+                    start_position: point_at(&text, at),
+                    old_end_position: point_at(&text, at + word),
+                    new_end_position: point_at(&replaced, at + keyword.len()),
+                });
+                check_parse_until_error(&replaced, Some(&edited));
+                check_parse_until_error(&replaced, None);
+                checked += 3;
+            }
+        }
+    }
+
     /// The messages that tree-sitter logs for `text`.
     fn messages(text: &str) -> Vec<String> {
+        logged_parse(text, None).1
+    }
+
+    /// The tree of `text`, parsed in one part to its end, and the messages of the parse.
+    fn logged_parse(text: &str, old_tree: Option<&Tree>) -> (Tree, Vec<String>) {
         let (sender, messages) = std::sync::mpsc::channel();
         let mut parser = Parser::new();
         parser
@@ -609,9 +797,9 @@ mod tests {
                 sender.send(message.to_owned()).expect("the receiver");
             }
         })));
-        parser.parse(text, None);
+        let tree = parser.parse(text, old_tree).expect("a tree");
         drop(parser);
-        messages.iter().collect()
+        (tree, messages.iter().collect())
     }
 
     /// The cursor touches punctuation after a word or a dollar quote, or is at the end of a
