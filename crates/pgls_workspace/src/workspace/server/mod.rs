@@ -1074,7 +1074,7 @@ impl Workspace for WorkspaceServer {
     }
 
     #[ignored_path(project=params.project_key, path=&params.path)]
-    fn fix_file(&self, params: FixFileParams) -> Result<FixFileResult, WorkspaceError> {
+    fn fix_file(&self, params: FixFileParams) -> Result<Option<FixFileResult>, WorkspaceError> {
         let now = self.now();
         let snapshot = self.snapshot(params.project_key, &params.path);
         let document = snapshot.document(params.generation)?;
@@ -1082,11 +1082,11 @@ impl Workspace for WorkspaceServer {
 
         let Some(settings) = snapshot.settings_for(params.project_key, params.path.as_path())
         else {
-            return Ok(FixFileResult {
+            return Ok(Some(FixFileResult {
                 code,
                 fixes_applied: 0,
                 skipped_suggested_fixes: 0,
-            });
+            }));
         };
 
         let result = code_actions::lint::fix_file(
@@ -1108,7 +1108,7 @@ impl Workspace for WorkspaceServer {
         );
         // The first pass analysed the open document.
         self.charge_document_caches(&params.path, document);
-        Ok(result)
+        Ok(Some(result))
     }
 
     #[cfg(feature = "db")]
@@ -1543,7 +1543,6 @@ impl Workspace for WorkspaceServer {
         ))
     }
 
-    #[ignored_path(project=params.project_key, path=&params.path)]
     fn pull_file_formatting(
         &self,
         params: PullFileFormattingParams,
@@ -1554,19 +1553,21 @@ impl Workspace for WorkspaceServer {
         for _ in 0..FORMATTING_RUNS_MAX {
             let snapshot = self.snapshot(params.project_key, &params.path);
 
-            let settings = match snapshot.settings_for(params.project_key, params.path.as_path()) {
-                Some(settings) => settings,
-                None => {
-                    return Ok(PullFormattingResult::default());
-                }
-            };
-
-            if !settings.formatter.is_formatted(settings.path()) {
-                return Ok(PullFormattingResult::default());
+            // An ignored file may not be open.
+            if self.is_ignored(params.project_key, &params.path) {
+                return Ok(snapshot
+                    .document(params.generation)
+                    .map(|doc| PullFormattingResult::unchanged(doc.get_document_content()))
+                    .unwrap_or_default());
             }
 
             // Fails if the text changed since the request.
             let doc: &Document = snapshot.document(params.generation)?;
+            let unchanged = || PullFormattingResult::unchanged(doc.get_document_content());
+            let settings = match snapshot.settings_for(params.project_key, params.path.as_path()) {
+                Some(settings) if settings.formatter.is_formatted(settings.path()) => settings,
+                _ => return Ok(unchanged()),
+            };
 
             let should_stop = self.should_stop(&params.path, doc);
             let result = formatting::format_document(
@@ -1579,10 +1580,8 @@ impl Workspace for WorkspaceServer {
             self.charge_document_caches(&params.path, doc);
             match result {
                 Some(result) => return Ok(result),
-                // Nobody reads the result of a cancelled request. An empty one has no edits.
-                None if crate::cancellation::is_cancelled() => {
-                    return Ok(PullFormattingResult::default());
-                }
+                // Nobody reads the result of a cancelled request. The text as it is has no edits.
+                None if crate::cancellation::is_cancelled() => return Ok(unchanged()),
                 None => debug!("The document or its settings changed, formatting it again"),
             }
         }

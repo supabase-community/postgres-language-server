@@ -4780,6 +4780,71 @@ async fn test_fix_all_code_action(test_db: PgPool) -> Result<()> {
     Ok(())
 }
 
+/// The fix-all action, which editors apply on save, and formatting leave a document alone that the
+/// configuration ignores.
+#[tokio::test]
+async fn ignored_documents_are_not_fixed_or_formatted() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::write(
+        root.path().join(ConfigName::pgls_jsonc()),
+        r#"{ "files": { "ignore": ["a.sql"] }, "format": { "enabled": true } }"#,
+    )?;
+    let factory = ServerFactory::default();
+    let (service, client) = factory
+        .create_with_fs(
+            None,
+            DynRef::Owned(Box::new(OsFileSystem::new(root.path().to_path_buf()))),
+        )
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    server
+        .initialize_with_root(Uri::from_file_path(root.path()).unwrap())
+        .await?;
+    server.initialized().await?;
+
+    let uri = Uri::from_file_path(root.path().join("a.sql")).unwrap();
+    server
+        .open_named_document("select   1;\nreindex index my_index;\n", uri.clone(), "sql")
+        .await?;
+    let text_document = TextDocumentIdentifier { uri };
+    let actions = server
+        .request::<CodeActionParams, CodeActionResponse>(
+            "textDocument/codeAction",
+            "fix_all",
+            CodeActionParams {
+                text_document: text_document.clone(),
+                range: Range::default(),
+                context: CodeActionContext {
+                    only: Some(vec![lsp::CodeActionKind::from("source.fixAll.pgls")]),
+                    ..Default::default()
+                },
+                partial_result_params: PartialResultParams::default(),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            },
+        )
+        .await?;
+    assert_eq!(actions.unwrap_or_default(), []);
+    let edits = server
+        .request::<_, Option<Vec<lsp::TextEdit>>>(
+            "textDocument/formatting",
+            "format",
+            lsp::DocumentFormattingParams {
+                text_document,
+                options: lsp::FormattingOptions::default(),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            },
+        )
+        .await?;
+    assert_eq!(edits.flatten(), None);
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
 /// Waits for the next diagnostics of the document at `uri`.
 async fn wait_for_diagnostics_of(
     receiver: &mut Receiver<ServerNotification>,

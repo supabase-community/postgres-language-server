@@ -530,6 +530,7 @@ fn the_migration_tool_follows_the_project_of_an_open_file() {
                 skip: vec![],
             })
             .expect("Unable to fix file")
+            .expect("the file is not ignored")
             .code
     };
     assert_eq!(marker_diagnostics(&workspace, goose, &markers), 0);
@@ -1414,6 +1415,69 @@ fn format_keeps_an_at_right_after_an_operator() {
     );
     let content = "select a@@select;\n";
     assert_eq!(format_content(content), content);
+}
+
+/// A file that isn't checked or formatted never comes back empty, which a caller could write.
+#[test]
+fn files_that_are_not_fixed_or_formatted_keep_their_text() {
+    const TEXT: &str = "reindex   index my_index;\n";
+    for (configuration, is_ignored) in [
+        (r#"{ "files": { "ignore": ["a.sql"] } }"#, true),
+        (r#"{ "files": { "include": ["b.sql"] } }"#, true),
+        (
+            r#"{ "linter": { "enabled": false }, "format": { "enabled": false } }"#,
+            false,
+        ),
+        (
+            r#"{ "linter": { "ignore": ["a.sql"] }, "format": { "ignore": ["a.sql"] } }"#,
+            false,
+        ),
+        (r#"{ "files": { "maxSize": 5 } }"#, false),
+    ] {
+        let mut conf = PartialConfiguration::init();
+        conf.merge_with(serde_json::from_str(configuration).unwrap());
+        let (workspace, project_key) = get_test_workspace(Some(conf)).unwrap();
+        let path = PgLSPath::new("a.sql");
+        workspace
+            .open_file(OpenFileParams {
+                project_key,
+                path: path.clone(),
+                content: TEXT.into(),
+                version: 1,
+            })
+            .unwrap();
+
+        let fixed = workspace
+            .fix_file(FixFileParams {
+                generation: None,
+                project_key,
+                path: path.clone(),
+                fix_file_mode: FixFileMode::SafeAndUnsafeFixes,
+                only: vec![],
+                skip: vec![],
+            })
+            .unwrap();
+        assert_eq!(
+            fixed.map(|fixed| fixed.code),
+            (!is_ignored).then(|| TEXT.to_string()),
+            "{configuration}"
+        );
+
+        let is_open = workspace.document(&path).is_ok();
+        assert!(is_open || is_ignored, "{configuration}");
+        let formatting = workspace
+            .pull_file_formatting(PullFileFormattingParams {
+                generation: None,
+                project_key,
+                path,
+                range: None,
+            })
+            .unwrap();
+        // The workspace only has the text of an open file.
+        let expected = if is_open { TEXT } else { "" };
+        assert_eq!(formatting.original, expected, "{configuration}");
+        assert_eq!(formatting.formatted, expected, "{configuration}");
+    }
 }
 
 #[tokio::test]
@@ -4996,6 +5060,7 @@ fn fixed(
             skip: vec![],
         })
         .expect("Unable to fix file")
+        .expect("the file is not ignored")
         .code;
     workspace
         .close_file(crate::workspace::CloseFileParams { project_key, path })
@@ -5350,6 +5415,7 @@ fn test_fix_file() {
                 skip: vec![],
             })
             .expect("Unable to fix file")
+            .expect("the file is not ignored")
     };
 
     // The unsafe `IF EXISTS` fix only applies once `CONCURRENTLY` was added, in a second pass.
@@ -5417,7 +5483,8 @@ fn test_fix_file_keeps_the_caches_of_the_open_document() {
             ],
             skip: vec![],
         })
-        .expect("Unable to fix file");
+        .expect("Unable to fix file")
+        .expect("the file is not ignored");
     assert_eq!(
         result.code,
         "create table t (a text);\ncreate index t_a_idx on t (a);\nselect 1;\n"
@@ -5455,7 +5522,8 @@ fn test_fix_file_that_fixes_nothing_keeps_its_analysis() {
             only: vec![],
             skip: vec![],
         })
-        .expect("Unable to fix file");
+        .expect("Unable to fix file")
+        .expect("the file is not ignored");
     assert_eq!(result.code, content);
     assert_eq!(result.fixes_applied, 0);
     let analysis = cached().expect("the first pass analysed the open document");
@@ -9075,6 +9143,7 @@ fn test_goose_envsub_expansions_stay_as_written() {
             skip: vec![],
         })
         .expect("Unable to fix file")
+        .expect("the file is not ignored")
         .code;
     // The statement with the expansion is fixed around it, and the expansion stays as written.
     assert_eq!(
@@ -9135,6 +9204,7 @@ fn test_no_fix_inside_a_goose_envsub_expansion() {
             skip: vec![],
         })
         .expect("Unable to fix file")
+        .expect("the file is not ignored")
         .code;
     assert_eq!(
         fixed,
@@ -9341,6 +9411,7 @@ fn template_directives_are_not_fixed_but_formatted_around() {
             skip: vec![],
         })
         .expect("Unable to fix file")
+        .expect("the file is not ignored")
         .code;
     assert_eq!(
         fixed,

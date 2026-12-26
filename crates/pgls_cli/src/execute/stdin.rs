@@ -89,7 +89,10 @@ fn check(
                     only: only.clone(),
                     skip: skip.clone(),
                 })?;
-                if fixed.code != content {
+                // `None` for an ignored file, which is printed as it is.
+                if let Some(fixed) = fixed
+                    && fixed.code != content
+                {
                     guard.change_file(1, fixed.code.clone())?;
                     content = fixed.code;
                 }

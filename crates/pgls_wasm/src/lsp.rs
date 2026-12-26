@@ -1084,6 +1084,19 @@ mod tests {
     }
 
     #[test]
+    fn test_fix_all_leaves_an_ignored_document_alone() {
+        let mut handler = test_handler();
+        handler
+            .workspace
+            .configure(r#"{"files":{"include":["other.sql"]}}"#)
+            .unwrap();
+        open(&mut handler, "{}", "reindex index my_index;");
+
+        let actions = code_actions(&mut handler, Some(&["source.fixAll.pgls"]));
+        assert!(actions.is_empty(), "{actions:#?}");
+    }
+
+    #[test]
     fn test_fix_all_code_action() {
         let mut handler = test_handler();
         let text = "reindex index my_index;";
