@@ -28,12 +28,12 @@ use super::runtime::WorkspaceRuntime;
 /// only as needed.
 pub(super) const POOL_CONNECTIONS_MAX: u32 = 2 * LOAD_CONNECTIONS_MAX;
 
-/// How long the database may send nothing while the catalog loads, before the load counts as a
-/// connection failure: a VPN that drops or a laptop that sleeps leaves connections that neither
-/// answer nor fail. It's the time without a row on any connection, not the time of the load, so a
-/// slow link may take as long as it needs. Healthy loads were silent for less than half a second,
-/// also with 20,000 tables and on a link of 0.8 Mbit/s with round trips of 200 ms, so this leaves
-/// room for a server that is overloaded.
+/// How long the database may send nothing while the catalog loads, before a new connection asks it
+/// whether it still works on the load. If it doesn't, or doesn't answer within the same time, the
+/// load counts as a connection failure: a VPN that drops or a laptop that sleeps leaves connections
+/// that neither answer nor fail. It's the time without a row on any connection, not the time of the
+/// load, so a slow link may take as long as it needs. Healthy loads were silent for less than half
+/// a second, also with 20,000 tables and on a link of 0.8 Mbit/s with round trips of 200 ms.
 const CATALOG_SILENCE_MAX: Duration = Duration::from_secs(30);
 
 /// The connection pools of one database.

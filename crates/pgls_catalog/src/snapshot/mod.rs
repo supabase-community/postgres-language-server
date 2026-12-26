@@ -82,8 +82,9 @@ impl Snapshot {
     }
 
     /// Like [`Snapshot::load`], but fails with an [`std::io::ErrorKind::TimedOut`] once the
-    /// database sent nothing for `silence_max`, e.g. because the network dropped the connections
-    /// without closing them. A load that is slow but gets rows continues.
+    /// database sent nothing for `silence_max` and doesn't say, on a new connection, that it works
+    /// on the load, e.g. because the network dropped the connections without closing them. A load
+    /// that is slow but gets rows continues.
     #[cfg(feature = "db")]
     pub async fn load_unless_silent(
         pool: &PgPool,

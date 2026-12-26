@@ -11,7 +11,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::PgRow;
 use sqlx::query::Map;
-use sqlx::{IntoArguments, PgConnection, PgPool, Postgres};
+use sqlx::{Connection, IntoArguments, PgConnection, PgPool, Postgres};
 
 use super::{
     Column, Extension, Function, Index, Policy, PostgresCast, PostgresOperator, PostgresType, Role,
@@ -30,6 +30,40 @@ type Store = Box<dyn FnOnce(&mut Snapshot) + Send>;
 /// How often a load looks whether rows arrived, in parts of the longest silence. It notices a
 /// silent database at most one part late.
 const SILENCE_CHECKS: u32 = 20;
+
+/// How many characters of a query identify it in `pg_stat_activity`, which may cut it after 99
+/// bytes (the least `track_activity_query_size`).
+const QUERY_PREFIX_LEN: usize = 90;
+
+/// The queries of a load, to recognise them in `pg_stat_activity`.
+const LOAD_QUERY_TEXTS: [&str; 14] = [
+    include_str!("queries/schemas.sql"),
+    include_str!("queries/tables.sql"),
+    include_str!("queries/functions.sql"),
+    include_str!("queries/types.sql"),
+    include_str!("queries/versions.sql"),
+    include_str!("queries/columns.sql"),
+    include_str!("queries/policies.sql"),
+    include_str!("queries/triggers.sql"),
+    include_str!("queries/roles.sql"),
+    include_str!("queries/extensions.sql"),
+    include_str!("queries/indexes.sql"),
+    include_str!("queries/sequences.sql"),
+    include_str!("queries/casts.sql"),
+    include_str!("queries/operators.sql"),
+];
+
+/// Whether the server works on a query of a load: it computes, reads, or waits for a lock. One
+/// that waits for its client (`ClientWrite`) has rows for a connection that is gone.
+const IS_COMPUTING: &str = "
+    select exists (
+        select from pg_catalog.pg_stat_activity
+        where datname = current_database()
+          and pid <> pg_backend_pid()
+          and state = 'active'
+          and wait_event_type is distinct from 'Client'
+          and left(query, $1) = any($2)
+    )";
 
 /// The connection that a query of the snapshot runs on, which counts the rows that arrive.
 pub(crate) struct Rows<'a> {
@@ -171,6 +205,45 @@ async fn silence(received: &AtomicU64, max: Duration) {
     }
 }
 
+/// Returns once the database sent nothing for `max` and doesn't work on a query of the load either.
+/// The silence alone doesn't tell a connection that is gone from a server that computes long
+/// before its first row, or waits for the lock of a migration. So a new connection asks the server,
+/// which it has to answer within `max`. While it works, it's asked again after each `max`.
+async fn until_gone(pool: &PgPool, received: &AtomicU64, max: Duration) {
+    loop {
+        silence(received, max).await;
+        let before = received.load(Ordering::Relaxed);
+        let computing = match tokio::time::timeout(max, is_computing(pool)).await {
+            Ok(Ok(computing)) => computing,
+            Ok(Err(error)) => {
+                tracing::debug!("Can't ask the silent database what it does: {error}");
+                false
+            }
+            Err(_) => false,
+        };
+        if !computing && received.load(Ordering::Relaxed) == before {
+            return;
+        }
+        tracing::debug!("The database sent nothing for {max:?}, but works on the snapshot");
+    }
+}
+
+/// Asks the server on a connection of its own, since those of the pool may be gone too.
+async fn is_computing(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    let prefixes: Vec<String> = LOAD_QUERY_TEXTS
+        .iter()
+        .map(|query| query.chars().take(QUERY_PREFIX_LEN).collect())
+        .collect();
+    let mut connection = PgConnection::connect_with(&pool.connect_options()).await?;
+    let computing = sqlx::query_scalar(IS_COMPUTING)
+        .bind(QUERY_PREFIX_LEN as i32)
+        .bind(prefixes)
+        .fetch_one(&mut connection)
+        .await?;
+    connection.close().await?;
+    Ok(computing)
+}
+
 /// Loads the snapshot with up to [`LOAD_CONNECTIONS_MAX`] workers, fewer if the pool is smaller.
 ///
 /// Each worker holds a connection of the pool and runs one query after the other on it, because
@@ -181,7 +254,8 @@ async fn silence(received: &AtomicU64, max: Duration) {
 /// A connection that can't be opened fails the load only if no other can: the rest runs all the
 /// queries. A query that fails, also because its connection died, fails the load at once.
 ///
-/// With `silence_max`, the load also fails once no query received a row for that long. The queries
+/// With `silence_max`, the load also fails once no query received a row for that long, unless the
+/// server says that it works on one, see [`until_gone`]. The queries
 /// share the bandwidth, so one of them may get nothing for long while the others do. The time in
 /// which no query runs, as every worker waits for its connection, has the timeout of the pool.
 pub(super) async fn load(
@@ -203,7 +277,7 @@ pub(super) async fn load(
         let step = match silence_max {
             Some(max) if running > 0 => tokio::select! {
                 step = steps.next() => step,
-                () = silence(&received, max) => {
+                () = until_gone(pool, &received, max) => {
                     return Err(sqlx::Error::Io(io::Error::new(
                         io::ErrorKind::TimedOut,
                         format!("the database sent nothing for {max:?}"),
@@ -405,6 +479,43 @@ mod tests {
         second.close().await;
         wait_for_connections(&test_db, &role, 0).await;
         drop_role(&test_db, &role).await;
+    }
+
+    /// A server that sends nothing because it works, here because it waits for the lock of a
+    /// migration, isn't taken for one that is gone.
+    #[pgls_test_utils::db_test]
+    async fn a_silent_server_that_works_is_waited_for(test_db: PgPool) {
+        let silence_max = Duration::from_millis(500);
+        let pool = client(options(&test_db), &unique_name(&test_db));
+        let locked = lock(&test_db, "pg_description").await;
+        let unlock = async {
+            tokio::time::sleep(6 * silence_max).await;
+            locked.commit().await.unwrap();
+        };
+        let start = std::time::Instant::now();
+        let load = tokio::time::timeout(
+            LOAD_TIMEOUT,
+            Snapshot::load_unless_silent(&pool, silence_max),
+        );
+        let (loaded, ()) = join(load, unlock).await;
+        assert!(!loaded.expect("the load hangs").unwrap().schemas.is_empty());
+        assert!(start.elapsed() > 5 * silence_max, "it didn't wait");
+        pool.close().await;
+    }
+
+    /// The texts are those that the server has for the queries, whose first characters tell them
+    /// apart from others.
+    #[pgls_test_utils::db_test]
+    async fn the_server_recognises_every_query_of_a_load(test_db: PgPool) {
+        let mut texts = super::LOAD_QUERY_TEXTS.to_vec();
+        texts.sort_unstable();
+        texts.dedup();
+        assert_eq!(texts.len(), super::LOAD_QUERIES.len());
+        for text in texts {
+            assert!(text.is_char_boundary(super::QUERY_PREFIX_LEN), "{text}");
+            assert!(text[..super::QUERY_PREFIX_LEN].is_ascii(), "{text}");
+        }
+        assert!(!super::is_computing(&test_db).await.unwrap());
     }
 
     #[pgls_test_utils::db_test]
