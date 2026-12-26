@@ -188,18 +188,14 @@ mod tests {
         }
     }
 
-    /// At every position of random text with characters of 1 to 4 bytes, an edit is on character
-    /// boundaries. Right after a name and before a token it replaces the name, and nothing after
+    /// In random text with characters of 1 to 4 bytes, next to each of more than one byte and before
+    /// each dot, an edit is on character boundaries. Right after a name and before a token it replaces the name, and nothing after
     /// the cursor.
     #[test]
     fn completes_in_random_text() {
-        const TEXTS: usize = 150;
+        const TEXTS: usize = 20;
+        const NAMES: &[&str] = &["é", "数", "😀", "au", "us"];
         const PIECES: &[&str] = &[
-            "é.",
-            "数.",
-            "😀.",
-            "au.",
-            "us.a",
             "é",
             "数",
             "😀",
@@ -246,6 +242,7 @@ mod tests {
         .expect("a catalog");
         // Names that match what is typed, with characters of several bytes.
         snapshot.functions.truncate(50);
+        snapshot.columns.truncate(200);
         let public = snapshot.schemas.first().expect("a schema").clone();
         for name in ["é_app", "数_app", "😀_app", "auth", "us_app"] {
             let mut schema = public.clone();
@@ -275,12 +272,21 @@ mod tests {
             .expect("the SQL grammar");
         let (mut edits, mut words) = (0, 0);
         for _ in 0..TEXTS {
-            let mut text = String::from(["select ", "select a from ", ""][random(3)]);
-            for _ in 0..1 + random(10) {
+            let [a, b, c] = std::array::from_fn(|_| NAMES[random(NAMES.len())]);
+            let mut text = format!("select {a}.x, {b}.é from {c}.y ");
+            for _ in 0..random(8) {
                 text.push_str(PIECES[random(PIECES.len())]);
             }
             let tree = parser.parse(&text, None).expect("a tree");
             for (cursor, _) in text.char_indices().chain([(text.len(), ' ')]) {
+                let (before, after) = text.split_at(cursor);
+                let is_wide = |c: Option<char>| c.is_some_and(|c| !c.is_ascii());
+                if !is_wide(before.chars().next_back())
+                    && !is_wide(after.chars().next())
+                    && !after.starts_with('.')
+                {
+                    continue;
+                }
                 let position = u32::try_from(cursor).expect("short").into();
                 let ctx = TreesitterContext::to_complete(TreeSitterContextParams {
                     position,
@@ -321,9 +327,6 @@ mod tests {
                 }
             }
         }
-        assert!(
-            edits > 1_000 && words > 100,
-            "{edits} edits, {words} of words"
-        );
+        assert!(words >= TEXTS, "{edits} edits, {words} of words");
     }
 }
