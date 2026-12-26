@@ -34,6 +34,10 @@ export type RuleCategory = "Lint";
 export interface PullDiagnosticsResult {
   diagnostics: Diagnostic[];
   /**
+   * Whether the catalog of the database is still loading, see [`crate::catalog_wait`]. After a schema change, the diagnostics are those with the catalog from before it. Otherwise (`without_database`) they are only those that are the same with any catalog, and a pull once it's loaded has these and more.
+   */
+  provisional: boolean;
+  /**
    * How many diagnostics `max_diagnostics` left out.
    */
   skipped_diagnostics: number;
@@ -429,6 +433,10 @@ export interface CheckDatabaseConnectionResult {
    */
   errors: string[];
   /**
+   * Whether another request still loads the catalog of a database, for longer than the check waited. It's one of the errors, but says nothing about the connection.
+   */
+  loading: boolean;
+  /**
    * In how many milliseconds the first of the databases that can't be used is tried again, if they are backed off. A check before then finds them unusable without connecting.
    */
   retry_after_ms?: number;
@@ -563,6 +571,10 @@ export interface GetCompletionsParams {
 }
 export interface CompletionsResult {
   items: CompletionItem[];
+  /**
+   * Whether these are from the catalog from before a schema change, because the new one is still loading, see [`crate::catalog_wait`].
+   */
+  provisional: boolean;
 }
 export interface CompletionItem {
   completion_text?: CompletionText;
@@ -614,6 +626,10 @@ export interface OnHoverResult {
    * Can contain multiple blocks of markdown if the hovered-on item is ambiguous.
    */
   markdown_blocks: string[];
+  /**
+   * Whether these are from the catalog from before a schema change, because the new one is still loading and the request doesn't wait for it, see [`crate::catalog_wait`].
+   */
+  provisional?: boolean;
 }
 export interface GoToDefinitionParams {
   /**
@@ -663,6 +679,10 @@ export interface PullInlayHintsParams {
 }
 export interface PullInlayHintsResult {
   hints: InlayHint[];
+  /**
+   * Whether these are from the catalog from before a schema change, because the new one is still loading and the request doesn't wait for it, see [`crate::catalog_wait`].
+   */
+  provisional?: boolean;
 }
 export interface InlayHint {
   kind: InlayHintKind;
@@ -686,6 +706,10 @@ export interface PullSemanticTokensParams {
   range?: TextRange;
 }
 export interface PullSemanticTokensResult {
+  /**
+   * Whether these are from the catalog from before a schema change, because the new one is still loading and the request doesn't wait for it, see [`crate::catalog_wait`].
+   */
+  provisional?: boolean;
   /**
    * The tokens, ordered by their start. Tokens don't overlap, and each is on a single line.
    */

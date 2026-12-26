@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::Result;
 use pgls_workspace::{
-    WorkspaceError,
+    WorkspaceError, catalog_wait,
     features::completions::{CompletionsResult, GetCompletionsParams},
 };
 use tower_lsp_server::ls_types::{
@@ -14,7 +14,8 @@ use tower_lsp_server::ls_types::{
 };
 use tracing::warn;
 
-/// The completions at the position of `params`, `None` if the database can't be reached.
+/// The completions at the position of `params`, `None` if the database can't be reached. After a
+/// schema change, they are those from before it if the new catalog takes long to load.
 #[tracing::instrument(level = "debug", skip(session, doc))]
 pub(crate) fn pull_completions(
     session: &Session,
@@ -27,13 +28,21 @@ pub(crate) fn pull_completions(
 
     let position = get_cursor_position(session, doc, params.text_document_position.position)?;
 
-    match session.workspace.get_completions(GetCompletionsParams {
+    let params = GetCompletionsParams {
         project_key,
         path,
         position,
         generation: doc.generation,
-    }) {
-        Ok(result) => Ok(Some(result)),
+    };
+    match catalog_wait::unless_outdated(|| session.workspace.get_completions(params)) {
+        Ok(result) => {
+            // The refresh after a schema change loads the new catalog, but not if the client cancelled
+            // the statement.
+            if result.provisional {
+                session.load_catalog(&url);
+            }
+            Ok(Some(result))
+        }
         Err(WorkspaceError::DatabaseConnectionError(_)) => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -55,6 +64,8 @@ pub(crate) fn get_completions(
         });
     };
     let encoding = session.position_encoding();
+    // The client asks again on the next keystroke rather than filtering these.
+    let provisional = completion_result.provisional;
 
     let items: Vec<CompletionItem> = completion_result
         .into_iter()
@@ -99,7 +110,7 @@ pub(crate) fn get_completions(
         .collect();
 
     ls_types::CompletionResponse::List(ls_types::CompletionList {
-        is_incomplete: items.len() == pgls_completions::LIMIT,
+        is_incomplete: provisional || items.len() == pgls_completions::LIMIT,
         items,
     })
 }

@@ -183,8 +183,8 @@ impl WorkspaceState {
                 self.drop_unused_connections(effects);
             }
             #[cfg(feature = "db")]
-            Event::SchemaMayHaveChanged { key } => self.catalogs.schema_may_have_changed(&key),
-            Event::InvalidateCatalog { scope } => self.catalogs.invalidate(scope),
+            Event::SchemaMayHaveChanged { key } => self.catalogs.schema_may_have_changed(now, &key),
+            Event::InvalidateCatalog { scope } => self.catalogs.invalidate(now, scope),
             Event::SchemaJson(json) => self.catalogs.set_json(json),
             #[cfg(feature = "db")]
             Event::Timer => self.catalogs.expire(now, effects),
@@ -203,6 +203,27 @@ impl WorkspaceState {
     #[cfg(feature = "db")]
     pub(super) fn catalog(&self, key: &ConnectionKey, now: Duration) -> CatalogStatus {
         self.catalogs.status(key, now)
+    }
+
+    /// The catalog of the connection of `key` for a request that doesn't wait for it, see
+    /// [`Catalogs::status_without_waiting`].
+    #[cfg(feature = "db")]
+    pub(super) fn catalog_without_waiting(
+        &self,
+        key: &ConnectionKey,
+        fingerprint: u64,
+    ) -> CatalogStatus {
+        self.catalogs.status_without_waiting(key, fingerprint)
+    }
+
+    /// The catalog of the connection of `key` from before a schema change, see
+    /// [`Catalogs::outdated`].
+    #[cfg(feature = "db")]
+    pub(super) fn outdated_catalog(
+        &self,
+        key: &ConnectionKey,
+    ) -> Option<super::catalogs::Outdated> {
+        self.catalogs.outdated(key)
     }
 
     /// When a request at `now` may use the connection of `key` again, if it is backed off.

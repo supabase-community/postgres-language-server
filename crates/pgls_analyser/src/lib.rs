@@ -473,7 +473,16 @@ impl<'a> Analyser<'a> {
                     continue;
                 }
                 let started = self.rule_timings.then(Instant::now);
-                let diagnostics = (rule.run)(&rule_params);
+                let mut diagnostics = (rule.run)(&rule_params);
+                // Whether the rule sees the statement of a `DO` block took a look at the catalog.
+                if runs_with_migration
+                    && !rule.in_plpgsql_bodies
+                    && !file_context.catalog().has_base()
+                {
+                    for diagnostic in &mut diagnostics {
+                        diagnostic.needs_database = true;
+                    }
+                }
                 if let Some(started) = started
                     && let Some(timing) = result.rule_timings.get_mut(index)
                 {

@@ -1,5 +1,5 @@
 use pgls_workspace::{
-    WorkspaceError,
+    WorkspaceError, catalog_wait,
     features::semantic_tokens::{
         PullSemanticTokensParams, PullSemanticTokensResult, SemanticTokenKind,
     },
@@ -51,7 +51,7 @@ fn token_type(kind: SemanticTokenKind) -> u32 {
 }
 
 /// The tokens of the document, or of the statements that overlap `range`, `None` if the
-/// database can't be reached.
+/// database can't be reached or its catalog is still loading.
 #[tracing::instrument(level = "debug", skip(session, doc))]
 pub(crate) fn pull_semantic_tokens(
     session: &Session,
@@ -67,17 +67,27 @@ pub(crate) fn pull_semantic_tokens(
         from_lsp::text_range(&doc.line_index, range, session.position_encoding()).ok()
     });
 
-    match session
-        .workspace
-        .pull_semantic_tokens(PullSemanticTokensParams {
-            project_key,
-            path,
-            range,
-            generation: doc.generation,
-        }) {
-        Ok(result) => Ok(Some(result)),
-        Err(WorkspaceError::DatabaseConnectionError(_)) => {
-            session.answered_without_database(url);
+    let params = PullSemanticTokensParams {
+        project_key,
+        path,
+        range,
+        generation: doc.generation,
+    };
+    let pull = || session.workspace.pull_semantic_tokens(params);
+    let pulled = if session.refreshes_semantic_tokens() {
+        catalog_wait::without_waiting(pull)
+    } else {
+        pull()
+    };
+    match pulled {
+        Ok(result) => {
+            if result.provisional {
+                session.answered_while_loading(url);
+            }
+            Ok(Some(result))
+        }
+        Err(WorkspaceError::DatabaseConnectionError(error)) => {
+            session.answered_without_database(url, &error);
             Ok(None)
         }
         Err(e) => Err(e.into()),

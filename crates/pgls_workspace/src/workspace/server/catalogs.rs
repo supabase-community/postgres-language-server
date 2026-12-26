@@ -1,6 +1,7 @@
-use std::sync::Arc;
 #[cfg(feature = "db")]
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use pgls_catalog::Snapshot;
 
@@ -87,9 +88,22 @@ pub(super) enum CatalogStatus {
 struct Connection {
     health: Health,
     catalog: Catalog,
+    /// The catalog from before the schema may have changed, for the requests that don't wait for
+    /// the new one, see [`Catalogs::outdated`]. Until a load returns, also one that failed, or
+    /// the pools are dropped.
+    outdated: Option<Outdated>,
     /// When a request last used the connection, while the shell may hold its pools. They are
     /// dropped [`POOL_IDLE_TIMEOUT`] after it.
     used_at: Option<Duration>,
+}
+
+/// The catalog from before a schema change.
+#[cfg(feature = "db")]
+#[derive(Clone)]
+pub(super) struct Outdated {
+    pub(super) catalog: Arc<Snapshot>,
+    /// When the schema may have changed last.
+    pub(super) since: Duration,
 }
 
 /// The connection failed, so that requests don't wait for its timeout again until the backoff
@@ -148,11 +162,33 @@ impl Failure {
 }
 
 #[cfg(feature = "db")]
+impl Catalog {
+    /// No catalog, or the load in flight, which doesn't install what it loads.
+    fn invalidated(self) -> Self {
+        match self {
+            Catalog::Loading {
+                load,
+                fingerprint,
+                failed,
+                ..
+            } => Catalog::Loading {
+                load,
+                fingerprint,
+                invalidated: true,
+                failed,
+            },
+            Catalog::Absent | Catalog::Loaded { .. } | Catalog::Failed { .. } => Catalog::Absent,
+        }
+    }
+}
+
+#[cfg(feature = "db")]
 impl Connection {
     /// Whether it holds nothing worth keeping.
     fn is_empty(&self) -> bool {
         matches!(self.health, Health::Healthy)
             && matches!(self.catalog, Catalog::Absent)
+            && self.outdated.is_none()
             && self.used_at.is_none()
     }
 
@@ -161,12 +197,19 @@ impl Connection {
         matches!(self.catalog, Catalog::Loading { load: in_flight, .. } if in_flight == load)
     }
 
-    /// Drops the catalog. A load in flight doesn't install what it loads.
-    fn invalidate(&mut self) {
-        match &mut self.catalog {
-            Catalog::Loading { invalidated, .. } => *invalidated = true,
-            catalog => *catalog = Catalog::Absent,
+    /// Drops the catalog at `now`, and keeps it as [`Self::outdated`] while the connection is in
+    /// use. A load in flight doesn't install what it loads.
+    fn invalidate(&mut self, now: Duration) {
+        if let Some(outdated) = &mut self.outdated {
+            outdated.since = now;
         }
+        if let Catalog::Loaded { catalog, .. } = &self.catalog {
+            self.outdated = self.used_at.is_some().then(|| Outdated {
+                catalog: Arc::clone(catalog),
+                since: now,
+            });
+        }
+        self.catalog = std::mem::take(&mut self.catalog).invalidated();
     }
 
     /// The earliest time at which [`Catalogs::expire`] drops something of it.
@@ -200,9 +243,11 @@ impl Catalogs {
         self.json = json;
     }
 
-    /// Drops the catalogs of `scope`. A load in flight finishes, but doesn't install what it
+    /// Drops the catalogs of `scope` at `now`. A load in flight finishes, but doesn't install what it
     /// loaded.
-    pub(super) fn invalidate(&mut self, scope: SnapshotScope) {
+    pub(super) fn invalidate(&mut self, now: Duration, scope: SnapshotScope) {
+        #[cfg(not(feature = "db"))]
+        let _ = now;
         // DB completions take precedence when a connection is available, so clearing the JSON
         // schema with the others keeps the behavior consistent. Without a database there are no
         // others to clear.
@@ -211,7 +256,7 @@ impl Catalogs {
         }
         #[cfg(feature = "db")]
         for connection in self.connections.values_mut() {
-            connection.invalidate();
+            connection.invalidate(now);
         }
         #[cfg(feature = "db")]
         self.connections
@@ -333,6 +378,9 @@ impl Catalogs {
             return;
         };
 
+        if !invalidated {
+            connection.outdated = None;
+        }
         connection.catalog = match result {
             _ if invalidated => Catalog::Absent,
             Ok(catalog) => Catalog::Loaded {
@@ -419,13 +467,13 @@ impl Catalogs {
         }
     }
 
-    /// A statement on the connection of `key` may have changed its schema, e.g. created a table:
+    /// A statement on the connection of `key` may have changed its schema at `now`, e.g. created a table:
     /// its catalog is loaded again on the next use, so that diagnostics, completions and hover
     /// see it.
     #[cfg(feature = "db")]
-    pub(super) fn schema_may_have_changed(&mut self, key: &ConnectionKey) {
+    pub(super) fn schema_may_have_changed(&mut self, now: Duration, key: &ConnectionKey) {
         if let Some(connection) = self.connections.get_mut(key) {
-            connection.invalidate();
+            connection.invalidate(now);
             if connection.is_empty() {
                 self.connections.remove(key);
             }
@@ -461,6 +509,7 @@ impl Catalogs {
                     now.saturating_sub(used_at)
                 );
                 connection.used_at = None;
+                connection.outdated = None;
                 // The failure was with the closed pools; the next ones may load it.
                 if matches!(connection.catalog, Catalog::Failed { .. }) {
                     connection.catalog = Catalog::Absent;
@@ -506,7 +555,8 @@ impl Catalogs {
                 effects.push(Effect::DropConnection { key: key.clone() });
             }
             connection.health = Health::Healthy;
-            connection.invalidate();
+            connection.catalog = std::mem::take(&mut connection.catalog).invalidated();
+            connection.outdated = None;
             !connection.is_empty()
         });
     }
@@ -532,6 +582,55 @@ impl Catalogs {
                 CatalogStatus::Loading
             }
         }
+    }
+
+    /// The catalog of `key` for a request with the settings of `fingerprint` that doesn't wait for
+    /// it: it steps nothing, so it starts no load.
+    ///
+    /// A failure with these settings stays the answer after its backoff ended, until a load
+    /// finds the database: what the client shows without the database shouldn't change with every
+    /// attempt to reconnect.
+    #[cfg(feature = "db")]
+    pub(super) fn status_without_waiting(
+        &self,
+        key: &ConnectionKey,
+        fingerprint: u64,
+    ) -> CatalogStatus {
+        let Some(connection) = self.connections.get(key) else {
+            return CatalogStatus::Loading;
+        };
+        if let Catalog::Loaded { catalog, .. } = &connection.catalog {
+            return CatalogStatus::Loaded(Arc::clone(catalog));
+        }
+        if let Health::Failing {
+            fingerprint: failed_with,
+            failure,
+        } = &connection.health
+            && *failed_with == fingerprint
+        {
+            return CatalogStatus::Unavailable(failure.error.clone());
+        }
+        match &connection.catalog {
+            Catalog::Failed {
+                fingerprint: failed_with,
+                failure,
+            }
+            | Catalog::Loading {
+                fingerprint: failed_with,
+                failed: Some(failure),
+                ..
+            } if *failed_with == fingerprint => CatalogStatus::Failed(failure.error.clone()),
+            _ => CatalogStatus::Loading,
+        }
+    }
+
+    /// The catalog of `key` from before its schema may have changed, while the new one isn't
+    /// loaded. What the client shows is still from it, so a request that doesn't wait changes
+    /// nothing with it, where one without a catalog would take the database's findings away until
+    /// the load is done.
+    #[cfg(feature = "db")]
+    pub(super) fn outdated(&self, key: &ConnectionKey) -> Option<Outdated> {
+        self.connections.get(key)?.outdated.clone()
     }
 
     /// When a request at `now` may use the connection of `key` again, if its connection or its
@@ -599,7 +698,7 @@ impl Catalogs {
             .iter()
             .map(|(key, connection)| {
                 let mut hasher = rustc_hash::FxHasher::default();
-                (key, connection.used_at).hash(&mut hasher);
+                (key, connection.used_at, connection.outdated.is_some()).hash(&mut hasher);
                 match &connection.health {
                     Health::Healthy => None,
                     Health::Failing {
@@ -679,6 +778,7 @@ mod tests {
             message: "permission denied for table pg_proc".to_string(),
             code: Some("42501".to_string()),
             connection_failure: false,
+            loading: false,
         })
     }
 
@@ -687,6 +787,7 @@ mod tests {
             message: "password authentication failed".to_string(),
             code: Some("28P01".to_string()),
             connection_failure: true,
+            loading: false,
         }
     }
 
@@ -925,6 +1026,47 @@ mod tests {
         assert!(core.catalog(catalog_idle_at).is_none());
         assert_eq!(core.state.connection_count(), 0);
         assert_eq!(core.state.next_deadline(), None);
+    }
+
+    /// The catalog from before a schema change stays for the requests that don't wait, until a
+    /// load returns that no other change overtook, whether it failed or not, or the pools are
+    /// dropped. A request that waits never gets it.
+    #[test]
+    fn the_outdated_catalog_stays_until_the_next_load() {
+        let mut core = Core::new();
+        let change = || Event::SchemaMayHaveChanged { key: key() };
+        let outdated = |core: &Core| core.state.outdated_catalog(&key()).map(|kept| kept.catalog);
+        let before = Arc::new(Snapshot::default());
+        let is_before =
+            |core: &Core| outdated(core).is_some_and(|kept| Arc::ptr_eq(&kept, &before));
+
+        let load = core.connect(START, FINGERPRINT).expect("a load");
+        core.loaded(START, load, Ok(Arc::clone(&before)));
+        assert!(outdated(&core).is_none());
+        core.step(START, change());
+        assert!(is_before(&core));
+        assert!(core.catalog(START).is_none());
+
+        let load = core.connect(START, FINGERPRINT).expect("a load");
+        core.step(START, change());
+        core.loaded(START, load, Ok(Arc::new(Snapshot::default())));
+        assert!(is_before(&core));
+        let load = core.connect(START, FINGERPRINT).expect("a load");
+        core.loaded(START, load, Ok(Arc::new(Snapshot::default())));
+        assert!(outdated(&core).is_none());
+
+        core.step(START, change());
+        assert!(outdated(&core).is_some());
+        let load = core.connect(START, FINGERPRINT).expect("a load");
+        core.loaded(START, load, Err(CatalogError::Unavailable));
+        assert!(outdated(&core).is_none());
+
+        let load = core.connect(START, FINGERPRINT).expect("a load");
+        core.loaded(START, load, Ok(Arc::clone(&before)));
+        core.step(START, change());
+        core.step(START + POOL_IDLE_TIMEOUT, Event::Timer);
+        assert!(outdated(&core).is_none());
+        assert_eq!(core.state.connection_count(), 0);
     }
 
     /// A load that was in flight when the schema may have changed doesn't install what it loaded,

@@ -1,9 +1,12 @@
-use pgls_workspace::{WorkspaceError, features::on_hover::OnHoverParams};
+use pgls_workspace::{WorkspaceError, catalog_wait, features::on_hover::OnHoverParams};
 use tower_lsp_server::ls_types::{self, MarkedString, MarkupContent};
 
 use crate::{
     adapters::get_cursor_position, diagnostics::LspError, documents::Document, session::Session,
 };
+
+/// Below a hover whose schema is from before a change, while the new one loads.
+const OUTDATED_NOTE: &str = "_The schema changed and is loading again. This may be out of date._";
 
 #[tracing::instrument(level = "debug", skip(session, doc))]
 pub(crate) fn on_hover(
@@ -16,20 +19,28 @@ pub(crate) fn on_hover(
     let path = session.file_path(&url)?;
     let project_key = session.project_key(&path);
 
-    match session.workspace.on_hover(OnHoverParams {
+    let params = OnHoverParams {
         project_key,
         path,
         position: get_cursor_position(session, doc, position)?,
         generation: doc.generation,
-    }) {
+    };
+    match catalog_wait::unless_outdated(|| session.workspace.on_hover(params)) {
         Ok(result) => {
             tracing::trace!("Found hover items: {:#?}", result);
 
-            let hover_items: Vec<MarkedString> = result
+            let provisional = result.provisional;
+            if provisional {
+                session.load_catalog(&url);
+            }
+            let mut hover_items: Vec<MarkedString> = result
                 .into_iter()
                 .map(MarkedString::from_markdown)
                 .collect();
 
+            if provisional && !hover_items.is_empty() {
+                hover_items.push(MarkedString::from_markdown(OUTDATED_NOTE.to_string()));
+            }
             if hover_items.is_empty() {
                 Ok(None)
             } else {

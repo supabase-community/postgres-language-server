@@ -19,6 +19,10 @@ pub struct PullInlayHintsParams {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PullInlayHintsResult {
     pub hints: Vec<InlayHint>,
+    /// Whether these are from the catalog from before a schema change, because the new one is
+    /// still loading and the request doesn't wait for it, see [`crate::catalog_wait`].
+    #[serde(default)]
+    pub provisional: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

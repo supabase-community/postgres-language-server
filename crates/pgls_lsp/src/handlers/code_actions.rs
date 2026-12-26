@@ -15,6 +15,7 @@ use tower_lsp_server::ls_types::{
     MessageType, WorkspaceEdit,
 };
 
+use pgls_workspace::catalog_wait;
 use pgls_workspace::features::code_actions::{
     CodeActionKind, CodeActionsParams, CodeActionsResult, CommandActionCategory,
     ExecuteStatementParams, FixFileMode, FixFileParams, SUPPRESSION_ACTION_CATEGORY,
@@ -62,13 +63,16 @@ pub(crate) fn pull_actions(
             None
         } else {
             let cursor_position = get_cursor_position(session, doc, params.range.start)?;
-            Some(session.workspace.pull_code_actions(CodeActionsParams {
+            let pull = CodeActionsParams {
                 project_key,
                 path,
                 cursor_position,
                 only: vec![],
                 skip: vec![],
                 generation: doc.generation,
+            };
+            Some(catalog_wait::unless_outdated(|| {
+                session.workspace.pull_code_actions(pull)
             })?)
         };
     Ok(PulledActions {

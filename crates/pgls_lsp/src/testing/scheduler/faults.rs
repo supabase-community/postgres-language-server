@@ -18,7 +18,10 @@
 //! request's read) and the invariants of the
 //! workspace's core that hold whatever the shell does (W1, W3, see
 //! [`WorkspaceServer::check_core`]), and that at most one catalog load of a database is in flight
-//! (W2, by the simulated database). At every settle, which repairs
+//! (W2, by the simulated database). A completion is the one of a server that waits for the catalog.
+//! Before every settle, one database doesn't answer for as long as the server has anything else to
+//! do, and what the client shows of the documents of the other is what a fresh workspace finds.
+//! At every settle, which repairs
 //! the databases, saves every open document, lets the backoffs pass and waits until nothing is
 //! left to do: what the client shows of every open document is what a fresh session and
 //! workspace with healthy databases publish (I5, so no document is left stale while its
@@ -45,7 +48,9 @@ use pgls_fs::PgLSPath;
 use pgls_text_size::{TextRange, TextSize};
 use pgls_workspace::Workspace;
 use pgls_workspace::WorkspaceError;
+use pgls_workspace::catalog_wait;
 use pgls_workspace::features::code_actions::ExecuteStatementParams;
+use pgls_workspace::features::completions::GetCompletionsParams;
 use pgls_workspace::features::diagnostics::CheckDatabaseConnectionParams;
 use pgls_workspace::features::inlay_hints::PullInlayHintsParams;
 use pgls_workspace::workspace::server::simulated::{
@@ -61,6 +66,7 @@ use tower_lsp_server::ls_types::Uri;
 
 use super::{Choice, Event, Message, Request, Server, SplitMix64, Workspaces, World};
 use crate::session::document_path;
+use crate::session_state::{Found, Write};
 use crate::testing::simulation::{SNIPPETS, STATEMENTS};
 
 /// What the simulated databases answer, recorded by `record_the_simulated_database`.
@@ -331,6 +337,8 @@ pub(super) struct Faults {
     /// The keys of the projects in the live and the scratch workspace.
     keys: [[ProjectKey; 2]; 2],
     settings: [Settings; 2],
+    /// The settings of the nested folder, if it has its own.
+    nested: Option<Settings>,
     /// Whether the second project is registered.
     second: bool,
     /// Incremented whenever the settings change, for the cache of fresh analyses.
@@ -385,6 +393,16 @@ impl Faults {
             }
         }
         format!("{}/{schemas:?}/{doc}/{text}", self.version)
+    }
+
+    /// The database of document `doc`, an index of [`DATABASES`].
+    pub(super) fn database_of(&self, doc: usize) -> Option<usize> {
+        match DOCUMENT_FOLDERS[doc % DOCUMENT_FOLDERS.len()] {
+            "a" => self.settings[0].database,
+            NESTED => self.nested.unwrap_or(self.settings[0]).database,
+            "b" if self.second => self.settings[1].database,
+            _ => None,
+        }
     }
 
     /// What the walk set up, for the report of a failure.
@@ -452,6 +470,7 @@ impl Workspaces {
                 scratch: scratch_database,
                 keys: [live_keys, scratch_keys],
                 settings: [Settings::ALL[0], Settings::ALL[1]],
+                nested: None,
                 second: true,
                 version: 0,
                 checks: CoreChecks::default(),
@@ -519,7 +538,9 @@ impl Workspaces {
                 })
                 .unwrap();
         }
-        self.faults().version += 1;
+        let faults = self.faults();
+        faults.nested = settings;
+        faults.version += 1;
     }
 
     /// Removes the second project, or adds it again with its last settings.
@@ -570,10 +591,16 @@ impl Workspaces {
 
     /// The probe of the database of `uri`, as the session's: whether it is reachable, and when
     /// the workspace tries it again.
-    fn probe_with(live: &WorkspaceServer, fallback: ProjectKey, uri: &Uri) -> Event {
+    pub(super) fn probe_with(
+        live: &WorkspaceServer,
+        fallback: ProjectKey,
+        probe: usize,
+        uri: &Uri,
+    ) -> Event {
         let project_key = Self::project_key(live, fallback, uri);
         let path = Some(PgLSPath::new(document_path(uri)));
         Event::probed(
+            probe,
             live.check_database_connection(CheckDatabaseConnectionParams {
                 project_key,
                 path,
@@ -583,23 +610,25 @@ impl Workspaces {
     }
 
     /// Reads the inlay hints of the whole document of `request`, pinned to its snapshot's
-    /// generation, as the handler does. Whether it answered without the database.
+    /// generation, as the handler does. `Some` if it answered without the database: whether its
+    /// catalog was still loading.
     fn read_with(
         live: &WorkspaceServer,
         fallback: ProjectKey,
         uri: &Uri,
         request: &Request,
-    ) -> bool {
+    ) -> Option<bool> {
         let generation = request.snapshot.as_ref().and_then(|doc| doc.generation);
         let text_len = TextSize::of(&*request.text);
         let project_key = Self::project_key(live, fallback, uri);
         let path = PgLSPath::new(document_path(uri));
-        let result = live.pull_inlay_hints(PullInlayHintsParams {
+        let params = PullInlayHintsParams {
             project_key,
             path: path.clone(),
             range: TextRange::new(TextSize::from(0), text_len),
             generation,
-        });
+        };
+        let result = catalog_wait::without_waiting(|| live.pull_inlay_hints(params));
         // I9 on the live workspace: a read pinned to the snapshot's generation reads the client's
         // text or nothing, also when the session changed the document while the read waited for
         // the database (#1503).
@@ -613,7 +642,49 @@ impl Workspaces {
                 "I9: a read pinned to the snapshot's generation read another text"
             );
         }
-        matches!(result, Err(WorkspaceError::DatabaseConnectionError(_)))
+        match result {
+            Err(WorkspaceError::DatabaseConnectionError(error)) => Some(error.is_loading()),
+            // With the catalog from before a schema change, the client requests them again too.
+            Ok(result) if result.provisional => Some(true),
+            _ => None,
+        }
+    }
+
+    /// The completions at the end of the document of `request`, as the handler asks for them: they are
+    /// those that a request gets that waits for the catalog, also if nothing loaded it before,
+    /// like after the workspace idled or while the backoff of a database that is back lasted.
+    fn complete_with(live: &WorkspaceServer, fallback: ProjectKey, uri: &Uri, request: &Request) {
+        let project_key = Self::project_key(live, fallback, uri);
+        let path = PgLSPath::new(document_path(uri));
+        let ask = || {
+            live.get_completions(GetCompletionsParams {
+                project_key,
+                path: path.clone(),
+                position: TextSize::of(&*request.text),
+                generation: request.snapshot.as_ref().and_then(|doc| doc.generation),
+            })
+        };
+        let mut answered = catalog_wait::unless_outdated(ask);
+        // From before a schema change: the handler loads the new catalog, for the next request.
+        if answered.as_ref().is_ok_and(|result| result.provisional) {
+            let _ = Self::probe_with(live, fallback, 0, uri);
+            answered = catalog_wait::unless_outdated(ask);
+        }
+        let waited = ask();
+        match (answered, waited) {
+            (Ok(answered), Ok(waited)) => assert_eq!(
+                serde_json::to_value(&answered).unwrap(),
+                serde_json::to_value(&waited).unwrap(),
+                "a completion is worse than one that waits for the catalog"
+            ),
+            (Ok(answered), Err(_)) => {
+                assert!(
+                    !answered.provisional,
+                    "a completion hides that the load failed"
+                );
+            }
+            (Err(_), _) => {}
+        }
     }
 
     /// Executes the statement `sql` of `uri`.
@@ -634,21 +705,71 @@ impl Workspaces {
             slot: 0,
             run: 0,
             uri,
+            load_ahead: false,
         };
-        let (found, _) = analyse.execute(&**live, project_key);
-        let found = found.unwrap_or_default();
+        let _ = Self::probe_with(live, *key, 0, &analyse.uri);
+        let found = analyse.execute(&**live, project_key);
         found
+            .diagnostics
+            .unwrap_or_default()
             .iter()
             .map(|diagnostic| diagnostic.description_text().to_string())
             .collect()
     }
 
-    pub(super) fn probe(&self, uri: &Uri) -> Event {
-        let (live, key) = self.live.as_ref().unwrap();
-        Self::probe_with(live, *key, uri)
+    /// Checks that the provisional diagnostics `found` for `text`, the live workspace's of
+    /// document `doc`, are among those that a workspace with the catalog finds, so that no error
+    /// is shown that disappears when the catalog arrives. A run without the catalog does no I/O, so
+    /// the settings and the schemas are still those that it had.
+    fn check_provisional(&mut self, doc: usize, text: Option<&str>, found: &Found) {
+        let (Some(text), Some(found)) = (text, &found.diagnostics) else {
+            return;
+        };
+        self.fresh(doc, text, true);
+        let (scratch, fallback) = &self.scratch;
+        let uri = self.uris[doc].clone();
+        // The fresh diagnostics may have come from the cache.
+        Self::write(
+            scratch,
+            *fallback,
+            Write::Open {
+                uri: uri.clone(),
+                version: 0,
+                text: text.to_string(),
+            },
+        );
+        let _ = Self::probe_with(scratch, *fallback, 0, &uri);
+        let project_key = Self::project_key(scratch, *fallback, &uri);
+        let analyse = crate::session_state::Analyse {
+            slot: 0,
+            run: 0,
+            uri,
+            load_ahead: false,
+        };
+        let complete = analyse.execute(&**scratch, project_key);
+        assert!(!complete.provisional && complete.diagnostics.is_some());
+        let mut complete: Vec<String> = complete
+            .diagnostics
+            .iter()
+            .flatten()
+            .map(|diagnostic| serde_json::to_string(diagnostic).unwrap())
+            .collect();
+        for diagnostic in found {
+            let diagnostic = serde_json::to_string(diagnostic).unwrap();
+            let at = complete.iter().position(|complete| *complete == diagnostic);
+            let at = at.unwrap_or_else(|| {
+                panic!("the catalog retracts a provisional diagnostic of {text:?}: {diagnostic}")
+            });
+            complete.swap_remove(at);
+        }
     }
 
-    pub(super) fn read(&self, request: &Request) -> bool {
+    pub(super) fn probe(&self, probe: usize, uri: &Uri) -> Event {
+        let (live, key) = self.live.as_ref().unwrap();
+        Self::probe_with(live, *key, probe, uri)
+    }
+
+    pub(super) fn read(&self, request: &Request) -> Option<bool> {
         let (live, key) = self.live.as_ref().unwrap();
         Self::read_with(live, *key, &self.uris[request.doc], request)
     }
@@ -666,32 +787,40 @@ impl World {
         self.now = at;
     }
 
-    /// The probe in flight is answered: returns the document whose database it checks.
-    pub(super) fn start_probe(&mut self) -> Uri {
-        self.probing = false;
-        self.probe.take().unwrap()
-    }
-
     /// Steps the answer of the probe of `uri`, an [`Event::Probed`]. #1692: the probe checks
     /// again only its own document, and only if something of it was checked without its database
     /// since it was last checked again.
     pub(super) fn probed_with(&mut self, uri: &Uri, probed: Event, workspaces: &mut Workspaces) {
         let doc = workspaces.doc(uri);
-        let reachable = matches!(
-            probed,
-            Event::Probed {
-                reachable: true,
-                ..
-            }
-        );
+        let Event::Probed {
+            probe, reachable, ..
+        } = probed
+        else {
+            unreachable!("not the answer of a probe");
+        };
+        if !self.core.is_answer_of(probe, uri) {
+            let checked = self.step(probed, workspaces);
+            assert!(
+                checked.is_empty(),
+                "the probe of a database that document {doc} doesn't have checked {checked:?} again"
+            );
+            return;
+        }
         self.probed = reachable;
         self.unrefreshed[doc] |= !reachable;
+        // Provisional diagnostics are completed once, also if the database can't be reached.
+        let provisional = std::mem::take(&mut self.provisional[doc]);
         for checked in self.step(probed, workspaces) {
             assert!(
-                checked == doc && reachable && self.unrefreshed[doc],
+                checked == doc
+                    && if reachable {
+                        self.unrefreshed[doc]
+                    } else {
+                        provisional
+                    },
                 "#1692: the probe of document {doc} checked document {checked} again"
             );
-            self.unrefreshed[doc] = false;
+            self.unrefreshed[doc] &= !reachable;
         }
         self.check_refreshed(doc);
     }
@@ -701,10 +830,12 @@ impl World {
         request.read(self.workspace[request.doc].as_ref()).is_some()
     }
 
-    /// A request answered, without the database if `without_database`.
-    pub(super) fn read_with(&mut self, request: &Request, without_database: bool) {
-        if without_database {
-            self.send(Message::AnsweredWithoutDatabase { doc: request.doc });
+    /// A request answered, without the database if `without_database`, see
+    /// [`Workspaces::read_with`].
+    pub(super) fn read_with(&mut self, request: &Request, without_database: Option<bool>) {
+        if let Some(loading) = without_database {
+            let doc = request.doc;
+            self.send(Message::AnsweredWithoutDatabase { doc, loading });
         }
     }
 
@@ -874,15 +1005,22 @@ impl Walk {
             Choice::Execute(index) => {
                 let analyse = self.world.lock().runs.remove(index).0;
                 let project_key = Workspaces::project_key(&workspace, fallback, &analyse.uri);
-                let result = analyse.execute(&*workspace, project_key);
+                let found = analyse.execute(&*workspace, project_key);
                 let mut workspaces = self.workspaces.lock();
-                workspaces.results.push(result);
+                // With the catalog from before a schema change, they are what the client shows.
+                if found.provisional && found.without_database {
+                    let world = self.world.lock();
+                    let doc = workspaces.doc(&analyse.uri);
+                    let text = world.workspace[doc].as_ref().map(|(_, text)| text.clone());
+                    workspaces.check_provisional(doc, text.as_deref(), &found);
+                }
+                workspaces.results.push(found);
                 let result = workspaces.results.len() - 1;
                 self.world.lock().runs.push((analyse, Some(result)));
             }
-            Choice::Probed => {
-                let uri = self.world.lock().start_probe();
-                let probed = Workspaces::probe_with(&workspace, fallback, &uri);
+            Choice::Probed(index) => {
+                let (probe, uri, _) = self.world.lock().probes.remove(index);
+                let probed = Workspaces::probe_with(&workspace, fallback, probe, &uri);
                 let mut world = self.world.lock();
                 world.probed_with(&uri, probed, &mut self.workspaces.lock());
             }
@@ -894,6 +1032,13 @@ impl Walk {
                 };
                 if let Some(request) = request {
                     let uri = self.workspaces.lock().uris[request.doc].clone();
+                    // Before the read, which loads nothing. Nothing else happens meanwhile, so
+                    // that the two completions see the same.
+                    let interleaving = self.interleaving.swap(false, Ordering::Relaxed);
+                    if self.picker.lock().pick(2) == 0 {
+                        Workspaces::complete_with(&workspace, fallback, &uri, &request);
+                    }
+                    self.interleaving.store(interleaving, Ordering::Relaxed);
                     let without = Workspaces::read_with(&workspace, fallback, &uri, &request);
                     self.world.lock().read_with(&request, without);
                 }
@@ -934,13 +1079,13 @@ impl Walk {
                 }
             }
         }
-        self.run_until_quiescent();
+        self.run_until_quiescent(None);
         {
             let mut world = self.world.lock();
             let at = world.now + BACKOFF.max;
             world.advance_to(at, &self.workspaces.lock());
         }
-        self.run_until_quiescent();
+        self.run_until_quiescent(None);
         let mut world = self.world.lock();
         let mut workspaces = self.workspaces.lock();
         let converged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -961,10 +1106,59 @@ impl Walk {
         self.interleaving.store(true, Ordering::Relaxed);
     }
 
-    fn run_until_quiescent(&self) {
+    /// One database doesn't answer: its probes stay in flight, and its documents' requests wait.
+    /// Repairs the other one, saves every open document and does the server's other choices until
+    /// nothing is left to do. Then the documents of every other database show what a fresh workspace
+    /// finds.
+    fn settle_beside_a_database_that_hangs(&self) {
+        let hangs = self.picker.lock().pick(DATABASES.len());
+        {
+            let mut world = self.world.lock();
+            let mut workspaces = self.workspaces.lock();
+            self.interleaving.store(false, Ordering::Relaxed);
+            for (index, database) in DATABASES.into_iter().enumerate() {
+                if index != hangs {
+                    workspaces.faults().live.set_fault(database, Fault::None);
+                }
+            }
+            for doc in 0..world.client.len() {
+                if world.client[doc].is_open {
+                    world.send(Message::Save { doc });
+                }
+            }
+        }
+        self.run_until_quiescent(Some(hangs));
+        let world = self.world.lock();
+        let mut workspaces = self.workspaces.lock();
+        for (doc, slot) in world.client.iter().enumerate() {
+            if slot.is_open && workspaces.faults().database_of(doc) != Some(hangs) {
+                let text = slot.open().unwrap().text();
+                let expected = workspaces.fresh(doc, &text.0, world.linter);
+                slot.check_settled(doc, Some(expected));
+            }
+        }
+        self.interleaving.store(true, Ordering::Relaxed);
+    }
+
+    /// Does the server's choices until nothing is left to do, except what waits for the database
+    /// `hangs`.
+    fn run_until_quiescent(&self, hangs: Option<usize>) {
         for _ in 0..SETTLE_STEPS_MAX {
             let choice = {
-                let choices = self.world.lock().server_choices();
+                let world = self.world.lock();
+                let mut workspaces = self.workspaces.lock();
+                let mut choices = world.server_choices();
+                choices.retain(|choice| {
+                    let database = match choice {
+                        Choice::Probed(index) => world.probes[*index].2,
+                        Choice::Read(index) => {
+                            let doc = world.requests[*index].as_ref().unwrap().doc;
+                            workspaces.faults().database_of(doc)
+                        }
+                        _ => return true,
+                    };
+                    hangs.is_none() || database != hangs
+                });
                 if choices.is_empty() {
                     return;
                 }
@@ -988,9 +1182,11 @@ impl Walk {
             };
             self.apply(choice);
             if (step + 1) % settle_every == 0 {
+                self.settle_beside_a_database_that_hangs();
                 self.settle();
             }
         }
+        self.settle_beside_a_database_that_hangs();
         self.settle();
     }
 

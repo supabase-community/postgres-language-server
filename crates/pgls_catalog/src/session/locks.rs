@@ -57,6 +57,10 @@ impl Locks {
         self.has_created_object(&schema, &name)
     }
 
+    pub(super) fn has_created_objects(&self) -> bool {
+        !self.created_objects.is_empty()
+    }
+
     pub(super) fn has_created_object(&self, schema: &str, name: &str) -> bool {
         self.created_objects.contains(schema, name)
     }

@@ -1,7 +1,7 @@
 use crate::activity::{Activity, Job};
 use crate::adapters::negotiated_encoding;
 use crate::documents::Document;
-use crate::session_state::{Analyse, Effect, Event, SessionState, Write};
+use crate::session_state::{Analyse, Effect, Event, Found, SessionState, Write};
 use crate::utils::apply_document_changes;
 use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
@@ -15,7 +15,9 @@ use pgls_workspace::configuration::{
     NestedConfiguration, NestedConfigurationSearch, VcsIntegration, apply_nested_configurations,
     configure_project, is_searched_for_configuration,
 };
+use pgls_workspace::diagnostics::DatabaseConnectionError;
 use pgls_workspace::features;
+use pgls_workspace::features::diagnostics::CheckDatabaseConnectionResult;
 use pgls_workspace::settings::FilesSettings;
 use pgls_workspace::workspace::{
     CloseFileParams, FindProjectParams, GetFileContentParams, ProjectKey,
@@ -32,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::OnceCell;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tower_lsp_server::ls_types::Uri;
 use tower_lsp_server::ls_types::{self, ClientCapabilities};
@@ -42,7 +44,17 @@ use tower_lsp_server::ls_types::{
 };
 use tower_lsp_server::ls_types::{MessageType, Registration};
 use tower_lsp_server::ls_types::{Unregistration, WorkspaceFolder};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
+
+/// The most catalogs that [`Session::load_catalog`] loads at once, each on a blocking thread. A
+/// client uses one or two databases, but every document that opens while they load asks for its
+/// own. One that finds no place is loaded by the probe after the run of its document.
+const CATALOG_LOADS_MAX: usize = 4;
+
+/// How often a probe waits for a catalog that another request loads. Each time takes up to two
+/// connection timeouts, 20 seconds by default, so that's 10 minutes: far longer than any load that
+/// makes progress takes. The next edit or save probes again.
+const PROBE_LOADS_MAX: usize = 30;
 
 /// How long the server waits before it reacts to a burst of events. The defaults suit editors;
 /// tests set them short.
@@ -166,6 +178,9 @@ pub(crate) struct Session {
     /// How long the debounces wait.
     debounce: DebounceDurations,
 
+    /// The places of [`Session::load_catalog`], [`CATALOG_LOADS_MAX`].
+    catalog_loads: Arc<Semaphore>,
+
     /// The work in flight, which tests wait for.
     pub(crate) activity: Activity,
 }
@@ -275,6 +290,7 @@ impl Session {
             #[cfg(test)]
             max_running_transitions: std::sync::atomic::AtomicUsize::new(0),
             debounce,
+            catalog_loads: Arc::new(Semaphore::new(CATALOG_LOADS_MAX)),
             activity: Activity::default(),
         }
     }
@@ -625,6 +641,9 @@ impl Session {
     /// Does a diagnostics run of the [`SessionState`] on the blocking thread pool, and reports
     /// its result back.
     async fn analyse(self: Arc<Self>, analyse: Analyse) {
+        if analyse.load_ahead {
+            self.load_catalog(&analyse.uri);
+        }
         if self.configuration_status().is_error() && !self.notified_broken_configuration() {
             self.set_notified_broken_configuration();
             self.client
@@ -633,7 +652,7 @@ impl Session {
         }
         let (slot, run) = (analyse.slot, analyse.run);
         let session = Arc::clone(&self);
-        let diagnostics = self
+        let found = self
             .spawn_blocking(move || {
                 let project_key = session.project_key(&document_path(&analyse.uri));
                 analyse.execute(&*session.workspace, project_key)
@@ -641,16 +660,9 @@ impl Session {
             .await
             .unwrap_or_else(|err| {
                 error!("A diagnostics run failed: {err}");
-                (None, false)
+                Found::default()
             });
-        let (diagnostics, without_database) = diagnostics;
-        let analysed = Event::Analysed {
-            slot,
-            run,
-            diagnostics,
-            without_database,
-        };
-        self.send(analysed.into());
+        self.send(Event::Analysed { slot, run, found }.into());
     }
 
     /// Sends the diagnostics of `uri` to the client.
@@ -667,20 +679,60 @@ impl Session {
         self.send(Event::Sent.into());
     }
 
-    /// Checks whether the database of `uri` is reachable, see [`Effect::Probe`].
-    async fn probe(self: Arc<Self>, uri: Uri) {
+    /// Checks whether the database of `uri` is reachable, see [`Effect::Probe`]. That loads its
+    /// catalog, or waits while another request does.
+    async fn probe(self: Arc<Self>, probe: usize, uri: Uri) {
+        for _ in 0..PROBE_LOADS_MAX {
+            let checked = self.check_database(&uri).await;
+            if !checked.as_ref().is_ok_and(|checked| checked.loading) {
+                self.send(Event::probed(probe, checked).into());
+                return;
+            }
+        }
+        error!(
+            "the catalog of the database of {} is still loading after {PROBE_LOADS_MAX} checks",
+            uri.as_str()
+        );
+        let gave_up = Err(WorkspaceError::runtime("the catalog is still loading"));
+        self.send(Event::probed(probe, gave_up).into());
+    }
+
+    /// Checks the connection to the database of `uri` on the blocking thread pool, and loads its
+    /// catalog if it isn't.
+    fn check_database(
+        &self,
+        uri: &Uri,
+    ) -> impl Future<Output = Result<CheckDatabaseConnectionResult, WorkspaceError>> + Send + 'static
+    {
         let workspace = Arc::clone(&self.workspace);
-        let path = PgLSPath::new(document_path(&uri));
+        let path = PgLSPath::new(document_path(uri));
         let params = features::diagnostics::CheckDatabaseConnectionParams {
             project_key: self.project_key(&path),
             path: Some(path),
             paths: None,
         };
-        let checked = self
-            .spawn_blocking(move || workspace.check_database_connection(params))
-            .await
-            .unwrap_or_else(|_| Err(WorkspaceError::runtime("the connection check panicked")));
-        self.send(Event::probed(checked).into());
+        let checked = self.spawn_blocking(move || workspace.check_database_connection(params));
+        async move {
+            checked
+                .await
+                .unwrap_or_else(|_| Err(WorkspaceError::runtime("the connection check panicked")))
+        }
+    }
+
+    /// Loads the catalog of the database of `uri` in the background if it isn't, for a request
+    /// that doesn't wait for it. What needs a refresh once it's there is up to the probes of the
+    /// [`SessionState`], which wait for this load. At most [`CATALOG_LOADS_MAX`] at a time.
+    pub(crate) fn load_catalog(&self, uri: &Uri) {
+        let Ok(permit) = Arc::clone(&self.catalog_loads).try_acquire_owned() else {
+            debug!("{CATALOG_LOADS_MAX} catalogs are loading, leaving another to its probe");
+            return;
+        };
+        let checked = self.check_database(uri);
+        self.spawn(async move {
+            let _permit = permit;
+            // The probes report a failure.
+            let _ = checked.await;
+        });
     }
 
     /// Runs `work` on the runtime, as a job of [`Activity`].
@@ -708,29 +760,55 @@ impl Session {
 
     /// Tells the [`SessionState`] that a request of `uri` on the blocking thread pool answered
     /// without the database, so that the client is asked to request it again once the database is
-    /// back.
-    pub(crate) fn answered_without_database(&self, uri: &Uri) {
-        let event = Event::AnsweredWithoutDatabase { uri: uri.clone() }.into();
+    /// back. `error` says whether it's unreachable or its catalog is still loading.
+    pub(crate) fn answered_without_database(&self, uri: &Uri, error: &DatabaseConnectionError) {
+        let uri = uri.clone();
+        self.answered(if error.is_loading() {
+            Event::AnsweredWhileLoading { uri }
+        } else {
+            Event::AnsweredWithoutDatabase { uri }
+        });
+    }
+
+    /// Like [`Self::answered_without_database`], for an answer with the catalog from before a
+    /// schema change while the new one loads.
+    pub(crate) fn answered_while_loading(&self, uri: &Uri) {
+        self.answered(Event::AnsweredWhileLoading { uri: uri.clone() });
+    }
+
+    fn answered(&self, event: Event) {
+        let event = event.into();
         if self.core.send((event, self.activity.job())).is_err() {
             error!("the task of the session's documents stopped");
         }
+    }
+
+    /// Whether the client requests inlay hints again when it's asked to. A request of one that
+    /// doesn't waits for the catalog: the client would show the answer without it until the next
+    /// edit.
+    pub(crate) fn refreshes_inlay_hints(&self) -> bool {
+        self.client_capabilities()
+            .and_then(|capabilities| capabilities.workspace.as_ref())
+            .and_then(|workspace| workspace.inlay_hint.as_ref())
+            .and_then(|inlay_hint| inlay_hint.refresh_support)
+            .unwrap_or(false)
+    }
+
+    /// Like [`Self::refreshes_inlay_hints`], for semantic tokens.
+    pub(crate) fn refreshes_semantic_tokens(&self) -> bool {
+        self.client_capabilities()
+            .and_then(|capabilities| capabilities.workspace.as_ref())
+            .and_then(|workspace| workspace.semantic_tokens.as_ref())
+            .and_then(|semantic_tokens| semantic_tokens.refresh_support)
+            .unwrap_or(false)
     }
 
     /// Asks the client to request inlay hints and semantic tokens again, if it supports that.
     /// Called whenever their results may have changed without an edit: the configuration was
     /// reloaded, the schema changed, or the database became reachable.
     pub(crate) fn refresh_editor_features(&self) {
-        let workspace = self
-            .client_capabilities()
-            .and_then(|capabilities| capabilities.workspace.as_ref());
-        let inlay_hints = workspace
-            .and_then(|workspace| workspace.inlay_hint.as_ref())
-            .and_then(|inlay_hint| inlay_hint.refresh_support)
-            .unwrap_or(false);
-        let semantic_tokens = workspace
-            .and_then(|workspace| workspace.semantic_tokens.as_ref())
-            .and_then(|semantic_tokens| semantic_tokens.refresh_support)
-            .unwrap_or(false);
+        let inlay_hints = self.refreshes_inlay_hints();
+        let semantic_tokens = self.refreshes_semantic_tokens();
         if !inlay_hints && !semantic_tokens {
             return;
         }
@@ -1345,8 +1423,8 @@ impl CoreTask {
             } => {
                 session.spawn(Arc::clone(session).publish(uri, version, diagnostics));
             }
-            Effect::Probe { uri } => {
-                session.spawn(Arc::clone(session).probe(uri));
+            Effect::Probe { probe, uri } => {
+                session.spawn(Arc::clone(session).probe(probe, uri));
             }
             Effect::RefreshEditorFeatures => session.refresh_editor_features(),
         }

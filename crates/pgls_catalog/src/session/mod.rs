@@ -170,6 +170,11 @@ impl Session {
     pub fn holds_access_exclusive_on(&self, schema: &str, name: &str) -> bool {
         self.locks.access_exclusive_tables.contains(schema, name)
     }
+    /// Returns true if any object was created in this transaction. Unlike
+    /// [`Session::has_created_relation`], no name has to be resolved for it.
+    pub fn has_created_objects(&self) -> bool {
+        self.locks.has_created_objects()
+    }
     /// Returns true if the relation was created in this transaction. `catalog` resolves its
     /// name, like Postgres: an unqualified name is the first relation with that name on the
     /// search path.

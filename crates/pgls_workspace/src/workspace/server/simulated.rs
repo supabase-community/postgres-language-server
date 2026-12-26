@@ -174,6 +174,7 @@ impl SimulatedDatabase {
                     message: message.to_string(),
                     code: code.map(str::to_string),
                     connection_failure,
+                    loading: false,
                 },
             ))
         };

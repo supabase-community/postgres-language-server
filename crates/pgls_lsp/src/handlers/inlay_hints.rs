@@ -1,5 +1,5 @@
 use pgls_workspace::{
-    WorkspaceError,
+    WorkspaceError, catalog_wait,
     features::inlay_hints::{InlayHintKind, PullInlayHintsParams, PullInlayHintsResult},
 };
 use tower_lsp_server::ls_types;
@@ -11,7 +11,8 @@ use crate::{
     session::Session,
 };
 
-/// The hints of the range of `params`, `None` if the database can't be reached.
+/// The hints of the range of `params`, `None` if the database can't be reached
+/// or its catalog is still loading.
 #[tracing::instrument(level = "debug", skip(session, doc))]
 pub(crate) fn pull_inlay_hints(
     session: &Session,
@@ -23,15 +24,27 @@ pub(crate) fn pull_inlay_hints(
     let project_key = session.project_key(&path);
     let range = from_lsp::text_range(&doc.line_index, params.range, session.position_encoding())?;
 
-    match session.workspace.pull_inlay_hints(PullInlayHintsParams {
+    let params = PullInlayHintsParams {
         project_key,
         path,
         range,
         generation: doc.generation,
-    }) {
-        Ok(result) => Ok(Some(result)),
-        Err(WorkspaceError::DatabaseConnectionError(_)) => {
-            session.answered_without_database(&url);
+    };
+    let pull = || session.workspace.pull_inlay_hints(params);
+    let pulled = if session.refreshes_inlay_hints() {
+        catalog_wait::without_waiting(pull)
+    } else {
+        pull()
+    };
+    match pulled {
+        Ok(result) => {
+            if result.provisional {
+                session.answered_while_loading(&url);
+            }
+            Ok(Some(result))
+        }
+        Err(WorkspaceError::DatabaseConnectionError(error)) => {
+            session.answered_without_database(&url, &error);
             Ok(None)
         }
         Err(e) => Err(e.into()),

@@ -636,6 +636,203 @@ mod tests {
         }
     }
 
+    /// A request that doesn't wait gets no catalog while there is none, also from a database that
+    /// never answers, and starts no load. Once a load failed, it gets the failure, also after the
+    /// backoff ended: only the next load decides whether the database is back.
+    #[test]
+    fn a_request_does_not_wait_for_the_catalog() {
+        let timeout = Duration::from_secs(1);
+        let (hanging, settings) = hanging_database(timeout);
+        let workspace = WorkspaceServer::new();
+        workspace.state.lock().use_database(&settings);
+        let ask =
+            |now| crate::catalog_wait::without_waiting(|| workspace.try_catalog(&settings, now));
+        let is_loading = |result| {
+            matches!(
+                result,
+                Some(Err(WorkspaceError::DatabaseConnectionError(error))) if error.is_loading()
+            )
+        };
+        assert!(is_loading(ask(START)));
+        assert!(hanging.accept().is_err(), "it connected");
+
+        std::thread::scope(|scope| {
+            let loading = scope.spawn(|| workspace.catalog(&settings, START));
+            let _connection = wait_for_a_connection(&hanging, timeout);
+            assert!(is_loading(ask(START)));
+            assert!(matches!(loading.join().unwrap(), Some(Err(_))));
+        });
+        let after_the_backoff = workspace.now() + BackoffDurations::default().max;
+        for now in [START, after_the_backoff] {
+            assert!(matches!(
+                ask(now),
+                Some(Err(WorkspaceError::DatabaseConnectionError(error))) if error.connection_failure
+            ));
+        }
+        // A request that a user waits for tries again after the backoff, but not during it.
+        let start = Instant::now();
+        let failed = crate::catalog_wait::unless_outdated(|| {
+            workspace.try_catalog(&settings, workspace.now())
+        });
+        assert!(matches!(
+            failed,
+            Some(Err(WorkspaceError::DatabaseConnectionError(error))) if error.connection_failure
+        ));
+        assert!(start.elapsed() < timeout / 2, "it waited");
+        // Other settings may connect.
+        let corrected = DatabaseSettings {
+            password: Some("corrected".to_string()),
+            ..settings.clone()
+        };
+        let result = crate::catalog_wait::without_waiting(|| {
+            workspace.try_catalog(&corrected, after_the_backoff)
+        });
+        assert!(is_loading(result));
+    }
+
+    /// A cancelled request stops waiting for the catalog that another one loads, so it gives its
+    /// thread back long before the load ends.
+    #[test]
+    fn a_cancelled_request_does_not_wait_for_the_catalog() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let timeout = Duration::from_secs(5);
+        let (hanging, settings) = hanging_database(timeout);
+        let workspace = WorkspaceServer::new();
+        workspace.state.lock().use_database(&settings);
+        std::thread::scope(|scope| {
+            let loading = scope.spawn(|| workspace.catalog(&settings, START));
+            let _connection = wait_for_a_connection(&hanging, timeout);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let waiting = scope.spawn({
+                let cancelled = Arc::clone(&cancelled);
+                || {
+                    crate::cancellation::with_cancellation(cancelled, || {
+                        workspace.catalog(&settings, START)
+                    })
+                }
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!waiting.is_finished(), "it didn't wait");
+            cancelled.store(true, Ordering::Relaxed);
+            assert!(matches!(waiting.join().unwrap(), Some(Err(_))));
+            assert!(!loading.is_finished(), "it waited for the load");
+        });
+    }
+
+    /// After a schema change, a request that doesn't wait still waits for the new catalog for a
+    /// moment, and then takes the one from before it and says so. It waits once for each change, not
+    /// once for each request, and not at all at the first load.
+    #[pgls_test_utils::db_test]
+    async fn a_request_waits_a_moment_for_a_changed_schema(test_db: PgPool) {
+        use super::super::RELOAD_WAIT_MAX;
+        use crate::catalog_wait::without_waiting;
+        use sqlx::Executor;
+
+        let settings = test_db_settings(&test_db, None);
+        let workspace = WorkspaceServer::new();
+        workspace.state.lock().use_database(&settings);
+        let ask = || {
+            let start = Instant::now();
+            let answer = without_waiting(|| workspace.try_catalog(&settings, workspace.now()));
+            (answer.unwrap().ok(), start.elapsed())
+        };
+        let change = || {
+            let key = ConnectionKey::from(&settings);
+            let event = super::super::state::Event::SchemaMayHaveChanged { key };
+            workspace.step(&mut workspace.state.lock(), workspace.now(), event);
+        };
+        let (none, waited) = ask();
+        assert!(none.is_none() && waited < RELOAD_WAIT_MAX, "{waited:?}");
+        workspace.catalog(&settings, START).unwrap().unwrap();
+
+        // The new catalog arrives in time, unless the machine is so busy that the load takes longer.
+        test_db
+            .execute("create table added (id int)")
+            .await
+            .unwrap();
+        let arrives = || {
+            change();
+            let (answer, _) = std::thread::scope(|scope| {
+                let asked = scope.spawn(ask);
+                let loaded = workspace.catalog(&settings, workspace.now());
+                loaded.unwrap().unwrap();
+                asked.join().unwrap()
+            });
+            answer.is_some_and(|catalog| catalog.tables.iter().any(|table| table.name == "added"))
+        };
+        assert!((0..10).any(|_| arrives()), "no request got the new catalog");
+
+        // Nobody loads it.
+        change();
+        let (none, waited) = ask();
+        assert!(
+            none.is_none() && waited >= RELOAD_WAIT_MAX / 2,
+            "{waited:?}"
+        );
+        let (none, waited) = ask();
+        assert!(none.is_none() && waited < RELOAD_WAIT_MAX / 2, "{waited:?}");
+    }
+
+    /// An analysis that started without the catalog starts again when it arrives, so a large file
+    /// isn't analysed to its end twice.
+    #[pgls_test_utils::db_test]
+    async fn an_analysis_starts_again_when_the_catalog_arrives(test_db: PgPool) {
+        use crate::Workspace;
+        use crate::workspace::{OpenFileParams, PullFileDiagnosticsParams};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let settings = test_db_settings(&test_db, None);
+        let workspace = WorkspaceServer::new();
+        let project_key = workspace.state.lock().use_database(&settings);
+        let path = pgls_fs::PgLSPath::new("test.sql");
+        workspace
+            .open_file(OpenFileParams {
+                project_key,
+                path: path.clone(),
+                content: "select unknown_column from pg_class;\n".repeat(200),
+                version: 1,
+            })
+            .unwrap();
+        // The first check for a reason to stop, before any statement, waits for the catalog. The
+        // scope of the thread covers the analysis alone.
+        let loaded = AtomicBool::new(false);
+        let should_stop = || {
+            if !loaded.swap(true, Ordering::SeqCst) {
+                std::thread::scope(|scope| {
+                    let load = scope.spawn(|| workspace.catalog(&settings, START));
+                    assert!(matches!(load.join().unwrap(), Some(Ok(_))));
+                });
+            }
+            false
+        };
+        let snapshot = workspace.snapshot(project_key, &path);
+        let path_settings = snapshot.settings_for(project_key, path.as_path()).unwrap();
+        let doc = snapshot.document(None).unwrap();
+        let request = super::super::analysis::AnalysisRequest::all(&[], &[], &should_stop, START);
+        let analysis = crate::catalog_wait::without_waiting(|| {
+            workspace.analyse_document(project_key, &path_settings, &path, doc, &request)
+        })
+        .unwrap();
+        assert!(loaded.load(Ordering::SeqCst));
+        assert!(!analysis.is_provisional() && analysis.with_database());
+
+        // The caller sees the same through the workspace.
+        let pulled = crate::catalog_wait::without_waiting(|| {
+            workspace.pull_file_diagnostics(PullFileDiagnosticsParams {
+                project_key,
+                path: path.clone(),
+                categories: pgls_analyse::RuleCategories::all(),
+                max_diagnostics: 1_000,
+                only: vec![],
+                skip: vec![],
+            })
+        })
+        .unwrap();
+        assert!(!pulled.provisional && !pulled.without_database);
+        assert_eq!(pulled.diagnostics.len(), 200);
+    }
+
     /// While the catalog of a database that doesn't answer loads, the catalogs of the other
     /// databases are still served.
     #[test]

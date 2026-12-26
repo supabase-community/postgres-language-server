@@ -1,6 +1,6 @@
 //! The lint and typecheck analysis of a document.
 
-use std::{borrow::Cow, path::Path, sync::Arc, time::Duration};
+use std::{borrow::Cow, cell::Cell, ops::Deref, path::Path, sync::Arc, time::Duration};
 
 use pgls_analyse::{AnalysisFilter, RuleCategories, RuleCategoriesBuilder, RuleFilter};
 use pgls_analyser::{
@@ -42,12 +42,47 @@ pub(crate) struct DocumentAnalysis {
     has_sections: bool,
 }
 
-impl DocumentAnalysis {
-    /// The diagnostics of the lint and typecheck rules, suppressed ones included.
-    pub(crate) fn lint_diagnostics(&self) -> &[LinterDiagnostic] {
-        &self.result.diagnostics
+/// How often an analysis without the catalog that was loading starts again because the catalog
+/// arrived meanwhile. Once is enough unless the catalog is invalidated in the meantime; after that
+/// the analysis finishes without it, and the caller asks again.
+const CATALOG_ARRIVALS_MAX: usize = 3;
+
+/// The analysis that a request gets.
+pub(super) struct RequestedAnalysis {
+    analysis: Arc<DocumentAnalysis>,
+    /// See [`Self::is_provisional`].
+    provisional: bool,
+}
+
+impl Deref for RequestedAnalysis {
+    type Target = DocumentAnalysis;
+
+    fn deref(&self) -> &DocumentAnalysis {
+        &self.analysis
+    }
+}
+
+impl RequestedAnalysis {
+    /// Whether the catalog of the database was still loading and the request didn't wait for it,
+    /// see [`crate::catalog_wait`]. The analysis with the catalog replaces this one soon. It has the
+    /// catalog from before a schema change ([`DocumentAnalysis::with_database`]), or none.
+    pub(super) fn is_provisional(&self) -> bool {
+        self.provisional
     }
 
+    /// The diagnostics of the lint and typecheck rules, suppressed ones included. Of a provisional
+    /// analysis, only those that the one with the catalog has too: the others could show an error
+    /// that disappears when the catalog arrives.
+    pub(super) fn reported(&self) -> impl Iterator<Item = &LinterDiagnostic> {
+        self.analysis
+            .result
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| !(self.provisional && diagnostic.needs_database()))
+    }
+}
+
+impl DocumentAnalysis {
     /// Whether it had the catalog of the database of its settings.
     pub(crate) fn with_database(&self) -> bool {
         self.with_database
@@ -155,6 +190,9 @@ impl WorkspaceServer {
     /// Cost: building the input of the walk is O(statements); the walk and the rules are
     /// O(statements from the checkpoint that the analysis resumes from), all of them without
     /// one.
+    ///
+    /// A request that doesn't wait for the catalog that is loading analyses the document without
+    /// it, and starts again once the catalog arrives before the analysis is done.
     pub(super) fn analyse_document(
         &self,
         project_key: ProjectKey,
@@ -162,8 +200,46 @@ impl WorkspaceServer {
         path: &PgLSPath,
         doc: &Document,
         request: &AnalysisRequest,
+    ) -> Option<RequestedAnalysis> {
+        let mut arrivals = 0;
+        loop {
+            let (snapshot, provisional) = self.database_snapshot(settings, request.now);
+            let arrived = Cell::new(false);
+            let should_stop = || {
+                if provisional
+                    && arrivals < CATALOG_ARRIVALS_MAX
+                    && self.is_catalog_loaded(&settings.db)
+                {
+                    arrived.set(true);
+                }
+                arrived.get() || (request.should_stop)()
+            };
+            let request = AnalysisRequest {
+                should_stop: &should_stop,
+                ..*request
+            };
+            let analysis = self.analyse_with(project_key, settings, path, doc, snapshot, &request);
+            if analysis.is_none() && arrived.get() {
+                arrivals += 1;
+                continue;
+            }
+            return analysis.map(|analysis| RequestedAnalysis {
+                analysis,
+                provisional,
+            });
+        }
+    }
+
+    /// Like [`Self::analyse_document`], with `snapshot` as the database snapshot.
+    fn analyse_with(
+        &self,
+        project_key: ProjectKey,
+        settings: &PathSettings<'_>,
+        path: &PgLSPath,
+        doc: &Document,
+        snapshot: Option<Arc<pgls_catalog::Snapshot>>,
+        request: &AnalysisRequest,
     ) -> Option<Arc<DocumentAnalysis>> {
-        let snapshot = self.database_snapshot(settings, request.now);
         let is_default = request.categories == RuleCategories::all()
             && request.only.is_empty()
             && request.skip.is_empty();
@@ -409,8 +485,7 @@ impl WorkspaceServer {
         };
         let suppressions = analysis.suppressions(doc);
         analysis
-            .lint_diagnostics()
-            .iter()
+            .reported()
             .filter(|diagnostic| !suppressions.is_suppressed(*diagnostic))
             .cloned()
             .collect()

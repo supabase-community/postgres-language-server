@@ -74,7 +74,9 @@ use super::simulation::{
 };
 use crate::documents::Document;
 use crate::session::{DebounceDurations, document_path};
-use crate::session_state::{Analyse, Effect, Event, SessionState, Write};
+use crate::session_state::{
+    Analyse, Effect, Event, Found, PROBES_IN_FLIGHT_MAX, SessionState, Write,
+};
 
 /// The version of every open, so that a reopen repeats a version (#1008).
 const OPEN_VERSION: i32 = 1;
@@ -130,9 +132,11 @@ enum Message {
     Snapshot {
         request: usize,
     },
-    /// A request of `doc` answered without the database.
+    /// A request of `doc` answered without the database, because its catalog was still loading if
+    /// `loading`.
     AnsweredWithoutDatabase {
         doc: usize,
+        loading: bool,
     },
 }
 
@@ -156,8 +160,8 @@ enum Choice {
     AdvanceTo,
     /// The database comes back.
     DatabaseUp,
-    /// The probe in flight finds the database reachable or not.
-    Probed,
+    /// A probe in flight finds its database reachable or not.
+    Probed(usize),
     /// A request reads the workspace with its snapshot's generation, and converts what it read.
     Read(usize),
     /// The client, the configuration, the database or the clock of [`faults`] do something.
@@ -215,7 +219,7 @@ struct Workspaces {
     /// text.
     fresh: [FxHashMap<String, Vec<String>>; 2],
     /// What the runs found, which a run refers to by its index.
-    results: Vec<(Option<Vec<pgls_diagnostics::serde::Diagnostic>>, bool)>,
+    results: Vec<Found>,
     /// The index of the result of a run of the exhaustive exploration, by what it depends on.
     analyses: FxHashMap<AnalysisKey, usize>,
 }
@@ -309,12 +313,7 @@ impl Workspaces {
     }
 
     /// Runs `analyse` on the scratch workspace with `text`, or closed.
-    fn scratch_run(
-        &self,
-        analyse: &Analyse,
-        file: Option<&str>,
-        linter: bool,
-    ) -> (Option<Vec<pgls_diagnostics::serde::Diagnostic>>, bool) {
+    fn scratch_run(&self, analyse: &Analyse, file: Option<&str>, linter: bool) -> Found {
         let (workspace, key) = &self.scratch;
         let path = PgLSPath::new(document_path(&analyse.uri));
         Self::set_linter(workspace, *key, linter);
@@ -359,6 +358,10 @@ impl Workspaces {
         let mut published = None;
         let mut next = Vec::new();
         let write = |write: Write| Self::write(workspace, *project_key, write);
+        if self.faults.is_some() {
+            // Loads the catalog, so that the run finds it.
+            let _ = Self::probe_with(workspace, *project_key, 0, &self.uris[doc]);
+        }
         core.step(
             Duration::ZERO,
             Event::DidOpen {
@@ -374,12 +377,12 @@ impl Workspaces {
             match effect {
                 Effect::Analyse(analyse) => {
                     let key = Self::project_key(workspace, *project_key, &analyse.uri);
-                    let (diagnostics, without_database) = analyse.execute(&**workspace, key);
+                    let found = analyse.execute(&**workspace, key);
+                    assert!(!found.provisional, "a fresh analysis has the catalog");
                     let analysed = Event::Analysed {
                         slot: analyse.slot,
                         run: analyse.run,
-                        diagnostics,
-                        without_database,
+                        found,
                     };
                     core.step(Duration::ZERO, analysed, write, &mut next);
                     effects.extend(next.drain(..));
@@ -421,10 +424,9 @@ struct World {
     /// Whether a run didn't find the database since the last probe, which then doesn't find it
     /// either.
     backoff: bool,
-    /// Whether a probe is in flight.
-    probing: bool,
-    /// The document whose database the probe in flight checks.
-    probe: Option<Uri>,
+    /// The probes in flight, the documents whose databases they check, and with [`faults`] which
+    /// database that is.
+    probes: Vec<(usize, Uri, Option<usize>)>,
     /// Whether a probe finds the database as soon as it starts: when the database can't go
     /// down, the order of the probes only multiplies the states.
     probes_at_once: bool,
@@ -435,6 +437,9 @@ struct World {
     /// Whether the newest run of each document whose diagnostics the session published didn't
     /// find the database.
     ran_without: Vec<bool>,
+    /// Whether the diagnostics that the session published last of each document are provisional.
+    /// If the probe after them doesn't find the database, the document is checked again.
+    provisional: Vec<bool>,
     /// The runs in flight whose diagnostics the session drops: a newer run of their document
     /// started, or it changed or closed since.
     superseded: Vec<u64>,
@@ -468,11 +473,11 @@ impl World {
             now: Duration::ZERO,
             database: true,
             backoff: false,
-            probing: false,
-            probe: None,
+            probes: Vec::new(),
             probes_at_once: false,
             unrefreshed: vec![false; documents],
             ran_without: vec![false; documents],
+            provisional: vec![false; documents],
             superseded: Vec::new(),
             answered_without: vec![false; documents],
             probed: false,
@@ -541,8 +546,9 @@ impl World {
                 .hash(&mut state);
         }
         (self.linter, self.configured).hash(&mut state);
-        (self.database, self.backoff, self.probing).hash(&mut state);
-        let checked_without = (&self.unrefreshed, &self.ran_without, &self.answered_without);
+        (self.database, self.backoff, &self.probes).hash(&mut state);
+        let ran_without = (&self.ran_without, &self.provisional);
+        let checked_without = (&self.unrefreshed, ran_without, &self.answered_without);
         (checked_without, self.probed).hash(&mut state);
         let mut superseded: Vec<_> = self
             .superseded
@@ -568,22 +574,23 @@ impl World {
             Event::DidClose { uri } => format!("close {}", doc(uri)),
             Event::Timer => "timer".to_string(),
             Event::Refresh => "refresh".to_string(),
-            Event::Analysed {
-                slot,
-                run,
-                diagnostics,
-                without_database,
-            } => format!(
-                "run {run} in slot {slot} found {:?} without database {without_database}",
-                diagnostics.as_ref().map(Vec::len)
+            Event::Analysed { slot, run, found } => format!(
+                "run {run} in slot {slot} found {:?} without database {} provisional {}",
+                found.diagnostics.as_ref().map(Vec::len),
+                found.without_database,
+                found.provisional
             ),
             Event::Sent => "sent".to_string(),
             Event::Probed {
+                probe,
                 reachable,
                 retry_after,
-            } => format!("probed reachable {reachable} retry {retry_after:?}"),
+            } => format!("probe {probe} found reachable {reachable} retry {retry_after:?}"),
             Event::AnsweredWithoutDatabase { uri } => {
                 format!("answered without the database {}", doc(uri))
+            }
+            Event::AnsweredWhileLoading { uri } => {
+                format!("answered while the catalog loads {}", doc(uri))
             }
         }
     }
@@ -604,9 +611,7 @@ impl World {
         if self.core.next_deadline().is_some() {
             choices.push(Choice::AdvanceTo);
         }
-        if self.probing {
-            choices.push(Choice::Probed);
-        }
+        choices.extend((0..self.probes.len()).map(Choice::Probed));
         for (index, request) in self.requests.iter().enumerate() {
             let Some(request) = request else {
                 continue;
@@ -729,7 +734,7 @@ impl World {
                     Some((live, key)) => {
                         let key = Workspaces::project_key(live, *key, &analyse.uri);
                         let mut result = analyse.execute(&**live, key);
-                        result.1 |= without_database;
+                        result.without_database |= without_database;
                         workspaces.results.push(result);
                         workspaces.results.len() - 1
                     }
@@ -745,7 +750,7 @@ impl World {
                             None => {
                                 let file = key.file.as_deref();
                                 let mut result = workspaces.scratch_run(analyse, file, self.linter);
-                                result.1 |= without_database;
+                                result.without_database |= without_database;
                                 workspaces.results.push(result);
                                 let index = workspaces.results.len() - 1;
                                 workspaces.analyses.insert(key, index);
@@ -758,19 +763,20 @@ impl World {
             }
             Choice::Complete(index) => {
                 let (analyse, result) = self.runs.remove(index);
-                let (diagnostics, without_database) = workspaces.results[result.unwrap()].clone();
+                let found = workspaces.results[result.unwrap()].clone();
                 let doc = workspaces.doc(&analyse.uri);
-                let published = !self.superseded.contains(&analyse.run) && diagnostics.is_some();
+                let published =
+                    !self.superseded.contains(&analyse.run) && found.diagnostics.is_some();
                 self.superseded.retain(|run| *run != analyse.run);
-                self.unrefreshed[doc] |= without_database;
+                self.unrefreshed[doc] |= found.without_database || found.provisional;
                 if published {
-                    self.ran_without[doc] = without_database;
+                    self.ran_without[doc] = found.without_database || found.provisional;
+                    self.provisional[doc] = found.provisional;
                 }
                 let event = Event::Analysed {
                     slot: analyse.slot,
                     run: analyse.run,
-                    diagnostics,
-                    without_database,
+                    found,
                 };
                 self.step(event, workspaces);
             }
@@ -785,9 +791,9 @@ impl World {
                 self.step(Event::Timer, workspaces);
             }
             Choice::DatabaseUp => self.database = true,
-            Choice::Probed if workspaces.faults.is_some() => {
-                let uri = self.start_probe();
-                let probed = workspaces.probe(&uri);
+            Choice::Probed(index) if workspaces.faults.is_some() => {
+                let (probe, uri, _) = self.probes.remove(index);
+                let probed = workspaces.probe(probe, &uri);
                 self.probed_with(&uri, probed, workspaces);
             }
             Choice::Read(index) if workspaces.faults.is_some() => {
@@ -798,10 +804,11 @@ impl World {
                 }
             }
             Choice::Act(act) => self.act_with_faults(act, workspaces),
-            Choice::Probed => {
-                let uri = self.start_probe();
+            Choice::Probed(index) => {
+                let (probe, uri, _) = self.probes.remove(index);
                 let reachable = self.database && !std::mem::take(&mut self.backoff);
                 let probed = Event::Probed {
+                    probe,
                     reachable,
                     retry_after: None,
                 };
@@ -813,7 +820,10 @@ impl World {
                 // The workspace refuses a read of another generation before it needs the database.
                 if request.read(self.workspace[doc].as_ref()).is_some() && !self.reaches_database()
                 {
-                    self.send(Message::AnsweredWithoutDatabase { doc });
+                    self.send(Message::AnsweredWithoutDatabase {
+                        doc,
+                        loading: false,
+                    });
                 }
             }
         }
@@ -882,10 +892,15 @@ impl World {
                 Event::DidClose { uri: uri(doc) }
             }
             Message::Refresh => Event::Refresh,
-            Message::AnsweredWithoutDatabase { doc } => {
-                self.unrefreshed[doc] = true;
+            Message::AnsweredWithoutDatabase { doc, loading } => {
+                // Only the client's requests are answered again after a load.
+                self.unrefreshed[doc] |= !loading;
                 self.answered_without[doc] |= self.core.snapshot(&uri(doc)).is_some();
-                Event::AnsweredWithoutDatabase { uri: uri(doc) }
+                let uri = uri(doc);
+                match loading {
+                    true => Event::AnsweredWhileLoading { uri },
+                    false => Event::AnsweredWithoutDatabase { uri },
+                }
             }
             Message::Snapshot { request } => {
                 let request = self.requests[request].as_mut().unwrap();
@@ -937,7 +952,9 @@ impl World {
                     Effect::Send { uri, version, .. } => {
                         format!("send {version:?} of {}", workspaces.doc(uri))
                     }
-                    Effect::Probe { uri } => format!("probe {}", workspaces.doc(uri)),
+                    Effect::Probe { probe, uri } => {
+                        format!("probe {probe} of {}", workspaces.doc(uri))
+                    }
                     Effect::RefreshEditorFeatures => "refresh features".to_string(),
                 })
                 .collect();
@@ -974,17 +991,25 @@ impl World {
                         diagnostics,
                     });
                 }
-                Effect::Probe { uri } => {
-                    assert!(!self.probing, "a probe started while another was in flight");
-                    self.probing = true;
-                    self.probe = Some(uri);
+                Effect::Probe { probe, uri } => {
+                    assert!(
+                        self.probes.iter().all(|(id, ..)| *id != probe),
+                        "two probes in flight have the same number"
+                    );
+                    let doc = workspaces.doc(&uri);
+                    let faults = workspaces.faults.as_ref();
+                    let database = faults.and_then(|faults| faults.database_of(doc));
+                    self.probes.push((probe, uri, database));
+                    assert!(self.probes.len() <= PROBES_IN_FLIGHT_MAX);
                 }
                 Effect::RefreshEditorFeatures => self.answered_without.fill(false),
             }
         }
-        if self.probing && self.probes_at_once {
-            let uri = self.start_probe();
+        if self.probes_at_once
+            && let Some((probe, uri, _)) = self.probes.pop()
+        {
             let probed = Event::Probed {
+                probe,
                 reachable: true,
                 retry_after: None,
             };
@@ -1043,7 +1068,7 @@ impl World {
             && self.runs.is_empty()
             && self.in_flight.is_empty()
             && self.core.next_deadline().is_none()
-            && !self.probing
+            && self.probes.is_empty()
             && self.requests.iter().all(Option::is_none)
     }
 

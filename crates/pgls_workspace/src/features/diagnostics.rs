@@ -32,6 +32,16 @@ pub struct PullDiagnosticsResult {
     /// reached: the diagnostics lack those that need its catalog.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub without_database: bool,
+    /// Whether the catalog of the database is still loading, see [`crate::catalog_wait`]. After a
+    /// schema change, the diagnostics are those with the catalog from before it. Otherwise
+    /// (`without_database`) they are only those that are the same with any catalog, and a pull once
+    /// it's loaded has these and more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provisional: bool,
+    /// Which database the settings of the path use: the same number for the same database, for as
+    /// long as the process lives. `None` without one. Only for callers in the same process.
+    #[serde(skip)]
+    pub database: Option<u64>,
 }
 
 impl PullDiagnosticsResult {
@@ -62,6 +72,8 @@ impl PullDiagnosticsResult {
             version: None,
             stopped: false,
             without_database: false,
+            provisional: false,
+            database: None,
         }
     }
 }
@@ -96,6 +108,10 @@ pub struct CheckDatabaseConnectionResult {
     /// if they are backed off. A check before then finds them unusable without connecting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
+    /// Whether another request still loads the catalog of a database, for longer than the check
+    /// waited. It's one of the errors, but says nothing about the connection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loading: bool,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

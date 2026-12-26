@@ -27,6 +27,10 @@ pub struct GetCompletionsParams {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CompletionsResult {
     pub(crate) items: Vec<CompletionItem>,
+    /// Whether these are from the catalog from before a schema change, because the new one is
+    /// still loading, see [`crate::catalog_wait`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provisional: bool,
 }
 
 impl CompletionsResult {
@@ -54,7 +58,10 @@ impl CompletionsResult {
             })
             .collect();
 
-        Self { items }
+        Self {
+            items,
+            provisional: false,
+        }
     }
 }
 

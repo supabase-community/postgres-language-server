@@ -26,7 +26,7 @@ use pgls_lsp::ServerFactory;
 use pgls_lsp::testing::{Client, Server, ServerNotification};
 use pgls_workspace::DynRef;
 use pgls_workspace::workspace::ServerInfo;
-use pgls_workspace::workspace::server::{BackoffDurations, WorkspaceServer};
+use pgls_workspace::workspace::server::{BackoffDurations, Clock, WorkspaceServer};
 use pgls_workspace::{Workspace, WorkspaceError};
 use serde_json::Value;
 use serde_json::json;
@@ -37,7 +37,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tower_lsp_server::jsonrpc;
 use tower_lsp_server::jsonrpc::Response;
 use tower_lsp_server::ls_types as lsp;
@@ -2326,6 +2326,9 @@ async fn test_invalidate_snapshot(test_db: PgPool) -> Result<()> {
         )
         .await?;
 
+    // The documents are checked again, which loads the new catalog.
+    server.wait_until_idle(IDLE_TIMEOUT).await?;
+
     // Get completions after invalidating cache - 'name' should NOW be present
     let completions_after = server
         .get_completion(CompletionParams {
@@ -3983,6 +3986,8 @@ async fn test_editor_features_refresh_and_settings(test_db: PgPool) -> Result<()
     server
         .open_document("select name, make_point(1, 2) from people;\n")
         .await?;
+    // Requests don't wait for the catalog.
+    server.wait_until_idle(IDLE_TIMEOUT).await?;
 
     assert_eq!(inlay_hint_count(&mut server).await?, 2);
     assert_eq!(semantic_token_count(&mut server).await?, 3);
@@ -4346,6 +4351,713 @@ async fn a_stopped_diagnostics_pull_publishes_nothing() -> Result<()> {
 
     server.shutdown().await?;
     reader.abort();
+    Ok(())
+}
+
+/// While the database doesn't answer, the document is checked without it at once. The first
+/// diagnostics leave out what the database might refute, here that
+/// a suppression is unused. Once the connection timed out, one more publish adds it.
+#[tokio::test]
+async fn the_first_diagnostics_do_not_wait_for_the_database() -> Result<()> {
+    const TIMEOUT_SECS: u16 = 5;
+    // Accepts connections, but never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let fs = configured(PartialDatabaseConfiguration {
+        host: Some("127.0.0.1".to_string()),
+        port: Some(silent.local_addr()?.port()),
+        conn_timeout_secs: Some(TIMEOUT_SECS),
+        ..Default::default()
+    });
+    let (service, client) = ServerFactory::default()
+        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    server.initialize().await?;
+    server.initialized().await?;
+    server.load_configuration().await?;
+
+    let codes = |params: &PublishDiagnosticsParams| -> Vec<String> {
+        let code = |diagnostic: &lsp::Diagnostic| match &diagnostic.code {
+            Some(lsp::NumberOrString::String(code)) => code.clone(),
+            _ => String::new(),
+        };
+        let mut codes: Vec<_> = params.diagnostics.iter().map(code).collect();
+        codes.sort();
+        codes
+    };
+    let start = std::time::Instant::now();
+    server
+        .open_document(
+            "drop table t;\n-- pgls-ignore unknownColumn: b has it\nselect a from b;\nsel\n",
+        )
+        .await?;
+    let first = receive_diagnostics(&mut receiver, 1).await?.remove(0);
+    let provisional = codes(&first);
+    assert!(
+        provisional.iter().any(|code| code.contains("banDropTable")),
+        "{first:#?}"
+    );
+    let unused = |params: &PublishDiagnosticsParams| {
+        params
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("suppression has no effect"))
+    };
+    assert!(!unused(&first), "{first:#?}");
+
+    let timeout = Duration::from_secs(TIMEOUT_SECS.into());
+    assert!(start.elapsed() < timeout, "{:?}", start.elapsed());
+
+    let second = receive_diagnostics(&mut receiver, 1).await?.remove(0);
+    assert!(unused(&second), "{second:#?}");
+    let complete = codes(&second);
+    assert!(
+        provisional.iter().all(|code| complete.contains(code)),
+        "{provisional:?} {complete:?}"
+    );
+    // The probes go on, but publish nothing while the database stays down.
+    let third = tokio::time::timeout(
+        Duration::from_secs(1),
+        receive_diagnostics(&mut receiver, 1),
+    );
+    assert!(third.await.is_err());
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// While the catalog loads again after a schema change, the client keeps the findings that the
+/// database gave: every publish has them, and completions still know the tables.
+#[pgls_test_utils::db_test]
+async fn a_reload_of_the_catalog_takes_no_findings_away(test_db: PgPool) -> Result<()> {
+    test_db
+        .execute("create table public.users (id int, name text);")
+        .await?;
+    let (mut server, mut receiver, reader) = server_of_database(&test_db).await?;
+    server
+        .open_document("select  from public.users;\nselect unknown from public.users;\n")
+        .await?;
+    let loaded = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    receive_diagnostics(&mut receiver, loaded.diagnostics_published).await?;
+
+    assert!(offers_name(&mut server).await?);
+    // The columns that completions offer in the select list.
+    async fn offers_name(server: &mut Server) -> Result<bool> {
+        let completions = server
+            .get_completion(CompletionParams {
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+                context: None,
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier {
+                        uri: Server::uri("document.sql"),
+                    },
+                    position: Position::new(0, 7),
+                },
+            })
+            .await?;
+        let Some(CompletionResponse::List(completions)) = completions else {
+            bail!("expected a list, got {completions:?}");
+        };
+        Ok(completions.items.iter().any(|item| item.label == "name"))
+    }
+
+    for scope in ["connections", "all"] {
+        let before = server.wait_until_idle(IDLE_TIMEOUT).await?;
+        server
+            .request::<_, ()>(
+                "pgls/invalidate_snapshot",
+                "_invalidate",
+                serde_json::json!({ "scope": scope }),
+            )
+            .await?;
+        assert!(offers_name(&mut server).await?);
+
+        let after = server.wait_until_idle(IDLE_TIMEOUT).await?;
+        let count = after.diagnostics_published - before.diagnostics_published;
+        assert!((1..=2).contains(&count), "{count}");
+        for published in receive_diagnostics(&mut receiver, count).await? {
+            assert!(
+                published.diagnostics.iter().any(is_database_backed),
+                "{published:#?}"
+            );
+        }
+    }
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// While a changed schema takes long to load, here as it waits for the lock of a migration, answers
+/// come from the old one and say so: hover has a note, completions are incomplete, and nothing is
+/// published again. Once it's loaded, they are current.
+#[pgls_test_utils::db_test]
+async fn answers_from_an_old_schema_say_so(test_db: PgPool) -> Result<()> {
+    const NOTE: &str = "The schema changed and is loading again";
+    test_db
+        .execute("create table public.users (id int, name text);")
+        .await?;
+    let (mut server, mut receiver, reader) = server_of_database(&test_db).await?;
+    server
+        .open_document("select id from public.users;\n")
+        .await?;
+    let loaded = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    receive_diagnostics(&mut receiver, loaded.diagnostics_published).await?;
+
+    async fn hover(server: &mut Server) -> Result<String> {
+        let hover: Option<lsp::Hover> = server
+            .request(
+                "textDocument/hover",
+                "hover",
+                lsp::HoverParams {
+                    text_document_position_params: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier {
+                            uri: Server::uri("document.sql"),
+                        },
+                        position: Position::new(0, 7),
+                    },
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                },
+            )
+            .await?;
+        Ok(format!("{:?}", hover.context("expected a hover")?.contents))
+    }
+    async fn is_incomplete(server: &mut Server) -> Result<bool> {
+        let completions = server
+            .get_completion(CompletionParams {
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+                context: None,
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier {
+                        uri: Server::uri("document.sql"),
+                    },
+                    // In the name of the table, where the list isn't cut off at its limit.
+                    position: Position::new(0, 24),
+                },
+            })
+            .await?;
+        match completions {
+            Some(CompletionResponse::List(list)) => Ok(list.is_incomplete),
+            other => bail!("expected a list, got {other:?}"),
+        }
+    }
+    assert!(!hover(&mut server).await?.contains(NOTE));
+    assert!(!is_incomplete(&mut server).await?);
+
+    let mut locked = test_db.begin().await?;
+    locked
+        .execute("lock table pg_catalog.pg_description in access exclusive mode")
+        .await?;
+    server
+        .request::<_, ()>(
+            "pgls/invalidate_snapshot",
+            "_invalidate",
+            serde_json::json!({ "scope": "connections" }),
+        )
+        .await?;
+    let outdated = hover(&mut server).await?;
+    assert!(
+        outdated.contains(NOTE) && outdated.contains("users"),
+        "{outdated}"
+    );
+    assert!(is_incomplete(&mut server).await?);
+    locked.commit().await?;
+
+    let reloaded = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    assert_eq!(
+        reloaded.diagnostics_published - loaded.diagnostics_published,
+        1
+    );
+    assert!(!hover(&mut server).await?.contains(NOTE));
+    assert!(!is_incomplete(&mut server).await?);
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// A request that a user waits for, whose answer depends on the catalog.
+#[derive(Clone, Copy, Debug)]
+enum UserRequest {
+    Completion,
+    Hover,
+    CodeAction,
+}
+
+impl UserRequest {
+    const ALL: [Self; 3] = [Self::Completion, Self::Hover, Self::CodeAction];
+    const TEXT: &str = "select  from public.users;\nselect * from public.users;\n";
+
+    /// What the client shows for it in a document with [`Self::TEXT`], to compare two answers.
+    async fn answer(self, server: &mut Server) -> Result<String> {
+        let document = TextDocumentIdentifier {
+            uri: Server::uri("document.sql"),
+        };
+        let position = |line, character| TextDocumentPositionParams {
+            text_document: document.clone(),
+            position: Position::new(line, character),
+        };
+        let answer = match self {
+            Self::Completion => {
+                let params = CompletionParams {
+                    text_document_position: position(0, 7),
+                    context: None,
+                    partial_result_params: PartialResultParams::default(),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                };
+                serde_json::to_value(server.get_completion(params).await?)?
+            }
+            Self::Hover => {
+                let params = lsp::HoverParams {
+                    text_document_position_params: position(1, 23),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                };
+                let method = "textDocument/hover";
+                server
+                    .request(method, "hover", params)
+                    .await?
+                    .unwrap_or_default()
+            }
+            // To expand the `*` into the columns.
+            Self::CodeAction => {
+                let params = CodeActionParams {
+                    text_document: document.clone(),
+                    range: Range::new(Position::new(1, 7), Position::new(1, 7)),
+                    context: CodeActionContext::default(),
+                    partial_result_params: PartialResultParams::default(),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                };
+                let method = "textDocument/codeAction";
+                server
+                    .request(method, "action", params)
+                    .await?
+                    .unwrap_or_default()
+            }
+        };
+        Ok(serde_json::to_string_pretty::<serde_json::Value>(&answer)?)
+    }
+}
+
+/// When a user sends a request whose catalog isn't loaded.
+#[derive(Clone, Copy, Debug)]
+enum Cold {
+    /// So long after opening the first document.
+    Opened(Duration),
+    /// While the catalog takes longer to load than a request waits after a schema change.
+    SlowLoad,
+    /// After the server idled so long that it dropped the catalog.
+    Idle,
+    /// Once the database is back that was down when the document was opened, and the backoff
+    /// ended, before the server tried it again.
+    Restarted,
+    /// Right after a statement changed the schema.
+    SchemaChanged,
+}
+
+/// Whether the first answer to `request` is the one that a server gives that waits for the catalog:
+/// the answer once this server has nothing left to do.
+async fn is_answered_like_by_a_waiting_server(
+    test_db: &PgPool,
+    request: UserRequest,
+    cold: Cold,
+) -> Result<bool> {
+    const BACKOFF: Duration = Duration::from_secs(2);
+    let proxy = DatabaseProxy::start(test_db)?;
+    if !matches!(cold, Cold::Restarted) {
+        proxy.forward();
+    }
+    let clock = Clock::default();
+    let backoff = BackoffDurations {
+        initial: BACKOFF,
+        max: BACKOFF,
+    };
+    let workspace = Arc::new(WorkspaceServer::with_clock(backoff, clock.clone()));
+    let factory = ServerFactory::default().with_workspace(workspace);
+    let (mut server, _receiver, reader) =
+        server_of_database_at(factory, test_db, Some(proxy.port)).await?;
+    let mut migration = None;
+    if matches!(cold, Cold::SlowLoad) {
+        // The load waits for the lock of a migration.
+        let mut transaction = test_db.begin().await?;
+        transaction
+            .execute("lock table pg_catalog.pg_description in access exclusive mode")
+            .await?;
+        migration = Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            transaction.commit().await
+        }));
+    }
+    server.open_document(UserRequest::TEXT).await?;
+    match cold {
+        Cold::SlowLoad => {}
+        Cold::Opened(delay) => tokio::time::sleep(delay).await,
+        Cold::Idle => {
+            server.wait_until_idle(IDLE_TIMEOUT).await?;
+            clock.advance(Duration::from_secs(31 * 60));
+        }
+        Cold::Restarted => {
+            // The first load fails at once. The session tries it again after the real backoff.
+            tokio::time::sleep(BACKOFF / 4).await;
+            proxy.forward();
+            clock.advance(backoff.max);
+        }
+        Cold::SchemaChanged => {
+            server.wait_until_idle(IDLE_TIMEOUT).await?;
+            test_db
+                .execute("alter table public.users add column if not exists added int;")
+                .await?;
+            server
+                .request::<_, ()>(
+                    "pgls/invalidate_snapshot",
+                    "_invalidate",
+                    serde_json::json!({ "scope": "connections" }),
+                )
+                .await?;
+        }
+    }
+    let first = request.answer(&mut server).await?;
+    if let Some(migration) = migration {
+        assert!(migration.is_finished(), "the load didn't wait for the lock");
+        migration.await??;
+    }
+    server.wait_until_idle(IDLE_TIMEOUT).await?;
+    let settled = request.answer(&mut server).await?;
+    let expected = match cold {
+        Cold::SchemaChanged => "added",
+        _ => "name",
+    };
+    assert!(
+        settled.contains(expected),
+        "{request:?} {cold:?}: {settled}"
+    );
+
+    test_db
+        .execute("alter table public.users drop column if exists added;")
+        .await?;
+    server.shutdown().await?;
+    reader.abort();
+    Ok(first == settled)
+}
+
+/// The requests that a user waits for, and that nothing asks the client to send again, get the
+/// answer of a server that waits for the catalog, if it loads fast: not an empty or an old one.
+#[pgls_test_utils::db_test]
+async fn the_first_answers_are_those_of_a_server_that_waits(test_db: PgPool) -> Result<()> {
+    /// On a busy machine, a load can take longer than a request waits.
+    const ATTEMPTS_MAX: usize = 3;
+    test_db
+        .execute("create table public.users (id int, name text);")
+        .await?;
+    let opened = [0, 100, 200].map(|millis| Cold::Opened(Duration::from_millis(millis)));
+    let others = [
+        Cold::SlowLoad,
+        Cold::Idle,
+        Cold::Restarted,
+        Cold::SchemaChanged,
+    ];
+    let mut worse = Vec::new();
+    for cold in opened.into_iter().chain(others) {
+        for request in UserRequest::ALL {
+            let mut is_equal = false;
+            for _ in 0..ATTEMPTS_MAX {
+                is_equal = is_answered_like_by_a_waiting_server(&test_db, request, cold).await?;
+                if is_equal {
+                    break;
+                }
+            }
+            if !is_equal {
+                worse.push((request, cold));
+            }
+        }
+    }
+    assert!(
+        worse.is_empty(),
+        "worse than with a server that waits: {worse:?}"
+    );
+    Ok(())
+}
+
+/// A file system whose configuration file has the database configuration `db`.
+fn configured(db: PartialDatabaseConfiguration) -> MemoryFileSystem {
+    let mut configuration = PartialConfiguration::init();
+    configuration.merge_with(PartialConfiguration {
+        db: Some(db),
+        ..Default::default()
+    });
+    let path = Server::uri("postgres-language-server.jsonc")
+        .to_file_path()
+        .unwrap()
+        .into_owned();
+    let mut fs = MemoryFileSystem::default();
+    fs.insert(path, serde_json::to_string_pretty(&configuration).unwrap());
+    fs
+}
+
+/// A server of `test_db` with its notifications, initialized and configured.
+async fn server_of_database(
+    test_db: &PgPool,
+) -> Result<(
+    Server,
+    Receiver<ServerNotification>,
+    tokio::task::JoinHandle<Result<()>>,
+)> {
+    server_of_database_at(ServerFactory::default(), test_db, None).await
+}
+
+/// Like [`server_of_database`], with a server of `factory` that connects to `port` if it's given.
+async fn server_of_database_at(
+    factory: ServerFactory,
+    test_db: &PgPool,
+    port: Option<u16>,
+) -> Result<(
+    Server,
+    Receiver<ServerNotification>,
+    tokio::task::JoinHandle<Result<()>>,
+)> {
+    let database = test_db.connect_options().get_database().map(String::from);
+    let fs = configured(PartialDatabaseConfiguration {
+        database,
+        port,
+        ..Default::default()
+    });
+    let (service, client) = factory
+        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    server.initialize().await?;
+    server.initialized().await?;
+    server.load_configuration().await?;
+    Ok((server, receiver, reader))
+}
+
+/// The first load of the catalog refreshes a document at most once: a publish without the catalog
+/// and one with it, or only that one if the load was as fast as the run.
+#[pgls_test_utils::db_test]
+async fn the_catalog_refreshes_an_open_document_once(test_db: PgPool) -> Result<()> {
+    test_db
+        .execute("create table public.users (id int, name text);")
+        .await?;
+    let (mut server, mut receiver, reader) = server_of_database(&test_db).await?;
+
+    const DOCUMENTS: usize = 3;
+    for index in 0..DOCUMENTS {
+        server
+            .open_named_document(
+                "select unknown from public.users;\n",
+                Server::uri(&format!("{index}.sql")),
+                "sql",
+            )
+            .await?;
+    }
+    let idle = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    let published = receive_diagnostics(&mut receiver, idle.diagnostics_published).await?;
+    for index in 0..DOCUMENTS {
+        let uri = Server::uri(&format!("{index}.sql"));
+        let of_document: Vec<_> = published
+            .iter()
+            .filter(|params| params.uri == uri)
+            .collect();
+        assert!((1..=2).contains(&of_document.len()), "{of_document:#?}");
+        let last = of_document.last().unwrap();
+        assert!(last.diagnostics.iter().any(is_database_backed), "{last:#?}");
+    }
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// Two folders have databases of their own, and the one of the document opened first never answers:
+/// the other document gets the findings of its database long before that one times out.
+#[pgls_test_utils::db_test]
+async fn a_database_that_does_not_answer_holds_back_no_other(test_db: PgPool) -> Result<()> {
+    const TIMEOUT_SECS: u16 = 20;
+    let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let root = tempfile::tempdir()?;
+    let write_config = |directory: &str, db: PartialDatabaseConfiguration| -> Result<()> {
+        let configuration = PartialConfiguration {
+            db: Some(db),
+            ..Default::default()
+        };
+        let directory = root.path().join(directory);
+        std::fs::create_dir_all(&directory)?;
+        let content = serde_json::to_string(&configuration)?;
+        std::fs::write(directory.join(ConfigName::pgls_jsonc()), content)?;
+        Ok(())
+    };
+    std::fs::write(root.path().join(ConfigName::pgls_jsonc()), "{}")?;
+    write_config(
+        "hangs",
+        PartialDatabaseConfiguration {
+            host: Some("127.0.0.1".to_string()),
+            port: Some(silent.local_addr()?.port()),
+            conn_timeout_secs: Some(TIMEOUT_SECS),
+            ..Default::default()
+        },
+    )?;
+    write_config(
+        "answers",
+        PartialDatabaseConfiguration {
+            host: Some("127.0.0.1".to_string()),
+            database: test_db.connect_options().get_database().map(String::from),
+            ..Default::default()
+        },
+    )?;
+    let (service, client) = ServerFactory::default()
+        .create_with_fs(
+            None,
+            DynRef::Owned(Box::new(OsFileSystem::new(root.path().to_path_buf()))),
+        )
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    server
+        .initialize_with_root(Uri::from_file_path(root.path()).unwrap())
+        .await?;
+    server.initialized().await?;
+
+    let start = std::time::Instant::now();
+    let document = |path: &str| Uri::from_file_path(root.path().join(path)).unwrap();
+    let sql = "select not_a_column from pg_class;\n";
+    for path in ["hangs/a.sql", "hangs/b.sql", "answers/a.sql"] {
+        server
+            .open_named_document(sql, document(path), "sql")
+            .await?;
+    }
+    loop {
+        let found = wait_for_diagnostics_of(&mut receiver, &document("answers/a.sql")).await?;
+        if found.iter().any(is_database_backed) {
+            break;
+        }
+    }
+    let waited = start.elapsed();
+    assert!(
+        waited < std::time::Duration::from_secs(u64::from(TIMEOUT_SECS) / 2),
+        "the document waited {waited:?} for another database"
+    );
+
+    reader.abort();
+    Ok(())
+}
+
+/// Requests that wait for a database that doesn't answer hold back neither an edit nor its
+/// diagnostics, and one that the client cancels is answered at once.
+#[tokio::test]
+async fn requests_that_wait_hold_back_no_edit() -> Result<()> {
+    /// More than the messages that tower-lsp handles at once by default.
+    const REQUESTS: u64 = 8;
+    // Accepts connections, but never answers. The requests wait far longer than the test takes.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let fs = configured(PartialDatabaseConfiguration {
+        host: Some("127.0.0.1".to_string()),
+        port: Some(silent.local_addr()?.port()),
+        conn_timeout_secs: Some(30),
+        ..Default::default()
+    });
+    let connection = ServerFactory::default().create_with_fs(None, DynRef::Owned(Box::new(fs)));
+    let (mut client_write, server_read) = tokio::io::duplex(64 * 1024);
+    let (server_write, client_read) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(connection.accept(server_read, server_write));
+
+    async fn send(client: &mut tokio::io::DuplexStream, message: serde_json::Value) -> Result<()> {
+        let body = message.to_string();
+        let framed = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+        Ok(client.write_all(framed.as_bytes()).await?)
+    }
+    /// Reads messages until `is_expected` one, at most [`NOTIFICATION_TIMEOUT`].
+    async fn wait_for(
+        client: &mut BufReader<tokio::io::DuplexStream>,
+        is_expected: impl Fn(&serde_json::Value) -> bool,
+    ) -> Result<serde_json::Value> {
+        let read = async {
+            loop {
+                let (mut length, mut line) = (0, String::new());
+                while client.read_line(&mut line).await? > 0 && line != "\r\n" {
+                    if let Some(value) = line.strip_prefix("Content-Length: ") {
+                        length = value.trim().parse()?;
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; length];
+                client.read_exact(&mut body).await?;
+                let message = serde_json::from_slice(&body)?;
+                if is_expected(&message) {
+                    return anyhow::Ok(message);
+                }
+            }
+        };
+        tokio::time::timeout(NOTIFICATION_TIMEOUT, read)
+            .await
+            .context("the message didn't come")?
+    }
+    let mut client_read = BufReader::new(client_read);
+    let (root, uri) = (Server::uri(""), Server::uri("document.sql"));
+    let message =
+        |method: &str, params| json!({ "jsonrpc": "2.0", "method": method, "params": params });
+    let request = |id: u64, method: &str, params| json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+    let initialize = json!({ "rootUri": root, "capabilities": {} });
+    send(&mut client_write, request(0, "initialize", initialize)).await?;
+    wait_for(&mut client_read, |message| message["id"] == 0).await?;
+    send(&mut client_write, message("initialized", json!({}))).await?;
+    let document = |version: i32, text: &str| json!({ "uri": uri, "languageId": "sql", "version": version, "text": text });
+    let opened = json!({ "textDocument": document(1, "select 1;\n") });
+    send(&mut client_write, message("textDocument/didOpen", opened)).await?;
+    let is_checked = |version: i32| {
+        move |message: &serde_json::Value| {
+            message["method"] == "textDocument/publishDiagnostics"
+                && message["params"]["version"] == version
+        }
+    };
+    wait_for(&mut client_read, is_checked(1)).await?;
+
+    let position =
+        json!({ "textDocument": { "uri": uri }, "position": { "line": 0, "character": 3 } });
+    for id in 1..=REQUESTS {
+        let completion = request(id, "textDocument/completion", position.clone());
+        send(&mut client_write, completion).await?;
+    }
+    let changed = json!({
+        "textDocument": { "uri": uri, "version": 2 },
+        "contentChanges": [{ "text": "drop table t;\n" }],
+    });
+    send(
+        &mut client_write,
+        message("textDocument/didChange", changed),
+    )
+    .await?;
+    let checked = wait_for(&mut client_read, |message| {
+        // One that didn't read the old text yet gets an error.
+        assert!(message["result"].is_null(), "it didn't wait: {message}");
+        is_checked(2)(message)
+    })
+    .await?;
+    assert!(checked.to_string().contains("banDropTable"), "{checked}");
+
+    let last = REQUESTS + 1;
+    let completion = request(last, "textDocument/completion", position);
+    send(&mut client_write, completion).await?;
+    send(
+        &mut client_write,
+        message("$/cancelRequest", json!({ "id": last })),
+    )
+    .await?;
+    let cancelled = wait_for(&mut client_read, |message| message["id"] == last).await?;
+    assert_eq!(cancelled["error"]["code"], -32800, "{cancelled}");
+
+    // Resets the connections, so that the load ends, which the runtime waits for.
+    drop(silent);
+    server.abort();
     Ok(())
 }
 
