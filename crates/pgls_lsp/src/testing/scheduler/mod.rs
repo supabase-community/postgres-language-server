@@ -74,7 +74,9 @@ use super::simulation::{
 };
 use crate::documents::Document;
 use crate::session::{DebounceDurations, document_path};
-use crate::session_state::{Analyse, Effect, Event, Found, SessionState, Write};
+use crate::session_state::{
+    Analyse, Effect, Event, Found, PROBES_IN_FLIGHT_MAX, SessionState, Write,
+};
 
 /// The version of every open, so that a reopen repeats a version (#1008).
 const OPEN_VERSION: i32 = 1;
@@ -158,8 +160,8 @@ enum Choice {
     AdvanceTo,
     /// The database comes back.
     DatabaseUp,
-    /// The probe in flight finds the database reachable or not.
-    Probed,
+    /// A probe in flight finds its database reachable or not.
+    Probed(usize),
     /// A request reads the workspace with its snapshot's generation, and converts what it read.
     Read(usize),
     /// The client, the configuration, the database or the clock of [`faults`] do something.
@@ -358,7 +360,7 @@ impl Workspaces {
         let write = |write: Write| Self::write(workspace, *project_key, write);
         if self.faults.is_some() {
             // Loads the catalog, so that the run finds it.
-            let _ = Self::probe_with(workspace, *project_key, &self.uris[doc]);
+            let _ = Self::probe_with(workspace, *project_key, 0, &self.uris[doc]);
         }
         core.step(
             Duration::ZERO,
@@ -422,10 +424,9 @@ struct World {
     /// Whether a run didn't find the database since the last probe, which then doesn't find it
     /// either.
     backoff: bool,
-    /// Whether a probe is in flight.
-    probing: bool,
-    /// The document whose database the probe in flight checks.
-    probe: Option<Uri>,
+    /// The probes in flight, the documents whose databases they check, and with [`faults`] which
+    /// database that is.
+    probes: Vec<(usize, Uri, Option<usize>)>,
     /// Whether a probe finds the database as soon as it starts: when the database can't go
     /// down, the order of the probes only multiplies the states.
     probes_at_once: bool,
@@ -472,8 +473,7 @@ impl World {
             now: Duration::ZERO,
             database: true,
             backoff: false,
-            probing: false,
-            probe: None,
+            probes: Vec::new(),
             probes_at_once: false,
             unrefreshed: vec![false; documents],
             ran_without: vec![false; documents],
@@ -546,7 +546,7 @@ impl World {
                 .hash(&mut state);
         }
         (self.linter, self.configured).hash(&mut state);
-        (self.database, self.backoff, self.probing).hash(&mut state);
+        (self.database, self.backoff, &self.probes).hash(&mut state);
         let ran_without = (&self.ran_without, &self.provisional);
         let checked_without = (&self.unrefreshed, ran_without, &self.answered_without);
         (checked_without, self.probed).hash(&mut state);
@@ -582,9 +582,10 @@ impl World {
             ),
             Event::Sent => "sent".to_string(),
             Event::Probed {
+                probe,
                 reachable,
                 retry_after,
-            } => format!("probed reachable {reachable} retry {retry_after:?}"),
+            } => format!("probe {probe} found reachable {reachable} retry {retry_after:?}"),
             Event::AnsweredWithoutDatabase { uri } => {
                 format!("answered without the database {}", doc(uri))
             }
@@ -610,9 +611,7 @@ impl World {
         if self.core.next_deadline().is_some() {
             choices.push(Choice::AdvanceTo);
         }
-        if self.probing {
-            choices.push(Choice::Probed);
-        }
+        choices.extend((0..self.probes.len()).map(Choice::Probed));
         for (index, request) in self.requests.iter().enumerate() {
             let Some(request) = request else {
                 continue;
@@ -792,9 +791,9 @@ impl World {
                 self.step(Event::Timer, workspaces);
             }
             Choice::DatabaseUp => self.database = true,
-            Choice::Probed if workspaces.faults.is_some() => {
-                let uri = self.start_probe();
-                let probed = workspaces.probe(&uri);
+            Choice::Probed(index) if workspaces.faults.is_some() => {
+                let (probe, uri, _) = self.probes.remove(index);
+                let probed = workspaces.probe(probe, &uri);
                 self.probed_with(&uri, probed, workspaces);
             }
             Choice::Read(index) if workspaces.faults.is_some() => {
@@ -805,10 +804,11 @@ impl World {
                 }
             }
             Choice::Act(act) => self.act_with_faults(act, workspaces),
-            Choice::Probed => {
-                let uri = self.start_probe();
+            Choice::Probed(index) => {
+                let (probe, uri, _) = self.probes.remove(index);
                 let reachable = self.database && !std::mem::take(&mut self.backoff);
                 let probed = Event::Probed {
+                    probe,
                     reachable,
                     retry_after: None,
                 };
@@ -952,7 +952,9 @@ impl World {
                     Effect::Send { uri, version, .. } => {
                         format!("send {version:?} of {}", workspaces.doc(uri))
                     }
-                    Effect::Probe { uri } => format!("probe {}", workspaces.doc(uri)),
+                    Effect::Probe { probe, uri } => {
+                        format!("probe {probe} of {}", workspaces.doc(uri))
+                    }
                     Effect::RefreshEditorFeatures => "refresh features".to_string(),
                 })
                 .collect();
@@ -989,17 +991,25 @@ impl World {
                         diagnostics,
                     });
                 }
-                Effect::Probe { uri } => {
-                    assert!(!self.probing, "a probe started while another was in flight");
-                    self.probing = true;
-                    self.probe = Some(uri);
+                Effect::Probe { probe, uri } => {
+                    assert!(
+                        self.probes.iter().all(|(id, ..)| *id != probe),
+                        "two probes in flight have the same number"
+                    );
+                    let doc = workspaces.doc(&uri);
+                    let faults = workspaces.faults.as_ref();
+                    let database = faults.and_then(|faults| faults.database_of(doc));
+                    self.probes.push((probe, uri, database));
+                    assert!(self.probes.len() <= PROBES_IN_FLIGHT_MAX);
                 }
                 Effect::RefreshEditorFeatures => self.answered_without.fill(false),
             }
         }
-        if self.probing && self.probes_at_once {
-            let uri = self.start_probe();
+        if self.probes_at_once
+            && let Some((probe, uri, _)) = self.probes.pop()
+        {
             let probed = Event::Probed {
+                probe,
                 reachable: true,
                 retry_after: None,
             };
@@ -1058,7 +1068,7 @@ impl World {
             && self.runs.is_empty()
             && self.in_flight.is_empty()
             && self.core.next_deadline().is_none()
-            && !self.probing
+            && self.probes.is_empty()
             && self.requests.iter().all(Option::is_none)
     }
 

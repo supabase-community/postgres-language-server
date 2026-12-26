@@ -12,6 +12,15 @@ pub(crate) struct ConnectionKey {
 }
 
 impl ConnectionKey {
+    /// Tells the database of `settings` apart from others, `None` if they use none.
+    pub(crate) fn id(settings: &DatabaseSettings) -> Option<u64> {
+        settings.enable_connection.then(|| {
+            let mut hasher = DefaultHasher::new();
+            Self::from(settings).hash(&mut hasher);
+            hasher.finish()
+        })
+    }
+
     /// Fingerprints the connection parameters of `settings` that the key does not cover, so that
     /// a change to one of them replaces the pools and ends the backoffs of the connection instead
     /// of being silently ignored. Hashing keeps the credentials out of the state, and therefore
