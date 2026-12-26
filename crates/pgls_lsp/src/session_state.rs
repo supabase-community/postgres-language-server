@@ -1718,7 +1718,7 @@ mod tests {
                                 found: Found {
                                     diagnostics: Some(Vec::new()),
                                     without_database: !up,
-                                    provisional: false,
+                                    ..Found::default()
                                 },
                             }
                         }
