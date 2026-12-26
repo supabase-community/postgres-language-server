@@ -52,9 +52,7 @@ pub(crate) fn on_hover(
             // Hover loads the schema of the database, which fails either because the database
             // can't be reached or because one of its queries fails, e.g. for a missing permission.
             WorkspaceError::DatabaseConnectionError(error) => {
-                let value = if error.is_loading() {
-                    error.message().to_string()
-                } else if error.is_connection_failure() {
+                let value = if error.is_connection_failure() {
                     format!("Cannot connect to the database: {}", error.message())
                 } else {
                     format!("Cannot load the database schema: {}", error.message())

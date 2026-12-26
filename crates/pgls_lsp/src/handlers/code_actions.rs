@@ -58,26 +58,23 @@ pub(crate) fn pull_actions(
         .then(|| fixed_file(session, doc, path.clone()))
         .transpose()?
         .flatten();
-    let actions = if requested
-        .is_some_and(|kinds| kinds.iter().all(|kind| covers(kind, FIX_ALL_KIND)))
-    {
-        None
-    } else {
-        let cursor_position = get_cursor_position(session, doc, params.range.start)?;
-        let pull = CodeActionsParams {
-            project_key,
-            path,
-            cursor_position,
-            only: vec![],
-            skip: vec![],
-            generation: doc.generation,
+    let actions =
+        if requested.is_some_and(|kinds| kinds.iter().all(|kind| covers(kind, FIX_ALL_KIND))) {
+            None
+        } else {
+            let cursor_position = get_cursor_position(session, doc, params.range.start)?;
+            let pull = CodeActionsParams {
+                project_key,
+                path,
+                cursor_position,
+                only: vec![],
+                skip: vec![],
+                generation: doc.generation,
+            };
+            Some(catalog_wait::unless_outdated(|| {
+                session.workspace.pull_code_actions(pull)
+            })?)
         };
-        let pulled = catalog_wait::unless_outdated(|| session.workspace.pull_code_actions(pull))?;
-        if pulled.provisional {
-            session.load_catalog(&params.text_document.uri);
-        }
-        Some(pulled)
-    };
     Ok(PulledActions {
         params,
         fixed,

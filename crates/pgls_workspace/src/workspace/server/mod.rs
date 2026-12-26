@@ -1,11 +1,6 @@
 #[cfg(feature = "db")]
 use std::{collections::HashSet, path::PathBuf, time::Instant};
-use std::{
-    panic::RefUnwindSafe,
-    path::Path,
-    sync::{Arc, LazyLock},
-    time::Duration,
-};
+use std::{panic::RefUnwindSafe, path::Path, sync::Arc, time::Duration};
 
 #[cfg(feature = "db")]
 use crate::catalog_wait::CatalogWait;
@@ -926,8 +921,7 @@ impl WorkspaceServer {
     }
 
     /// The refactors offered at `position`: expanding a `*` into its columns. `settings` are the
-    /// ones of the file. The second value is whether there may be more once the catalog that is
-    /// loading is there.
+    /// ones of the file.
     fn refactor_code_actions(
         &self,
         project_key: ProjectKey,
@@ -936,25 +930,22 @@ impl WorkspaceServer {
         doc: &Document,
         position: TextSize,
         now: Duration,
-    ) -> (Vec<CodeAction>, bool) {
+    ) -> Vec<CodeAction> {
         // Code actions are requested whenever the cursor moves, so don't resolve the file unless
         // the cursor is on a `*` of a select list.
         let content = doc.get_document_content();
         if !code_actions::expand_star::is_at_star(content, position) {
-            return (Vec::new(), false);
+            return Vec::new();
         }
 
         // Not with the catalog from before a schema change: the edit would miss a new column.
-        let snapshot = match self.request_catalog(settings, now, false) {
-            Ok(Some(snapshot)) => snapshot,
-            Ok(None) => return (Vec::new(), false),
-            Err(error) => return (Vec::new(), Self::is_catalog_loading(&error)),
+        let Some(snapshot) = self.request_catalog(settings, now, false).ok().flatten() else {
+            return Vec::new();
         };
         let request = self.editor_request(project_key, path, settings, snapshot, doc);
-        let actions = self.references_at(&request, doc, position, |stmt, reference| {
+        self.references_at(&request, doc, position, |stmt, reference| {
             code_actions::expand_star::expand_star_action(reference, stmt, content)
-        });
-        (actions, false)
+        })
     }
 
     /// Check whether a file is a configuration file
@@ -963,13 +954,6 @@ impl WorkspaceServer {
             .and_then(|s| s.to_str())
             .is_some_and(|file_name| ConfigName::file_names().contains(&file_name))
     }
-}
-
-/// The catalog of a request that doesn't wait for the one of the database: always the same, so
-/// that the caches of the documents know it again.
-fn empty_snapshot() -> Arc<Snapshot> {
-    static EMPTY: LazyLock<Arc<Snapshot>> = LazyLock::new(Arc::default);
-    Arc::clone(&EMPTY)
 }
 
 /// Check whether a file is a migration up to `migrations.after`. Both versions are read in the
@@ -1159,7 +1143,6 @@ impl Workspace for WorkspaceServer {
         };
 
         let mut actions = Vec::new();
-        let mut provisional = false;
         if let Some(settings) = &settings {
             // Editors request code actions whenever the cursor moves. Without a rule selection,
             // this is the analysis that the diagnostics of the last edit cached.
@@ -1171,7 +1154,6 @@ impl Workspace for WorkspaceServer {
                 doc,
                 &AnalysisRequest::all(&params.only, &params.skip, &should_stop, now),
             ) {
-                provisional = analysis.is_provisional();
                 // Only the diagnostics at the cursor, before the suppressions look at them.
                 let suppressions = analysis.suppressions(doc);
                 actions.extend(code_actions::lint::lint_actions(
@@ -1189,16 +1171,14 @@ impl Workspace for WorkspaceServer {
                 ));
             }
         }
-        let (refactors, without_catalog) = self.refactor_code_actions(
+        actions.extend(self.refactor_code_actions(
             params.project_key,
             &params.path,
             settings.as_deref(),
             doc,
             params.cursor_position,
             now,
-        );
-        provisional |= without_catalog;
-        actions.extend(refactors);
+        ));
         actions.extend(code_actions::execute_statement::execute_statement_actions(
             doc,
             params.cursor_position,
@@ -1220,10 +1200,7 @@ impl Workspace for WorkspaceServer {
         ));
 
         self.charge_document_caches(&params.path, doc);
-        Ok(CodeActionsResult {
-            actions,
-            provisional,
-        })
+        Ok(CodeActionsResult { actions })
     }
 
     #[ignored_path(project=params.project_key, path=&params.path)]
@@ -1909,16 +1886,9 @@ impl Workspace for WorkspaceServer {
             .settings_for(params.project_key, params.path.as_path())
             .map(|settings| settings.settings());
 
-        let (snapshot, provisional) = match self.request_catalog(settings, self.now(), false) {
-            // The catalog from before a schema change, or else the keywords and what the file
-            // creates, which don't need the database.
-            Err(error) if Self::is_catalog_loading(&error) => {
-                let outdated = settings.and_then(|settings| self.outdated_catalog(settings));
-                (Some(outdated.unwrap_or_else(empty_snapshot)), true)
-            }
-            snapshot => (snapshot?, false),
-        };
-        let Some(snapshot) = snapshot else {
+        let Some((snapshot, provisional)) =
+            self.request_catalog_or_outdated(settings, self.now(), false)?
+        else {
             tracing::debug!(
                 "No database connection or schema file available. Skipping completions."
             );

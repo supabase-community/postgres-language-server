@@ -454,10 +454,6 @@ export interface CodeActionsParams {
 }
 export interface CodeActionsResult {
   actions: CodeAction[];
-  /**
-   * Whether the catalog of the database is still loading, so that the actions that need it are missing, see [`crate::catalog_wait`].
-   */
-  provisional: boolean;
 }
 export interface CodeAction {
   disabled_reason?: string;
@@ -576,7 +572,7 @@ export interface GetCompletionsParams {
 export interface CompletionsResult {
   items: CompletionItem[];
   /**
-   * Whether the catalog of the database is still loading, so that the items are those from before a schema change, or only the keywords and what the file itself creates, see [`crate::catalog_wait`].
+   * Whether these are from the catalog from before a schema change, because the new one is still loading, see [`crate::catalog_wait`].
    */
   provisional: boolean;
 }

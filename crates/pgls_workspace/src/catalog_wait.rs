@@ -61,7 +61,7 @@ pub fn without_waiting<T>(f: impl FnOnce() -> T) -> T {
 
 /// Runs `f` on this thread so that the requests it makes wait for the first load of a catalog, but
 /// answer with the one from before a schema change if the new one takes long. Such an answer is
-/// provisional, and the caller has to load the new one.
+/// provisional. The caller has to see to it that the new one is loaded.
 pub fn unless_outdated<T>(f: impl FnOnce() -> T) -> T {
     with(CatalogWait::UnlessOutdated, f)
 }
