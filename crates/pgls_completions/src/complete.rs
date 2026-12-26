@@ -91,8 +91,10 @@ mod tests {
     use pgls_text_size::TextRange;
     use sqlx::{Executor, PgPool};
 
+    use pgls_treesitter::{TreeSitterContextParams, context::TreesitterContext};
+
     use crate::{
-        CompletionItemKind, complete,
+        CompletionItemKind, CompletionParams, complete,
         test_helper::{get_test_deps, get_test_params},
     };
 
@@ -184,5 +186,92 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// At every position of random text with characters of 1 to 4 bytes, an edit is on character
+    /// boundaries. Right after a name and before a token it replaces the name, and nothing after
+    /// the cursor.
+    #[test]
+    fn completes_in_random_text() {
+        const TEXTS: usize = 150;
+        const PIECES: &[&str] = &[
+            "é", "数", "😀", "größe", "日本", "a1", "au", "us", " ", " ", " ", "\n", ".", ".", ".", "[1]",
+            "\"é\"", "\"a 😀\"", "'€'", "+", "->", "::", "*", ",", "(", ")", ";", "-- 😀\n", "auth",
+            "users", "select ", "from ", "where ", "join ", "and ", "update ", "set ",
+        ];
+        let mut snapshot: pgls_catalog::Snapshot = serde_json::from_str(
+            &pgls_postgres_regress::version(18)
+                .expect("the fixtures of the version")
+                .catalog_json(),
+        )
+        .expect("a catalog");
+        // Names that match what is typed, with characters of several bytes.
+        snapshot.functions.truncate(50);
+        for (table, name) in snapshot.tables.iter_mut().zip(["é1", "数2", "😀3", "auth4", "users5"]) {
+            table.name = name.to_owned();
+        }
+
+        // splitmix64
+        let mut state: u64 = 3;
+        let mut random = |end: usize| {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            usize::try_from((z ^ (z >> 31)) % end as u64).expect("small")
+        };
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
+            .expect("the SQL grammar");
+        let (mut edits, mut words) = (0, 0);
+        for _ in 0..TEXTS {
+            let mut text = String::from(["select ", "select a from ", ""][random(3)]);
+            for _ in 0..1 + random(10) {
+                text.push_str(PIECES[random(PIECES.len())]);
+            }
+            let tree = parser.parse(&text, None).expect("a tree");
+            for (cursor, _) in text.char_indices().chain([(text.len(), ' ')]) {
+                let position = u32::try_from(cursor).expect("short").into();
+                let ctx = TreesitterContext::to_complete(TreeSitterContextParams {
+                    position,
+                    text: &text,
+                    tree: &tree,
+                    server_version_num: None,
+                });
+                // Not where the text gets a token at the cursor before it is completed.
+                let before_dot = ctx.completes_qualifier() && !text[..cursor].contains('"');
+                let items = complete(CompletionParams {
+                    position,
+                    schema: &snapshot,
+                    catalog: None,
+                    search_path: &[],
+                    text: text.clone(),
+                    tree: &tree,
+                    function: None,
+                    plpgsql_slot: None,
+                });
+                for item in items {
+                    let Some(edit) = item.completion_text else {
+                        continue;
+                    };
+                    let range = std::ops::Range::<usize>::from(edit.range);
+                    assert!(
+                        text.get(range.clone()).is_some() || range.start >= text.len(),
+                        "{range:?} at {cursor} in {text:?}"
+                    );
+                    edits += 1;
+                    if before_dot {
+                        let word = text[..cursor]
+                            .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+                            .next()
+                            .expect("a word");
+                        assert_eq!(text[range].to_owned(), word, "at {cursor} in {text:?}");
+                        words += 1;
+                    }
+                }
+            }
+        }
+        assert!(edits > 1_000 && words > 100, "{edits} edits, {words} of words");
     }
 }
