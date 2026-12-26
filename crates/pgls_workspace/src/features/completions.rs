@@ -27,8 +27,8 @@ pub struct GetCompletionsParams {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CompletionsResult {
     pub(crate) items: Vec<CompletionItem>,
-    /// Whether the catalog of the database is still loading, so that the items are those
-    /// from before a schema change, or only the keywords and what the file itself creates, see [`crate::catalog_wait`].
+    /// Whether these are from the catalog from before a schema change, because the new one is
+    /// still loading, see [`crate::catalog_wait`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub provisional: bool,
 }

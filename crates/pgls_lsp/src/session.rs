@@ -1276,6 +1276,15 @@ impl Session {
     }
 }
 
+/// The most messages that wait for the task of the [`SessionState`], see [`Session::send`].
+///
+/// The sender can't wait for a place, so what limits the queue is who sends. A handler of a client's
+/// message sends at most two and is done once the task handled them ([`Session::handle`]), and
+/// tower-lsp stops reading at 100 handlers that wait for a place among those that run
+/// ([`crate::server::MESSAGES_CONCURRENT_MAX`]). That's about 270. A run, a publish and a probe send
+/// one each when they are done. More than this means that a sender doesn't wait, and is logged.
+pub(crate) const EVENTS_QUEUED_MAX: usize = 512;
+
 /// A message to the task that owns the [`SessionState`].
 pub(crate) enum CoreMessage {
     Event(Event),

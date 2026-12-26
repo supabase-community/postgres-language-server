@@ -36,6 +36,8 @@ pub(crate) fn pull_completions(
     };
     match catalog_wait::unless_outdated(|| session.workspace.get_completions(params)) {
         Ok(result) => {
+            // The refresh after a schema change loads the new catalog, but not if the client cancelled
+            // the statement.
             if result.provisional {
                 session.load_catalog(&url);
             }
