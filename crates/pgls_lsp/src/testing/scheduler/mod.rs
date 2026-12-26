@@ -160,6 +160,8 @@ enum Choice {
     DatabaseUp,
     /// The probe in flight finds the database reachable or not.
     Probed,
+    /// The look at the schema in flight answers.
+    SchemaChecked,
     /// A request reads the workspace with its snapshot's generation, and converts what it read.
     Read(usize),
     /// The client, the configuration, the database or the clock of [`faults`] do something.
@@ -388,7 +390,9 @@ impl Workspaces {
                 Effect::Send { diagnostics, .. } => {
                     published = Some(ClientDocument::sorted(&diagnostics));
                 }
-                Effect::Probe { .. } | Effect::RefreshEditorFeatures => {}
+                Effect::Probe { .. }
+                | Effect::CheckSchema { .. }
+                | Effect::RefreshEditorFeatures => {}
             }
         }
         let diagnostics = published.expect("a fresh session publishes");
@@ -426,6 +430,8 @@ struct World {
     probing: bool,
     /// The document whose database the probe in flight checks.
     probe: Option<Uri>,
+    /// The document of the look at the schema in flight.
+    checking: Option<Uri>,
     /// Whether a probe finds the database as soon as it starts: when the database can't go
     /// down, the order of the probes only multiplies the states.
     probes_at_once: bool,
@@ -474,6 +480,7 @@ impl World {
             backoff: false,
             probing: false,
             probe: None,
+            checking: None,
             probes_at_once: false,
             unrefreshed: vec![false; documents],
             ran_without: vec![false; documents],
@@ -547,6 +554,7 @@ impl World {
         }
         (self.linter, self.configured).hash(&mut state);
         (self.database, self.backoff, self.probing).hash(&mut state);
+        self.checking.hash(&mut state);
         let ran_without = (&self.ran_without, &self.provisional);
         let checked_without = (&self.unrefreshed, ran_without, &self.answered_without);
         (checked_without, self.probed).hash(&mut state);
@@ -574,17 +582,23 @@ impl World {
             Event::DidClose { uri } => format!("close {}", doc(uri)),
             Event::Timer => "timer".to_string(),
             Event::Refresh => "refresh".to_string(),
-            Event::Analysed { slot, run, found } => format!(
-                "run {run} in slot {slot} found {:?} without database {} provisional {}",
-                found.diagnostics.as_ref().map(Vec::len),
-                found.without_database,
-                found.provisional
-            ),
+            Event::Analysed { slot, run, found } => {
+                format!(
+                    "run {run} in slot {slot} found {:?} without database {} provisional {}",
+                    found.diagnostics.as_ref().map(Vec::len),
+                    found.without_database,
+                    found.provisional
+                ) + &format!(" catalog {:?}", found.catalog)
+            }
             Event::Sent => "sent".to_string(),
             Event::Probed {
                 reachable,
                 retry_after,
             } => format!("probed reachable {reachable} retry {retry_after:?}"),
+            Event::SchemaChecked {
+                catalog,
+                retry_after,
+            } => format!("schema checked {catalog:?} retry {retry_after:?}"),
             Event::AnsweredWithoutDatabase { uri } => {
                 format!("answered without the database {}", doc(uri))
             }
@@ -612,6 +626,9 @@ impl World {
         }
         if self.probing {
             choices.push(Choice::Probed);
+        }
+        if self.checking.is_some() {
+            choices.push(Choice::SchemaChecked);
         }
         for (index, request) in self.requests.iter().enumerate() {
             let Some(request) = request else {
@@ -797,6 +814,11 @@ impl World {
                 let probed = workspaces.probe(&uri);
                 self.probed_with(&uri, probed, workspaces);
             }
+            Choice::SchemaChecked => {
+                let uri = self.checking.take().unwrap();
+                let checked = workspaces.check_schema(&uri);
+                self.step(checked, workspaces);
+            }
             Choice::Read(index) if workspaces.faults.is_some() => {
                 let request = self.requests[index].take().unwrap();
                 if self.start_read(&request) {
@@ -953,6 +975,9 @@ impl World {
                         format!("send {version:?} of {}", workspaces.doc(uri))
                     }
                     Effect::Probe { uri } => format!("probe {}", workspaces.doc(uri)),
+                    Effect::CheckSchema { uri } => {
+                        format!("check the schema of {}", workspaces.doc(uri))
+                    }
                     Effect::RefreshEditorFeatures => "refresh features".to_string(),
                 })
                 .collect();
@@ -993,6 +1018,13 @@ impl World {
                     assert!(!self.probing, "a probe started while another was in flight");
                     self.probing = true;
                     self.probe = Some(uri);
+                }
+                Effect::CheckSchema { uri } => {
+                    let other = self.checking.replace(uri);
+                    assert!(
+                        other.is_none(),
+                        "a look at the schema started while another was in flight"
+                    );
                 }
                 Effect::RefreshEditorFeatures => self.answered_without.fill(false),
             }
@@ -1059,6 +1091,7 @@ impl World {
             && self.in_flight.is_empty()
             && self.core.next_deadline().is_none()
             && !self.probing
+            && self.checking.is_none()
             && self.requests.iter().all(Option::is_none)
     }
 

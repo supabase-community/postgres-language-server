@@ -8,7 +8,7 @@ use super::code::Code;
 use crate::{Behavior, OperatorKind};
 
 /// An operator present in pg_operator.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PostgresOperator {
     pub oid: i64,

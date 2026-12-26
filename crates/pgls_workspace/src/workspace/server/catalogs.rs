@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "db")]
+use pgls_catalog::CatalogMark;
 use pgls_catalog::Snapshot;
 
 #[cfg(feature = "db")]
@@ -27,6 +29,27 @@ const CATALOG_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// use.
 #[cfg(feature = "db")]
 pub(super) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// How many times as long as the queries of a look for schema changes took the next one waits. With
+/// 40 ms for 5,000 tables, that's less than a second.
+#[cfg(feature = "db")]
+const CHECK_PAUSE_FACTOR: u32 = 10;
+
+/// How many times as long as a load after a schema change took the next look waits, from the second
+/// one in a row on: two migrations shortly after each other are both noticed at once, and all
+/// loads take at most a tenth of the time.
+#[cfg(feature = "db")]
+const RELOAD_PAUSE_FACTOR: u32 = 20;
+
+/// The longest pause after a look that loaded the catalog again, see [`ChangeCheck::pause`]. In a
+/// database whose schema changes all the time, e.g. one that tests use, the editor then shows
+/// a new schema up to five minutes late, and loads take far less than a hundredth of the time.
+#[cfg(feature = "db")]
+const CHECK_PAUSE_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// When a look for schema changes that found another one running is tried again.
+#[cfg(feature = "db")]
+const CHECK_RUNNING_RETRY: Duration = Duration::from_secs(1);
 
 /// The catalogs of the database connections and their health, part of the core, see
 /// [`super::state::WorkspaceState::step`]. Plain data: the shell loads the catalogs and holds the
@@ -69,6 +92,38 @@ pub(super) enum CatalogError {
     Unavailable,
 }
 
+/// A catalog that was loaded, and the state of the database's catalogs before the load, to tell
+/// whether they changed since. `None` if the server doesn't tell it.
+#[cfg(feature = "db")]
+#[derive(Clone, Debug)]
+pub(super) struct LoadedCatalog {
+    pub(super) catalog: Arc<Snapshot>,
+    pub(super) mark: Option<CatalogMark>,
+}
+
+#[cfg(all(test, feature = "db"))]
+impl From<Arc<Snapshot>> for LoadedCatalog {
+    fn from(catalog: Arc<Snapshot>) -> Self {
+        Self {
+            catalog,
+            mark: Some(CatalogMark::default()),
+        }
+    }
+}
+
+/// What a look for changes of the schema found, see [`super::database::Database::check_catalog`].
+#[cfg(feature = "db")]
+#[derive(Debug)]
+pub(super) enum CatalogChange {
+    /// Nothing changed up to the mark.
+    None(CatalogMark),
+    /// Something was written that doesn't change the snapshot.
+    SameSchema(Option<CatalogMark>),
+    Reloaded(LoadedCatalog),
+    /// The database didn't answer or refused the query.
+    Unknown,
+}
+
 /// The catalog of a connection as a request sees it.
 #[cfg(feature = "db")]
 #[derive(Debug)]
@@ -95,6 +150,50 @@ struct Connection {
     /// When a request last used the connection, while the shell may hold its pools. They are
     /// dropped [`POOL_IDLE_TIMEOUT`] after it.
     used_at: Option<Duration>,
+    changes: ChangeCheck,
+}
+
+/// The looks whether the schema of a connection changed outside of the language server, e.g. by a
+/// migration. The loaded catalog stays in use during a look and the load after it.
+#[cfg(feature = "db")]
+#[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
+struct ChangeCheck {
+    /// The revision of the catalog that a look in flight checks.
+    running: Option<u64>,
+    /// When the next look may start.
+    next_at: Duration,
+    /// How many looks loaded the catalog again without a rest between them: a look that finds
+    /// nothing ends that, once [`RELOAD_PAUSE_FACTOR`] times the last load has passed.
+    loads: u32,
+    /// When that has passed.
+    rested_at: Duration,
+    /// The backoff after the last look, if that failed. The failure doesn't make the connection
+    /// [`Health::Failing`]: requests go on with the catalog, which they'd lose by that.
+    failed: Option<Backoff>,
+}
+
+#[cfg(feature = "db")]
+impl ChangeCheck {
+    /// How long the next look waits after one that loaded the catalog again, which `took` that
+    /// long: not at all after the first load, then [`RELOAD_PAUSE_FACTOR`] times as long, and
+    /// twice as long after each further one, up to [`CHECK_PAUSE_MAX`].
+    fn pause_after_load(&self, took: Duration) -> Duration {
+        let Some(doublings) = self.loads.checked_sub(2) else {
+            return Duration::ZERO;
+        };
+        let shortest = took.saturating_mul(RELOAD_PAUSE_FACTOR);
+        let max = CHECK_PAUSE_MAX.max(shortest);
+        let doubled = 1_u32.checked_shl(doublings).unwrap_or(u32::MAX);
+        let pause = shortest.saturating_mul(doubled);
+        if pause > max {
+            tracing::info!(
+                "The schema changed at {} looks in a row. Looking again in {max:?}",
+                self.loads
+            );
+        }
+        pause.min(max)
+    }
 }
 
 /// The catalog from before a schema change.
@@ -135,7 +234,7 @@ enum Catalog {
         failed: Option<Failure>,
     },
     Loaded {
-        catalog: Arc<Snapshot>,
+        loaded: LoadedCatalog,
         used_at: Duration,
     },
     /// Its queries failed with the settings of `fingerprint`, see [`CatalogError::Query`].
@@ -203,9 +302,9 @@ impl Connection {
         if let Some(outdated) = &mut self.outdated {
             outdated.since = now;
         }
-        if let Catalog::Loaded { catalog, .. } = &self.catalog {
+        if let Catalog::Loaded { loaded, .. } = &self.catalog {
             self.outdated = self.used_at.is_some().then(|| Outdated {
-                catalog: Arc::clone(catalog),
+                catalog: Arc::clone(&loaded.catalog),
                 since: now,
             });
         }
@@ -302,10 +401,10 @@ impl Catalogs {
         }
 
         let failed = match std::mem::take(&mut connection.catalog) {
-            Catalog::Loaded { catalog, used_at } => {
+            Catalog::Loaded { loaded, used_at } => {
                 // A request that came in earlier may use it after a later one.
                 connection.catalog = Catalog::Loaded {
-                    catalog,
+                    loaded,
                     used_at: used_at.max(now),
                 };
                 return;
@@ -359,7 +458,7 @@ impl Catalogs {
         now: Duration,
         key: &ConnectionKey,
         load: LoadId,
-        result: Result<Arc<Snapshot>, CatalogError>,
+        result: Result<LoadedCatalog, CatalogError>,
     ) {
         let Some(connection) = self
             .connections
@@ -383,8 +482,8 @@ impl Catalogs {
         }
         connection.catalog = match result {
             _ if invalidated => Catalog::Absent,
-            Ok(catalog) => Catalog::Loaded {
-                catalog,
+            Ok(loaded) => Catalog::Loaded {
+                loaded,
                 used_at: now,
             },
             Err(CatalogError::Query(error)) => {
@@ -477,6 +576,139 @@ impl Catalogs {
             if connection.is_empty() {
                 self.connections.remove(key);
             }
+        }
+    }
+
+    /// A session wants to know at `now` whether the schema of the connection of `key` changed since its
+    /// catalog was loaded: [`Effect::CheckCatalog`], unless there is no catalog, the server doesn't
+    /// tell it, a look is running, or the pause after the last one isn't over, see
+    /// [`Self::check_retry_after`]. It's a use of the connection that keeps its pools.
+    #[cfg(feature = "db")]
+    pub(super) fn check(&mut self, now: Duration, key: ConnectionKey, effects: &mut Vec<Effect>) {
+        let Some(connection) = self.connections.get_mut(&key) else {
+            return;
+        };
+        if let Health::Failing { failure, .. } = &connection.health
+            && failure.backoff.is_active(now)
+        {
+            return;
+        }
+        let Catalog::Loaded { loaded, .. } = &connection.catalog else {
+            return;
+        };
+        let changes = &mut connection.changes;
+        if loaded.mark.is_none() || changes.running.is_some() || now < changes.next_at {
+            return;
+        }
+        changes.running = Some(loaded.catalog.revision);
+        connection.used_at = Some(connection.used_at.map_or(now, |used_at| used_at.max(now)));
+        effects.push(Effect::CheckCatalog { key });
+    }
+
+    /// The loaded catalog of the connection of `key`.
+    #[cfg(feature = "db")]
+    pub(super) fn loaded_catalog(&self, key: &ConnectionKey) -> Option<&LoadedCatalog> {
+        match &self.connections.get(key)?.catalog {
+            Catalog::Loaded { loaded, .. } => Some(loaded),
+            _ => None,
+        }
+    }
+
+    /// In how long a session that wanted to look for a schema change at `now` can, if
+    /// [`Self::check`] didn't start a look because of another one.
+    #[cfg(feature = "db")]
+    pub(super) fn check_retry_after(&self, now: Duration, key: &ConnectionKey) -> Option<Duration> {
+        self.loaded_catalog(key)?.mark.as_ref()?;
+        let connection = self.connections.get(key)?;
+        if connection.changes.running.is_some() {
+            return Some(CHECK_RUNNING_RETRY);
+        }
+        let backed_off = match &connection.health {
+            Health::Failing { failure, .. } => failure.backoff.next_retry_at(),
+            Health::Healthy => Duration::ZERO,
+        };
+        connection
+            .changes
+            .next_at
+            .max(backed_off)
+            .checked_sub(now)
+            .filter(|pause| !pause.is_zero())
+    }
+
+    /// The look for changes since the catalog of `revision` of the connection of `key` found
+    /// `change` at `now`, whose queries, or the load if there was one, `took` that long. Only the catalog it looked at is replaced: one
+    /// that a [`Self::schema_may_have_changed`] or [`Self::invalidate`] dropped meanwhile is loaded
+    /// anew.
+    ///
+    /// As in [`Self::connection_result`], the pools of a connection that is no longer kept may
+    /// have been created again, and are dropped.
+    #[cfg(feature = "db")]
+    pub(super) fn checked(
+        &mut self,
+        now: Duration,
+        key: ConnectionKey,
+        revision: u64,
+        took: Duration,
+        change: CatalogChange,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(connection) = self
+            .connections
+            .get_mut(&key)
+            .filter(|connection| connection.used_at.is_some())
+        else {
+            effects.push(Effect::DropConnection { key });
+            return;
+        };
+        let changes = &mut connection.changes;
+        // The connection was dropped and used again meanwhile, and another look may run.
+        if changes.running != Some(revision) {
+            return;
+        }
+        changes.running = None;
+        let pause = match &change {
+            CatalogChange::Unknown => {
+                let backoff = Backoff::after_failure(changes.failed.as_ref(), self.backoff, now);
+                let delay = backoff.delay();
+                changes.failed = Some(backoff);
+                delay
+            }
+            CatalogChange::None(_) => {
+                changes.failed = None;
+                if now >= changes.rested_at {
+                    changes.loads = 0;
+                }
+                took.saturating_mul(CHECK_PAUSE_FACTOR)
+            }
+            CatalogChange::SameSchema(_) | CatalogChange::Reloaded(_) => {
+                changes.failed = None;
+                changes.loads = changes.loads.saturating_add(1);
+                let rest = took.saturating_mul(RELOAD_PAUSE_FACTOR);
+                changes.rested_at = now.saturating_add(rest);
+                changes.pause_after_load(took)
+            }
+        };
+        changes.next_at = now.saturating_add(pause);
+
+        let Catalog::Loaded { loaded, .. } = &mut connection.catalog else {
+            return;
+        };
+        if loaded.catalog.revision != revision {
+            return;
+        }
+        match change {
+            CatalogChange::None(mark) => loaded.mark = Some(mark),
+            CatalogChange::SameSchema(mark) => loaded.mark = mark,
+            CatalogChange::Reloaded(reloaded) => {
+                tracing::debug!(
+                    "The schema of {}:{}/{} changed, loaded it again in {took:?}",
+                    key.host,
+                    key.port,
+                    key.database
+                );
+                *loaded = reloaded;
+            }
+            CatalogChange::Unknown => {}
         }
     }
 
@@ -574,7 +806,7 @@ impl Catalogs {
             return CatalogStatus::Unavailable(failure.error.clone());
         }
         match &connection.catalog {
-            Catalog::Loaded { catalog, .. } => CatalogStatus::Loaded(Arc::clone(catalog)),
+            Catalog::Loaded { loaded, .. } => CatalogStatus::Loaded(Arc::clone(&loaded.catalog)),
             Catalog::Failed { failure, .. } if failure.backoff.is_active(now) => {
                 CatalogStatus::Failed(failure.error.clone())
             }
@@ -599,8 +831,8 @@ impl Catalogs {
         let Some(connection) = self.connections.get(key) else {
             return CatalogStatus::Loading;
         };
-        if let Catalog::Loaded { catalog, .. } = &connection.catalog {
-            return CatalogStatus::Loaded(Arc::clone(catalog));
+        if let Catalog::Loaded { loaded, .. } = &connection.catalog {
+            return CatalogStatus::Loaded(Arc::clone(&loaded.catalog));
         }
         if let Health::Failing {
             fingerprint: failed_with,
@@ -667,7 +899,7 @@ impl Catalogs {
     ) -> impl Iterator<Item = (&ConnectionKey, Option<&Arc<Snapshot>>)> {
         self.connections.iter().map(|(key, connection)| {
             let catalog = match &connection.catalog {
-                Catalog::Loaded { catalog, .. } => Some(catalog),
+                Catalog::Loaded { loaded, .. } => Some(&loaded.catalog),
                 _ => None,
             };
             (key, catalog)
@@ -699,6 +931,19 @@ impl Catalogs {
             .map(|(key, connection)| {
                 let mut hasher = rustc_hash::FxHasher::default();
                 (key, connection.used_at, connection.outdated.is_some()).hash(&mut hasher);
+                let changes = &connection.changes;
+                (
+                    changes.running,
+                    changes.next_at,
+                    changes.loads,
+                    changes.rested_at,
+                )
+                    .hash(&mut hasher);
+                changes
+                    .failed
+                    .as_ref()
+                    .map(Backoff::delay)
+                    .hash(&mut hasher);
                 match &connection.health {
                     Health::Healthy => None,
                     Health::Failing {
@@ -746,7 +991,10 @@ mod tests {
         connection_key::ConnectionKey,
         state::{Effect, Event, WorkspaceState},
     };
-    use super::{CATALOG_IDLE_TIMEOUT, CatalogError, CatalogStatus, LoadId, POOL_IDLE_TIMEOUT};
+    use super::{
+        CATALOG_IDLE_TIMEOUT, CHECK_PAUSE_MAX, CatalogChange, CatalogError, CatalogMark,
+        CatalogStatus, LoadId, LoadedCatalog, POOL_IDLE_TIMEOUT,
+    };
     use crate::{
         diagnostics::DatabaseConnectionError,
         settings::{DatabaseSettings, SchemaFiles},
@@ -846,7 +1094,7 @@ mod tests {
             let loaded = Event::CatalogLoaded {
                 key: key(),
                 load,
-                result,
+                result: result.map(LoadedCatalog::from),
             };
             assert_eq!(self.step(now, loaded), []);
         }
@@ -1134,7 +1382,7 @@ mod tests {
         let loaded = Event::CatalogLoaded {
             key: key(),
             load,
-            result: Ok(Arc::new(Snapshot::default())),
+            result: Ok(Arc::new(Snapshot::default()).into()),
         };
         assert_eq!(
             core.step(secs(1), loaded),
@@ -1153,7 +1401,7 @@ mod tests {
         let loaded = Event::CatalogLoaded {
             key: key(),
             load,
-            result: Ok(Arc::new(Snapshot::default())),
+            result: Ok(Arc::new(Snapshot::default()).into()),
         };
         assert_eq!(
             core.step(secs(2), loaded),
@@ -1165,5 +1413,191 @@ mod tests {
             [Effect::DropConnection { key: key() }]
         );
         assert_eq!(core.state.connection_count(), 0);
+    }
+
+    impl Core {
+        /// A core that loaded the catalog of `revision` at [`START`].
+        fn with_catalog(revision: u64) -> Self {
+            let mut core = Self::new();
+            match core.connect(START, FINGERPRINT) {
+                Some(load) => core.loaded(START, load, Ok(catalog(revision))),
+                None => panic!("the catalog is loaded already"),
+            }
+            core
+        }
+
+        /// Whether a session that asks at `now` starts a look for schema changes.
+        fn check(&mut self, now: Duration) -> bool {
+            match self
+                .step(now, Event::CheckCatalog { key: key() })
+                .as_slice()
+            {
+                [] => false,
+                [Effect::CheckCatalog { key: checked }] if *checked == key() => true,
+                effects => panic!("unexpected effects {effects:?}"),
+            }
+        }
+
+        fn checked(&mut self, now: Duration, revision: u64, took: Duration, change: CatalogChange) {
+            let checked = Event::CatalogChecked {
+                key: key(),
+                revision,
+                took,
+                change,
+            };
+            assert_eq!(self.step(now, checked), []);
+        }
+
+        fn revision(&self) -> Option<u64> {
+            let loaded = self.state.loaded_catalog(&key());
+            loaded.map(|loaded| loaded.catalog.revision)
+        }
+    }
+
+    fn catalog(revision: u64) -> Arc<Snapshot> {
+        Arc::new(Snapshot {
+            revision,
+            ..Snapshot::default()
+        })
+    }
+
+    /// The old catalog answers while the look and the load after it run, and the new one after.
+    #[test]
+    fn a_schema_change_elsewhere_replaces_the_catalog() {
+        let mut core = Core::with_catalog(1);
+        assert!(core.check(secs(1)));
+        assert_eq!(core.catalog(secs(1)).unwrap().revision, 1);
+        // Another session has to ask again.
+        assert!(!core.check(secs(1)));
+        assert!(core.state.check_retry_after(secs(1), &key()).is_some());
+
+        let change = CatalogChange::Reloaded(catalog(2).into());
+        core.checked(secs(2), 1, secs(1), change);
+        assert_eq!(core.catalog(secs(2)).unwrap().revision, 2);
+        // The next migration right after it is noticed as well.
+        assert!(core.check(secs(2)));
+    }
+
+    /// A statement that the user executes, or `pgls.invalidateSnapshot`, during a look wins: what
+    /// the look loaded may be from before it.
+    #[test]
+    fn a_look_does_not_bring_back_an_invalidated_catalog() {
+        let mut core = Core::with_catalog(1);
+        assert!(core.check(secs(1)));
+        core.step(secs(1), Event::SchemaMayHaveChanged { key: key() });
+        let change = CatalogChange::Reloaded(catalog(2).into());
+        core.checked(secs(2), 1, millis(1), change);
+        assert_eq!(core.revision(), None);
+
+        let load = core.connect(secs(3), FINGERPRINT).unwrap();
+        core.loaded(secs(3), load, Ok(catalog(3)));
+        assert_eq!(core.revision(), Some(3));
+        assert!(core.check(secs(4)));
+    }
+
+    /// In a database whose schema changes all the time, the pauses double up to a limit, and end with the first look that finds nothing.
+    #[test]
+    fn a_schema_that_changes_all_the_time_is_loaded_less_and_less() {
+        let took = millis(500);
+        let mut core = Core::with_catalog(1);
+        let (mut now, mut revision, mut pauses) = (secs(1), 1, Vec::new());
+        for _ in 0..10 {
+            assert!(core.check(now));
+            now += took;
+            let change = if revision % 2 == 0 {
+                CatalogChange::SameSchema(Some(CatalogMark::default()))
+            } else {
+                CatalogChange::Reloaded(catalog(revision + 1).into())
+            };
+            core.checked(now, core.revision().unwrap(), took, change);
+            revision += 1;
+            let pause = core.state.check_retry_after(now, &key());
+            let pause = pause.unwrap_or_default();
+            assert!(pause.is_zero() || !core.check(now + pause - millis(1)));
+            now += pause;
+            pauses.push(pause.as_secs());
+        }
+        let max = CHECK_PAUSE_MAX.as_secs();
+        assert_eq!(pauses, [0, 10, 20, 40, 80, 160, max, max, max, max]);
+
+        assert!(core.check(now));
+        let none = CatalogChange::None(CatalogMark::default());
+        core.checked(now, core.revision().unwrap(), millis(1), none);
+        assert!(core.check(now + millis(10)));
+    }
+
+    /// A change at every second look, so that a look that finds nothing comes between the loads,
+    /// doesn't make the loads take more than a tenth of the time.
+    #[test]
+    fn loads_take_at_most_a_tenth_of_the_time() {
+        let took = millis(500);
+        let mut core = Core::with_catalog(1);
+        let (mut now, mut loading) = (START, Duration::ZERO);
+        for look in 0..1000 {
+            now += millis(1);
+            now += core
+                .state
+                .check_retry_after(now, &key())
+                .unwrap_or_default();
+            assert!(core.check(now));
+            let mark = CatalogMark::default();
+            if look % 2 == 0 {
+                now += took;
+                loading += took;
+                core.checked(now, 1, took, CatalogChange::SameSchema(Some(mark)));
+            } else {
+                core.checked(now, 1, millis(1), CatalogChange::None(mark));
+            }
+        }
+        // The first load has no time before it to share.
+        assert!((loading - took) * 10 <= now, "{loading:?} of {now:?}");
+    }
+
+    /// A look that fails changes nothing for the requests: they keep the catalog, and the
+    /// connection isn't backed off. The next look waits.
+    #[test]
+    fn a_look_that_fails_keeps_the_catalog() {
+        let mut core = Core::with_catalog(1);
+        let mut now = secs(1);
+        for delay in [5, 10, 20, 40, 60, 60] {
+            assert!(core.check(now));
+            core.checked(now, 1, millis(1), CatalogChange::Unknown);
+            assert_eq!(core.catalog(now).unwrap().revision, 1);
+            assert!(!core.check(now + secs(delay) - millis(1)));
+            now += secs(delay);
+        }
+        // Nothing looks at a connection that is backed off for another reason.
+        core.connection_result(now, FINGERPRINT, Err(connection_failed()));
+        assert!(!core.check(now));
+        let retry = core.state.check_retry_after(now, &key()).unwrap();
+        assert!(core.check(now + retry));
+    }
+
+    /// Without a mark, e.g. because the role may not read a catalog, nothing looks, as before.
+    #[test]
+    fn nothing_looks_without_a_mark() {
+        let mut core = Core::with_catalog(1);
+        assert!(core.check(secs(1)));
+        core.checked(secs(1), 1, millis(1), CatalogChange::SameSchema(None));
+        assert!(!core.check(secs(3600)));
+        assert_eq!(core.state.check_retry_after(secs(3600), &key()), None);
+        assert_eq!(core.revision(), Some(1));
+    }
+
+    /// Settings that change during a look drop the connection, and with it the pools that the look
+    /// may have created again.
+    #[test]
+    fn a_look_at_a_dropped_connection_drops_its_pools() {
+        let mut core = Core::with_catalog(1);
+        assert!(core.check(secs(1)));
+        core.step(secs(1) + POOL_IDLE_TIMEOUT, Event::Timer);
+        let checked = Event::CatalogChecked {
+            key: key(),
+            revision: 1,
+            took: millis(1),
+            change: CatalogChange::Unknown,
+        };
+        let effects = core.step(secs(2) + POOL_IDLE_TIMEOUT, checked);
+        assert_eq!(effects, [Effect::DropConnection { key: key() }]);
     }
 }

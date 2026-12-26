@@ -5,7 +5,7 @@ use sqlx::PgConnection;
 #[cfg(feature = "db")]
 use super::SnapshotItem;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Extension {
     pub name: String,

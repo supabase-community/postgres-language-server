@@ -11,7 +11,7 @@ All these features need:
 - A configured database connection. See the [database configuration guide](../guides/configure_database.md).
 - A database user that can read the schema.
 
-Without a database connection, they are not available. The language server caches the schema when it connects. Run the `pgls.invalidateSnapshot` command after changing the schema outside the editor.
+Without a database connection, they are not available. The language server caches the schema when it connects. It notices when the schema changes outside the editor, for example by a migration, when you next open, save or edit a file, and loads it again in the background. If it can't tell, for example because the database user may not read some of Postgres' catalogs, run the `pgls.invalidateSnapshot` command.
 
 ## Autocompletion
 
@@ -106,7 +106,7 @@ To keep the hints only where they help most, show parameter names for constant a
 
 Without semantic tokens, your editor keeps the highlighting of its SQL grammar. Most editors can also turn these features off on their side, e.g. `editor.inlayHints.enabled` and `editor.semanticHighlighting.enabled` in VS Code.
 
-The language server asks the editor to request inlay hints and semantic tokens again when the configuration changes, when the schema cache is invalidated or a statement is executed, and when the database becomes reachable, if the editor supports these refreshes.
+The language server asks the editor to request inlay hints and semantic tokens again when the configuration changes, when the schema changes or is invalidated, when a statement is executed, and when the database becomes reachable, if the editor supports these refreshes.
 
 ## Limitations
 

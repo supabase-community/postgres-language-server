@@ -29,7 +29,7 @@ use pgls_workspace::Workspace;
 use pgls_workspace::WorkspaceError;
 use pgls_workspace::catalog_wait;
 use pgls_workspace::features::diagnostics::{
-    CheckDatabaseConnectionResult, PullFileDiagnosticsParams,
+    CheckDatabaseConnectionResult, CheckSchemaResult, PullFileDiagnosticsParams,
 };
 use pgls_workspace::workspace::{ChangeFileParams, CloseFileParams, OpenFileParams, ProjectKey};
 use rustc_hash::{FxHashMap, FxHasher};
@@ -84,6 +84,9 @@ pub(crate) struct SessionState {
     /// of publishes can belong to projects with other databases: one that replaced another's
     /// could find its own database and leave the other's document stale.
     waiting: VecDeque<Uri>,
+    /// The document whose schema the look in flight checks, see [`Effect::CheckSchema`]. One is
+    /// in flight at a time; the documents that are due meanwhile are checked after it.
+    checking: Option<Uri>,
     debounce: DebounceDurations,
     encoding: PositionEncoding,
 }
@@ -133,6 +136,16 @@ struct Slot {
     provisional: bool,
     /// Whether the last run of the document had its database, see [`Analyse::load_ahead`].
     found_database: bool,
+    /// The catalog that the diagnostics the client shows are from, see [`Found::catalog`]. `None` if
+    /// they aren't from the loaded catalog of a database, or while a run after a schema change
+    /// replaces them.
+    catalog: Option<u64>,
+    /// When to look whether the schema of the document's database changed: at once after an open or
+    /// a save, and at most every [`DebounceDurations::schema_check`] after an edit. It waits until
+    /// a run had the catalog. Nothing looks while the client does nothing.
+    check: Option<Duration>,
+    /// When the schema of its database was checked last.
+    checked_at: Option<Duration>,
     /// How long the last finished run of the document took, from its start until its result
     /// came back, see [`SessionState::debounce_of`]. `None` until a run finished.
     analysis: Option<Duration>,
@@ -142,6 +155,11 @@ impl Slot {
     /// Whether the client shows something of the document that its database would change.
     fn lacks_database(&self) -> bool {
         self.checked_without_database || self.answered_while_loading
+    }
+
+    /// When to look at the schema of its database, if its diagnostics are from a loaded catalog.
+    fn check_due(&self) -> Option<Duration> {
+        self.check.filter(|_| self.open && self.catalog.is_some())
     }
 
     /// The document is checked and its requests are answered again, or it's closed.
@@ -207,6 +225,13 @@ pub(crate) enum Event {
         reachable: bool,
         retry_after: Option<Duration>,
     },
+    /// The [`Effect::CheckSchema`] in flight found the loaded catalog of the database to be `catalog`,
+    /// after loading it again if the schema changed. If the look didn't happen yet, the time until
+    /// it can.
+    SchemaChecked {
+        catalog: Option<u64>,
+        retry_after: Option<Duration>,
+    },
     /// A request of `uri` found the database unreachable, and answered without it.
     AnsweredWithoutDatabase {
         uri: Uri,
@@ -219,6 +244,14 @@ pub(crate) enum Event {
 }
 
 impl Event {
+    /// The [`Event::SchemaChecked`] of what the workspace answered.
+    pub(crate) fn schema_checked(checked: CheckSchemaResult) -> Self {
+        Event::SchemaChecked {
+            catalog: checked.catalog,
+            retry_after: checked.retry_after_ms.map(Duration::from_millis),
+        }
+    }
+
     /// The [`Event::Probed`] of what the check of the connection of a probe returned. A check
     /// that failed finds the database unreachable, and so does a workspace that doesn't say when
     /// it retries (`retry_after_ms`), without a time to probe again.
@@ -247,6 +280,8 @@ pub(crate) struct Found {
     /// Whether the catalog of the database was still loading, so that the diagnostics are only
     /// those that don't depend on it, or those from before a schema change, see `PullDiagnosticsResult::provisional`.
     pub(crate) provisional: bool,
+    /// The loaded catalog that the run had, see `PullDiagnosticsResult::catalog`.
+    pub(crate) catalog: Option<u64>,
 }
 
 /// What a step asks the task to do.
@@ -263,6 +298,9 @@ pub(crate) enum Effect {
     /// Checks whether the database of `uri` is reachable, and sends [`Event::Probed`]. One is in
     /// flight at a time.
     Probe { uri: Uri },
+    /// Looks whether the schema of the database of `uri` changed outside of the language server,
+    /// loads it again if so, and sends [`Event::SchemaChecked`]. One is in flight at a time.
+    CheckSchema { uri: Uri },
     /// Asks the client to request inlay hints and semantic tokens again.
     RefreshEditorFeatures,
 }
@@ -366,6 +404,7 @@ impl Analyse {
             diagnostics: (!result.stopped).then_some(result.diagnostics),
             without_database: result.without_database,
             provisional: result.provisional,
+            catalog: result.catalog,
         }
     }
 }
@@ -407,6 +446,7 @@ impl SessionState {
             sending: false,
             probing: None,
             waiting: VecDeque::new(),
+            checking: None,
             debounce,
             encoding,
         }
@@ -414,11 +454,21 @@ impl SessionState {
 
     /// Handles `event` at `now`, the time since the session started, makes its changes of the
     /// workspace's documents with `write`, which returns the generation of the text the
-    /// workspace has after it, and appends what the task has to do to `effects`, in order. O(1),
-    /// except for building the line index of a text, the writes, converting the diagnostics of a
-    /// run, and [`Event::Refresh`], [`Event::Timer`] and a probe that finds the database, which
-    /// are O(documents).
+    /// workspace has after it, and appends what the task has to do to `effects`, in order.
+    /// O(documents), and what it takes to build the line index of a text, the writes, and to
+    /// convert the diagnostics of a run.
     pub(crate) fn step(
+        &mut self,
+        now: Duration,
+        event: Event,
+        write: impl FnMut(Write) -> Option<u64>,
+        effects: &mut Vec<Effect>,
+    ) {
+        self.handle(now, event, write, effects);
+        self.check_schema(now, effects);
+    }
+
+    fn handle(
         &mut self,
         now: Duration,
         event: Event,
@@ -445,6 +495,7 @@ impl SessionState {
                 s.open = true;
                 s.doc = doc;
                 s.wanted = None;
+                s.check = Some(now);
                 // A clear that an earlier close left waiting stays: the run below replaces it,
                 // or, if the run fails, it clears the diagnostics of the closed document.
                 self.start(slot, now, effects);
@@ -473,15 +524,21 @@ impl SessionState {
                 // The run of the old text stays current until the debounce fires, and its
                 // diagnostics are dropped.
                 s.wanted = Some(at);
+                if s.catalog.is_some() && s.check.is_none() {
+                    let next = s.checked_at.map(|at| at + self.debounce.schema_check);
+                    s.check = Some(next.map_or(now, |next| next.max(now)));
+                }
             }
             Event::DidSave { uri } => {
-                let flagged = self
+                let saved = self
                     .open_slot(&uri)
-                    .and_then(|slot| self.slots.get_mut(slot as usize))
-                    .filter(|s| s.lacks_database());
-                if let Some(s) = flagged {
-                    s.retries = 0;
-                    self.probe(uri, effects);
+                    .and_then(|slot| self.slots.get_mut(slot as usize));
+                if let Some(s) = saved {
+                    s.check = Some(now);
+                    if s.lacks_database() {
+                        s.retries = 0;
+                        self.probe(uri, effects);
+                    }
                 }
             }
             Event::DidClose { uri } => {
@@ -496,6 +553,9 @@ impl SessionState {
                     s.retries = 0;
                     s.forget_database();
                     s.shown = None;
+                    s.catalog = None;
+                    s.check = None;
+                    s.checked_at = None;
                 }
                 self.waiting.retain(|waiting| *waiting != uri);
                 write(Write::Close { uri });
@@ -538,6 +598,7 @@ impl SessionState {
                         diagnostics,
                         without_database,
                         provisional,
+                        catalog,
                     },
             } => {
                 let Some(s) = self.slots.get_mut(slot as usize) else {
@@ -599,6 +660,7 @@ impl SessionState {
                     // Diagnostics with the catalog from before a schema change are replaced too.
                     s.checked_without_database |= without_database || provisional;
                     s.provisional = provisional;
+                    s.catalog = catalog;
                     s.found_database = !(without_database || provisional);
                     s.retries = 0;
                 }
@@ -671,6 +733,44 @@ impl SessionState {
                     }
                 }
             }
+            Event::SchemaChecked {
+                catalog,
+                retry_after,
+            } => {
+                let checked = self.checking.take();
+                let Some(slot) = checked.and_then(|uri| self.open_slot(&uri)) else {
+                    return;
+                };
+                let Some(had) = self.slots.get(slot as usize).and_then(|s| s.catalog) else {
+                    return;
+                };
+                // The documents with the same catalog have the same database, so the answer is for
+                // them too. One of the same database with an older catalog is checked on its own.
+                let changed = catalog.is_some_and(|catalog| catalog != had);
+                for slot in 0..self.slots.len() {
+                    let same = |s: &&mut Slot| s.open && s.catalog == Some(had);
+                    let Some(s) = self.slots.get_mut(slot).filter(same) else {
+                        continue;
+                    };
+                    match retry_after {
+                        Some(retry) => s.check = s.check.map(|at| at.max(now + retry)),
+                        None => s.checked_at = Some(now),
+                    }
+                    if changed {
+                        s.catalog = None;
+                        self.start(slot as u32, now, effects);
+                    }
+                }
+                if let Some(s) = self.slots.get_mut(slot as usize)
+                    && let Some(retry) = retry_after
+                    && s.check.is_none()
+                {
+                    s.check = Some(now + retry);
+                }
+                if changed {
+                    effects.push(Effect::RefreshEditorFeatures);
+                }
+            }
             Event::AnsweredWithoutDatabase { uri } => {
                 // The database may be back already, which a probe before this didn't know.
                 if let Some(s) = self
@@ -695,13 +795,39 @@ impl SessionState {
         }
     }
 
-    /// When the next debounced run or the next probe after a backoff is due, see
-    /// [`Event::Timer`]. O(documents).
+    /// When the next debounced run, the next probe after a backoff or the next look at the schema is
+    /// due, see [`Event::Timer`]. O(documents).
     pub(crate) fn next_deadline(&self) -> Option<Duration> {
+        let check = |s: &Slot| s.check_due().filter(|_| self.checking.is_none());
         self.slots
             .iter()
-            .flat_map(|s| s.wanted.into_iter().chain(s.retry))
+            .flat_map(|s| s.wanted.into_iter().chain(s.retry).chain(check(s)))
             .min()
+    }
+
+    /// Looks at the schema of the database of the document that is due first, if one is and no
+    /// look is in flight. O(documents).
+    fn check_schema(&mut self, now: Duration, effects: &mut Vec<Effect>) {
+        if self.checking.is_some() {
+            return;
+        }
+        let due = self
+            .slots
+            .iter_mut()
+            .filter(|s| s.check_due().is_some_and(|at| at <= now))
+            .min_by_key(|s| s.check);
+        if let Some(s) = due {
+            // The answer is for every document with this catalog that is due by now.
+            let catalog = s.catalog;
+            let uri = s.uri.clone();
+            for s in &mut self.slots {
+                if s.catalog == catalog && s.check.is_some_and(|at| at <= now) {
+                    s.check = None;
+                }
+            }
+            effects.push(Effect::CheckSchema { uri: uri.clone() });
+            self.checking = Some(uri);
+        }
     }
 
     /// The current state of the document `uri`, if it is open.
@@ -744,6 +870,9 @@ impl SessionState {
             answered_while_loading: false,
             provisional: false,
             found_database: false,
+            catalog: None,
+            check: None,
+            checked_at: None,
             analysis: None,
         };
         let slot = match self.free.pop() {
@@ -910,7 +1039,7 @@ impl SessionState {
         use std::hash::Hash;
         let rank = |ids: &[u64], id: u64| ids.binary_search(&id).ok();
         (self.sending, &self.free, &self.outbox).hash(state);
-        (&self.probing, &self.waiting).hash(state);
+        (&self.probing, &self.waiting, &self.checking).hash(state);
         for (index, s) in self.slots.iter().enumerate() {
             if self.free.contains(&(index as u32)) {
                 continue;
@@ -933,6 +1062,9 @@ impl SessionState {
             s.wanted.map(|at| at.saturating_sub(now)).hash(state);
             let retry = s.retry.map(|at| at.saturating_sub(now));
             (retry, s.retries, s.provisional, s.shown).hash(state);
+            let check = s.check.map(|at| at.saturating_sub(now));
+            let checked_at = s.checked_at.map(|at| now.saturating_sub(at));
+            (s.catalog, check, checked_at).hash(state);
             // `found_database` only decides whether the task loads the catalog early.
             (s.checked_without_database, s.answered_while_loading).hash(state);
             if let Some((version, diagnostics)) = &s.pending {
@@ -1037,6 +1169,7 @@ mod tests {
                     diagnostics: Some(Vec::new()),
                     without_database: false,
                     provisional: false,
+                    catalog: None,
                 },
             },
         )
@@ -1092,6 +1225,7 @@ mod tests {
                 diagnostics: Some(Vec::new()),
                 without_database: false,
                 provisional: false,
+                catalog: None,
             },
         };
         step_at(&mut state, took, finished);
@@ -1141,6 +1275,7 @@ mod tests {
                 diagnostics: Some(Vec::new()),
                 without_database: false,
                 provisional: false,
+                catalog: None,
             },
         };
         step_at(&mut state, Duration::from_millis(400), finished);
@@ -1152,6 +1287,7 @@ mod tests {
                 diagnostics: None,
                 without_database: false,
                 provisional: false,
+                catalog: None,
             },
         };
         step_at(&mut state, Duration::from_millis(1001), stopped);
@@ -1182,6 +1318,7 @@ mod tests {
                 diagnostics: Some(Vec::new()),
                 without_database: false,
                 provisional: false,
+                catalog: None,
             },
         };
         assert_eq!(sent(&step_at(&mut state, ms(5), finished)), [Some(0)]);
@@ -1333,6 +1470,7 @@ mod tests {
                 diagnostics: None,
                 without_database: false,
                 provisional: false,
+                catalog: None,
             },
         };
         assert!(sent(&step(&mut state, failed)).is_empty());
@@ -1594,6 +1732,7 @@ mod tests {
                 diagnostics: Some(Vec::new()),
                 without_database: true,
                 provisional: false,
+                catalog: None,
             },
         };
         let probes = step(&mut state, analysed);
@@ -1771,6 +1910,7 @@ mod tests {
             diagnostics: Some(Vec::new()),
             without_database,
             provisional,
+            catalog: None,
         };
         step(state, Event::Analysed { slot, run, found })
     }
@@ -1802,6 +1942,7 @@ mod tests {
             steps += 1;
             assert!(steps <= 1_000, "the session never settles");
             let event = match effect {
+                Effect::CheckSchema { .. } => checked(None, None),
                 Effect::Analyse(analyse) => {
                     runs += 1;
                     Event::Analysed {
@@ -1811,6 +1952,7 @@ mod tests {
                             diagnostics: Some(Vec::new()),
                             without_database: analyse.uri == down,
                             provisional: false,
+                            catalog: None,
                         },
                     }
                 }
@@ -1882,6 +2024,7 @@ mod tests {
                 state.step(now, event, |w| generation_of(&w), &mut effects);
                 for effect in effects {
                     events.push_back(match effect {
+                        Effect::CheckSchema { .. } => checked(None, None),
                         Effect::Analyse(analyse) => {
                             runs += usize::from(analyse.uri == down);
                             Event::Analysed {
@@ -1891,6 +2034,7 @@ mod tests {
                                     diagnostics: Some(Vec::new()),
                                     without_database: analyse.uri == down && !back,
                                     provisional: false,
+                                    catalog: None,
                                 },
                             }
                         }
@@ -1985,6 +2129,7 @@ mod tests {
                 diagnostics: Some(Vec::new()),
                 without_database: true,
                 provisional: false,
+                catalog: None,
             },
         };
         step(&mut state, without);
@@ -2029,5 +2174,179 @@ mod tests {
         }
         assert_eq!(state.slots.len(), 1);
         assert!(state.by_uri.is_empty());
+    }
+
+    fn checks(effects: &[Effect]) -> usize {
+        let is_check = |effect: &&Effect| matches!(effect, Effect::CheckSchema { .. });
+        effects.iter().filter(is_check).count()
+    }
+
+    fn runs(effects: &[Effect]) -> usize {
+        let is_run = |effect: &&Effect| matches!(effect, Effect::Analyse(_));
+        effects.iter().filter(is_run).count()
+    }
+
+    /// Finishes every run of `effects` at `now` with the diagnostics from `catalog`.
+    fn finish(
+        state: &mut SessionState,
+        now: Duration,
+        effects: Vec<Effect>,
+        catalog: Option<u64>,
+    ) -> Vec<Effect> {
+        let mut next = Vec::new();
+        for effect in effects {
+            if let Effect::Analyse(analyse) = effect {
+                let found = Found {
+                    diagnostics: Some(Vec::new()),
+                    without_database: false,
+                    provisional: false,
+                    catalog,
+                };
+                let (slot, run) = (analyse.slot, analyse.run);
+                next.extend(step_at(state, now, Event::Analysed { slot, run, found }));
+            }
+        }
+        next
+    }
+
+    fn checked(catalog: Option<u64>, retry_after: Option<Duration>) -> Event {
+        Event::SchemaChecked {
+            catalog,
+            retry_after,
+        }
+    }
+
+    fn open_at(state: &mut SessionState, now: Duration, uri: Uri) -> Vec<Effect> {
+        let event = Event::DidOpen {
+            uri,
+            version: 0,
+            text: String::new(),
+        };
+        step_at(state, now, event)
+    }
+
+    fn change_at(state: &mut SessionState, now: Duration) -> Vec<Effect> {
+        let event = Event::DidChange {
+            uri: uri(),
+            version: 1,
+            text: " ".to_string(),
+        };
+        step_at(state, now, event)
+    }
+
+    /// A migration ran elsewhere: the save looks, and every document with the old catalog is
+    /// checked again, once. Nothing is while the client does nothing.
+    #[test]
+    fn a_save_after_a_migration_checks_the_documents_again() {
+        let now = Duration::from_secs(60);
+        let mut state = state();
+        let other = Uri::from_str("file:///workspace/other.sql").unwrap();
+        for uri in [uri(), other.clone()] {
+            let effects = open_at(&mut state, Duration::ZERO, uri);
+            // Once the catalog is known that the diagnostics are from.
+            assert_eq!(checks(&effects), 0);
+            let effects = finish(&mut state, Duration::ZERO, effects, Some(1));
+            assert_eq!(checks(&effects), 1);
+            step(&mut state, checked(Some(1), None));
+        }
+        step(&mut state, Event::Sent);
+        step(&mut state, Event::Sent);
+        assert_eq!(state.next_deadline(), None);
+
+        let effects = step_at(&mut state, now, Event::DidSave { uri: uri() });
+        assert_eq!((checks(&effects), runs(&effects)), (1, 0));
+        let effects = step_at(&mut state, now, checked(Some(2), None));
+        assert_eq!(runs(&effects), 2);
+        assert!(matches!(
+            effects.last(),
+            Some(Effect::RefreshEditorFeatures)
+        ));
+        finish(&mut state, now, effects, Some(2));
+
+        let effects = step_at(&mut state, now, Event::DidSave { uri: other });
+        assert_eq!(checks(&effects), 1);
+        assert!(step_at(&mut state, now, checked(Some(2), None)).is_empty());
+        assert_eq!(state.next_deadline(), None);
+    }
+
+    /// While someone types, the schema is looked at every few seconds, also after the last edit
+    /// of a burst, but not again once nobody types.
+    #[test]
+    fn typing_looks_at_the_schema_every_few_seconds() {
+        let mut state = state();
+        let interval = DebounceDurations::default().schema_check;
+        let effects = open_at(&mut state, Duration::ZERO, uri());
+        finish(&mut state, Duration::ZERO, effects, Some(1));
+        step(&mut state, checked(Some(1), None));
+
+        let mut looks = 0;
+        let mut now = Duration::from_millis(10);
+        while now < 3 * interval {
+            let mut effects = change_at(&mut state, now);
+            while state.next_deadline().is_some_and(|at| at <= now) {
+                effects.extend(step_at(&mut state, now, Event::Timer));
+            }
+            for _ in 0..checks(&effects) {
+                looks += 1;
+                step_at(&mut state, now, checked(Some(1), None));
+            }
+            finish(&mut state, now, effects, Some(1));
+            now += Duration::from_millis(100);
+        }
+        assert_eq!(looks, 2);
+        for _ in 0..10 {
+            let Some(at) = state.next_deadline() else {
+                break;
+            };
+            let effects = step_at(&mut state, at, Event::Timer);
+            for _ in 0..checks(&effects) {
+                looks += 1;
+                step_at(&mut state, at, checked(Some(1), None));
+            }
+            finish(&mut state, at, effects, Some(1));
+        }
+        assert_eq!((looks, state.next_deadline()), (3, None));
+    }
+
+    /// The workspace looked a moment ago, e.g. for another editor, or is still looking: the save
+    /// looks later, instead of missing a migration in between.
+    #[test]
+    fn a_look_that_comes_too_early_is_tried_again() {
+        let mut state = state();
+        let effects = open_at(&mut state, Duration::ZERO, uri());
+        finish(&mut state, Duration::ZERO, effects, Some(1));
+        step(&mut state, checked(Some(1), None));
+        step(&mut state, Event::DidSave { uri: uri() });
+        let retry = Duration::from_secs(1);
+        let effects = step(&mut state, checked(Some(1), Some(retry)));
+        assert_eq!((checks(&effects), runs(&effects)), (0, 0));
+        assert_eq!(state.next_deadline(), Some(retry));
+        assert_eq!(checks(&step_at(&mut state, retry, Event::Timer)), 1);
+        // Another editor's look loaded the new schema.
+        let effects = step_at(&mut state, retry, checked(Some(2), None));
+        assert_eq!(runs(&effects), 1);
+    }
+
+    /// A save while a look is in flight looks again after it, which may have been too early for the
+    /// migration before the save.
+    #[test]
+    fn a_save_during_a_look_looks_again() {
+        let mut state = state();
+        let effects = open_at(&mut state, Duration::ZERO, uri());
+        let effects = finish(&mut state, Duration::ZERO, effects, Some(1));
+        assert_eq!(checks(&effects), 1);
+        assert_eq!(checks(&step(&mut state, Event::DidSave { uri: uri() })), 0);
+        assert_eq!(checks(&step(&mut state, checked(Some(1), None))), 1);
+    }
+
+    /// Without a loaded catalog of a database, there is nothing to look at.
+    #[test]
+    fn nothing_is_looked_at_without_a_database() {
+        let mut state = state();
+        let effects = open_at(&mut state, Duration::ZERO, uri());
+        let mut effects = finish(&mut state, Duration::ZERO, effects, None);
+        effects.extend(change_at(&mut state, Duration::from_secs(60)));
+        effects.extend(step(&mut state, Event::DidSave { uri: uri() }));
+        assert_eq!(checks(&effects), 0);
     }
 }

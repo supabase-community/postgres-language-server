@@ -8,7 +8,7 @@
 //! Beyond the client of the scheduler's random mode, on more documents, the walk changes the
 //! settings of two projects and of a nested folder, removes and adds one project, points them at
 //! two databases, breaks and repairs those, executes statements that change their schema,
-//! invalidates the catalogs, sets and clears the catalog from JSON, and lets time pass across the
+//! changes their schema without the server, invalidates the catalogs, sets and clears the catalog from JSON, and lets time pass across the
 //! backoffs and idle deadlines. While the shell waits for a database, the walk does up to
 //! [`INTERLEAVED_MAX`] other choices (see [`SimulatedDatabase::set_hook`]): a run, a request or
 //! the session's steps in the middle of a catalog load or a statement.
@@ -49,7 +49,7 @@ use pgls_workspace::WorkspaceError;
 use pgls_workspace::catalog_wait;
 use pgls_workspace::features::code_actions::ExecuteStatementParams;
 use pgls_workspace::features::completions::GetCompletionsParams;
-use pgls_workspace::features::diagnostics::CheckDatabaseConnectionParams;
+use pgls_workspace::features::diagnostics::{CheckDatabaseConnectionParams, CheckSchemaParams};
 use pgls_workspace::features::inlay_hints::PullInlayHintsParams;
 use pgls_workspace::workspace::server::simulated::{
     CoreChecks, Fault, Recording, SimulatedDatabase,
@@ -244,6 +244,12 @@ pub(super) enum Act {
     Invalidate(SnapshotScope),
     /// Sets or clears the catalog from JSON.
     SchemaJson(bool),
+    /// Another client of a database changes its schema, which the server only notices when it
+    /// looks: at the saves of the next settle at the latest.
+    Migrate {
+        database: usize,
+        schema: usize,
+    },
 }
 
 /// Where the choices of the walk come from: a seed, or the bytes of a fuzz input, after which
@@ -281,7 +287,7 @@ impl Picker {
     fn act(&mut self, documents: usize, statements: usize) -> Act {
         let doc = self.pick(documents);
         // Edits are the most frequent.
-        match self.pick(20) {
+        match self.pick(21) {
             0..=2 => Act::Open {
                 doc,
                 statements: std::array::from_fn(|_| self.pick(statements) as u8),
@@ -315,6 +321,10 @@ impl Picker {
             18 => Act::Execute {
                 doc,
                 execution: self.pick(EXECUTIONS.len()),
+            },
+            19 => Act::Migrate {
+                database: self.pick(DATABASES.len()),
+                schema: self.pick(SCHEMAS.len()),
             },
             _ => match self.pick(3) {
                 0 => Act::Invalidate(SnapshotScope::Connections),
@@ -351,7 +361,7 @@ impl Faults {
             flate2::read::GzDecoder::new(RECORDING)
                 .read_to_string(&mut json)
                 .expect("the recording is gzipped");
-            Arc::new(serde_json::from_str(&json).expect("the recording is valid"))
+            Arc::new(Recording::from_json(&json).expect("the recording is valid"))
         }))
     }
 
@@ -584,6 +594,20 @@ impl Workspaces {
                 paths: None,
             }),
         )
+    }
+
+    /// Looks at the schema of the database of `uri`, as the session does.
+    fn check_schema_with(live: &WorkspaceServer, fallback: ProjectKey, uri: &Uri) -> Event {
+        let params = CheckSchemaParams {
+            project_key: Self::project_key(live, fallback, uri),
+            path: PgLSPath::new(document_path(uri)),
+        };
+        Event::schema_checked(live.check_schema(params).unwrap())
+    }
+
+    pub(super) fn check_schema(&self, uri: &Uri) -> Event {
+        let (live, key) = self.live.as_ref().unwrap();
+        Self::check_schema_with(live, *key, uri)
     }
 
     /// Reads the inlay hints of the whole document of `request`, pinned to its snapshot's
@@ -894,6 +918,11 @@ impl World {
                 self.send(Message::Refresh);
             }
             Act::SchemaJson(set) => workspaces.schema_json(set),
+            Act::Migrate { database, schema } => {
+                let database = DATABASES[database % DATABASES.len()];
+                let live = &workspaces.faults().live;
+                live.migrate(database, schema % SCHEMAS.len());
+            }
             Act::Edit { .. } | Act::Save(_) | Act::Close(_) | Act::Request(_) => {}
         }
     }
@@ -999,6 +1028,12 @@ impl Walk {
                 let probed = Workspaces::probe_with(&workspace, fallback, &uri);
                 let mut world = self.world.lock();
                 world.probed_with(&uri, probed, &mut self.workspaces.lock());
+            }
+            Choice::SchemaChecked => {
+                let uri = self.world.lock().checking.take().unwrap();
+                let checked = Workspaces::check_schema_with(&workspace, fallback, &uri);
+                let mut world = self.world.lock();
+                world.step(checked, &mut self.workspaces.lock());
             }
             Choice::Read(index) => {
                 let request = {

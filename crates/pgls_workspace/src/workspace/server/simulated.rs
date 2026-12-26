@@ -15,9 +15,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use pgls_catalog::Snapshot;
+use pgls_catalog::{CatalogMark, Snapshot};
 use serde::{Deserialize, Serialize};
 
+use super::catalogs::{CatalogChange, LoadedCatalog};
 use super::{BackoffDurations, Clock};
 use crate::WorkspaceError;
 use crate::diagnostics::DatabaseConnectionError;
@@ -57,6 +58,8 @@ pub enum Fault {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Io {
     LoadCatalog(String),
+    /// Looks whether the schema changed, and loads it if so.
+    CheckCatalog(String),
     Execute(String),
 }
 
@@ -65,6 +68,9 @@ pub enum Io {
 struct Database {
     schema: usize,
     fault: Fault,
+    /// Whether something else than the workspace changed the schema, and no load or look has seen
+    /// it since.
+    migrated: bool,
 }
 
 /// What the simulation does while an operation is in flight, see [`SimulatedDatabase::set_hook`].
@@ -145,6 +151,24 @@ impl SimulatedDatabase {
             .schema = schema;
     }
 
+    /// Gives `database` the schema `schema` as a migration outside of the workspace does, which the
+    /// workspace has to find out itself.
+    pub fn migrate(&self, database: &str, schema: usize) {
+        self.set_schema(database, schema);
+        if let Some(database) = self.databases.lock().get_mut(database) {
+            database.migrated = true;
+        }
+    }
+
+    /// The workspace saw that `database` has the schema `schema`.
+    fn seen(&self, database: &str, schema: usize) {
+        if let Some(database) = self.databases.lock().get_mut(database)
+            && database.schema == schema
+        {
+            database.migrated = false;
+        }
+    }
+
     fn database(&self, database: &str) -> Database {
         self.databases
             .lock()
@@ -165,7 +189,7 @@ impl SimulatedDatabase {
                 *slot = Some(hook);
             }
         }
-        let (Io::LoadCatalog(name) | Io::Execute(name)) = io;
+        let (Io::LoadCatalog(name) | Io::CheckCatalog(name) | Io::Execute(name)) = io;
         let mut databases = self.databases.lock();
         let database = databases.entry(name.clone()).or_default();
         let error = |message: &str, code: Option<&str>, connection_failure| {
@@ -189,7 +213,7 @@ impl SimulatedDatabase {
                     true,
                 )
             }
-            Fault::Denied if matches!(io, Io::LoadCatalog(_)) => {
+            Fault::Denied if !matches!(io, Io::Execute(_)) => {
                 error("permission denied for table pg_proc", Some("42501"), false)
             }
             Fault::Denied => Ok(()),
@@ -225,7 +249,7 @@ impl SimulatedDatabase {
     pub(super) fn load_catalog(
         &self,
         settings: &DatabaseSettings,
-    ) -> Result<Arc<Snapshot>, WorkspaceError> {
+    ) -> Result<LoadedCatalog, WorkspaceError> {
         let name = &settings.database;
         {
             let mut loading = self.loading.lock();
@@ -235,11 +259,44 @@ impl SimulatedDatabase {
             );
             loading.push(name.clone());
         }
+        let schema = self.schema(name);
         let catalog = self.catalog(name);
         let loaded = self.io(&Io::LoadCatalog(name.clone()));
         self.loading.lock().retain(|loading| loading != name);
         loaded?;
-        catalog.ok_or_else(|| WorkspaceError::runtime("The recording has no catalog."))
+        self.seen(name, schema);
+        let catalog =
+            catalog.ok_or_else(|| WorkspaceError::runtime("The recording has no catalog."))?;
+        Ok(LoadedCatalog {
+            catalog,
+            mark: Some(CatalogMark::default()),
+        })
+    }
+
+    /// Compares `loaded` with the catalog of the schema that the database of `settings` had when
+    /// the look started.
+    pub(super) fn check_catalog(
+        &self,
+        settings: &DatabaseSettings,
+        loaded: &Arc<Snapshot>,
+    ) -> CatalogChange {
+        let name = &settings.database;
+        let schema = self.schema(name);
+        let catalog = self.catalog(name);
+        let checked = self.io(&Io::CheckCatalog(name.clone()));
+        let (Ok(()), Some(catalog)) = (checked, catalog) else {
+            return CatalogChange::Unknown;
+        };
+        self.seen(name, schema);
+        let mark = CatalogMark::default();
+        if Arc::ptr_eq(&catalog, loaded) {
+            CatalogChange::None(mark)
+        } else {
+            CatalogChange::Reloaded(LoadedCatalog {
+                catalog,
+                mark: Some(mark),
+            })
+        }
     }
 
     /// Executes `sql` on the database of `settings`. A statement that the recording knows changes
@@ -279,6 +336,16 @@ impl SimulatedDatabase {
 }
 
 impl Recording {
+    /// Reads a recording that [`Self::record`] made. Each catalog gets a revision of its own, which
+    /// the JSON doesn't have.
+    pub fn from_json(json: &str) -> serde_json::Result<Self> {
+        let mut recording: Self = serde_json::from_str(json)?;
+        for (catalog, revision) in recording.catalogs.iter_mut().zip(1..) {
+            Arc::make_mut(catalog).revision = revision;
+        }
+        Ok(recording)
+    }
+
     /// Records what the test database of `pool` answers. Each schema of `schemas` is made by
     /// running its statements after those of the schemas before it, and gets its catalog.
     /// `executions` are the statements that change one schema into another,
@@ -323,8 +390,8 @@ pub struct CoreChecks {
 impl super::WorkspaceServer {
     /// Checks the invariants of its core that hold after every step of a simulation: no document
     /// gets older settings than it had (W1), and the catalog the core keeps of each connection is
-    /// the one its simulated database has now (W3). The simulated database changes its schema
-    /// only when the workspace executes a statement, which steps the schema change right after.
+    /// the one its simulated database has now (W3), unless something else than the workspace changed
+    /// the schema. A statement that the workspace executes steps the schema change right after.
     pub fn check_core(&self, checks: &mut CoreChecks) {
         let Some(simulated) = &self.database.simulated else {
             return;
@@ -332,9 +399,10 @@ impl super::WorkspaceServer {
         let state = self.state.lock();
         state.check_settings_only_get_newer(&mut checks.settings_versions);
         state.check_catalogs(|key, catalog| {
-            simulated
-                .catalog(&key.database)
-                .is_some_and(|current| Arc::ptr_eq(&current, catalog))
+            simulated.database(&key.database).migrated
+                || simulated
+                    .catalog(&key.database)
+                    .is_some_and(|current| Arc::ptr_eq(&current, catalog))
         });
     }
 

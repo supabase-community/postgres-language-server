@@ -52,6 +52,8 @@ pub(super) struct RequestedAnalysis {
     analysis: Arc<DocumentAnalysis>,
     /// See [`Self::is_provisional`].
     provisional: bool,
+    /// See [`Self::catalog_revision`].
+    catalog_revision: Option<u64>,
 }
 
 impl Deref for RequestedAnalysis {
@@ -63,6 +65,12 @@ impl Deref for RequestedAnalysis {
 }
 
 impl RequestedAnalysis {
+    /// The [`pgls_catalog::Snapshot::revision`] of the loaded catalog of the database that it had.
+    /// `None` without one, or with the one from before a schema change.
+    pub(super) fn catalog_revision(&self) -> Option<u64> {
+        self.catalog_revision
+    }
+
     /// Whether the catalog of the database was still loading and the request didn't wait for it,
     /// see [`crate::catalog_wait`]. The analysis with the catalog replaces this one soon. It has the
     /// catalog from before a schema change ([`DocumentAnalysis::with_database`]), or none.
@@ -204,6 +212,10 @@ impl WorkspaceServer {
         let mut arrivals = 0;
         loop {
             let (snapshot, provisional) = self.database_snapshot(settings, request.now);
+            let catalog_revision = snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.revision)
+                .filter(|revision| *revision != 0 && !provisional);
             let arrived = Cell::new(false);
             let should_stop = || {
                 if provisional
@@ -226,6 +238,7 @@ impl WorkspaceServer {
             return analysis.map(|analysis| RequestedAnalysis {
                 analysis,
                 provisional,
+                catalog_revision,
             });
         }
     }

@@ -38,6 +38,10 @@ pub struct PullDiagnosticsResult {
     /// it's loaded has these and more.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub provisional: bool,
+    /// Which loaded catalog of the database the diagnostics are from, as in
+    /// [`CheckSchemaResult::catalog`]. `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<u64>,
 }
 
 impl PullDiagnosticsResult {
@@ -69,6 +73,7 @@ impl PullDiagnosticsResult {
             stopped: false,
             without_database: false,
             provisional: false,
+            catalog: None,
         }
     }
 }
@@ -107,6 +112,27 @@ pub struct CheckDatabaseConnectionResult {
     /// waited. It's one of the errors, but says nothing about the connection.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub loading: bool,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CheckSchemaParams {
+    pub project_key: crate::workspace::ProjectKey,
+    /// The file whose database is checked: the one of the settings that apply to it.
+    pub path: PgLSPath,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CheckSchemaResult {
+    /// Which loaded catalog requests use now: another number for each that was loaded. Results of
+    /// another one are outdated. `None` if none is loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<u64>,
+    /// Set if this request didn't check the database, because another one is doing so or did a
+    /// moment ago: in how many milliseconds it can be checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
