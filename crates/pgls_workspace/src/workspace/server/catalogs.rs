@@ -1,6 +1,7 @@
-use std::sync::Arc;
 #[cfg(feature = "db")]
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use pgls_catalog::Snapshot;
 
