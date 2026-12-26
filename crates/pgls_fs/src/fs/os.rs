@@ -311,8 +311,12 @@ impl<'scope> OsTraversalScope<'_, 'scope> {
             if links.is_empty() {
                 return;
             }
-            // The threads find them in any order.
-            links.sort_by(|(_, a), (_, b)| a.path.cmp(&b.path));
+            // The threads find them in any order. A file outside of the project is only linted by a
+            // path that starts in the project, so the relative links come first.
+            links.sort_by_cached_key(|(_, link)| {
+                let is_absolute = std::fs::read_link(&link.path).is_ok_and(|to| to.is_absolute());
+                (is_absolute, link.path.clone())
+            });
             for (ctx, link) in links {
                 follow_link(fs, ctx, &found, link);
             }
@@ -489,6 +493,23 @@ fn handle_any_file<'scope>(
     }));
 }
 
+/// The path to report the target of `link` by, which is outside of the project: as the link writes
+/// it, if that leads to `real_path`. Windows applies a `..` in it to the path as it is written.
+fn path_through_links(fs: &OsFileSystem, link: &Path, real_path: &Path) -> PathBuf {
+    let mut path = link.to_path_buf();
+    // A link can lead to another one. Longer chains than this are reported by the real path.
+    for _ in 0..3 {
+        if let (Some(folder), Ok(target)) = (path.parent(), std::fs::read_link(&path)) {
+            path = folder.join(target);
+        }
+    }
+    if !path.is_symlink() && fs.real_path(&path) == real_path {
+        path
+    } else {
+        real_path.to_path_buf()
+    }
+}
+
 /// Traverses the target of `link`, unless it was traversed already.
 fn follow_link<'scope>(
     fs: &OsFileSystem,
@@ -526,7 +547,7 @@ fn follow_link<'scope>(
     let target = Entry {
         path: fs
             .path_in_project(&real_path)
-            .unwrap_or_else(|| real_path.clone()),
+            .unwrap_or_else(|| path_through_links(fs, &link.path, &real_path)),
         real_path: real_path.clone(),
         origin_path: is_dir.then_some(link.path),
     };
