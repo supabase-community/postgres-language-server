@@ -5,6 +5,10 @@ use std::process::Command;
 
 static LIB_NAME: &str = "pg_query";
 
+/// The fields of `Node` whose variants of `NodeEnum` are boxed because their message is large, one
+/// per line. `pgls_query_macros` reads the same list.
+const BOXED_NODES: &str = include_str!("boxed_nodes.txt");
+
 struct Layout {
     include_dir: PathBuf,
     lib_dir: Option<PathBuf>, // Some => system/dynamic; None => vendored/static
@@ -220,7 +224,11 @@ fn maybe_generate_prost(
         let inc = p
             .parent()
             .ok_or("the .proto file has no parent directory")?;
-        prost_build::compile_protos(&[p], &[inc])?;
+        let mut config = prost_build::Config::new();
+        for field in BOXED_NODES.lines() {
+            config.boxed(format!(".pg_query.Node.node.{field}"));
+        }
+        config.compile_protos(&[p], &[inc])?;
         std::fs::rename(
             out_dir_src.join("pg_query.rs"),
             out_dir_src.join("protobuf.rs"),

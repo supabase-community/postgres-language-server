@@ -84,9 +84,9 @@ impl CreateFunctionStmt {
                 VariableSetKind::VarResetAll => setting = None,
                 _ if !stmt.name.eq_ignore_ascii_case("search_path") => {}
                 VariableSetKind::VarSetValue if !stmt.args.is_empty() => {
-                    setting = Some((def.as_ref(), stmt));
+                    setting = Some((def.as_ref(), stmt.as_ref()));
                 }
-                VariableSetKind::VarSetCurrent => setting = Some((def.as_ref(), stmt)),
+                VariableSetKind::VarSetCurrent => setting = Some((def.as_ref(), stmt.as_ref())),
                 _ => setting = None,
             }
         }

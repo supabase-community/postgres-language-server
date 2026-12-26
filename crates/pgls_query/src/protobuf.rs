@@ -26,9 +26,9 @@ pub mod node {
     #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Node {
         #[prost(message, tag = "1")]
-        Alias(super::Alias),
+        Alias(::prost::alloc::boxed::Box<super::Alias>),
         #[prost(message, tag = "2")]
-        RangeVar(super::RangeVar),
+        RangeVar(::prost::alloc::boxed::Box<super::RangeVar>),
         #[prost(message, tag = "3")]
         TableFunc(::prost::alloc::boxed::Box<super::TableFunc>),
         #[prost(message, tag = "4")]
@@ -158,7 +158,7 @@ pub mod node {
         #[prost(message, tag = "65")]
         Query(::prost::alloc::boxed::Box<super::Query>),
         #[prost(message, tag = "66")]
-        TypeName(super::TypeName),
+        TypeName(::prost::alloc::boxed::Box<super::TypeName>),
         #[prost(message, tag = "67")]
         ColumnRef(super::ColumnRef),
         #[prost(message, tag = "68")]
@@ -192,7 +192,7 @@ pub mod node {
         #[prost(message, tag = "82")]
         RangeSubselect(::prost::alloc::boxed::Box<super::RangeSubselect>),
         #[prost(message, tag = "83")]
-        RangeFunction(super::RangeFunction),
+        RangeFunction(::prost::alloc::boxed::Box<super::RangeFunction>),
         #[prost(message, tag = "84")]
         RangeTableFunc(::prost::alloc::boxed::Box<super::RangeTableFunc>),
         #[prost(message, tag = "85")]
@@ -202,7 +202,7 @@ pub mod node {
         #[prost(message, tag = "87")]
         ColumnDef(::prost::alloc::boxed::Box<super::ColumnDef>),
         #[prost(message, tag = "88")]
-        TableLikeClause(super::TableLikeClause),
+        TableLikeClause(::prost::alloc::boxed::Box<super::TableLikeClause>),
         #[prost(message, tag = "89")]
         IndexElem(::prost::alloc::boxed::Box<super::IndexElem>),
         #[prost(message, tag = "90")]
@@ -216,15 +216,15 @@ pub mod node {
         #[prost(message, tag = "94")]
         PartitionSpec(super::PartitionSpec),
         #[prost(message, tag = "95")]
-        PartitionBoundSpec(super::PartitionBoundSpec),
+        PartitionBoundSpec(::prost::alloc::boxed::Box<super::PartitionBoundSpec>),
         #[prost(message, tag = "96")]
         PartitionRangeDatum(::prost::alloc::boxed::Box<super::PartitionRangeDatum>),
         #[prost(message, tag = "97")]
-        PartitionCmd(super::PartitionCmd),
+        PartitionCmd(::prost::alloc::boxed::Box<super::PartitionCmd>),
         #[prost(message, tag = "98")]
         RangeTblEntry(::prost::alloc::boxed::Box<super::RangeTblEntry>),
         #[prost(message, tag = "99")]
-        RtepermissionInfo(super::RtePermissionInfo),
+        RtepermissionInfo(::prost::alloc::boxed::Box<super::RtePermissionInfo>),
         #[prost(message, tag = "100")]
         RangeTblFunction(::prost::alloc::boxed::Box<super::RangeTblFunction>),
         #[prost(message, tag = "101")]
@@ -246,7 +246,7 @@ pub mod node {
         #[prost(message, tag = "109")]
         OnConflictClause(::prost::alloc::boxed::Box<super::OnConflictClause>),
         #[prost(message, tag = "110")]
-        CtesearchClause(super::CteSearchClause),
+        CtesearchClause(::prost::alloc::boxed::Box<super::CteSearchClause>),
         #[prost(message, tag = "111")]
         CtecycleClause(::prost::alloc::boxed::Box<super::CteCycleClause>),
         #[prost(message, tag = "112")]
@@ -256,11 +256,11 @@ pub mod node {
         #[prost(message, tag = "114")]
         ReturningOption(super::ReturningOption),
         #[prost(message, tag = "115")]
-        ReturningClause(super::ReturningClause),
+        ReturningClause(::prost::alloc::boxed::Box<super::ReturningClause>),
         #[prost(message, tag = "116")]
         TriggerTransition(super::TriggerTransition),
         #[prost(message, tag = "117")]
-        JsonOutput(super::JsonOutput),
+        JsonOutput(::prost::alloc::boxed::Box<super::JsonOutput>),
         #[prost(message, tag = "118")]
         JsonArgument(::prost::alloc::boxed::Box<super::JsonArgument>),
         #[prost(message, tag = "119")]
@@ -280,9 +280,9 @@ pub mod node {
         #[prost(message, tag = "126")]
         JsonSerializeExpr(::prost::alloc::boxed::Box<super::JsonSerializeExpr>),
         #[prost(message, tag = "127")]
-        JsonObjectConstructor(super::JsonObjectConstructor),
+        JsonObjectConstructor(::prost::alloc::boxed::Box<super::JsonObjectConstructor>),
         #[prost(message, tag = "128")]
-        JsonArrayConstructor(super::JsonArrayConstructor),
+        JsonArrayConstructor(::prost::alloc::boxed::Box<super::JsonArrayConstructor>),
         #[prost(message, tag = "129")]
         JsonArrayQueryConstructor(
             ::prost::alloc::boxed::Box<super::JsonArrayQueryConstructor>,
@@ -312,111 +312,123 @@ pub mod node {
         #[prost(message, tag = "141")]
         PlassignStmt(::prost::alloc::boxed::Box<super::PlAssignStmt>),
         #[prost(message, tag = "142")]
-        CreateSchemaStmt(super::CreateSchemaStmt),
+        CreateSchemaStmt(::prost::alloc::boxed::Box<super::CreateSchemaStmt>),
         #[prost(message, tag = "143")]
-        AlterTableStmt(super::AlterTableStmt),
+        AlterTableStmt(::prost::alloc::boxed::Box<super::AlterTableStmt>),
         #[prost(message, tag = "144")]
         AlterTableCmd(::prost::alloc::boxed::Box<super::AlterTableCmd>),
         #[prost(message, tag = "145")]
         AtalterConstraint(super::AtAlterConstraint),
         #[prost(message, tag = "146")]
-        ReplicaIdentityStmt(super::ReplicaIdentityStmt),
+        ReplicaIdentityStmt(::prost::alloc::boxed::Box<super::ReplicaIdentityStmt>),
         #[prost(message, tag = "147")]
         AlterCollationStmt(super::AlterCollationStmt),
         #[prost(message, tag = "148")]
         AlterDomainStmt(::prost::alloc::boxed::Box<super::AlterDomainStmt>),
         #[prost(message, tag = "149")]
-        GrantStmt(super::GrantStmt),
+        GrantStmt(::prost::alloc::boxed::Box<super::GrantStmt>),
         #[prost(message, tag = "150")]
-        ObjectWithArgs(super::ObjectWithArgs),
+        ObjectWithArgs(::prost::alloc::boxed::Box<super::ObjectWithArgs>),
         #[prost(message, tag = "151")]
-        AccessPriv(super::AccessPriv),
+        AccessPriv(::prost::alloc::boxed::Box<super::AccessPriv>),
         #[prost(message, tag = "152")]
-        GrantRoleStmt(super::GrantRoleStmt),
+        GrantRoleStmt(::prost::alloc::boxed::Box<super::GrantRoleStmt>),
         #[prost(message, tag = "153")]
-        AlterDefaultPrivilegesStmt(super::AlterDefaultPrivilegesStmt),
+        AlterDefaultPrivilegesStmt(
+            ::prost::alloc::boxed::Box<super::AlterDefaultPrivilegesStmt>,
+        ),
         #[prost(message, tag = "154")]
         CopyStmt(::prost::alloc::boxed::Box<super::CopyStmt>),
         #[prost(message, tag = "155")]
-        VariableSetStmt(super::VariableSetStmt),
+        VariableSetStmt(::prost::alloc::boxed::Box<super::VariableSetStmt>),
         #[prost(message, tag = "156")]
         VariableShowStmt(super::VariableShowStmt),
         #[prost(message, tag = "157")]
-        CreateStmt(super::CreateStmt),
+        CreateStmt(::prost::alloc::boxed::Box<super::CreateStmt>),
         #[prost(message, tag = "158")]
         Constraint(::prost::alloc::boxed::Box<super::Constraint>),
         #[prost(message, tag = "159")]
-        CreateTableSpaceStmt(super::CreateTableSpaceStmt),
+        CreateTableSpaceStmt(::prost::alloc::boxed::Box<super::CreateTableSpaceStmt>),
         #[prost(message, tag = "160")]
         DropTableSpaceStmt(super::DropTableSpaceStmt),
         #[prost(message, tag = "161")]
-        AlterTableSpaceOptionsStmt(super::AlterTableSpaceOptionsStmt),
+        AlterTableSpaceOptionsStmt(
+            ::prost::alloc::boxed::Box<super::AlterTableSpaceOptionsStmt>,
+        ),
         #[prost(message, tag = "162")]
-        AlterTableMoveAllStmt(super::AlterTableMoveAllStmt),
+        AlterTableMoveAllStmt(::prost::alloc::boxed::Box<super::AlterTableMoveAllStmt>),
         #[prost(message, tag = "163")]
-        CreateExtensionStmt(super::CreateExtensionStmt),
+        CreateExtensionStmt(::prost::alloc::boxed::Box<super::CreateExtensionStmt>),
         #[prost(message, tag = "164")]
-        AlterExtensionStmt(super::AlterExtensionStmt),
+        AlterExtensionStmt(::prost::alloc::boxed::Box<super::AlterExtensionStmt>),
         #[prost(message, tag = "165")]
         AlterExtensionContentsStmt(
             ::prost::alloc::boxed::Box<super::AlterExtensionContentsStmt>,
         ),
         #[prost(message, tag = "166")]
-        CreateFdwStmt(super::CreateFdwStmt),
+        CreateFdwStmt(::prost::alloc::boxed::Box<super::CreateFdwStmt>),
         #[prost(message, tag = "167")]
-        AlterFdwStmt(super::AlterFdwStmt),
+        AlterFdwStmt(::prost::alloc::boxed::Box<super::AlterFdwStmt>),
         #[prost(message, tag = "168")]
-        CreateForeignServerStmt(super::CreateForeignServerStmt),
+        CreateForeignServerStmt(
+            ::prost::alloc::boxed::Box<super::CreateForeignServerStmt>,
+        ),
         #[prost(message, tag = "169")]
-        AlterForeignServerStmt(super::AlterForeignServerStmt),
+        AlterForeignServerStmt(
+            ::prost::alloc::boxed::Box<super::AlterForeignServerStmt>,
+        ),
         #[prost(message, tag = "170")]
-        CreateForeignTableStmt(super::CreateForeignTableStmt),
+        CreateForeignTableStmt(
+            ::prost::alloc::boxed::Box<super::CreateForeignTableStmt>,
+        ),
         #[prost(message, tag = "171")]
-        CreateUserMappingStmt(super::CreateUserMappingStmt),
+        CreateUserMappingStmt(::prost::alloc::boxed::Box<super::CreateUserMappingStmt>),
         #[prost(message, tag = "172")]
-        AlterUserMappingStmt(super::AlterUserMappingStmt),
+        AlterUserMappingStmt(::prost::alloc::boxed::Box<super::AlterUserMappingStmt>),
         #[prost(message, tag = "173")]
-        DropUserMappingStmt(super::DropUserMappingStmt),
+        DropUserMappingStmt(::prost::alloc::boxed::Box<super::DropUserMappingStmt>),
         #[prost(message, tag = "174")]
-        ImportForeignSchemaStmt(super::ImportForeignSchemaStmt),
+        ImportForeignSchemaStmt(
+            ::prost::alloc::boxed::Box<super::ImportForeignSchemaStmt>,
+        ),
         #[prost(message, tag = "175")]
         CreatePolicyStmt(::prost::alloc::boxed::Box<super::CreatePolicyStmt>),
         #[prost(message, tag = "176")]
         AlterPolicyStmt(::prost::alloc::boxed::Box<super::AlterPolicyStmt>),
         #[prost(message, tag = "177")]
-        CreateAmStmt(super::CreateAmStmt),
+        CreateAmStmt(::prost::alloc::boxed::Box<super::CreateAmStmt>),
         #[prost(message, tag = "178")]
         CreateTrigStmt(::prost::alloc::boxed::Box<super::CreateTrigStmt>),
         #[prost(message, tag = "179")]
-        CreateEventTrigStmt(super::CreateEventTrigStmt),
+        CreateEventTrigStmt(::prost::alloc::boxed::Box<super::CreateEventTrigStmt>),
         #[prost(message, tag = "180")]
-        AlterEventTrigStmt(super::AlterEventTrigStmt),
+        AlterEventTrigStmt(::prost::alloc::boxed::Box<super::AlterEventTrigStmt>),
         #[prost(message, tag = "181")]
-        CreatePlangStmt(super::CreatePLangStmt),
+        CreatePlangStmt(::prost::alloc::boxed::Box<super::CreatePLangStmt>),
         #[prost(message, tag = "182")]
-        CreateRoleStmt(super::CreateRoleStmt),
+        CreateRoleStmt(::prost::alloc::boxed::Box<super::CreateRoleStmt>),
         #[prost(message, tag = "183")]
-        AlterRoleStmt(super::AlterRoleStmt),
+        AlterRoleStmt(::prost::alloc::boxed::Box<super::AlterRoleStmt>),
         #[prost(message, tag = "184")]
-        AlterRoleSetStmt(super::AlterRoleSetStmt),
+        AlterRoleSetStmt(::prost::alloc::boxed::Box<super::AlterRoleSetStmt>),
         #[prost(message, tag = "185")]
         DropRoleStmt(super::DropRoleStmt),
         #[prost(message, tag = "186")]
-        CreateSeqStmt(super::CreateSeqStmt),
+        CreateSeqStmt(::prost::alloc::boxed::Box<super::CreateSeqStmt>),
         #[prost(message, tag = "187")]
-        AlterSeqStmt(super::AlterSeqStmt),
+        AlterSeqStmt(::prost::alloc::boxed::Box<super::AlterSeqStmt>),
         #[prost(message, tag = "188")]
-        DefineStmt(super::DefineStmt),
+        DefineStmt(::prost::alloc::boxed::Box<super::DefineStmt>),
         #[prost(message, tag = "189")]
         CreateDomainStmt(::prost::alloc::boxed::Box<super::CreateDomainStmt>),
         #[prost(message, tag = "190")]
-        CreateOpClassStmt(super::CreateOpClassStmt),
+        CreateOpClassStmt(::prost::alloc::boxed::Box<super::CreateOpClassStmt>),
         #[prost(message, tag = "191")]
-        CreateOpClassItem(super::CreateOpClassItem),
+        CreateOpClassItem(::prost::alloc::boxed::Box<super::CreateOpClassItem>),
         #[prost(message, tag = "192")]
-        CreateOpFamilyStmt(super::CreateOpFamilyStmt),
+        CreateOpFamilyStmt(::prost::alloc::boxed::Box<super::CreateOpFamilyStmt>),
         #[prost(message, tag = "193")]
-        AlterOpFamilyStmt(super::AlterOpFamilyStmt),
+        AlterOpFamilyStmt(::prost::alloc::boxed::Box<super::AlterOpFamilyStmt>),
         #[prost(message, tag = "194")]
         DropStmt(super::DropStmt),
         #[prost(message, tag = "195")]
@@ -434,7 +446,7 @@ pub mod node {
         #[prost(message, tag = "201")]
         IndexStmt(::prost::alloc::boxed::Box<super::IndexStmt>),
         #[prost(message, tag = "202")]
-        CreateStatsStmt(super::CreateStatsStmt),
+        CreateStatsStmt(::prost::alloc::boxed::Box<super::CreateStatsStmt>),
         #[prost(message, tag = "203")]
         StatsElem(::prost::alloc::boxed::Box<super::StatsElem>),
         #[prost(message, tag = "204")]
@@ -444,7 +456,7 @@ pub mod node {
         #[prost(message, tag = "206")]
         FunctionParameter(::prost::alloc::boxed::Box<super::FunctionParameter>),
         #[prost(message, tag = "207")]
-        AlterFunctionStmt(super::AlterFunctionStmt),
+        AlterFunctionStmt(::prost::alloc::boxed::Box<super::AlterFunctionStmt>),
         #[prost(message, tag = "208")]
         DoStmt(super::DoStmt),
         #[prost(message, tag = "209")]
@@ -464,9 +476,9 @@ pub mod node {
         #[prost(message, tag = "215")]
         AlterOwnerStmt(::prost::alloc::boxed::Box<super::AlterOwnerStmt>),
         #[prost(message, tag = "216")]
-        AlterOperatorStmt(super::AlterOperatorStmt),
+        AlterOperatorStmt(::prost::alloc::boxed::Box<super::AlterOperatorStmt>),
         #[prost(message, tag = "217")]
-        AlterTypeStmt(super::AlterTypeStmt),
+        AlterTypeStmt(::prost::alloc::boxed::Box<super::AlterTypeStmt>),
         #[prost(message, tag = "218")]
         RuleStmt(::prost::alloc::boxed::Box<super::RuleStmt>),
         #[prost(message, tag = "219")]
@@ -476,43 +488,43 @@ pub mod node {
         #[prost(message, tag = "221")]
         UnlistenStmt(super::UnlistenStmt),
         #[prost(message, tag = "222")]
-        TransactionStmt(super::TransactionStmt),
+        TransactionStmt(::prost::alloc::boxed::Box<super::TransactionStmt>),
         #[prost(message, tag = "223")]
-        CompositeTypeStmt(super::CompositeTypeStmt),
+        CompositeTypeStmt(::prost::alloc::boxed::Box<super::CompositeTypeStmt>),
         #[prost(message, tag = "224")]
-        CreateEnumStmt(super::CreateEnumStmt),
+        CreateEnumStmt(::prost::alloc::boxed::Box<super::CreateEnumStmt>),
         #[prost(message, tag = "225")]
-        CreateRangeStmt(super::CreateRangeStmt),
+        CreateRangeStmt(::prost::alloc::boxed::Box<super::CreateRangeStmt>),
         #[prost(message, tag = "226")]
-        AlterEnumStmt(super::AlterEnumStmt),
+        AlterEnumStmt(::prost::alloc::boxed::Box<super::AlterEnumStmt>),
         #[prost(message, tag = "227")]
         ViewStmt(::prost::alloc::boxed::Box<super::ViewStmt>),
         #[prost(message, tag = "228")]
         LoadStmt(super::LoadStmt),
         #[prost(message, tag = "229")]
-        CreatedbStmt(super::CreatedbStmt),
+        CreatedbStmt(::prost::alloc::boxed::Box<super::CreatedbStmt>),
         #[prost(message, tag = "230")]
-        AlterDatabaseStmt(super::AlterDatabaseStmt),
+        AlterDatabaseStmt(::prost::alloc::boxed::Box<super::AlterDatabaseStmt>),
         #[prost(message, tag = "231")]
         AlterDatabaseRefreshCollStmt(super::AlterDatabaseRefreshCollStmt),
         #[prost(message, tag = "232")]
-        AlterDatabaseSetStmt(super::AlterDatabaseSetStmt),
+        AlterDatabaseSetStmt(::prost::alloc::boxed::Box<super::AlterDatabaseSetStmt>),
         #[prost(message, tag = "233")]
-        DropdbStmt(super::DropdbStmt),
+        DropdbStmt(::prost::alloc::boxed::Box<super::DropdbStmt>),
         #[prost(message, tag = "234")]
-        AlterSystemStmt(super::AlterSystemStmt),
+        AlterSystemStmt(::prost::alloc::boxed::Box<super::AlterSystemStmt>),
         #[prost(message, tag = "235")]
-        ClusterStmt(super::ClusterStmt),
+        ClusterStmt(::prost::alloc::boxed::Box<super::ClusterStmt>),
         #[prost(message, tag = "236")]
-        VacuumStmt(super::VacuumStmt),
+        VacuumStmt(::prost::alloc::boxed::Box<super::VacuumStmt>),
         #[prost(message, tag = "237")]
-        VacuumRelation(super::VacuumRelation),
+        VacuumRelation(::prost::alloc::boxed::Box<super::VacuumRelation>),
         #[prost(message, tag = "238")]
         ExplainStmt(::prost::alloc::boxed::Box<super::ExplainStmt>),
         #[prost(message, tag = "239")]
         CreateTableAsStmt(::prost::alloc::boxed::Box<super::CreateTableAsStmt>),
         #[prost(message, tag = "240")]
-        RefreshMatViewStmt(super::RefreshMatViewStmt),
+        RefreshMatViewStmt(::prost::alloc::boxed::Box<super::RefreshMatViewStmt>),
         #[prost(message, tag = "241")]
         CheckPointStmt(super::CheckPointStmt),
         #[prost(message, tag = "242")]
@@ -522,39 +534,43 @@ pub mod node {
         #[prost(message, tag = "244")]
         ConstraintsSetStmt(super::ConstraintsSetStmt),
         #[prost(message, tag = "245")]
-        ReindexStmt(super::ReindexStmt),
+        ReindexStmt(::prost::alloc::boxed::Box<super::ReindexStmt>),
         #[prost(message, tag = "246")]
-        CreateConversionStmt(super::CreateConversionStmt),
+        CreateConversionStmt(::prost::alloc::boxed::Box<super::CreateConversionStmt>),
         #[prost(message, tag = "247")]
-        CreateCastStmt(super::CreateCastStmt),
+        CreateCastStmt(::prost::alloc::boxed::Box<super::CreateCastStmt>),
         #[prost(message, tag = "248")]
-        CreateTransformStmt(super::CreateTransformStmt),
+        CreateTransformStmt(::prost::alloc::boxed::Box<super::CreateTransformStmt>),
         #[prost(message, tag = "249")]
         PrepareStmt(::prost::alloc::boxed::Box<super::PrepareStmt>),
         #[prost(message, tag = "250")]
-        ExecuteStmt(super::ExecuteStmt),
+        ExecuteStmt(::prost::alloc::boxed::Box<super::ExecuteStmt>),
         #[prost(message, tag = "251")]
         DeallocateStmt(super::DeallocateStmt),
         #[prost(message, tag = "252")]
         DropOwnedStmt(super::DropOwnedStmt),
         #[prost(message, tag = "253")]
-        ReassignOwnedStmt(super::ReassignOwnedStmt),
+        ReassignOwnedStmt(::prost::alloc::boxed::Box<super::ReassignOwnedStmt>),
         #[prost(message, tag = "254")]
-        AlterTsdictionaryStmt(super::AlterTsDictionaryStmt),
+        AlterTsdictionaryStmt(::prost::alloc::boxed::Box<super::AlterTsDictionaryStmt>),
         #[prost(message, tag = "255")]
-        AlterTsconfigurationStmt(super::AlterTsConfigurationStmt),
+        AlterTsconfigurationStmt(
+            ::prost::alloc::boxed::Box<super::AlterTsConfigurationStmt>,
+        ),
         #[prost(message, tag = "256")]
         PublicationTable(::prost::alloc::boxed::Box<super::PublicationTable>),
         #[prost(message, tag = "257")]
         PublicationObjSpec(::prost::alloc::boxed::Box<super::PublicationObjSpec>),
         #[prost(message, tag = "258")]
-        CreatePublicationStmt(super::CreatePublicationStmt),
+        CreatePublicationStmt(::prost::alloc::boxed::Box<super::CreatePublicationStmt>),
         #[prost(message, tag = "259")]
-        AlterPublicationStmt(super::AlterPublicationStmt),
+        AlterPublicationStmt(::prost::alloc::boxed::Box<super::AlterPublicationStmt>),
         #[prost(message, tag = "260")]
-        CreateSubscriptionStmt(super::CreateSubscriptionStmt),
+        CreateSubscriptionStmt(
+            ::prost::alloc::boxed::Box<super::CreateSubscriptionStmt>,
+        ),
         #[prost(message, tag = "261")]
-        AlterSubscriptionStmt(super::AlterSubscriptionStmt),
+        AlterSubscriptionStmt(::prost::alloc::boxed::Box<super::AlterSubscriptionStmt>),
         #[prost(message, tag = "262")]
         DropSubscriptionStmt(super::DropSubscriptionStmt),
         #[prost(message, tag = "263")]

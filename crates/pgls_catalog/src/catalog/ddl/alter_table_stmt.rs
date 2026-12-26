@@ -172,10 +172,10 @@ fn apply_inheritance_changes(
                 Some(NodeEnum::PartitionCmd(partition)),
             ) => (partition.name.as_ref(), true, false),
             (AlterTableType::AtAddInherit, Some(NodeEnum::RangeVar(parent))) => {
-                (Some(parent), false, true)
+                (Some(parent.as_ref()), false, true)
             }
             (AlterTableType::AtDropInherit, Some(NodeEnum::RangeVar(parent))) => {
-                (Some(parent), false, false)
+                (Some(parent.as_ref()), false, false)
             }
             _ => continue,
         };

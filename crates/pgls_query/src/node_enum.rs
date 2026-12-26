@@ -31,3 +31,18 @@ impl NodeEnum {
         NodeMutIterator::new(self.to_mut())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every element of a `Vec<Node>` takes the size of the largest variant, and most nodes are
+    /// `String`s of 24 bytes. If this fails after a libpg_query upgrade, add the fields of `Node`
+    /// whose messages are larger than 40 bytes to `boxed_nodes.txt` and regenerate `protobuf.rs`.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn large_nodes_are_boxed() {
+        assert!(size_of::<NodeEnum>() <= 48, "{}", size_of::<NodeEnum>());
+        assert_eq!(size_of::<Node>(), size_of::<NodeEnum>());
+    }
+}

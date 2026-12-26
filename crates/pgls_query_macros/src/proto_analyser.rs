@@ -18,6 +18,10 @@ const PG_QUERY_PROTO: &str =
 
 const PG_QUERY_PROTO_NAME: &str = "pg_query.proto";
 
+/// The fields of `Node` that `pgls_query`'s build script tells prost to box because their message
+/// is large, one per line.
+const BOXED_NODES: &str = include_str!("../../pgls_query/boxed_nodes.txt");
+
 /// Resolves [`PG_QUERY_PROTO_NAME`] to [`PG_QUERY_PROTO`]; the file imports nothing.
 struct EmbeddedProto;
 
@@ -219,11 +223,12 @@ impl ProtoAnalyzer {
         }
     }
 
-    /// Detect if a field will be boxed by prost due to recursive nesting
+    /// Whether prost boxes a field of `Node`: it is recursive, or listed in [`BOXED_NODES`].
     fn is_field_boxed(&self, field: &FieldDescriptor, parent_message: &MessageDescriptor) -> bool {
         // Check if this is a message field that should be boxed
         let parent_fq_name = format!(".{}", parent_message.full_name());
         self.is_boxed(&parent_fq_name, field.field_descriptor_proto())
+            || BOXED_NODES.lines().any(|name| name == field.name())
     }
 
     /// Check if there's a path from parent_message to field_type in the message graph

@@ -65,7 +65,7 @@ pub(super) fn emit_alter_default_privileges_stmt(
     // The actual GRANT/REVOKE statement
     if let Some(ref action) = n.action {
         e.line(LineType::SoftOrSpace);
-        emit_node_enum(e, &NodeEnum::GrantStmt(action.clone()));
+        emit_node_enum(e, &NodeEnum::GrantStmt(Box::new(action.clone())));
     }
 
     e.indent_end();
