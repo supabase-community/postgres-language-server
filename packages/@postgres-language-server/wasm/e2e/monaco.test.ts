@@ -289,7 +289,7 @@ test.describe("Monaco Editor with PGLS Language Server (Web Worker)", () => {
     const completionResponse = response.find((r: any) => r.id === 102);
     expect(completionResponse).toBeDefined();
     expect(completionResponse.result).toBeDefined();
-    expect(Array.isArray(completionResponse.result)).toBe(true);
+    expect(Array.isArray(completionResponse.result.items)).toBe(true);
   });
 
   test("LSP hover request works", async ({ page }) => {
@@ -372,10 +372,12 @@ test.describe("Monaco Editor with PGLS Language Server (Web Worker)", () => {
       return completionResponse?.result;
     }, schema);
 
-    expect(Array.isArray(result)).toBe(true);
-    const labels = result.map((item: any) => item.label);
+    expect(Array.isArray(result.items)).toBe(true);
+    const labels = result.items.map((item: any) => item.label);
     expect(labels).toContain("users");
     expect(labels).toContain("orders");
+    const users = result.items.find((item: any) => item.label === "users");
+    expect(users.textEdit.newText).toContain("users");
   });
 
   test("quick fix menu applies a code action", async ({ page }) => {

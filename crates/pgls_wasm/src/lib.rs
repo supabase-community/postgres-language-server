@@ -31,7 +31,7 @@ use pgls_workspace::Workspace as WorkspaceTrait;
 use pgls_workspace::features::code_actions::{
     CodeAction, CodeActionsParams, FixFileMode, FixFileParams, FixFileResult,
 };
-use pgls_workspace::features::completions::GetCompletionsParams;
+use pgls_workspace::features::completions::{CompletionsResult, GetCompletionsParams};
 use pgls_workspace::features::diagnostics::PullFileDiagnosticsParams;
 use pgls_workspace::features::format::PullFileFormattingParams;
 use pgls_workspace::features::goto_definition::GoToDefinitionParams;
@@ -557,22 +557,9 @@ impl Workspace {
     /// # Returns
     /// A list of completion items, or an error if the file doesn't exist.
     pub fn complete(&self, path: &str, offset: u32) -> Result<Vec<CompletionItem>, WasmError> {
-        // Verify file exists
-        let _content = self.fs.read(path)?;
-
-        let pgls_path = PgLSPath::new(PathBuf::from(path));
-        let result = self
-            .inner
-            .get_completions(GetCompletionsParams {
-                generation: None,
-                project_key: self.project_key,
-                path: pgls_path,
-                position: TextSize::from(offset),
-            })
-            .map_err(|e| WasmError::ParseError(format!("Completions failed: {e}")))?;
-
         // Convert workspace completions to our simplified format
-        let items = result
+        let items = self
+            .completions(path, offset)?
             .into_iter()
             .map(|c| {
                 let kind = match c.kind {
@@ -596,6 +583,21 @@ impl Workspace {
             .collect();
 
         Ok(items)
+    }
+
+    /// The completions with their edits, which the language server needs.
+    fn completions(&self, path: &str, offset: u32) -> Result<CompletionsResult, WasmError> {
+        // Verify file exists
+        let _content = self.fs.read(path)?;
+
+        self.inner
+            .get_completions(GetCompletionsParams {
+                generation: None,
+                project_key: self.project_key,
+                path: PgLSPath::new(PathBuf::from(path)),
+                position: TextSize::from(offset),
+            })
+            .map_err(|e| WasmError::ParseError(format!("Completions failed: {e}")))
     }
 
     /// Get hover information at a position in a file.

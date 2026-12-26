@@ -310,26 +310,68 @@ impl LspHandler {
         let offset = position_to_offset(line_index, position);
         let completions = self
             .workspace
-            .complete(&uri, offset as u32)
+            .completions(&uri, offset as u32)
+            .map(|completions| completions.into_iter().collect::<Vec<_>>())
             .unwrap_or_default();
 
-        let lsp_completions: Vec<CompletionItem> = completions
+        let items: Vec<CompletionItem> = completions
             .into_iter()
-            .map(|c| CompletionItem {
-                label: c.label,
-                kind: Some(match c.kind.as_str() {
-                    "table" => CompletionItemKind::CLASS,
-                    "column" => CompletionItemKind::FIELD,
-                    "function" => CompletionItemKind::FUNCTION,
-                    "schema" => CompletionItemKind::MODULE,
-                    _ => CompletionItemKind::TEXT,
-                }),
-                detail: c.detail,
-                ..Default::default()
-            })
+            .filter_map(|item| Self::completion_item(line_index, item))
             .collect();
 
-        JsonRpcResponse::success(id, lsp_completions)
+        JsonRpcResponse::success(
+            id,
+            CompletionList {
+                is_incomplete: items.len() == pgls_completions::LIMIT,
+                items,
+            },
+        )
+    }
+
+    /// The item as the native language server sends it, or `None` if its edit can't be placed:
+    /// without the edit, the client would insert the label at the cursor.
+    fn completion_item(
+        line_index: &LineIndex,
+        item: pgls_completions::CompletionItem,
+    ) -> Option<CompletionItem> {
+        use pgls_completions::CompletionItemKind as Kind;
+        let insert_text_format = if item.completion_text.as_ref().is_some_and(|c| c.is_snippet) {
+            InsertTextFormat::SNIPPET
+        } else {
+            InsertTextFormat::PLAIN_TEXT
+        };
+        let text_edit = match item.completion_text {
+            Some(text) => Some(CompletionTextEdit::Edit(TextEdit {
+                range: Range {
+                    start: offset_to_position(line_index, text.range.start().into())?,
+                    end: offset_to_position(line_index, text.range.end().into())?,
+                },
+                new_text: text.text,
+            })),
+            None => None,
+        };
+        let detail = item.detail.unwrap_or_else(|| item.kind.to_string());
+        Some(CompletionItem {
+            label: item.label,
+            label_details: Some(CompletionItemLabelDetails {
+                description: Some(item.description),
+                detail: Some(format!(" {detail}")),
+            }),
+            kind: Some(match item.kind {
+                Kind::Function => CompletionItemKind::FUNCTION,
+                Kind::Table | Kind::Schema => CompletionItemKind::CLASS,
+                Kind::Column => CompletionItemKind::FIELD,
+                Kind::Parameter | Kind::Variable => CompletionItemKind::VARIABLE,
+                Kind::Policy | Kind::Role => CompletionItemKind::CONSTANT,
+                Kind::Keyword => CompletionItemKind::KEYWORD,
+                Kind::Type => CompletionItemKind::STRUCT,
+            }),
+            preselect: Some(item.preselected),
+            sort_text: Some(item.sort_text),
+            insert_text_format: Some(insert_text_format),
+            text_edit,
+            ..Default::default()
+        })
     }
 
     fn hover(&mut self, params: Option<Value>, id: Value) -> JsonRpcResponse {
@@ -942,7 +984,49 @@ mod tests {
 
         let msgs: Vec<Value> = serde_json::from_str(&response).unwrap();
         assert_eq!(msgs.len(), 1);
-        assert!(msgs[0]["result"].is_array());
+        assert!(msgs[0]["result"]["items"].is_array());
+    }
+
+    /// The label of a table that needs quotes or its schema isn't the text to insert.
+    #[test]
+    fn completion_items_carry_the_text_to_insert() {
+        use pgls_text_size::TextRange;
+
+        let line_index = LineIndex::new("select *\nfrom my");
+        let item = |range| pgls_completions::CompletionItem {
+            label: "MyTable".into(),
+            description: "auth".into(),
+            preselected: true,
+            kind: pgls_completions::CompletionItemKind::Table,
+            sort_text: "02".into(),
+            detail: None,
+            completion_text: Some(pgls_completions::CompletionText {
+                text: "auth.\"MyTable\"".into(),
+                range,
+                is_snippet: false,
+            }),
+        };
+
+        let range = TextRange::new(14.into(), 16.into());
+        let sent = LspHandler::completion_item(&line_index, item(range)).unwrap();
+        assert_eq!(
+            serde_json::to_value(sent).unwrap(),
+            serde_json::json!({
+                "label": "MyTable",
+                "labelDetails": {"description": "auth", "detail": " Table"},
+                "kind": 7,
+                "preselect": true,
+                "sortText": "02",
+                "insertTextFormat": 1,
+                "textEdit": {
+                    "range": {
+                        "start": {"line": 1, "character": 5},
+                        "end": {"line": 1, "character": 7},
+                    },
+                    "newText": "auth.\"MyTable\"",
+                },
+            })
+        );
     }
 
     #[test]
