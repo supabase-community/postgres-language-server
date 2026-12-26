@@ -674,6 +674,7 @@ impl Session {
         let params = features::diagnostics::CheckDatabaseConnectionParams {
             project_key: self.project_key(&path),
             path: Some(path),
+            paths: None,
         };
         let checked = self
             .spawn_blocking(move || workspace.check_database_connection(params))

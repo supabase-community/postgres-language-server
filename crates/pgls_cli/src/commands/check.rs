@@ -1,16 +1,18 @@
 use crate::cli_options::CliOptions;
 use crate::commands::{Targets, enforce_exit_codes, print_diagnostics, read_stdin_payload};
 use crate::diagnostics::DatabaseUnavailable;
-use crate::execute::{ConnectionCheck, run_files, run_stdin};
+use crate::execute::{ConnectionCheck, absolute_stdin_path, run_files, run_stdin};
 use crate::reporter::{Report, ReportConfig};
 use crate::{CliDiagnostic, CliSession, VcsIntegration};
 use crate::{ExecutionConfig, ExecutionMode};
 use pgls_configuration::{PartialConfiguration, RuleSelector};
 use pgls_diagnostics::{Error, category};
+use pgls_fs::PgLSPath;
 use pgls_workspace::Workspace;
 use pgls_workspace::features::code_actions::FixFileMode;
 use pgls_workspace::features::diagnostics::CheckDatabaseConnectionParams;
 use pgls_workspace::workspace::ProjectKey;
+use std::path::Path;
 
 pub(crate) struct CheckArgs {
     pub configuration: Option<PartialConfiguration>,
@@ -71,8 +73,12 @@ pub(crate) fn check(
     if let Some(stdin_path) = args.targets.stdin_file_path() {
         // Stdout gets the checked code, so the diagnostics go to stderr. The errors of nested
         // configuration files and of the database also fail the command.
-        let database_errors =
-            check_database_connection(session.workspace(), session.project_key())?;
+        let path = absolute_stdin_path(&session, Path::new(stdin_path));
+        let database_errors = check_database_connection(
+            session.workspace(),
+            session.project_key(),
+            Some(vec![PgLSPath::new(path)]),
+        )?;
         print_diagnostics(session.console(), &configuration_errors);
         print_diagnostics(session.console(), &database_errors);
         let payload = read_stdin_payload(stdin_path, session.console(), "check")?;
@@ -97,14 +103,17 @@ pub(crate) fn check(
 }
 
 /// A configured database that cannot be reached is an error: the checks that need it would
-/// otherwise be skipped silently.
+/// otherwise be skipped silently. Only the databases that `paths` use are checked, or every
+/// database of the project without `paths`.
 pub(crate) fn check_database_connection(
     workspace: &dyn Workspace,
     project_key: ProjectKey,
+    paths: Option<Vec<PgLSPath>>,
 ) -> Result<Vec<Error>, CliDiagnostic> {
     let result = workspace.check_database_connection(CheckDatabaseConnectionParams {
         project_key,
         path: None,
+        paths,
     })?;
     Ok(result
         .errors
