@@ -1,5 +1,6 @@
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext};
 use pgls_analyse::{RuleSource, declare_lint_rule};
+use pgls_catalog::only_validates_constraints;
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
 
@@ -13,6 +14,9 @@ declare_lint_rule! {
     /// Combining multiple ALTER TABLE operations into a single statement with comma-separated actions
     /// allows Postgres to scan and modify the table only once, improving performance and reducing
     /// the time locks are held.
+    ///
+    /// An ALTER TABLE that only runs VALIDATE CONSTRAINT doesn't count: it scans the table without
+    /// blocking writes, which combining it with other actions would undo.
     ///
     /// ## Examples
     ///
@@ -50,6 +54,7 @@ impl LinterRule for MultipleAlterTable {
         // Check if current statement is ALTER TABLE
         if let pgls_query::NodeEnum::AlterTableStmt(stmt) = &ctx.stmt()
             && let Some(relation) = &stmt.relation
+            && !only_validates_constraints(stmt)
         {
             let session = ctx.session();
             if session.has_altered_table(relation, ctx.catalog()) {
