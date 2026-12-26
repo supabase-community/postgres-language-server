@@ -861,7 +861,7 @@ impl Catalog {
     }
 
     /// The function of the database snapshot whose `pg_proc.oid` is `id`, like
-    /// [`FunctionInfo::id`], with its language and body. The file's changes to it aren't
+    /// [`FunctionInfo::id`], with its language and definition. The file's changes to it aren't
     /// followed.
     pub fn database_function(&self, id: i64) -> Option<&crate::Function> {
         self.base.as_deref()?.function_by_id(id)

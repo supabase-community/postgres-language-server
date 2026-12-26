@@ -94,10 +94,6 @@ export interface Function {
    */
   behavior: Behavior;
   /**
-   * The body of the function – the `declare [..] begin [..] end [..]` block.` Not set for internal functions.
-   */
-  body?: string;
-  /**
    * The full definition of the function. Includes the full `CREATE OR REPLACE...` shenanigans. Not set for internal functions.
    */
   definition?: string;

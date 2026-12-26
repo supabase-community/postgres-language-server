@@ -2016,7 +2016,7 @@ fn snapshot_lists_changed_database_functions_once() {
     let search_path = path(&["public"]);
     let mut snapshot = Snapshot::clone(base().snapshot());
     snapshot.functions[0].id = 10;
-    snapshot.functions[0].body = Some("select 1".into());
+    snapshot.functions[0].definition = Some("select 1".into());
     snapshot.functions.push(crate::Function {
         id: 11,
         schema: "public".into(),
@@ -2054,7 +2054,7 @@ fn snapshot_lists_changed_database_functions_once() {
     );
     let greet = &snapshot.functions[0];
     assert_eq!(greet.behavior, Behavior::Immutable);
-    assert_eq!(greet.body.as_deref(), Some("select 1"));
+    assert_eq!(greet.definition.as_deref(), Some("select 1"));
 
     // A renamed or moved function is listed under its new name only.
     let snapshot = snapshot_after(
