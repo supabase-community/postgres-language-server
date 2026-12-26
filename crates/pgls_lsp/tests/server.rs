@@ -4709,6 +4709,8 @@ async fn is_answered_like_by_a_waiting_server(
         }
         Cold::SchemaChanged => {
             server.wait_until_idle(IDLE_TIMEOUT).await?;
+            // The pause after the look at the schema that followed the open.
+            clock.advance(Duration::from_secs(1));
             test_db
                 .execute("alter table public.users add column if not exists added int;")
                 .await?;

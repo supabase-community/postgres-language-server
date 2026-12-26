@@ -134,10 +134,14 @@ pub struct CheckSchemaResult {
     /// another one are outdated. `None` if none is loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<u64>,
-    /// Set if this request didn't check the database, because another one is doing so or did a
-    /// moment ago: in how many milliseconds it can be checked.
+    /// Set if this request couldn't check the database, because it failed, or because another one is
+    /// doing so or did a moment ago: in how many milliseconds it can be checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
+    /// Which database was checked, as in [`PullDiagnosticsResult::database`]: the settings of the
+    /// path can have changed since the caller asked.
+    #[serde(skip)]
+    pub database: Option<u64>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

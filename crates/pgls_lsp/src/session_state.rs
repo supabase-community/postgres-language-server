@@ -110,8 +110,9 @@ pub(crate) struct SessionState {
 #[derive(Clone, Hash)]
 struct Check {
     id: u64,
-    /// The [`Slot::database`] that it looks at, `None` after a refresh, as for a [`Probe`]: it may be
-    /// of another database that the settings gave the document since.
+    /// The [`Slot::database`] of the document when the look started, `None` after a refresh, as for a
+    /// [`Probe`]: it then holds back no other look. The settings can have given the document another
+    /// one meanwhile, so the answer says which database it is of.
     database: Option<u64>,
 }
 
@@ -182,8 +183,10 @@ struct Slot {
     /// replaces them.
     catalog: Option<u64>,
     /// When to look whether the schema of the document's database changed: at once after an open or
-    /// a save, and at most every [`DebounceDurations::schema_check`] after an edit. It waits until
-    /// a run had the catalog. Nothing looks while the client does nothing.
+    /// a save, and at most every [`DebounceDurations::schema_check`] after an edit. After a refresh
+    /// too: it can be for a statement that another user's connection to the database doesn't know of,
+    /// and the document that was to look for all of its database can have got another one. It waits
+    /// until a run had the catalog. While the client does nothing, only a look that failed is repeated.
     check: Option<Duration>,
     /// When the schema of its database was checked last.
     checked_at: Option<Duration>,
@@ -263,11 +266,12 @@ pub(crate) enum Event {
         reachable: bool,
         retry_after: Option<Duration>,
     },
-    /// The [`Effect::CheckSchema`] `check` found the loaded catalog of its database to be `catalog`,
+    /// The [`Effect::CheckSchema`] `check` found the loaded catalog of `database` to be `catalog`,
     /// after loading it again if the schema changed. `None` if none is loaded any more. If the look
-    /// didn't happen yet, the time until it can.
+    /// failed or didn't happen yet, the time until the next one can.
     SchemaChecked {
         check: u64,
+        database: Option<u64>,
         catalog: Option<u64>,
         retry_after: Option<Duration>,
     },
@@ -287,6 +291,7 @@ impl Event {
     pub(crate) fn schema_checked(check: u64, checked: CheckSchemaResult) -> Self {
         Event::SchemaChecked {
             check,
+            database: checked.database,
             catalog: checked.catalog,
             retry_after: checked.retry_after_ms.map(Duration::from_millis),
         }
@@ -628,6 +633,7 @@ impl SessionState {
                 for s in &mut self.slots {
                     s.retry = None;
                     s.forget_database();
+                    s.check = s.open.then_some(now);
                 }
                 for probe in &mut self.probes {
                     probe.database = None;
@@ -787,9 +793,15 @@ impl SessionState {
             }
             Event::SchemaChecked {
                 check,
+                database,
                 catalog,
                 retry_after,
-            } => self.schema_checked(now, check, catalog, retry_after, effects),
+            } => {
+                self.checking.retain(|c| c.id != check);
+                if let Some(database) = database {
+                    self.schema_checked(now, database, catalog, retry_after, effects);
+                }
+            }
             Event::AnsweredWithoutDatabase { uri } => {
                 // The database may be back already, which a probe before this didn't know.
                 if let Some(s) = self
@@ -823,26 +835,17 @@ impl SessionState {
             .min()
     }
 
-    /// The look `check` is done, see [`Event::SchemaChecked`]. The answer is for every document with
-    /// its database, whichever catalog it shows, and also if the document that asked was closed
+    /// A look at `database` is done, see [`Event::SchemaChecked`]. The answer is for every document
+    /// with this database, whichever catalog it shows, and also if the document that asked was closed
     /// since. O(documents).
     fn schema_checked(
         &mut self,
         now: Duration,
-        check: u64,
+        database: u64,
         catalog: Option<u64>,
         retry_after: Option<Duration>,
         effects: &mut Vec<Effect>,
     ) {
-        let index = self.checking.iter().position(|c| c.id == check);
-        let Some(database) = index.and_then(|index| self.checking.remove(index).database) else {
-            // From before a refresh. It may have replaced the catalog of any database after the runs
-            // of the refresh took it, so each is looked at again.
-            for s in self.slots.iter_mut().filter(|s| s.open) {
-                s.check = Some(now);
-            }
-            return;
-        };
         let mut retried = false;
         let mut changed = false;
         for slot in 0..self.slots.len() {
@@ -2516,6 +2519,7 @@ mod tests {
     fn checked(state: &SessionState, catalog: Option<u64>, retry_after: Option<Duration>) -> Event {
         Event::SchemaChecked {
             check: state.checking[0].id,
+            database: Some(state.checking[0].database.unwrap_or(DATABASE)),
             catalog,
             retry_after,
         }
@@ -2782,23 +2786,83 @@ mod tests {
     }
 
     /// The settings give a document another database while the look for it is on its way, and that
-    /// one hangs: the look holds back no document of the old one. The late answer isn't for them, but
-    /// makes them look again.
+    /// one hangs: the look holds back no document of the old one. The late answer is only for the
+    /// documents of the database that it is of.
     #[test]
     fn a_look_from_before_a_refresh_holds_back_nothing() {
         let now = Duration::from_secs(60);
+        for (database, runs_again) in [(DATABASE + 1, 0), (DATABASE, 2)] {
+            let mut state = state();
+            looking(&mut state, now);
+            let effects = step_at(&mut state, now, Event::Refresh);
+            let late = Event::SchemaChecked {
+                check: state.checking[0].id,
+                database: Some(database),
+                catalog: Some(7),
+                retry_after: None,
+            };
+            let effects = finish(&mut state, now, effects, Some(1));
+            assert_eq!(checks(&effects), 1);
+            let effects = step_at(&mut state, now, late);
+            assert_eq!((runs(&effects), checks(&effects)), (runs_again, 0));
+        }
+    }
+
+    /// The looks that follow by themselves, with the documents that they are for.
+    fn later_looks(state: &mut SessionState, mut effects: Vec<Effect>) -> Vec<Uri> {
+        let mut looks = Vec::new();
+        for _ in 0..20 {
+            for effect in &effects {
+                if let Effect::CheckSchema { uri, .. } = effect {
+                    looks.push(uri.clone());
+                }
+            }
+            let Some(at) = state.next_deadline() else {
+                break;
+            };
+            effects = step_at(state, at, Event::Timer);
+        }
+        looks
+    }
+
+    /// New settings give the first document another database, and `other` keeps the one whose
+    /// schema changed. Returns the looks after it.
+    fn move_first(state: &mut SessionState, now: Duration, other: &Uri) -> Vec<Uri> {
+        let effects = step_at(state, now, Event::Refresh);
+        let (stays, moves): (Vec<_>, Vec<_>) = effects
+            .into_iter()
+            .partition(|effect| matches!(effect, Effect::Analyse(run) if run.uri == *other));
+        let mut next = finish_in(state, now, moves, 2, Some(9));
+        next.extend(finish_in(state, now, stays, DATABASE, Some(1)));
+        later_looks(state, next)
+    }
+
+    /// The only document that was to look again after a pause gets another database: the others of
+    /// the old one look themselves.
+    #[test]
+    fn a_pause_whose_document_moves_to_another_database_is_not_lost() {
+        let now = Duration::from_secs(60);
         let mut state = state();
-        looking(&mut state, now);
-        let effects = step_at(&mut state, now, Event::Refresh);
-        let late = checked(&state, Some(7), None);
-        let effects = finish(&mut state, now, effects, Some(1));
-        assert_eq!(checks(&effects), 0);
-        let effects = step_at(&mut state, now, Event::DidSave { uri: uri() });
-        assert_eq!(checks(&effects), 1);
-        let effects = step_at(&mut state, now, late);
-        assert_eq!((runs(&effects), checks(&effects)), (0, 0));
-        let effects = answer_check(&mut state, now, Some(1), None);
-        assert_eq!(checks(&effects), 1);
+        let other = looking(&mut state, now);
+        answer_check(&mut state, now, Some(1), Some(Duration::from_secs(30)));
+        assert!(move_first(&mut state, now, &other).contains(&other));
+    }
+
+    /// A look reads the new settings before the refresh for them arrives, so its answer is of the new
+    /// database: it says nothing about the old one, whose documents look themselves.
+    #[test]
+    fn a_look_with_newer_settings_is_not_for_the_old_database() {
+        let now = Duration::from_secs(60);
+        let mut state = state();
+        let other = looking(&mut state, now);
+        let answer = Event::SchemaChecked {
+            check: state.checking[0].id,
+            database: Some(2),
+            catalog: Some(9),
+            retry_after: None,
+        };
+        assert_eq!(runs(&step_at(&mut state, now, answer)), 0);
+        assert!(move_first(&mut state, now, &other).contains(&other));
     }
 
     /// A database that hangs doesn't hold back the looks at the others.

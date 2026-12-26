@@ -600,6 +600,7 @@ impl World {
                 check,
                 catalog,
                 retry_after,
+                ..
             } => format!("look {check} found {catalog:?} retry {retry_after:?}"),
             Event::AnsweredWithoutDatabase { uri } => {
                 format!("answered without the database {}", doc(uri))

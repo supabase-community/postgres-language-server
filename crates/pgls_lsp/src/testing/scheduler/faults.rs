@@ -8,7 +8,8 @@
 //! Beyond the client of the scheduler's random mode, on more documents, the walk changes the
 //! settings of two projects and of a nested folder, removes and adds one project, points them at
 //! two databases, breaks and repairs those, executes statements that change their schema,
-//! changes their schema without the server, invalidates the catalogs, sets and clears the catalog from JSON, and lets time pass across the
+//! changes their schema without the server, replaces a server by one with the same transaction
+//! numbers, invalidates the catalogs, sets and clears the catalog from JSON, and lets time pass across the
 //! backoffs and idle deadlines. While the shell waits for a database, the walk does up to
 //! [`INTERLEAVED_MAX`] other choices (see [`SimulatedDatabase::set_hook`]): a run, a request or
 //! the session's steps in the middle of a catalog load or a statement.
@@ -198,7 +199,8 @@ const EDIT_LENGTH_MAX: usize = 8;
 /// for the operations they start, so they don't nest further.
 const INTERLEAVED_MAX: usize = 3;
 
-/// How often [`Walk::migrate_and_save_one`] closes a document or changes the databases again.
+/// How often [`Walk::migrate_and_save_one`] closes a document, or changes the databases or the
+/// settings again.
 const QUIET_ACTS_MAX: usize = 4;
 
 /// The most choices of a settle until nothing is left to do. A settle starts at most a run and
@@ -255,6 +257,12 @@ pub(super) enum Act {
         database: usize,
         schema: usize,
     },
+    /// The server of a database is replaced by one with another schema and the same transaction
+    /// numbers, which is noticed like an [`Act::Migrate`].
+    Replace {
+        database: usize,
+        schema: usize,
+    },
 }
 
 /// Where the choices of the walk come from: a seed, or the bytes of a fuzz input, after which
@@ -292,7 +300,7 @@ impl Picker {
     fn act(&mut self, documents: usize, statements: usize) -> Act {
         let doc = self.pick(documents);
         // Edits are the most frequent.
-        match self.pick(21) {
+        match self.pick(22) {
             0..=2 => Act::Open {
                 doc,
                 statements: std::array::from_fn(|_| self.pick(statements) as u8),
@@ -328,6 +336,10 @@ impl Picker {
                 execution: self.pick(EXECUTIONS.len()),
             },
             19 => Act::Migrate {
+                database: self.pick(DATABASES.len()),
+                schema: self.pick(SCHEMAS.len()),
+            },
+            20 => Act::Replace {
                 database: self.pick(DATABASES.len()),
                 schema: self.pick(SCHEMAS.len()),
             },
@@ -966,6 +978,11 @@ impl World {
                 let live = &workspaces.faults().live;
                 live.migrate(database, schema % SCHEMAS.len());
             }
+            Act::Replace { database, schema } => {
+                let database = DATABASES[database % DATABASES.len()];
+                let live = &workspaces.faults().live;
+                live.replace(database, schema % SCHEMAS.len());
+            }
             Act::Edit { .. } | Act::Save(_) | Act::Close(_) | Act::Request(_) => {}
         }
     }
@@ -1158,9 +1175,11 @@ impl Walk {
 
     /// Changes both databases without the server, one time in four after the workspace dropped
     /// their catalogs, and saves one document of each. Saving all of them would repair each document on
-    /// its own. Until nothing is left to do, up to [`QUIET_ACTS_MAX`] times, a document is closed, or
-    /// the databases change again and one document of each is saved: between any two steps, so also
-    /// during a look, or while the documents are still checked with the schema before.
+    /// its own. Until nothing is left to do, up to [`QUIET_ACTS_MAX`] times, a document is closed, the
+    /// databases change again and one document of each is saved, or a project gets other settings:
+    /// between any two steps, so also during a look or the pause after one, or while the documents are
+    /// still checked with the schema before. One time in three, the databases refuse connections from
+    /// the first save on and come back later, without anyone doing anything then.
     fn migrate_and_save_one(&self) {
         if self.picker.lock().pick(4) == 0 {
             let mut world = self.world.lock();
@@ -1168,14 +1187,41 @@ impl Walk {
             world.advance_to(at, &self.workspaces.lock());
         }
         self.migrate();
+        let fault = |fault| {
+            for database in DATABASES {
+                self.workspaces
+                    .lock()
+                    .faults()
+                    .live
+                    .set_fault(database, fault);
+            }
+        };
+        let mut down = self.picker.lock().pick(3) == 0;
+        if down {
+            fault(Fault::Refused);
+        }
         let mut acts = 0;
         for _ in 0..SETTLE_STEPS_MAX {
             let choices = self.world.lock().server_choices();
+            if down && (choices.is_empty() || self.picker.lock().pick(8) == 0) {
+                down = false;
+                fault(Fault::None);
+                continue;
+            }
             if choices.is_empty() {
                 return;
             }
             if acts < QUIET_ACTS_MAX && self.picker.lock().pick(4) == 0 {
                 acts += 1;
+                if self.picker.lock().pick(4) == 0 {
+                    let settings = self.picker.lock().pick(Settings::ALL.len());
+                    let act = match self.picker.lock().pick(PROJECTS.len() + 1) {
+                        project if project < PROJECTS.len() => Act::Configure { project, settings },
+                        _ => Act::Nest(Some(settings)),
+                    };
+                    self.apply(Choice::Act(act));
+                    continue;
+                }
                 let doc = {
                     let world = self.world.lock();
                     let mut picker = self.picker.lock();
@@ -1204,13 +1250,20 @@ impl Walk {
         panic!("the server didn't settle within {SETTLE_STEPS_MAX} choices");
     }
 
-    /// Changes both databases without the server, and saves an open document of each.
+    /// Changes both databases without the server, one time in three by replacing their servers, and
+    /// saves an open document of each.
     fn migrate(&self) {
         let mut world = self.world.lock();
         let mut workspaces = self.workspaces.lock();
         let live = &workspaces.faults().live;
+        let replace = self.picker.lock().pick(3) == 0;
         for database in DATABASES {
-            live.migrate(database, (live.schema(database) + 1) % SCHEMAS.len());
+            let schema = (live.schema(database) + 1) % SCHEMAS.len();
+            if replace {
+                live.replace(database, schema);
+            } else {
+                live.migrate(database, schema);
+            }
         }
         for database in 0..DATABASES.len() {
             let faults = workspaces.faults();
@@ -1481,6 +1534,48 @@ mod tests {
         fault(1, Fault::None);
         walk.settle();
         assert_eq!(ran_without(), [false, false]);
+    }
+
+    /// A look that fails says when the next one can start, also one that panics, and that one then
+    /// finds the change.
+    #[test]
+    fn a_look_that_fails_is_repeated() {
+        type Break = fn(&SimulatedDatabase);
+        let refuse: Break = |live| live.set_fault(DATABASES[0], Fault::Refused);
+        let panic: Break = |live| live.set_hook(|_| panic!("a look that panics"));
+        for (breaks, panics) in [(refuse, false), (panic, true)] {
+            let mut workspaces = Workspaces::with_faults(1);
+            let (workspace, fallback) = workspaces.live.clone().unwrap();
+            let uri = workspaces.uris[0].clone();
+            let look = || match Workspaces::check_schema_with(&workspace, fallback, &uri, 0) {
+                Event::SchemaChecked {
+                    catalog,
+                    retry_after,
+                    ..
+                } => (catalog.expect("a loaded catalog"), retry_after),
+                _ => unreachable!("not the answer of a look"),
+            };
+            Workspaces::probe_with(&workspace, fallback, 0, &uri);
+            let (before, retry_after) = look();
+            assert_eq!(retry_after, None);
+
+            let faults = workspaces.faults();
+            faults.live.migrate(DATABASES[0], 1);
+            breaks(&faults.live);
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(look));
+            assert_eq!(failed.is_err(), panics);
+            if let Ok(failed) = failed {
+                assert_eq!(failed, (before, Some(BACKOFF.initial)));
+            }
+
+            faults.live.set_fault(DATABASES[0], Fault::None);
+            faults.live.set_hook(|_| {});
+            assert_eq!(look(), (before, Some(BACKOFF.initial)));
+            faults.clock.advance(BACKOFF.initial);
+            let (after, retry_after) = look();
+            assert_ne!(after, before);
+            assert_eq!(retry_after, None);
+        }
     }
 
     /// Records what the simulated databases answer from the test database. Run it after changing

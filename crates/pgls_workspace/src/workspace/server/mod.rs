@@ -222,6 +222,34 @@ impl Drop for WorkspaceServer {
     }
 }
 
+/// A look for a schema change in flight. Dropping it steps what it found: a look that panics found
+/// nothing, and the next one can start.
+#[cfg(feature = "db")]
+struct Look<'a> {
+    workspace: &'a WorkspaceServer,
+    key: &'a ConnectionKey,
+    /// The revision of the catalog that it checks.
+    revision: u64,
+    found: Option<(CatalogChange, Duration)>,
+}
+
+#[cfg(feature = "db")]
+impl Drop for Look<'_> {
+    fn drop(&mut self) {
+        let failed = (CatalogChange::Unknown, Duration::ZERO);
+        let (change, took) = self.found.take().unwrap_or(failed);
+        let now = self.workspace.now();
+        let checked = Event::CatalogChecked {
+            key: self.key.clone(),
+            revision: self.revision,
+            took,
+            change,
+        };
+        let mut state = self.workspace.state.lock();
+        self.workspace.step(&mut state, now, checked);
+    }
+}
+
 impl WorkspaceServer {
     /// Create a new [Workspace]. Its database queries run on a runtime of its own, which it
     /// creates on first use.
@@ -769,10 +797,7 @@ impl WorkspaceServer {
     ) -> (CatalogChange, Duration) {
         #[cfg(feature = "testing")]
         if let Some(simulated) = &self.database.simulated {
-            return (
-                simulated.check_catalog(settings, &loaded.catalog),
-                Duration::ZERO,
-            );
+            return (simulated.check_catalog(settings, loaded), Duration::ZERO);
         }
         match (self.database.pools(settings), &loaded.mark) {
             (Ok(Some(pools)), Some(mark)) => {
@@ -1902,36 +1927,38 @@ impl Workspace for WorkspaceServer {
         let mut state = self.lock_state(now);
         let check = self.step(&mut state, now, Event::CheckCatalog { key: key.clone() });
         let loaded = state.loaded_catalog(&key).cloned();
+        let result = |state: &WorkspaceState, retry_after: Option<Duration>| CheckSchemaResult {
+            catalog: state
+                .loaded_catalog(&key)
+                .map(|loaded| loaded.catalog.revision),
+            retry_after_ms: retry_after
+                .map(|retry| u64::try_from(retry.as_millis()).unwrap_or(u64::MAX).max(1)),
+            database: ConnectionKey::id(&db),
+        };
         let (Some(loaded), Some(_)) = (loaded.as_ref(), check) else {
-            return Ok(CheckSchemaResult {
-                catalog: loaded.map(|loaded| loaded.catalog.revision),
-                retry_after_ms: state
-                    .check_retry_after(now, &key)
-                    .map(|retry| u64::try_from(retry.as_millis()).unwrap_or(u64::MAX).max(1)),
-            });
+            return Ok(result(&state, state.check_retry_after(now, &key)));
         };
         drop(state);
 
+        let mut look = Look {
+            workspace: self,
+            key: &key,
+            revision: loaded.catalog.revision,
+            found: None,
+        };
         let (change, took) = self.look_for_change(&db, loaded);
         if let CatalogChange::Reloaded(reloaded) = &change {
             // The first request with the new catalog doesn't have to index it.
             self.catalog_base(&reloaded.catalog);
         }
-        let checked_at = self.now();
-        let mut state = self.state.lock();
-        let checked = Event::CatalogChecked {
-            key: key.clone(),
-            revision: loaded.catalog.revision,
-            took,
-            change,
-        };
-        self.step(&mut state, checked_at, checked);
-        Ok(CheckSchemaResult {
-            catalog: state
-                .loaded_catalog(&key)
-                .map(|loaded| loaded.catalog.revision),
-            retry_after_ms: None,
-        })
+        let failed = matches!(change, CatalogChange::Unknown);
+        look.found = Some((change, took));
+        drop(look);
+        let now = self.now();
+        let state = self.state.lock();
+        // Nothing else may ask again once the database is back.
+        let retry_after = failed.then(|| state.check_retry_after(now, &key)).flatten();
+        Ok(result(&state, retry_after))
     }
 
     #[cfg(not(feature = "db"))]

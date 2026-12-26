@@ -458,7 +458,7 @@ export interface CheckSchemaResult {
    */
   catalog?: number;
   /**
-   * Set if this request didn't check the database, because another one is doing so or did a moment ago: in how many milliseconds it can be checked.
+   * Set if this request couldn't check the database, because it failed, or because another one is doing so or did a moment ago: in how many milliseconds it can be checked.
    */
   retry_after_ms?: number;
 }

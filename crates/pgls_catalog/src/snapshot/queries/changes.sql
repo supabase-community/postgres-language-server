@@ -8,6 +8,8 @@ with
     select oid from pg_catalog.pg_namespace where nspname ~ '^pg_(toast_)?temp_'
   )
 select
+  -- the server, by when it started, and the database: the numbers below only mean something within both
+  concat(extract(epoch from pg_catalog.pg_postmaster_start_time()), ' ', (select oid from pg_catalog.pg_database where datname = pg_catalog.current_database())) as server,
   -- a standby leaves transactions that are still running out of it, so there it can stay the same after a commit
   case when not pg_catalog.pg_is_in_recovery() then pg_catalog.pg_current_snapshot()::text end as transactions,
   concat_ws(

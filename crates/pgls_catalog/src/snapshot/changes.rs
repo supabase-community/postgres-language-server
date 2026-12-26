@@ -1,9 +1,10 @@
 //! Tells whether the schema of the database changed since a [`Snapshot`] was loaded, without
 //! loading it again.
 //!
-//! A [`CatalogMark`] has two things from before the load. One is Postgres' own snapshot, i.e.
-//! which transactions have finished: as long as it's the same, nothing was committed since, and
-//! reading it takes 0.1 ms. The other is a fingerprint of the catalogs that the snapshot's queries
+//! A [`CatalogMark`] has three things from before the load. The first is which server and database
+//! it is of, see below. The second is Postgres' own snapshot, i.e. which transactions have finished:
+//! as long as both are the same, nothing was committed since, and reading them takes 0.1 ms. The
+//! third is a fingerprint of the catalogs that the snapshot's queries
 //! read, which tells the changes of the schema from all other writes. It reads those catalogs, in
 //! 4 ms with 100 tables and 40 ms with 5,000, so a check only takes it after a commit.
 //!
@@ -11,6 +12,15 @@
 //! (`n_tup_ins` and the like) are cheaper than the fingerprint, but Postgres 15 to 18 show the
 //! changes of a session that stays open only after ten seconds (`PGSTAT_IDLE_INTERVAL`), count
 //! those that were rolled back, and don't show those that a standby replays.
+//!
+//! Transaction numbers and `xmin` only mean something within one database of one server: a container
+//! that is created again with an edited init script has the same ones for another schema. So a mark
+//! of another server, by when it started, or of another database, by its oid, always counts as
+//! changed, and a restart costs a load. Every role may read the start by default. The
+//! `system_identifier` of `pg_control_system()` would tell a restart from another server, but not a
+//! standby that took over, or a server recovered to an earlier point in time, whose transactions
+//! can have the numbers of others that were lost. Within a database, numbers only grow, so rows that
+//! replace as many others always have a larger sum of `xmin`.
 
 use std::cmp::Ordering;
 
@@ -18,11 +28,15 @@ use sqlx::{PgConnection, Row};
 
 use super::Snapshot;
 
-/// Which transactions have finished, `null` on a standby, see `queries/changes.sql`.
-macro_rules! transactions {
+/// The first two columns of `queries/changes.sql`: the server and database, and which transactions
+/// have finished, `null` on a standby.
+macro_rules! point {
     () => {
-        "select case when not pg_catalog.pg_is_in_recovery() \
-         then pg_catalog.pg_current_snapshot()::text end"
+        "select concat(extract(epoch from pg_catalog.pg_postmaster_start_time()), ' ', \
+         (select oid from pg_catalog.pg_database where datname = pg_catalog.current_database())) \
+         as server, \
+         case when not pg_catalog.pg_is_in_recovery() \
+         then pg_catalog.pg_current_snapshot()::text end as transactions"
     };
 }
 
@@ -31,6 +45,8 @@ const CHANGES: &str = include_str!("queries/changes.sql");
 /// The state of the catalogs at one point, see the [module](self).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CatalogMark {
+    /// When the server started, and the oid of the database.
+    server: String,
     transactions: Option<String>,
     /// `None` if it isn't known for the point of `transactions`.
     fingerprint: Option<String>,
@@ -48,10 +64,38 @@ pub enum CatalogComparison {
 
 // With the simple query protocol: a round trip each, and nothing prepared that a pooler could lose.
 impl CatalogMark {
+    /// A mark of a simulated database.
+    #[doc(hidden)]
+    pub fn simulated(server: usize, transactions: usize, fingerprint: usize) -> Self {
+        Self {
+            server: server.to_string(),
+            transactions: Some(transactions.to_string()),
+            fingerprint: Some(fingerprint.to_string()),
+        }
+    }
+
+    /// Whether nothing was committed from the mark to `now`, whose fingerprint doesn't matter.
+    fn is_same_point(&self, now: &Self) -> bool {
+        self.server == now.server
+            && self.transactions.is_some()
+            && self.transactions == now.transactions
+    }
+
+    /// What changed from the mark to `now`.
+    pub fn compare_with(&self, now: Self) -> CatalogComparison {
+        let is_same_schema = self.server == now.server && self.fingerprint == now.fingerprint;
+        if self.is_same_point(&now) || is_same_schema {
+            CatalogComparison::Same(now)
+        } else {
+            CatalogComparison::Changed(now)
+        }
+    }
+
     /// Reads the state of the catalogs now.
     async fn take(connection: &mut PgConnection) -> Result<Self, sqlx::Error> {
         let row = sqlx::raw_sql(CHANGES).fetch_one(connection).await?;
         Ok(Self {
+            server: row.try_get("server")?,
             transactions: row.try_get("transactions")?,
             fingerprint: row.try_get("fingerprint")?,
         })
@@ -63,20 +107,18 @@ impl CatalogMark {
     /// that point too. On a server that is busy at that moment, or a standby, it isn't known, and
     /// the first [`Self::compare`] finds a change.
     pub(super) async fn take_at_load(connection: &mut PgConnection) -> Result<Self, sqlx::Error> {
-        let rows = sqlx::raw_sql(concat!(
-            transactions!(),
-            ";",
-            include_str!("queries/changes.sql")
-        ))
-        .fetch_all(connection)
-        .await?;
+        let rows = sqlx::raw_sql(concat!(point!(), ";", include_str!("queries/changes.sql")))
+            .fetch_all(connection)
+            .await?;
         let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
             return Err(sqlx::Error::RowNotFound);
         };
-        let transactions: Option<String> = first.try_get(0)?;
+        let server = first.try_get("server")?;
+        let transactions: Option<String> = first.try_get("transactions")?;
         let is_same = transactions.is_some() && transactions == last.try_get("transactions")?;
         let fingerprint: String = last.try_get("fingerprint")?;
         Ok(Self {
+            server,
             transactions,
             fingerprint: is_same.then_some(fingerprint),
         })
@@ -88,19 +130,17 @@ impl CatalogMark {
         connection: &mut PgConnection,
     ) -> Result<CatalogComparison, sqlx::Error> {
         if self.transactions.is_some() {
-            let row = sqlx::raw_sql(transactions!())
-                .fetch_one(&mut *connection)
-                .await?;
-            if row.try_get::<Option<String>, _>(0)? == self.transactions {
+            let row = sqlx::raw_sql(point!()).fetch_one(&mut *connection).await?;
+            let now = Self {
+                server: row.try_get("server")?,
+                transactions: row.try_get("transactions")?,
+                fingerprint: None,
+            };
+            if self.is_same_point(&now) {
                 return Ok(CatalogComparison::Same(self.clone()));
             }
         }
-        let now = Self::take(connection).await?;
-        Ok(if now.fingerprint == self.fingerprint {
-            CatalogComparison::Same(now)
-        } else {
-            CatalogComparison::Changed(now)
-        })
+        Ok(self.compare_with(Self::take(connection).await?))
     }
 }
 
@@ -250,7 +290,7 @@ fn same_items<T: PartialEq>(
 #[cfg(test)]
 mod tests {
     use sqlx::postgres::PgPoolOptions;
-    use sqlx::{AssertSqlSafe, Executor, PgPool};
+    use sqlx::{AssertSqlSafe, Connection, Executor, PgPool};
 
     use super::*;
 
@@ -405,6 +445,35 @@ mod tests {
                 assert!(attempts < 10, "{write}");
             }
         }
+    }
+
+    /// A server with other contents can have the same transaction numbers and `xmin`: a container that
+    /// is created again with an edited init script. A template copies them within a server.
+    #[pgls_test_utils::db_test]
+    async fn another_server_or_database_is_a_change(test_db: PgPool) {
+        let mut connection = test_db.acquire().await.unwrap();
+        let mark = CatalogMark::take(&mut connection).await.unwrap();
+        let elsewhere = CatalogMark {
+            server: mark.server.replacen(char::is_numeric, "", 1),
+            ..mark.clone()
+        };
+        assert_ne!(elsewhere.server, mark.server);
+        assert_eq!(renew(&elsewhere, &mut connection).await, None);
+        // The next one is of this server.
+        let CatalogComparison::Changed(now) = elsewhere.compare_with(mark.clone()) else {
+            panic!("the same as elsewhere");
+        };
+        assert_eq!(now, mark);
+
+        let mut other = PgConnection::connect_with(
+            &(test_db.connect_options().as_ref().clone()).database("postgres"),
+        )
+        .await
+        .unwrap();
+        let there = CatalogMark::take(&mut other).await.unwrap();
+        let start = |mark: &CatalogMark| mark.server.split(' ').next().unwrap().to_string();
+        assert_eq!(start(&there), start(&mark));
+        assert_ne!(there.server, mark.server);
     }
 
     /// A mark taken while a migration is still running doesn't have it, and the commit ends it.

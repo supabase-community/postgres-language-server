@@ -7,7 +7,8 @@
 //! Before it answers, it calls the simulation's hook ([`SimulatedDatabase::set_hook`]) with the
 //! [`Io`], so that the simulation can do what happens while the operation is in flight: edit the
 //! documents, change the settings or the schema, break or repair the database, and let time pass.
-//! A catalog load answers with the schema the database had when it started, and fails with the
+//! A catalog load answers with the schema the database had when it started, a look with whether the
+//! [`CatalogMark`] of that moment is another one than that of the loaded catalog, and both fail with the
 //! fault the database has when it returns. The hook isn't called for the operations that the hook
 //! itself starts, so the operations in flight are at most two deep.
 
@@ -15,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use pgls_catalog::{CatalogMark, Snapshot};
+use pgls_catalog::{CatalogComparison, CatalogMark, Snapshot};
 use serde::{Deserialize, Serialize};
 
 use super::catalogs::{CatalogChange, LoadedCatalog};
@@ -78,10 +79,20 @@ struct Database {
     schema: usize,
     /// How often the schema changed, modulo [`REVISIONS`].
     changes: usize,
+    /// How often the server was replaced by another one, see [`SimulatedDatabase::replace`].
+    server: usize,
+    /// How many transactions changed the schema on this server, and those before it.
+    transactions: usize,
     fault: Fault,
     /// Whether something else than the workspace changed the schema, and no load or look has seen
     /// it since.
     migrated: bool,
+}
+
+impl Database {
+    fn mark(self) -> CatalogMark {
+        CatalogMark::simulated(self.server, self.transactions, self.transactions)
+    }
 }
 
 /// What the simulation does while an operation is in flight, see [`SimulatedDatabase::set_hook`].
@@ -173,7 +184,20 @@ impl SimulatedDatabase {
         if database.schema != schema {
             database.schema = schema;
             database.changes = (database.changes + 1) % REVISIONS;
+            database.transactions += 1;
         }
+    }
+
+    /// Replaces the server of `database` by one with the schema `schema` whose transactions have the
+    /// same numbers, like a container that is created again with an edited init script. The workspace
+    /// has to find it out itself.
+    pub fn replace(&self, database: &str, schema: usize) {
+        let mut databases = self.databases.lock();
+        let database = databases.entry(database.to_string()).or_default();
+        database.schema = schema;
+        database.changes = (database.changes + 1) % REVISIONS;
+        database.server += 1;
+        database.migrated = true;
     }
 
     /// Gives `database` the schema `schema` as a migration outside of the workspace does, which the
@@ -289,7 +313,7 @@ impl SimulatedDatabase {
             catalog.ok_or_else(|| WorkspaceError::runtime("The recording has no catalog."))?;
         Ok(LoadedCatalog {
             catalog,
-            mark: Some(CatalogMark::default()),
+            mark: Some(then.mark()),
         })
     }
 
@@ -298,24 +322,22 @@ impl SimulatedDatabase {
     pub(super) fn check_catalog(
         &self,
         settings: &DatabaseSettings,
-        loaded: &Arc<Snapshot>,
+        loaded: &LoadedCatalog,
     ) -> CatalogChange {
         let name = &settings.database;
         let then = self.database(name);
         let catalog = self.catalog(name);
         let checked = self.io(&Io::CheckCatalog(name.clone()));
-        let (Ok(()), Some(catalog)) = (checked, catalog) else {
+        let (Ok(()), Some(catalog), Some(mark)) = (checked, catalog, &loaded.mark) else {
             return CatalogChange::Unknown;
         };
         self.seen(name, then);
-        let mark = CatalogMark::default();
-        if Arc::ptr_eq(&catalog, loaded) {
-            CatalogChange::None(mark)
-        } else {
-            CatalogChange::Reloaded(LoadedCatalog {
+        match mark.compare_with(then.mark()) {
+            CatalogComparison::Same(mark) => CatalogChange::None(mark),
+            CatalogComparison::Changed(mark) => CatalogChange::Reloaded(LoadedCatalog {
                 catalog,
                 mark: Some(mark),
-            })
+            }),
         }
     }
 
