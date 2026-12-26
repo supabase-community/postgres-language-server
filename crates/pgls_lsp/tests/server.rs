@@ -5725,3 +5725,49 @@ async fn files_opened_by_their_real_path_belong_to_a_symlinked_folder() -> Resul
     reader.abort();
     Ok(())
 }
+
+/// The edits of a long file don't depend on the name of the client, which may be unknown or missing.
+#[tokio::test]
+async fn formatting_edits_are_the_same_for_every_client() -> Result<()> {
+    let text = "SELECT  1::int,  'some text to make the file long';\n".repeat(2_500);
+    let mut answers = Vec::new();
+    for name in [
+        None,
+        Some("Neovim"),
+        Some("Visual Studio Code"),
+        Some("an editor nobody knows"),
+    ] {
+        let factory = ServerFactory::default();
+        let (service, client) = factory.create(None).into_inner();
+        let (stream, sink) = client.split();
+        let mut server = Server::new(service);
+        let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+        let reader = tokio::spawn(Client::run(stream, sink, sender));
+
+        let mut params = json!({ "processId": null, "capabilities": {} });
+        if let Some(name) = name {
+            params["clientInfo"] = json!({ "name": name });
+        }
+        let _: Option<Value> = server.request("initialize", "_init", params).await?;
+        server.initialized().await?;
+        server.open_document(&text).await?;
+        let edits: Option<Vec<lsp::TextEdit>> = server
+            .request(
+                "textDocument/formatting",
+                "format",
+                json!({
+                    "textDocument": { "uri": Server::uri("document.sql") },
+                    "options": { "tabSize": 2, "insertSpaces": true },
+                }),
+            )
+            .await?;
+        let edits = edits.context("the file isn't formatted")?;
+        assert!((2..=1_000).contains(&edits.len()), "{}", edits.len());
+        answers.push(edits);
+
+        server.shutdown().await?;
+        reader.abort();
+    }
+    assert!(answers.iter().all(|answer| *answer == answers[0]));
+    Ok(())
+}

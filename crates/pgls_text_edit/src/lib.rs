@@ -94,6 +94,23 @@ impl TextEdit {
         builder.finish()
     }
 
+    /// Create a diff of `old` to `new` like [`TextEdit::from_unicode_words`] that aligns the words
+    /// of each pair of ranges in `changed` on their own, like those of a statement and its formatted
+    /// text, and the words between the pairs. So the cost of a pair only depends on its own words.
+    ///
+    /// `changed` are ranges of `old` and of `new`, in order. They only choose what is compared: the
+    /// diff turns `old` into `new` whatever they are. A pair that isn't in the texts or not in order
+    /// is compared with the text around it.
+    pub fn from_changed_ranges(
+        old: &str,
+        new: &str,
+        changed: impl IntoIterator<Item = (TextRange, TextRange)>,
+    ) -> Self {
+        let mut builder = Self::builder();
+        words_diff::unicode_words_diff(&mut builder, old, new, changed);
+        builder.finish()
+    }
+
     /// Returns the number of [DiffOp] in this [TextEdit]
     pub fn len(&self) -> usize {
         self.ops.len()
@@ -318,7 +335,7 @@ impl TextEditBuilder {
     /// The words are aligned ignoring their whitespace and ASCII case (see `words_diff.rs`): the
     /// cost is linear in the length of the texts plus quadratic in the words that differ.
     pub fn with_unicode_words_diff(&mut self, old: &str, new: &str) {
-        words_diff::unicode_words_diff(self, old, new);
+        words_diff::unicode_words_diff(self, old, new, []);
     }
 }
 

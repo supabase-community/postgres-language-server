@@ -2288,6 +2288,7 @@ dependencies = [
  "pgls_fs",
  "pgls_line_index",
  "pgls_lsp",
+ "pgls_postgres_regress",
  "pgls_statement_splitter",
  "pgls_test_utils",
  "pgls_text_edit",

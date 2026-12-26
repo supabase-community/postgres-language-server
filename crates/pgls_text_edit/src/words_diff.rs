@@ -8,8 +8,14 @@
 //! formatter keeps, and the whitespace and case are compared word by word afterwards. Only the
 //! words that the alignment can't match cost more than linear time.
 //!
-//! Cost: O(N + M) to split the words, plus O((N + M) · D) for Myers' algorithm, with N and M the
-//! number of words that aren't whitespace and D the number of them that differ ignoring ASCII
+//! The diff of a formatted file is made of the diffs of its changed statements and of the text
+//! between them, since a word that the formatter rewrites, like the cast `x::int` to
+//! `cast(x as int)`, adds to D: over 1,600 queries with two casts each, one alignment of the whole
+//! file reached [`ALIGNMENT_DURATION_MAX`]. The lines that two texts start and end with alike
+//! aren't split into words.
+//!
+//! Cost: O(text) to compare the equal lines, O(N + M) to split the rest into words, plus O((N + M) · D) for Myers' algorithm, with N and M the
+//! number of words of a pair that aren't whitespace and D the number of them that differ ignoring ASCII
 //! case. Between 28,400 statements and their formatted text, D is about 0 and the diff takes
 //! 61 ms in a release build.
 
@@ -19,12 +25,13 @@ use std::{
     ops::Range,
 };
 
+use pgls_text_size::TextRange;
 use similar::{Algorithm, DiffOp};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::TextEditBuilder;
 
-/// How long Myers' algorithm may align the words of the two texts. When it's hit, the rest of
+/// How long Myers' algorithm may align the words of the two texts, of all their pairs together. When it's hit, the rest of
 /// the alignment is a coarse delete and insert, which is still a correct diff. This only bounds
 /// texts that differ in most of their words: the formatting of 28,400 statements aligns in
 /// 61 ms. Not on WebAssembly, where `Instant::now` panics: there the alignment has no bound.
@@ -76,14 +83,15 @@ impl Ord for Key<'_> {
     }
 }
 
-/// The words of `text` that aren't whitespace, and the whitespace after the last one.
-fn words(text: &str) -> (Vec<Word>, Range<usize>) {
+/// The words of `text` in `range` that aren't whitespace, and the whitespace after the last one.
+fn words(text: &str, range: Range<usize>) -> (Vec<Word>, Range<usize>) {
     let mut words = Vec::new();
-    let mut gap_start = 0;
-    for (start, segment) in text.split_word_bound_indices() {
+    let mut gap_start = range.start;
+    for (offset, segment) in slice(text, range.clone()).split_word_bound_indices() {
         if segment.chars().all(char::is_whitespace) {
             continue;
         }
+        let start = range.start + offset;
         let end = start + segment.len();
         words.push(Word {
             gap: gap_start..start,
@@ -91,7 +99,7 @@ fn words(text: &str) -> (Vec<Word>, Range<usize>) {
         });
         gap_start = end;
     }
-    (words, gap_start..text.len())
+    (words, gap_start..range.end)
 }
 
 /// The text of `range` in `text`, which the ranges of [`words`] always are.
@@ -118,6 +126,38 @@ fn span(words: &[Word], index: usize, len: usize) -> Range<usize> {
         (Some(first), Some(last)) => first.gap.start..last.text.end,
         _ => 0..0,
     }
+}
+
+/// The lengths of the whole lines that `old` and `new` both start with, and of those that the rest
+/// of both ends with. A line ends with `\n`, where a word always ends too.
+fn equal_lines(old: &str, new: &str) -> (usize, usize) {
+    let (old, new) = (old.as_bytes(), new.as_bytes());
+    let is_line_break = |byte: &u8| *byte == b'\n';
+    let equal = old
+        .iter()
+        .zip(new)
+        .take_while(|(old, new)| old == new)
+        .count();
+    let start = old
+        .iter()
+        .take(equal)
+        .rposition(is_line_break)
+        .map_or(0, |line_break| line_break + 1);
+    let equal = old
+        .iter()
+        .skip(start)
+        .rev()
+        .zip(new.iter().skip(start).rev())
+        .take_while(|(old, new)| old == new)
+        .count();
+    // The equal end starts after its first line break.
+    let end = old
+        .iter()
+        .skip(old.len() - equal)
+        .position(is_line_break)
+        .map_or(0, |line_break| equal - line_break - 1);
+    debug_assert!(start + end <= old.len().min(new.len()));
+    (start, end)
 }
 
 /// Adds the operations of the diff to a [`TextEditBuilder`], merging the adjacent ones of a kind
@@ -233,34 +273,18 @@ impl Ops<'_> {
     }
 }
 
-/// Adds the diff of `old` to `new` to `builder`, see the [module](self).
-pub(crate) fn unicode_words_diff(builder: &mut TextEditBuilder, old: &str, new: &str) {
-    let (old_words, old_end) = words(old);
-    let (new_words, new_end) = words(new);
-    let old_keys: Vec<_> = old_words
-        .iter()
-        .map(|w| Key(slice(old, w.text.clone())))
-        .collect();
-    let new_keys: Vec<_> = new_words
-        .iter()
-        .map(|w| Key(slice(new, w.text.clone())))
-        .collect();
-
+/// Adds the diff of `old` to `new` to `builder`, see the [module](self) and
+/// [`TextEdit::from_changed_ranges`](crate::TextEdit::from_changed_ranges).
+pub(crate) fn unicode_words_diff(
+    builder: &mut TextEditBuilder,
+    old: &str,
+    new: &str,
+    changed: impl IntoIterator<Item = (TextRange, TextRange)>,
+) {
     #[cfg(not(target_arch = "wasm32"))]
     let deadline = std::time::Instant::now().checked_add(ALIGNMENT_DURATION_MAX);
     #[cfg(target_arch = "wasm32")]
     let deadline = None;
-    let alignment =
-        similar::capture_diff_slices_deadline(Algorithm::Myers, &old_keys, &new_keys, deadline);
-    #[cfg(not(target_arch = "wasm32"))]
-    if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-        tracing::warn!(
-            old_words = old_words.len(),
-            new_words = new_words.len(),
-            "aligning the words of a diff took longer than {ALIGNMENT_DURATION_MAX:?}, the rest of \
-             the diff replaces them as a whole"
-        );
-    }
 
     let mut ops = Ops {
         builder,
@@ -270,67 +294,141 @@ pub(crate) fn unicode_words_diff(builder: &mut TextEditBuilder, old: &str, new: 
         delete: None,
         insert: None,
     };
-    for op in alignment {
-        match op {
-            DiffOp::Equal {
-                old_index,
-                new_index,
-                len,
-            } => {
-                let pairs = old_words
-                    .iter()
-                    .skip(old_index)
-                    .zip(new_words.iter().skip(new_index))
-                    .take(len);
-                for (old_word, new_word) in pairs {
-                    ops.gap(old_word.gap.clone(), new_word.gap.clone());
-                    if slice(old, old_word.text.clone()) == slice(new, new_word.text.clone()) {
-                        ops.equal(old_word.text.clone());
-                    } else {
-                        ops.delete(old_word.text.clone());
-                        ops.insert(new_word.text.clone());
+    let (mut old_end, mut new_end) = (0, 0);
+    for (old_range, new_range) in changed {
+        let old_range = Range::<usize>::from(old_range);
+        let new_range = Range::<usize>::from(new_range);
+        let is_next = old_end <= old_range.start
+            && new_end <= new_range.start
+            && old.get(old_range.clone()).is_some()
+            && new.get(new_range.clone()).is_some();
+        if !is_next {
+            continue;
+        }
+        ops.align(old_end..old_range.start, new_end..new_range.start, deadline);
+        (old_end, new_end) = (old_range.end, new_range.end);
+        ops.align(old_range, new_range, deadline);
+    }
+    ops.align(old_end..old.len(), new_end..new.len(), deadline);
+    ops.finish();
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+        tracing::warn!(
+            old_bytes = old.len(),
+            new_bytes = new.len(),
+            "aligning the words of a diff took longer than {ALIGNMENT_DURATION_MAX:?}, the rest of \
+             the diff replaces them as a whole"
+        );
+    }
+}
+
+impl<'a> Ops<'a> {
+    /// Adds the diff of `old_range` to `new_range`.
+    fn align(
+        &mut self,
+        old_range: Range<usize>,
+        new_range: Range<usize>,
+        deadline: Option<std::time::Instant>,
+    ) {
+        let (old, new): (&'a str, &'a str) = (self.old, self.new);
+        let (start, end) =
+            equal_lines(slice(old, old_range.clone()), slice(new, new_range.clone()));
+        self.equal(old_range.start..old_range.start + start);
+        self.align_words(
+            old_range.start + start..old_range.end - end,
+            new_range.start + start..new_range.end - end,
+            deadline,
+        );
+        self.equal(old_range.end - end..old_range.end);
+    }
+
+    /// Adds the diff of the words of `old_range` to those of `new_range`.
+    fn align_words(
+        &mut self,
+        old_range: Range<usize>,
+        new_range: Range<usize>,
+        deadline: Option<std::time::Instant>,
+    ) {
+        if old_range.is_empty() && new_range.is_empty() {
+            return;
+        }
+        let (old, new): (&'a str, &'a str) = (self.old, self.new);
+        let (old_words, old_end) = words(old, old_range);
+        let (new_words, new_end) = words(new, new_range);
+        let old_keys: Vec<_> = old_words
+            .iter()
+            .map(|w| Key(slice(old, w.text.clone())))
+            .collect();
+        let new_keys: Vec<_> = new_words
+            .iter()
+            .map(|w| Key(slice(new, w.text.clone())))
+            .collect();
+        let alignment =
+            similar::capture_diff_slices_deadline(Algorithm::Myers, &old_keys, &new_keys, deadline);
+        for op in alignment {
+            match op {
+                DiffOp::Equal {
+                    old_index,
+                    new_index,
+                    len,
+                } => {
+                    let pairs = old_words
+                        .iter()
+                        .skip(old_index)
+                        .zip(new_words.iter().skip(new_index))
+                        .take(len);
+                    for (old_word, new_word) in pairs {
+                        self.gap(old_word.gap.clone(), new_word.gap.clone());
+                        if slice(old, old_word.text.clone()) == slice(new, new_word.text.clone()) {
+                            self.equal(old_word.text.clone());
+                        } else {
+                            self.delete(old_word.text.clone());
+                            self.insert(new_word.text.clone());
+                        }
                     }
                 }
-            }
-            DiffOp::Delete {
-                old_index, old_len, ..
-            } => ops.delete(span(&old_words, old_index, old_len)),
-            DiffOp::Insert {
-                new_index, new_len, ..
-            } => ops.insert(span(&new_words, new_index, new_len)),
-            DiffOp::Replace {
-                old_index,
-                old_len,
-                new_index,
-                new_len,
-            } => {
-                // The whitespace before the words is compared like that of equal words.
-                let (old_span, new_span) = (
-                    span(&old_words, old_index, old_len),
-                    span(&new_words, new_index, new_len),
-                );
-                let (old_gap, new_gap) = match (old_words.get(old_index), new_words.get(new_index))
-                {
-                    (Some(old_word), Some(new_word)) => {
-                        (old_word.gap.clone(), new_word.gap.clone())
-                    }
-                    _ => (
-                        old_span.start..old_span.start,
-                        new_span.start..new_span.start,
-                    ),
-                };
-                ops.gap(old_gap.clone(), new_gap.clone());
-                ops.delete(old_gap.end..old_span.end);
-                ops.insert(new_gap.end..new_span.end);
+                DiffOp::Delete {
+                    old_index, old_len, ..
+                } => self.delete(span(&old_words, old_index, old_len)),
+                DiffOp::Insert {
+                    new_index, new_len, ..
+                } => self.insert(span(&new_words, new_index, new_len)),
+                DiffOp::Replace {
+                    old_index,
+                    old_len,
+                    new_index,
+                    new_len,
+                } => {
+                    // The whitespace before the words is compared like that of equal words.
+                    let (old_span, new_span) = (
+                        span(&old_words, old_index, old_len),
+                        span(&new_words, new_index, new_len),
+                    );
+                    let (old_gap, new_gap) =
+                        match (old_words.get(old_index), new_words.get(new_index)) {
+                            (Some(old_word), Some(new_word)) => {
+                                (old_word.gap.clone(), new_word.gap.clone())
+                            }
+                            _ => (
+                                old_span.start..old_span.start,
+                                new_span.start..new_span.start,
+                            ),
+                        };
+                    self.gap(old_gap.clone(), new_gap.clone());
+                    self.delete(old_gap.end..old_span.end);
+                    self.insert(new_gap.end..new_span.end);
+                }
             }
         }
+        self.gap(old_end, new_end);
     }
-    ops.gap(old_end, new_end);
-    ops.finish();
 }
 
 #[cfg(test)]
 mod tests {
+    use pgls_text_size::{TextRange, TextSize};
+
     use crate::{ChangeTag, CompressedOp, TextEdit};
 
     /// The operations of the diff of `old` to `new`, after checking that it turns `old` into
@@ -372,6 +470,65 @@ mod tests {
                 ops(old, new);
             }
         }
+    }
+
+    /// The ranges only choose what is compared, also ones that don't fit the texts.
+    #[test]
+    fn any_changed_ranges_turn_the_old_text_into_the_new_one() {
+        let texts = ["a\r\nb é;", "A b\n\né ;\n", "\n"];
+        let ranges = |text: &str| -> Vec<TextRange> {
+            let end = u32::try_from(text.len()).unwrap() + 1;
+            (0..=end)
+                .flat_map(|start| (start..=end).map(move |end| (start, end)))
+                .map(|(start, end)| TextRange::new(start.into(), end.into()))
+                .collect()
+        };
+        for old in texts {
+            for new in texts {
+                for old_range in ranges(old) {
+                    for new_range in ranges(new) {
+                        let first = (old_range, new_range);
+                        let last = (
+                            TextRange::empty(old_range.end()),
+                            TextRange::up_to(new_range.end()),
+                        );
+                        let diff = TextEdit::from_changed_ranges(old, new, [first, last]);
+                        assert_eq!(diff.new_string(old), new, "{old:?} {new:?} {first:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The time of a cast that the formatter rewrites only depends on its statement, and so do the
+    /// edits: aligned as one text, this reached `ALIGNMENT_DURATION_MAX`.
+    #[test]
+    fn many_changed_statements_are_aligned_on_their_own() {
+        let (old_line, new_line) = ("select x::int, y;\n", "select cast(x as int), y;\n");
+        let count = 20_000;
+        let at = |line: &str, i: usize| {
+            TextRange::at(
+                TextSize::try_from(i * line.len()).unwrap(),
+                TextSize::of(line),
+            )
+        };
+        let (old, new) = (old_line.repeat(count), new_line.repeat(count));
+        let diff = TextEdit::from_changed_ranges(
+            &old,
+            &new,
+            (0..count).map(|i| (at(old_line, i), at(new_line, i))),
+        );
+        assert_eq!(diff.new_string(&old), new);
+        let longest = diff
+            .iter()
+            .filter_map(|op| match op {
+                CompressedOp::DiffOp(op) if op.tag() != ChangeTag::Equal => {
+                    Some(op.text(&diff).len())
+                }
+                _ => None,
+            })
+            .max();
+        assert!(longest < Some(new_line.len()), "{longest:?}");
     }
 
     #[test]

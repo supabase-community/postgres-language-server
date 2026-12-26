@@ -396,7 +396,14 @@ export interface PullFormattingResult {
 }
 export interface StatementFormatResult {
   formatted: string;
+  /**
+   * Where `formatted` is in the formatted file.
+   */
+  formatted_range: TextRange;
   original: string;
+  /**
+   * Where `original` is in the file.
+   */
   range: TextRange;
 }
 export interface PullDatabaseDiagnosticsParams {

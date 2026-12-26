@@ -281,10 +281,12 @@ pub(super) fn format_document(
                 });
                 match formatted {
                     Ok(formatted) => {
+                        let start = TextSize::of(&formatted_output);
                         formatted_output.push_str(&formatted);
                         if written != formatted {
                             statements.push(StatementFormatResult {
                                 original: written.to_owned(),
+                                formatted_range: TextRange::at(start, TextSize::of(&formatted)),
                                 formatted,
                                 range: stmt_range,
                             });
