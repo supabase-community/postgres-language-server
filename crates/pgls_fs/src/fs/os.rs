@@ -890,11 +890,17 @@ fn follow_symlink(
         SymlinkExpansionError
     })?;
 
-    // Make sure relative symlinks are resolved:
-    let target_path = path
-        .parent()
-        .map(|parent_dir| parent_dir.join(&target_path))
-        .unwrap_or(target_path);
+    // Make sure relative symlinks are resolved. `..` is relative to the real folder of the link,
+    // but Windows applies it to the path as it is written, which can lead through another link.
+    let target_path = match path.parent() {
+        Some(parent) if target_path.components().any(|c| c == Component::ParentDir) => {
+            real_path(parent)
+                .unwrap_or_else(|_| parent.to_path_buf())
+                .join(&target_path)
+        }
+        Some(parent) => parent.join(&target_path),
+        None => target_path,
+    };
 
     let target_file_type = match fs::symlink_metadata(&target_path) {
         Ok(meta) => meta.file_type(),

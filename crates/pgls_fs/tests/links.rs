@@ -164,6 +164,28 @@ fn files_ignored_behind_one_link_are_found_behind_another() {
     assert_eq!(traverse(&root, &both), all[..1]);
 }
 
+/// A relative link starts at the real folder that it is in, also if the folder was reached through
+/// another link: Windows would apply the `..` to the path of that link.
+#[test]
+fn relative_links_behind_a_link_start_at_their_real_folder() {
+    let (_guard, directory) = directory();
+    let outside = directory.join("outside");
+    fs::create_dir_all(outside.join("a").join("b")).unwrap();
+    fs::write(outside.join("c.sql"), "select 1;").unwrap();
+    link(
+        PathBuf::from("..").join("..").join("c.sql"),
+        outside.join("a").join("b").join("d.sql"),
+    );
+    let linked = directory.join("linked");
+    link(outside.join("a").join("b"), &linked);
+
+    let found: Vec<_> = traverse(&linked, &[])
+        .iter()
+        .map(|file| OsFileSystem::default().canonicalize(file).unwrap())
+        .collect();
+    assert_eq!(found, [outside.join("c.sql")]);
+}
+
 /// A folder with thousands of links, of which each leads to a file, to a folder, to the folder with
 /// the links, or to another link.
 #[test]
