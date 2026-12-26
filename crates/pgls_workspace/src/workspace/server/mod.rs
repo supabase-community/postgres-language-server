@@ -630,7 +630,9 @@ impl WorkspaceServer {
                             DatabaseConnectionError::still_loading(),
                         )));
                     }
+                    let start = Instant::now();
                     self.catalog_loaded.wait_for(&mut state, remaining);
+                    crate::catalog_wait::add_waited(start.elapsed());
                 }
             }
         }

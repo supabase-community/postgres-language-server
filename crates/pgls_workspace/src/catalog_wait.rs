@@ -17,6 +17,7 @@
 //! the same workspace through a transport still wait.
 
 use std::cell::Cell;
+use std::time::Duration;
 
 /// What a request does about a catalog that isn't loaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +32,8 @@ pub(crate) enum CatalogWait {
 
 thread_local! {
     static CATALOG_WAIT: Cell<CatalogWait> = const { Cell::new(CatalogWait::Load) };
+    /// How long the requests of this thread waited in all, see [`measure`].
+    static WAITED: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
 
 fn with<T>(wait: CatalogWait, f: impl FnOnce() -> T) -> T {
@@ -61,6 +64,20 @@ pub fn without_waiting<T>(f: impl FnOnce() -> T) -> T {
 /// provisional, and the caller has to load the new one.
 pub fn unless_outdated<T>(f: impl FnOnce() -> T) -> T {
     with(CatalogWait::UnlessOutdated, f)
+}
+
+/// Runs `f`, and returns how long the requests it made on this thread waited for a new catalog after
+/// a schema change. That is part of how long they took, but says nothing about their work.
+pub fn measure<T>(f: impl FnOnce() -> T) -> (T, Duration) {
+    let before = WAITED.get();
+    let result = f();
+    (result, WAITED.get().saturating_sub(before))
+}
+
+/// The request this thread is running waited for `waited`, see [`measure`].
+#[cfg(feature = "db")]
+pub(crate) fn add_waited(waited: Duration) {
+    WAITED.set(WAITED.get().saturating_add(waited));
 }
 
 /// What the request this thread is running does about a catalog that isn't loaded.
