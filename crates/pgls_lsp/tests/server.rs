@@ -4907,6 +4907,7 @@ async fn a_database_that_does_not_answer_holds_back_no_other(test_db: PgPool) ->
     write_config(
         "answers",
         PartialDatabaseConfiguration {
+            host: Some("127.0.0.1".to_string()),
             database: test_db.connect_options().get_database().map(String::from),
             ..Default::default()
         },
@@ -4928,7 +4929,7 @@ async fn a_database_that_does_not_answer_holds_back_no_other(test_db: PgPool) ->
 
     let start = std::time::Instant::now();
     let document = |path: &str| Uri::from_file_path(root.path().join(path)).unwrap();
-    let sql = "select * from not_a_table;\n";
+    let sql = "select not_a_column from pg_class;\n";
     for path in ["hangs/a.sql", "hangs/b.sql", "answers/a.sql"] {
         server
             .open_named_document(sql, document(path), "sql")
