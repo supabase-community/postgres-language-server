@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use super::{DAEMON_START_DURATION_MAX, poll_interval};
+use super::{DAEMON_START_DURATION_MAX, daemon_exited, daemon_not_ready, poll_interval};
 use crate::commands::LogOptions;
 use pgls_lsp::{ServerConnection, ServerFactory};
 use tokio::{
@@ -167,21 +167,10 @@ async fn wait_for_daemon(daemon: &mut Child, socket_name: &Path) -> io::Result<(
         if waited >= DAEMON_START_DURATION_MAX {
             warn!("The daemon wasn't ready after {DAEMON_START_DURATION_MAX:?}");
             daemon.start_kill()?;
-            return Err(io::Error::new(
-                ErrorKind::TimedOut,
-                format!("the daemon wasn't ready after {DAEMON_START_DURATION_MAX:?}: {error}"),
-            ));
+            return Err(daemon_not_ready(&error));
         }
         tokio::select! {
-            status = daemon.wait() => {
-                return Err(io::Error::new(
-                    ErrorKind::ConnectionReset,
-                    format!(
-                        "the server process exited before the connection could be established ({}), its log has the reason",
-                        status?
-                    ),
-                ));
-            }
+            status = daemon.wait() => return Err(daemon_exited(status?)),
             () = time::sleep(poll_interval(waited)) => {}
         }
     }
@@ -318,16 +307,5 @@ mod tests {
 
         assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
         assert!(!daemon.wait().await.unwrap().success());
-    }
-
-    #[test]
-    fn long_waits_poll_rarely() {
-        let mut waited = Duration::ZERO;
-        let mut polls = 0;
-        while waited < DAEMON_START_DURATION_MAX {
-            waited += poll_interval(waited);
-            polls += 1;
-        }
-        assert!(polls < 700, "{polls} polls");
     }
 }

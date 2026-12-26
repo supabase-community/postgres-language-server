@@ -10,6 +10,7 @@ use std::{
     io,
     ops::Deref,
     panic::RefUnwindSafe,
+    process::ExitStatus,
     str::{FromStr, from_utf8},
     sync::Arc,
     time::Duration,
@@ -62,6 +63,25 @@ const POLL_INTERVAL_MAX: Duration = Duration::from_millis(50);
 /// of 30 seconds looks some 600 times, not 15,000 times.
 fn poll_interval(waited: Duration) -> Duration {
     (waited / 10).clamp(POLL_INTERVAL_MIN, POLL_INTERVAL_MAX)
+}
+
+/// The error of a start whose daemon exited with `status` before it accepted connections. A daemon
+/// that exits before it logs, e.g. over an environment variable it can't parse, leaves no reason.
+fn daemon_exited(status: ExitStatus) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionReset,
+        format!(
+            "the server process exited before the connection could be established ({status}), its log may have the reason"
+        ),
+    )
+}
+
+/// The error of a start whose daemon didn't accept connections in time, the last time with `error`.
+fn daemon_not_ready(error: &io::Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("the daemon wasn't ready after {DAEMON_START_DURATION_MAX:?}: {error}"),
+    )
 }
 
 /// Tries to open a connection to a running daemon instance, returning a
@@ -576,6 +596,17 @@ mod tests {
 
     /// Calls every method of the workspace through the client that `--use-server` uses, over the
     /// transport of the daemon, against the server of the daemon.
+    #[test]
+    fn long_waits_poll_rarely() {
+        let mut waited = Duration::ZERO;
+        let mut polls = 0;
+        while waited < super::DAEMON_START_DURATION_MAX {
+            waited += super::poll_interval(waited);
+            polls += 1;
+        }
+        assert!(polls < 700, "{polls} polls");
+    }
+
     #[test]
     fn workspace_client_reaches_every_method_of_the_server() {
         let runtime = Runtime::new().expect("failed to create tokio runtime");

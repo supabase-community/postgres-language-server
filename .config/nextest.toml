@@ -6,6 +6,11 @@ failure-output = "immediate-final"
 # Report a test that runs longer than a minute, and stop it after ten.
 slow-timeout = { period = "60s", terminate-after = 10 }
 
+# Shows how long the daemon takes to start on each platform, also when the tests pass.
+[[profile.ci.overrides]]
+filter         = 'binary(daemon) & test(/measures_the_start|a_slow_start/)'
+success-output = "immediate"
+
 # `corpus` and `corpus_sources` check out the same sources. The lock in the test binary keeps them
 # apart only within one process, and nextest runs each test in a process of its own.
 [test-groups]
