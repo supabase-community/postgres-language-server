@@ -2269,6 +2269,129 @@ async fn hover_looks_up_sizes(test_db: PgPool) {
     assert!(created[0].ends_with("dead rows  \n```"), "{created:?}");
 }
 
+/// A workspace on `test_db` with `locked_max` tables `held.t_<n>` and a table `free.t`, and its
+/// file, which selects from each: `held.t_<n>` on line `n`, `free.t` on line 0.
+fn workspace_over_lockable_tables(
+    test_db: &PgPool,
+    locked_max: u32,
+) -> (WorkspaceServer, impl Fn(&WorkspaceServer, u32) -> String) {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: test_db.connect_options().get_database().map(str::to_string),
+            conn_timeout_secs: Some(2),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("test.sql");
+    let mut content = "select * from free.t;\n".to_string();
+    let mut positions = vec![content.find("t;").unwrap()];
+    for n in 1..=locked_max {
+        content.push_str("select * from held.");
+        positions.push(content.len());
+        content.push_str(&format!("t_{n};\n"));
+    }
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content,
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    let hover = move |workspace: &WorkspaceServer, line: u32| {
+        workspace
+            .on_hover(OnHoverParams {
+                generation: None,
+                project_key,
+                path: path.clone(),
+                position: u32::try_from(positions[line as usize]).unwrap().into(),
+            })
+            .expect("Unable to hover")
+            .markdown_blocks
+            .join("\n")
+    };
+    (workspace, hover)
+}
+
+/// Creates the tables of [`workspace_over_lockable_tables`].
+async fn create_lockable_tables(test_db: &PgPool, locked_max: u32) {
+    let setup = format!(
+        "create schema free; create schema held; \
+         create table free.t as select 1 as id; \
+         do $$ begin for n in 1..{locked_max} loop \
+         execute format('create table held.t_%s (id int)', n); end loop; end $$;"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(setup))
+        .execute(test_db)
+        .await
+        .expect("setup");
+}
+
+/// Locks `held.t_1` to `held.t_<locked_max>` like an open migration.
+async fn lock_tables(
+    test_db: &PgPool,
+    locked_max: u32,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut migration = test_db.begin().await.expect("begin");
+    for n in 1..=locked_max {
+        let lock = format!("alter table held.t_{n} add column added int");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(lock))
+            .execute(&mut *migration)
+            .await
+            .expect("lock");
+    }
+    migration
+}
+
+/// The lookup of the size of a table that a migration has locked gives its connection back, so
+/// more of them than the pool has connections leave one for the size of another table.
+#[pgls_test_utils::db_test]
+async fn hovers_over_locked_tables_leave_a_connection_for_other_sizes(test_db: PgPool) {
+    let locked_max = super::database::POOL_CONNECTIONS_MAX + 1;
+    create_lockable_tables(&test_db, locked_max).await;
+    let (workspace, hover) = workspace_over_lockable_tables(&test_db, locked_max);
+    let migration = lock_tables(&test_db, locked_max).await;
+
+    for n in 1..=locked_max {
+        let locked = hover(&workspace, n);
+        assert!(locked.ends_with("dead rows  \n```"), "{locked}");
+    }
+    let free = hover(&workspace, 0);
+    assert!(free.contains(" dead rows, "), "{free}");
+    migration.rollback().await.expect("rollback");
+}
+
+/// As above, for a reload of the schema.
+#[pgls_test_utils::db_test]
+async fn hovers_over_locked_tables_leave_connections_for_a_reload(test_db: PgPool) {
+    use crate::workspace::{InvalidateSnapshotParams, SnapshotScope};
+
+    let locked_max = super::database::POOL_CONNECTIONS_MAX + 1;
+    create_lockable_tables(&test_db, locked_max).await;
+    let (workspace, hover) = workspace_over_lockable_tables(&test_db, locked_max);
+    let migration = lock_tables(&test_db, locked_max).await;
+
+    for n in 1..=locked_max {
+        hover(&workspace, n);
+    }
+    test_db
+        .execute("alter table free.t add column added_meanwhile int")
+        .await
+        .expect("alter");
+    workspace
+        .invalidate_snapshot(InvalidateSnapshotParams {
+            scope: SnapshotScope::All,
+        })
+        .expect("invalidate");
+    let free = hover(&workspace, 0);
+    assert!(free.contains("added_meanwhile"), "{free}");
+    migration.rollback().await.expect("rollback");
+}
+
 /// GitHub issue #835: `RETURNS TABLE` columns are not parameters of the body, and `r.received_at`
 /// is a column of `r` even if an output column has the same name.
 #[pgls_test_utils::db_test]
@@ -4474,6 +4597,70 @@ async fn executed_statements_do_not_affect_the_server_connections(test_db: PgPoo
         "the connection is inside a transaction"
     );
     assert_eq!(row.get::<String, _>(1), "\"$user\", public");
+}
+
+/// A PgBouncer with default settings refuses the login of an executed statement. That says so, and
+/// doesn't hold back the language server's own queries.
+#[pgls_test_utils::db_test]
+async fn execute_statement_refused_by_pgbouncer_leaves_hover_working(test_db: PgPool) {
+    use crate::workspace::{InvalidateSnapshotParams, SnapshotScope};
+
+    test_db
+        .execute("create table bounced (some_column int);")
+        .await
+        .unwrap();
+    let options = test_db.connect_options();
+    let port = pgls_test_utils::pgbouncer::spawn(options.get_host(), options.get_port()).unwrap();
+    let (workspace, project_key) = get_test_workspace(Some(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            host: Some("127.0.0.1".to_string()),
+            port: Some(port),
+            database: options.get_database().map(str::to_string),
+            allow_statement_executions_against: Some(StringSet::from_iter([
+                "127.0.0.1/*".to_string()
+            ])),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }))
+    .unwrap();
+
+    let (_, result) = execute_sql(
+        &workspace,
+        project_key,
+        "create table not_created (id int);",
+    );
+    assert_eq!(
+        result.message,
+        "Executing a statement needs a direct connection to Postgres, but `db` connects through a connection pooler such as PgBouncer."
+    );
+    assert_eq!(result.error.unwrap().code, "08P01");
+
+    // Load the schema again, so that hover needs the connection.
+    workspace
+        .invalidate_snapshot(InvalidateSnapshotParams {
+            scope: SnapshotScope::All,
+        })
+        .unwrap();
+    let path = PgLSPath::new("hover.sql");
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: "select some_column from bounced;".into(),
+            version: 1,
+        })
+        .unwrap();
+    let hover = workspace
+        .on_hover(OnHoverParams {
+            generation: None,
+            project_key,
+            path,
+            position: TextSize::new(26),
+        })
+        .unwrap();
+    let hover = format!("{hover:?}");
+    assert!(hover.contains("some_column"), "{hover}");
 }
 
 #[pgls_test_utils::db_test]
@@ -11049,6 +11236,57 @@ async fn test_pull_db_diagnostics_pglinter_not_installed(test_db: PgPool) {
         workspace.db_diagnostic_categories(project_key),
         ["pglinter/extensionNotInstalled"]
     );
+}
+
+/// Splinter alone runs on one connection: the database snapshot, which only pglinter needs, isn't
+/// loaded.
+#[pgls_test_utils::db_test]
+async fn test_pull_db_diagnostics_runs_splinter_on_one_connection(test_db: PgPool) {
+    test_db
+        .execute("create table public.no_primary_key (name text);")
+        .await
+        .expect("Unable to set up the database");
+    let (workspace, project_key) = get_test_workspace_with_database(&test_db);
+
+    let categories = workspace.db_diagnostic_categories(project_key);
+
+    assert_eq!(categories, ["splinter/performance/noPrimaryKey"]);
+    let connections: Vec<_> = workspace
+        .database
+        .cached_pools()
+        .iter()
+        .map(|pools| (pools.pool.size(), pools.statement_pool.size()))
+        .collect();
+    assert_eq!(connections, [(1, 0)]);
+}
+
+/// With every rule off, the database linting doesn't use the database, so one that can't be
+/// reached is no error.
+#[test]
+fn test_pull_db_diagnostics_without_rules_skips_the_database() {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(
+        serde_json::from_value(serde_json::json!({
+            "db": { "connectionString": "postgres://x:x@127.0.0.1:1/none", "connTimeoutSecs": 1 },
+            "splinter": {
+                "rules": { "performance": { "all": false }, "security": { "all": false } }
+            },
+            "pglinter": {
+                "enabled": true,
+                "rules": {
+                    "base": { "all": false },
+                    "cluster": { "all": false },
+                    "schema": { "all": false }
+                }
+            }
+        }))
+        .expect("a valid configuration"),
+    );
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+
+    assert!(workspace.db_diagnostic_categories(project_key).is_empty());
+    assert_eq!(workspace.database.pool_count(), 0);
 }
 
 /// A file open in a workspace connected to the test database, for go to definition and find

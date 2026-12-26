@@ -273,9 +273,10 @@ impl WorkspaceServer {
             options: &rule_set.options,
             filter,
         });
-        // Which rules a lint run spends its time in, with `--log-level=debug`. The clock isn't
-        // available in the browser.
-        let time_rules = !cfg!(target_family = "wasm") && tracing::enabled!(tracing::Level::DEBUG);
+        // Which rules a lint run spends its time in, with `--log-level=trace`. Reading the clock
+        // for each rule and statement is too slow for `debug`, the default of the language server,
+        // and the clock isn't available in the browser.
+        let time_rules = !cfg!(target_family = "wasm") && tracing::enabled!(tracing::Level::TRACE);
         let analyser = if time_rules {
             analyser.with_rule_timings()
         } else {
@@ -387,7 +388,7 @@ impl WorkspaceServer {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            tracing::debug!(path = %path.as_path().display(), "Rule timings:\n{timings}");
+            tracing::trace!(path = %path.as_path().display(), "Rule timings:\n{timings}");
         }
 
         Some((

@@ -156,9 +156,9 @@ pub struct ForeignKeyReference {
 impl SnapshotItem for Column {
     type Item = Column;
 
-    async fn load(pool: &sqlx::PgPool) -> Result<Vec<Self::Item>, sqlx::Error> {
+    async fn load(connection: &mut sqlx::PgConnection) -> Result<Vec<Self::Item>, sqlx::Error> {
         sqlx::query_file_as!(Column, "src/snapshot/queries/columns.sql")
-            .fetch_all(pool)
+            .fetch_all(connection)
             .await
     }
 }
@@ -309,7 +309,9 @@ mod tests {
             .await
             .expect("Failed to setup test database");
 
-        let columns = Column::load(&test_db).await.expect("Failed to load");
+        let columns = Column::load(&mut test_db.acquire().await.unwrap())
+            .await
+            .expect("Failed to load");
         let exprs: Vec<_> = columns
             .iter()
             .filter(|c| c.table_name == "kinds")
@@ -351,7 +353,7 @@ mod tests {
             .await
             .expect("Failed to connect");
 
-        let columns = Column::load(&reader)
+        let columns = Column::load(&mut reader.acquire().await.unwrap())
             .await
             .expect("Loading the columns waited for the migration");
         let exprs: Vec<_> = columns

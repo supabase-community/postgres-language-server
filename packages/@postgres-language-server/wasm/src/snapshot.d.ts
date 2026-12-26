@@ -186,9 +186,7 @@ export interface Policy {
   name: string;
   role_names: string[];
   schema_name: string;
-  security_qualification?: string;
   table_name: string;
-  with_check?: string;
 }
 export interface Role {
   can_bypass_rls: boolean;
