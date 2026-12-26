@@ -508,7 +508,8 @@ mod tests {
     };
     use pgls_workspace::features::completions::GetCompletionsParams;
     use pgls_workspace::features::diagnostics::{
-        CheckDatabaseConnectionParams, PullDatabaseDiagnosticsParams, PullFileDiagnosticsParams,
+        CheckDatabaseConnectionParams, CheckSchemaParams, PullDatabaseDiagnosticsParams,
+        PullFileDiagnosticsParams,
     };
     use pgls_workspace::features::format::PullFileFormattingParams;
     use pgls_workspace::features::goto_definition::GoToDefinitionParams;
@@ -691,6 +692,12 @@ mod tests {
                 project_key,
                 path: Some(path.clone()),
                 paths: None,
+            })
+            .unwrap();
+        client
+            .check_schema(CheckSchemaParams {
+                project_key,
+                path: path.clone(),
             })
             .unwrap();
         client
