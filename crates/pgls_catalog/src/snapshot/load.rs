@@ -259,8 +259,9 @@ macro_rules! load_query {
     };
 }
 
-/// The queries of a snapshot, in the batches that the connections take. One of the four slowest
-/// queries for a large schema is in each: those for the columns, types, indexes and functions.
+/// The queries of a snapshot, in the batches that the connections take. The slowest batch decides
+/// how long the load takes, so each has one of the four slowest queries: those for the columns,
+/// types and indexes of a large schema, and for the functions, which are the slowest of a small one.
 const LOAD_BATCHES: [&[LoadQuery]; LOAD_CONNECTIONS_MAX as usize] = [
     &[load_query!(columns, Column)],
     &[
@@ -273,6 +274,9 @@ const LOAD_BATCHES: [&[LoadQuery]; LOAD_CONNECTIONS_MAX as usize] = [
             Ok(())
         }),
         load_query!(extensions, Extension),
+        load_query!(roles, Role),
+        load_query!(casts, PostgresCast),
+        load_query!(operators, PostgresOperator),
     ],
     &[
         load_query!(indexes, Index),
@@ -284,9 +288,6 @@ const LOAD_BATCHES: [&[LoadQuery]; LOAD_CONNECTIONS_MAX as usize] = [
     &[
         load_query!(functions, Function),
         load_query!(schemas, Schema),
-        load_query!(roles, Role),
-        load_query!(casts, PostgresCast),
-        load_query!(operators, PostgresOperator),
     ],
 ];
 
@@ -492,7 +493,10 @@ mod tests {
 
     use futures_util::future::{join, join3};
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-    use sqlx::{AssertSqlSafe, Executor, PgPool, Postgres, Transaction};
+    use sqlx::{
+        AssertSqlSafe, Column as _, Executor, PgPool, Postgres, Row, Statement, Transaction,
+        TypeInfo,
+    };
 
     use super::{LOAD_CONNECTIONS_MAX, Snapshot};
 
@@ -678,6 +682,127 @@ mod tests {
             assert!(text[..super::QUERY_PREFIX_LEN].is_ascii(), "{text}");
         }
         assert!(!super::is_computing(&test_db).await.unwrap());
+    }
+
+    /// The types of the columns that the snapshot queries return, each with values that Postgres
+    /// writes in a special way as text, or that are at the limits of the type.
+    const COLUMN_TYPES: [(&str, &[&str]); 11] = [
+        ("BOOL", &["true", "false"]),
+        // Only `relkind` and `prokind`, which are letters. sqlx can't read a backslash as text.
+        ("\"CHAR\"", &["'r'", "'I'", "' '", "''"]),
+        ("INT2", &["0", "-1", "-32768", "32767"]),
+        ("INT4", &["0", "-1", "-2147483648", "2147483647"]),
+        (
+            "INT8",
+            &[
+                "0",
+                "-1",
+                "-9223372036854775808",
+                "9223372036854775807",
+                "4294967295",
+            ],
+        ),
+        (
+            "NAME",
+            &[
+                "''",
+                "'a b'",
+                "'\"Q\",{}'",
+                "'NULL'",
+                "'\u{e4}\u{4e16}\u{1f418}'",
+            ],
+        ),
+        ("CHAR", &["'r'", "'\u{e4}'", "' '"]),
+        (
+            "TEXT",
+            &[
+                "''",
+                "' '",
+                "'NULL'",
+                "E'a\\nb\\r\\t\\\\'",
+                "'{\"a\",\\}'",
+                "'\u{e4}\u{4e16}\u{1f418}'",
+                "repeat('long \"', 100000)",
+            ],
+        ),
+        (
+            "TEXT[]",
+            &[
+                "'{}'",
+                "'{\"\"}'",
+                "'{a,b}'",
+                "array['NULL', 'null', ' ', '', 'a,b', '{}', '\"', E'\\\\', E'\\n', '\u{e4}\u{1f418}']",
+            ],
+        ),
+        (
+            "NAME[]",
+            &["'{}'", "array['NULL', 'a,b', '\"', E'\\\\', ' ', '\u{e4}']"],
+        ),
+        (
+            "JSONB",
+            &[
+                "'null'",
+                "'[]'",
+                r#"'{"a": [null, true, -1.50, 1e30, "\"\\\n\u00e4,{}"], "": {}}'"#,
+                "'9223372036854775807'",
+            ],
+        ),
+    ];
+
+    /// The value as the type of the snapshot's fields for a column of the type `name`.
+    fn decoded(row: &sqlx::postgres::PgRow, name: &str) -> String {
+        fn of<'r, T>(row: &'r sqlx::postgres::PgRow) -> String
+        where
+            T: sqlx::Decode<'r, Postgres> + sqlx::Type<Postgres> + std::fmt::Debug,
+        {
+            format!("{:?}", row.try_get_unchecked::<Option<T>, _>(0).unwrap())
+        }
+        match name {
+            "BOOL" => of::<bool>(row),
+            "\"CHAR\"" => of::<i8>(row),
+            "INT2" => of::<i16>(row),
+            "INT4" => of::<i32>(row),
+            "INT8" => of::<i64>(row),
+            "NAME" | "CHAR" | "TEXT" => of::<String>(row),
+            "TEXT[]" | "NAME[]" => of::<Vec<String>>(row),
+            "JSONB" => of::<serde_json::Value>(row),
+            _ => panic!("no field of the snapshot has the type {name}"),
+        }
+    }
+
+    /// A batch gets its values as text, a prepared statement as binary. Every value of every type
+    /// that a query of the snapshot returns decodes to the same.
+    #[pgls_test_utils::db_test]
+    async fn text_and_binary_values_decode_to_the_same(test_db: PgPool) {
+        let mut connection = test_db.acquire().await.unwrap();
+        for query in super::LOAD_BATCHES.into_iter().flatten() {
+            let sql = sqlx::SqlStr::from_static(query.sql);
+            for column in connection.prepare(sql).await.unwrap().columns() {
+                let name = column.type_info().name();
+                assert!(
+                    COLUMN_TYPES.iter().any(|(covered, _)| *covered == name),
+                    "add {name}, the type of {:?}, to COLUMN_TYPES",
+                    column.name()
+                );
+            }
+        }
+        for (name, values) in COLUMN_TYPES {
+            // `char` without a length is `char(1)`, and `"char"` another type.
+            let sql_type = if name == "\"CHAR\"" { "\"char\"" } else { name };
+            for value in values.iter().chain(&["null"]) {
+                let select = format!("select ({value})::{sql_type}");
+                let binary = sqlx::query(AssertSqlSafe(select.clone()))
+                    .fetch_one(&mut *connection)
+                    .await
+                    .unwrap();
+                let text = sqlx::raw_sql(AssertSqlSafe(select.clone()))
+                    .fetch_one(&mut *connection)
+                    .await
+                    .unwrap();
+                assert_eq!(binary.column(0).type_info().name(), name);
+                assert_eq!(decoded(&text, name), decoded(&binary, name), "{select}");
+            }
+        }
     }
 
     /// A batch gets its values as text, a prepared statement as binary: both decode to the same,
