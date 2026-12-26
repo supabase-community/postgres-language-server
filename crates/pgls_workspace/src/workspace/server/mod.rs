@@ -1218,10 +1218,11 @@ impl Workspace for WorkspaceServer {
         let mut result = result?;
         // Diagnostics, completions and hover should see the objects the statement created, also if it
         // failed after it committed them.
-        let schema_may_have_changed = if result.error.is_none() {
-            execution::may_change_schema(&ast)
-        } else {
-            execution::can_commit_partway(&ast)
+        let schema_may_have_changed = match &result.error {
+            Some(error) if error.code != execution::OUTCOME_UNKNOWN => {
+                execution::can_commit_partway(&ast)
+            }
+            _ => execution::may_change_schema(&ast),
         };
         if schema_may_have_changed {
             let key = ConnectionKey::from(&db);

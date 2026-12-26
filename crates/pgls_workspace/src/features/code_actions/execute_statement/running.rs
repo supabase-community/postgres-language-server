@@ -79,6 +79,17 @@ impl RunningStatements {
         }
     }
 
+    /// The statements that are being executed.
+    #[cfg(test)]
+    pub(crate) fn params(&self) -> Vec<ExecuteStatementParams> {
+        let registry = self.lock();
+        registry
+            .running
+            .iter()
+            .map(|running| running.params.clone())
+            .collect()
+    }
+
     /// Whether no statement is being executed.
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
