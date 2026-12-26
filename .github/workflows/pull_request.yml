@@ -326,7 +326,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
 
       # There is no prebuilt sqlx-cli, so install-action builds it from source (~80 s).
       - name: Restore sqlx-cli
@@ -434,7 +434,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
         with:
@@ -505,7 +505,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       - name: Run clippy
         run: cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
 
@@ -611,7 +611,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
 
       # Linux code is linted in "Lint Project", and with it all but a few lines of what macOS compiles. A minute on
       # macOS costs five times one on Linux, so only Windows, which has more code of its own, is linted again.
@@ -877,7 +877,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       - name: Ensure RustFMT on nightly toolchain
         run: rustup component add rustfmt --toolchain nightly
       - name: Setup Bun
