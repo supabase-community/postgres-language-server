@@ -108,7 +108,7 @@ GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO postgres_language_server;
 ```
 
 ### Statement Execution Control
-Code actions that execute the statement under the cursor are disabled by default. To enable them, list glob patterns in `allowStatementExecutionsAgainst`. Each pattern is matched against `host:port/database` of the connection (taken from the connection string when one is set), and statements can only be executed when one of them matches:
+Code actions that execute the statement under the cursor are disabled by default. To enable them, list glob patterns in `allowStatementExecutionsAgainst`. Each pattern is matched against `host:port/database` of the connection (taken from the connection string when one is set; `hostaddr`, `PGHOSTADDR` or a socket directory takes the place of the host), and statements can only be executed when one of them matches:
 
 ```json
 {

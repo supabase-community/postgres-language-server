@@ -827,6 +827,9 @@ pub struct DatabaseSettings {
     /// database.
     pub statement_timeout: Option<Duration>,
     pub allow_statement_executions: bool,
+    /// The server that `db.allowStatementExecutionsAgainst` is matched against: the `host`, unless
+    /// `hostaddr` or a socket takes its place.
+    pub statement_execution_host: String,
     /// The patterns of `db.allowStatementExecutionsAgainst` that are not valid globs.
     pub invalid_statement_execution_patterns: Vec<String>,
     /// Why `db.connectionString` is invalid. The connection is disabled then.
@@ -848,7 +851,7 @@ impl DatabaseSettings {
             return None;
         }
 
-        let host = &self.host;
+        let host = &self.statement_execution_host;
         let port = self.port;
         let database = &self.database;
         // A pattern can't name the port of an IPv6 address, see `pattern_names_port`.
@@ -896,6 +899,7 @@ impl std::fmt::Debug for DatabaseSettings {
                 "allow_statement_executions",
                 &self.allow_statement_executions,
             )
+            .field("statement_execution_host", &self.statement_execution_host)
             .field(
                 "invalid_statement_execution_patterns",
                 &self.invalid_statement_execution_patterns,
@@ -926,6 +930,7 @@ impl Default for DatabaseSettings {
             conn_timeout_secs: Duration::from_secs(10),
             statement_timeout: Some(Duration::from_secs(60)),
             allow_statement_executions: false,
+            statement_execution_host: "127.0.0.1".to_string(),
             invalid_statement_execution_patterns: Vec::new(),
             connection_string_error: None,
             schema_file: None,
@@ -965,11 +970,14 @@ impl From<PartialDatabaseConfiguration> for DatabaseSettings {
         // invalid one disables the connection instead of failing the whole configuration.
         let mut connection_string_error: Option<String> = None;
         #[cfg(feature = "db")]
+        let mut socket = None;
+        #[cfg(feature = "db")]
         if let Some(uri) = connection_string.as_ref() {
             match parse_connection_string(uri) {
                 Ok(opts) => {
                     // we only extract the values we need for statement execution checks and connection key
                     host = opts.get_host().to_string();
+                    socket = opts.get_socket().cloned();
                     port = opts.get_port();
                     username = opts.get_username().to_string();
                     // Postgres connects to the database named like the user by default, and
@@ -993,11 +1001,24 @@ impl From<PartialDatabaseConfiguration> for DatabaseSettings {
             && !disable_connection
             && connection_string_error.is_none();
 
+        #[cfg(feature = "db")]
+        let statement_execution_host = if let Some(directory) = socket {
+            directory.to_string_lossy().into_owned()
+        } else if let Some(address) = connection_hostaddr(connection_string.as_deref())
+            && !host.starts_with('/')
+        {
+            address.to_string()
+        } else {
+            host.clone()
+        };
+        #[cfg(not(feature = "db"))]
+        let statement_execution_host = host.clone();
+
         // An invalid pattern is ignored rather than failing the whole configuration; the reason a
         // statement cannot be executed names it. A pattern that names a port only matches that
         // port, any other pattern matches every port.
-        let target = format!("{host}/{database}");
-        let target_with_port = format!("{host}:{port}/{database}");
+        let target = format!("{statement_execution_host}/{database}");
+        let target_with_port = format!("{statement_execution_host}:{port}/{database}");
         let mut allow_statement_executions = false;
         let mut invalid_statement_execution_patterns = Vec::new();
         for pattern in value
@@ -1048,6 +1069,7 @@ impl From<PartialDatabaseConfiguration> for DatabaseSettings {
             },
 
             allow_statement_executions,
+            statement_execution_host,
             invalid_statement_execution_patterns,
             connection_string_error,
             schema_file: None,
@@ -1199,6 +1221,22 @@ fn parse_connection_string(uri: &str) -> Result<PgConnectOptions, String> {
             "Invalid `db.connectionString`: {reason}. Expected a URL like `postgres://user:password@host:5432/database`."
         )
     })
+}
+
+/// The IP address that sqlx connects to instead of the host: `hostaddr` of the connection string,
+/// or else `PGHOSTADDR`. sqlx doesn't expose it. A socket takes precedence over it.
+#[cfg(feature = "db")]
+pub(crate) fn connection_hostaddr(connection_string: Option<&str>) -> Option<std::net::IpAddr> {
+    let url = connection_string.and_then(|uri| url::Url::parse(uri).ok());
+    let parameter = url.and_then(|url| {
+        url.query_pairs()
+            .filter(|(key, _)| key == "hostaddr")
+            .last()
+            .map(|(_, value)| value.into_owned())
+    });
+    parameter
+        .or_else(|| std::env::var("PGHOSTADDR").ok())
+        .and_then(|hostaddr| hostaddr.parse().ok())
 }
 
 /// Why the `db.connectionString` of `configuration` is invalid, if it is. The database connection
@@ -1762,6 +1800,38 @@ mod tests {
         assert!(!allows(
             "postgres://postgres:postgres@localhost:15432/postgres"
         ));
+    }
+
+    /// `hostaddr` and a socket take the place of the host, so a pattern for the host doesn't allow
+    /// them.
+    #[cfg(feature = "db")]
+    #[test]
+    fn statement_executions_are_matched_with_the_server_connected_to() {
+        let settings = |connection_string: &str, pattern: &str| {
+            DatabaseSettings::from(PartialDatabaseConfiguration {
+                connection_string: Some(connection_string.to_string()),
+                allow_statement_executions_against: Some(StringSet::from_iter([
+                    pattern.to_string()
+                ])),
+                ..Default::default()
+            })
+        };
+
+        let address = "postgres://postgres@localhost:5432/app?hostaddr=10.0.0.5";
+        assert!(!settings(address, "localhost/*").allow_statement_executions);
+        assert!(settings(address, "10.0.0.5/*").allow_statement_executions);
+        assert!(settings(address, "10.0.0.5:5432/app").allow_statement_executions);
+        assert!(
+            settings(address, "localhost/*")
+                .statement_execution_disabled_reason()
+                .is_some_and(|reason| reason.contains("`10.0.0.5:5432/app`"))
+        );
+
+        // sqlx prefers the socket.
+        let socket = "postgres://postgres@localhost:5432/app?hostaddr=10.0.0.5&host=/run/prod";
+        assert!(!settings(socket, "localhost/*").allow_statement_executions);
+        assert!(!settings(socket, "10.0.0.5/*").allow_statement_executions);
+        assert!(settings(socket, "/run/prod/app").allow_statement_executions);
     }
 
     #[test]
