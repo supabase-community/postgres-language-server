@@ -29,7 +29,7 @@ permissions:
 jobs:
   source_tarball:
     name: Build Source Tarball
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     env:
       NAME: postgres-language-server-${{ inputs.version || '0.0.0' }}
     steps:
@@ -68,8 +68,10 @@ jobs:
       matrix:
         # On Linux, libpg_query uses `strlcpy` from glibc 2.38+ (Homebrew patches it out on older
         # systems).
-        os: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os }}
+        include:
+          - { os: ubuntu-24.04, runner: blacksmith-8vcpu-ubuntu-2404 }
+          - { os: macos-15, runner: blacksmith-6vcpu-macos-15 }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
       NAME: postgres-language-server-${{ inputs.version || '0.0.0' }}

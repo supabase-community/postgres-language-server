@@ -10518,7 +10518,8 @@ fn test_edit_during_analysis_does_not_wait_for_it() {
     diagnostics(&workspace, warm_up);
 
     let path = PgLSPath::new("test.sql");
-    let content = "alter table items drop column name;\n".repeat(5_000);
+    // Enough to analyse for longer than the wait below in release too, and less than the 1 MB a file may have.
+    let content = "alter table items drop column name;\n".repeat(25_000);
     workspace
         .open_file(OpenFileParams {
             project_key,
