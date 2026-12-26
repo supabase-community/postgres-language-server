@@ -104,10 +104,16 @@ fn copy_data_keeps_its_blank_lines() {
     // The data of a meta-command, at the start and at the end of the file.
     let copy = format!("\\copy t from stdin{data}");
     check(&format!("\n\n{copy}"), &copy, data);
-    // Windows line endings are part of the data, but not the one after `\.`.
-    let data = "\r\na\r\n\r\n\r\n\r\nb\r\n\\.";
+    // Windows line endings are part of the data, also after the `\.`: Postgres refuses the data if
+    // it isn't that of the rows.
+    let data = "\r\na\r\n\r\n\r\n\r\nb\r\n\\.\r\n";
     let copy = format!("copy t from stdin;{data}");
-    check(&format!("{copy}\r\n"), &format!("{copy}\n"), data);
+    check(&copy, &copy, data);
+    check(
+        &format!("{copy}\r\n\r\n\r\nselect   1;\r\n"),
+        &format!("{copy}\nselect 1;\n"),
+        data,
+    );
 }
 
 /// Without `\.`, psql reads the rest of the file as the data.
@@ -119,11 +125,54 @@ fn copy_data_that_nothing_ends_stays_as_written() {
     }
 }
 
+/// `end;` alone is a `commit`, but not here.
+#[test]
+fn the_end_of_a_broken_function_stays_as_written() {
+    let content = "create function f() returns int,, begin atomic select 1;\nselect 2;\nend;\n";
+    check(content, content, content);
+    check("begin;\nend;\n", "begin;\ncommit;\n", "");
+}
+
+/// The rows are data as soon as the text before them is corrected, so they stay as written while
+/// it's broken, like in a file being edited.
+#[test]
+fn copy_data_after_a_broken_statement_stays_as_written() {
+    let data = "\r\n1\r\n\r\n\r\n\r\nselect   1;\r\n\\.\n";
+    for copy in [
+        "select   1\nCOPY t from stdin;",
+        "select   1 COPY t from stdin;",
+        "select (  1;\nCOPY t from stdin;",
+        "COPY t from stdin with (formt csv,);",
+        "COPY t from stdin\nselect   1;",
+    ] {
+        let content = format!("{copy}{data}");
+        assert_eq!(format(&content, None, "").formatted, content);
+    }
+}
+
+/// psql reads the data from the next line, also in the middle of a string, whose rest comes after
+/// the data.
+#[test]
+fn a_string_around_copy_data_stays_as_written() {
+    let content = "copy t from stdin; select 'a\nit's\n\\.\nselect   1;\n\n\n\n', 2;\n";
+    check(content, content, content);
+}
+
+/// With a `;`, psql would read the lines after it as data.
+#[test]
+fn a_copy_without_a_semicolon_gets_none() {
+    for rest in ["", "\n", "\n\n\n\n", "\n-- a\n"] {
+        let content = format!("copy t from stdin{rest}");
+        check(&content, &content, &content);
+    }
+}
+
 /// The formatter says once per file, at the COPY, that it leaves the rest as written.
 #[test]
 fn the_rest_of_a_file_left_as_written_is_reported() {
     let no_end = "no `\\.` line ends the data of the COPY";
     let before_data = "the COPY comes before the data of another one";
+    let unclear = "makes it unclear where it ends";
     for (content, copy, reason) in [
         (
             "select 1;\ncopy t from stdin;\nselect   1;\ncopy t from stdin;\nselect   2;\n",
@@ -139,6 +188,11 @@ fn the_rest_of_a_file_left_as_written_is_reported() {
             "copy t from stdin; copy u from stdin;\n1\n\\.\n2\n\\.\nselect   1;\n",
             "copy u from stdin;",
             before_data,
+        ),
+        (
+            "select 1;\ncopy t from stdin; select 'a\nit's\n\\.\n';\n",
+            "copy t from stdin;",
+            unclear,
         ),
     ] {
         let diagnostics: Vec<_> = format(content, None, "")
@@ -178,8 +232,10 @@ fn a_statement_on_the_line_of_a_copy_stays_on_it() {
     let columns = ["a_long_column_name"; 8].join(", ");
     let content = format!("copy t from stdin; select  {columns} from t;\n1\n\n\n2\n\\.\n");
     check(&content, &content, &content);
-    let content = "copy t from stdin; copy u from stdin;\n1\n\n\n2\n\\.\n3\n\n\n4\n\\.\n";
-    check(content, content, content);
+    for second in ["copy u from stdin;", "\\copy u from stdin"] {
+        let content = format!("copy t from stdin; {second}\n1\n\n\n2\n\\.\n3\n\n\n4\n\\.\n");
+        check(&content, &content, &content);
+    }
 }
 
 #[test]
@@ -189,6 +245,11 @@ fn a_statement_that_does_not_parse_stays_as_written() {
         "create table t (\n  a int,,\n\n\n\n  b int\n);",
         "insert into t valus ('a\n\n\n\nb');",
         "select 'a\n\n\n\nb",
+        // The line break is in the string, so the file doesn't get another one.
+        "select 'a\n",
+        // A `;` would make a statement of the first half.
+        "select   1\n\n'",
+        "select   1 /* a\n",
         "select $a$\n\n\n\nb",
     ] {
         let content = format!("select 1;\n\n{statement}");
