@@ -726,7 +726,7 @@ mod tests {
     #[pgls_test_utils::db_test]
     async fn a_request_waits_a_moment_for_a_changed_schema(test_db: PgPool) {
         use super::super::RELOAD_WAIT_MAX;
-        use crate::catalog_wait::without_waiting;
+        use crate::catalog_wait::{measure, without_waiting};
         use sqlx::Executor;
 
         let settings = test_db_settings(&test_db, None);
@@ -734,8 +734,15 @@ mod tests {
         workspace.state.lock().use_database(&settings);
         let ask = || {
             let start = Instant::now();
-            let answer = without_waiting(|| workspace.try_catalog(&settings, workspace.now()));
-            (answer.unwrap().ok(), start.elapsed())
+            let (answer, measured) =
+                measure(|| without_waiting(|| workspace.try_catalog(&settings, workspace.now())));
+            let waited = start.elapsed();
+            assert!(measured <= waited, "{measured:?} {waited:?}");
+            assert!(
+                waited < RELOAD_WAIT_MAX / 2 || measured > waited / 2,
+                "{measured:?}"
+            );
+            (answer.unwrap().ok(), waited)
         };
         let change = || {
             let key = ConnectionKey::from(&settings);
