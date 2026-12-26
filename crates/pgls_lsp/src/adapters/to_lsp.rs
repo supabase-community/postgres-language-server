@@ -46,7 +46,42 @@ pub(crate) fn text_edits(
         line_index.len(),
         "the line index is that of the text"
     );
-    // The ranges of the old text that change and their new text, adjacent ones merged.
+    let mut edits = changed_ranges(diff, old, line_index)?;
+    if edits.len() > edits_max {
+        let count = edits.len();
+        let touch = count > VS_CODE_EDITS_MAX && old.chars().nth(VS_CODE_DIFF_CHARS_MAX).is_some();
+        edits = join_edits(edits, edits_max, touch, old, line_index);
+        tracing::debug!("Joined {count} edits to {}", edits.len());
+    }
+
+    edits
+        .into_iter()
+        .map(|(changed, mut new_text)| {
+            let mut start = changed.start();
+            if line_index.splits_crlf(start) {
+                start -= TextSize::from(1);
+                new_text.insert(0, '\r');
+            }
+            let mut end = changed.end();
+            if line_index.splits_crlf(end) {
+                end += TextSize::from(1);
+                new_text.push('\n');
+            }
+            Ok(ls_types::TextEdit {
+                range: range(line_index, TextRange::new(start, end), encoding)?,
+                new_text,
+            })
+        })
+        .collect()
+}
+
+/// The ranges of `old`, the text of `line_index`, that `diff` changes and their new text, in order
+/// and adjacent ones merged.
+fn changed_ranges(
+    diff: &TextEdit,
+    old: &str,
+    line_index: &LineIndex,
+) -> Result<Vec<(TextRange, String)>> {
     let mut edits: Vec<(TextRange, String)> = Vec::new();
     let mut offset = TextSize::from(0u32);
 
@@ -83,43 +118,32 @@ pub(crate) fn text_edits(
         line_index.len(),
         "the diff doesn't cover the whole text"
     );
-    if edits.len() > edits_max {
-        let count = edits.len();
-        edits = join_edits(edits, edits_max, old, line_index);
-        tracing::debug!("Joined {count} edits to {}", edits.len());
-    }
-
-    edits
-        .into_iter()
-        .map(|(changed, mut new_text)| {
-            let mut start = changed.start();
-            if line_index.splits_crlf(start) {
-                start -= TextSize::from(1);
-                new_text.insert(0, '\r');
-            }
-            let mut end = changed.end();
-            if line_index.splits_crlf(end) {
-                end += TextSize::from(1);
-                new_text.push('\n');
-            }
-            Ok(ls_types::TextEdit {
-                range: range(line_index, TextRange::new(start, end), encoding)?,
-                new_text,
-            })
-        })
-        .collect()
+    Ok(edits)
 }
+
+/// VS Code applies more edits than this as one.
+const VS_CODE_EDITS_MAX: usize = 1_000;
+
+/// The longest edit that VS Code compares with the text it replaces, in characters. It waits up to a
+/// second for that, and its worker goes on after it: 25 s for 250 edits of 12,000 characters.
+const VS_CODE_DIFF_CHARS_MAX: usize = 100_000;
 
 /// Joins the edits of `old`, the text of `line_index`, that start in the same block of lines, with
 /// the text between them, so that at most `edits_max` are left. The blocks have 1, 2, 4, … lines,
 /// the fewest that are enough: less than twice the lines of the file divided by `edits_max`, so an
 /// edit only gets long in a file that is much longer. `edits` are in order and don't overlap.
 ///
+/// With `touch`, an edit replaces its whole block, so that the edits of neighbouring blocks touch.
+/// VS Code merges those, and doesn't compare the merged one if it is longer than
+/// [`VS_CODE_DIFF_CHARS_MAX`]. Other editors apply them one by one. That is for more than
+/// [`VS_CODE_EDITS_MAX`] edits, which VS Code would make one anyway.
+///
 /// Cost: a binary search per edit, a pass over the edits for each block size, at most 32, and a
 /// copy of the text between the joined ones.
 fn join_edits(
     edits: Vec<(TextRange, String)>,
     edits_max: usize,
+    touch: bool,
     old: &str,
     line_index: &LineIndex,
 ) -> Vec<(TextRange, String)> {
@@ -135,19 +159,32 @@ fn join_edits(
         .find(|shift| blocks(*shift).count() <= edits_max)
         .unwrap_or(u32::BITS - 1);
 
+    let block_lines = 1usize << shift;
+    let line_start = |line: usize| line_starts.get(line).copied().unwrap_or(line_index.len());
     let mut edits = edits.into_iter();
+    let mut last_end = TextSize::from(0);
     blocks(shift)
         .filter_map(|block| {
-            edits
-                .by_ref()
-                .take(block.len())
-                .reduce(|(joined, mut text), (range, new_text)| {
+            let (range, text) = edits.by_ref().take(block.len()).reduce(
+                |(joined, mut text), (range, new_text)| {
                     let between = old.get(usize::from(joined.end())..usize::from(range.start()));
                     debug_assert!(between.is_some(), "the edits are in order");
                     text.push_str(between.unwrap_or_default());
                     text.push_str(&new_text);
                     (joined.cover(range), text)
-                })
+                },
+            )?;
+            if !touch {
+                return Some((range, text));
+            }
+            // An edit can reach into the next blocks, whose edit then starts at its end.
+            let first_line = block.first().map_or(0, |line| line - line % block_lines);
+            let start = line_start(first_line).max(last_end).min(range.start());
+            let end = line_start(first_line + block_lines).max(range.end());
+            last_end = end;
+            let before = old.get(usize::from(start)..usize::from(range.start()))?;
+            let after = old.get(usize::from(range.end())..usize::from(end))?;
+            Some((TextRange::new(start, end), [before, &text, after].concat()))
         })
         .collect()
 }
@@ -158,7 +195,7 @@ mod tests {
     use pgls_text_edit::TextEdit;
     use tower_lsp_server::ls_types as lsp;
 
-    use super::text_edits;
+    use super::{changed_ranges, join_edits, text_edits};
 
     /// A limit that a formatting has, see `handlers::formatting::edits_max`.
     const EDITS_MAX: usize = 1_000;
@@ -357,6 +394,26 @@ line 7 new";
         }
     }
 
+    /// The edits of neighbouring blocks touch in a file that VS Code would compare for too long.
+    #[test]
+    fn joined_edits_touch_in_a_long_file() {
+        for (lines, touch) in [(10_000, false), (40_000, true)] {
+            let old = "a  b\n".repeat(lines);
+            let new = "a b\n".repeat(lines);
+            let index = LineIndex::new(&old);
+            let diff = TextEdit::from_unicode_words(&old, &new);
+            let edits = text_edits(100, &diff, &old, &index, PositionEncoding::Utf8).unwrap();
+            assert!(edits.len() <= 100);
+            let touching = edits
+                .windows(2)
+                .filter(|pair| pair[0].range.end == pair[1].range.start);
+            assert_eq!(touching.count(), if touch { edits.len() - 1 } else { 0 });
+            assert!(
+                apply(&old, &index, PositionEncoding::Utf8, edits).as_deref() == Some(&new[..])
+            );
+        }
+    }
+
     /// Lines that are joined to one don't get one edit over all of them.
     #[test]
     fn joined_edits_stay_short_when_line_breaks_go() {
@@ -460,6 +517,16 @@ line 7 new";
             prop_assert!(edits.len() <= edits_max);
             let applied = apply(&file, &index, encoding, edits);
             prop_assert_eq!(applied.as_deref(), Some(&formatted[..]), "{:?}", file);
+            for touch in [false, true] {
+                let edits = changed_ranges(&diff, &file, &index).unwrap();
+                let edits: Vec<RangeEdit> = join_edits(edits, edits_max, touch, &file, &index)
+                    .into_iter()
+                    .map(|(range, text)| RangeEdit::new(range, text))
+                    .collect();
+                prop_assert!(edits.len() <= edits_max);
+                let applied = RangeEdit::apply_all(&file, 0u32.into(), &edits);
+                prop_assert_eq!(applied.as_deref(), Some(&formatted[..]), "{:?}", file);
+            }
         });
     }
 }
