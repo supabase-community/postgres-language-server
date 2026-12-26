@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
-use pgls_catalog::{CatalogMark, LOAD_CONNECTIONS_MAX, Snapshot};
+use pgls_catalog::{CatalogComparison, CatalogMark, LOAD_CONNECTIONS_MAX, Snapshot};
 use sqlx::{Connection, PgPool, Postgres, pool::PoolOptions, postgres::PgConnectOptions};
 
 use crate::{
@@ -48,22 +48,16 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// slow link. No request waits for it, but while it runs, nothing looks for the next change.
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-/// What [`Database::check_catalog`] read.
-enum Checked {
-    Same(CatalogMark),
-    Loaded(Box<Snapshot>, Option<CatalogMark>),
-}
-
-/// Renews `mark` on a connection of `pool`, which closes if that takes longer than
+/// Compares the schema with `mark` on a connection of `pool`, which closes if that takes longer than
 /// [`CHECK_TIMEOUT`]. Returns how long it took once it had the connection.
-async fn renew_mark(
+async fn compare_schema(
     pool: &PgPool,
     mark: &CatalogMark,
-) -> Result<(Option<CatalogMark>, Duration), sqlx::Error> {
+) -> Result<(CatalogComparison, Duration), sqlx::Error> {
     let mut connection = pool.acquire().await?;
     let started = Instant::now();
-    match tokio::time::timeout(CHECK_TIMEOUT, mark.renew(&mut connection)).await {
-        Ok(renewed) => Ok((renewed?, started.elapsed())),
+    match tokio::time::timeout(CHECK_TIMEOUT, mark.compare(&mut connection)).await {
+        Ok(compared) => Ok((compared?, started.elapsed())),
         Err(_) => {
             // Closes the socket at once: returning the connection waits for the database.
             drop(connection.detach());
@@ -252,29 +246,30 @@ impl Database {
         let DatabasePools { pool, address, .. } = pools.clone();
         let mark = mark.clone();
         let checked = self.runtime.run(async move {
-            let (renewed, took) = address.unless_refused(renew_mark(&pool, &mark)).await?;
-            if let Some(mark) = renewed {
-                return Ok((Checked::Same(mark), took));
-            }
+            let (compared, took) = address.unless_refused(compare_schema(&pool, &mark)).await?;
+            let mark = match compared {
+                CatalogComparison::Same(mark) => return Ok((mark, None, took)),
+                CatalogComparison::Changed(mark) => mark,
+            };
             let started = Instant::now();
-            let load = address.unless_refused(Snapshot::load_with_mark(&pool));
+            let load = address.unless_refused(Snapshot::load(&pool));
             // Dropping the load closes its connections.
-            let (catalog, mark) = tokio::time::timeout(RELOAD_TIMEOUT, load)
+            let catalog = tokio::time::timeout(RELOAD_TIMEOUT, load)
                 .await
                 .map_err(|_| sqlx::Error::Io(std::io::ErrorKind::TimedOut.into()))??;
-            Ok::<_, sqlx::Error>((Checked::Loaded(Box::new(catalog), mark), started.elapsed()))
+            Ok::<_, sqlx::Error>((mark, Some(catalog), started.elapsed()))
         });
         let failed = |error: &dyn std::fmt::Display| {
             tracing::debug!("Couldn't look whether the schema changed: {error}");
             (CatalogChange::Unknown, Duration::ZERO)
         };
         match checked {
-            Ok(Ok((Checked::Same(mark), took))) => (CatalogChange::None(mark), took),
-            Ok(Ok((Checked::Loaded(catalog, mark), took))) => {
+            Ok(Ok((mark, None, took))) => (CatalogChange::None(mark), took),
+            Ok(Ok((mark, Some(catalog), took))) => {
                 let change = if catalog.has_same_schema(loaded) {
                     CatalogChange::SameSchema(mark)
                 } else {
-                    CatalogChange::Reloaded(self.loaded_catalog(*catalog, mark))
+                    CatalogChange::Reloaded(self.loaded_catalog(catalog, Some(mark)))
                 };
                 (change, took)
             }

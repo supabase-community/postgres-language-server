@@ -118,7 +118,7 @@ pub(super) enum CatalogChange {
     /// Nothing changed up to the mark.
     None(CatalogMark),
     /// Something was written that doesn't change the snapshot.
-    SameSchema(Option<CatalogMark>),
+    SameSchema(CatalogMark),
     Reloaded(LoadedCatalog),
     /// The database didn't answer or refused the query.
     Unknown,
@@ -697,8 +697,9 @@ impl Catalogs {
             return;
         }
         match change {
-            CatalogChange::None(mark) => loaded.mark = Some(mark),
-            CatalogChange::SameSchema(mark) => loaded.mark = mark,
+            CatalogChange::None(mark) | CatalogChange::SameSchema(mark) => {
+                loaded.mark = Some(mark);
+            }
             CatalogChange::Reloaded(reloaded) => {
                 tracing::debug!(
                     "The schema of {}:{}/{} changed, loaded it again in {took:?}",
@@ -1505,7 +1506,7 @@ mod tests {
             assert!(core.check(now));
             now += took;
             let change = if revision % 2 == 0 {
-                CatalogChange::SameSchema(Some(CatalogMark::default()))
+                CatalogChange::SameSchema(CatalogMark::default())
             } else {
                 CatalogChange::Reloaded(catalog(revision + 1).into())
             };
@@ -1544,7 +1545,7 @@ mod tests {
             if look % 2 == 0 {
                 now += took;
                 loading += took;
-                core.checked(now, 1, took, CatalogChange::SameSchema(Some(mark)));
+                core.checked(now, 1, took, CatalogChange::SameSchema(mark));
             } else {
                 core.checked(now, 1, millis(1), CatalogChange::None(mark));
             }
@@ -1576,11 +1577,19 @@ mod tests {
     /// Without a mark, e.g. because the role may not read a catalog, nothing looks, as before.
     #[test]
     fn nothing_looks_without_a_mark() {
-        let mut core = Core::with_catalog(1);
-        assert!(core.check(secs(1)));
-        core.checked(secs(1), 1, millis(1), CatalogChange::SameSchema(None));
-        assert!(!core.check(secs(3600)));
-        assert_eq!(core.state.check_retry_after(secs(3600), &key()), None);
+        let mut core = Core::new();
+        let load = core.connect(START, FINGERPRINT).unwrap();
+        let loaded = Event::CatalogLoaded {
+            key: key(),
+            load,
+            result: Ok(LoadedCatalog {
+                catalog: catalog(1),
+                mark: None,
+            }),
+        };
+        assert_eq!(core.step(START, loaded), []);
+        assert!(!core.check(secs(1)));
+        assert_eq!(core.state.check_retry_after(secs(1), &key()), None);
         assert_eq!(core.revision(), Some(1));
     }
 

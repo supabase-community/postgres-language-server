@@ -26,7 +26,7 @@ mod versions;
 
 pub use casts::PostgresCast;
 #[cfg(feature = "db")]
-pub use changes::CatalogMark;
+pub use changes::{CatalogComparison, CatalogMark};
 pub use code::{CatalogCode, Code};
 pub use columns::*;
 pub use extensions::Extension;
@@ -87,7 +87,7 @@ impl Snapshot {
         Ok(load::load(pool, false).await?.0)
     }
 
-    /// Like [`Self::load`], with the state of the catalogs from before the load, to tell later
+    /// Like [`Self::load`], with the state of the catalogs at the start of the load, to tell later
     /// whether the schema changed since. `None` if the server doesn't tell it, e.g. because a role
     /// may not read one of the catalogs; that doesn't fail the load.
     #[cfg(feature = "db")]

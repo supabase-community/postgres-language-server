@@ -1,7 +1,7 @@
 //! Tells whether the schema of the database changed since a [`Snapshot`] was loaded, without
 //! loading it again.
 //!
-//! [`CatalogMark::take`] reads two things before the load. One is Postgres' own snapshot, i.e.
+//! A [`CatalogMark`] has two things from before the load. One is Postgres' own snapshot, i.e.
 //! which transactions have finished: as long as it's the same, nothing was committed since, and
 //! reading it takes 0.1 ms. The other is a fingerprint of the catalogs that the snapshot's queries
 //! read, which tells the changes of the schema from all other writes. It reads those catalogs, in
@@ -19,44 +19,88 @@ use sqlx::{PgConnection, Row};
 use super::Snapshot;
 
 /// Which transactions have finished, `null` on a standby, see `queries/changes.sql`.
-const TRANSACTIONS: &str = "select case when not pg_catalog.pg_is_in_recovery() \
-     then pg_catalog.pg_current_snapshot()::text end";
+macro_rules! transactions {
+    () => {
+        "select case when not pg_catalog.pg_is_in_recovery() \
+         then pg_catalog.pg_current_snapshot()::text end"
+    };
+}
+
+const CHANGES: &str = include_str!("queries/changes.sql");
 
 /// The state of the catalogs at one point, see the [module](self).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CatalogMark {
     transactions: Option<String>,
-    fingerprint: String,
+    /// `None` if it isn't known for the point of `transactions`.
+    fingerprint: Option<String>,
 }
 
+/// What [`CatalogMark::compare`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogComparison {
+    /// The schema is the same, with the mark for it now.
+    Same(CatalogMark),
+    /// The schema changed, or may have as the fingerprint isn't known. A snapshot whose load
+    /// starts now has at least the changes up to this mark.
+    Changed(CatalogMark),
+}
+
+// With the simple query protocol: a round trip each, and nothing prepared that a pooler could lose.
 impl CatalogMark {
-    /// Reads the state of the catalogs now. A snapshot whose load starts after it has every
-    /// change up to the mark, so that a change during the load makes the mark outdated.
-    ///
-    /// With the simple query protocol: one round trip, and nothing prepared that a pooler could
-    /// lose.
-    pub async fn take(connection: &mut PgConnection) -> Result<Self, sqlx::Error> {
-        let row = sqlx::raw_sql(include_str!("queries/changes.sql"))
-            .fetch_one(connection)
-            .await?;
+    /// Reads the state of the catalogs now.
+    async fn take(connection: &mut PgConnection) -> Result<Self, sqlx::Error> {
+        let row = sqlx::raw_sql(CHANGES).fetch_one(connection).await?;
         Ok(Self {
             transactions: row.try_get("transactions")?,
             fingerprint: row.try_get("fingerprint")?,
         })
     }
 
-    /// The mark for the same schema now, or `None` if the schema changed since this one.
-    pub async fn renew(&self, connection: &mut PgConnection) -> Result<Option<Self>, sqlx::Error> {
+    /// Like [`Self::take`], for a load that doesn't wait for it: its queries may start while the
+    /// fingerprint is taken. The transactions are read first, which takes 0.1 ms. The fingerprint
+    /// is only kept if no other transaction finished until it was taken, so that it is the one of
+    /// that point too. On a server that is busy at that moment, or a standby, it isn't known, and
+    /// the first [`Self::compare`] finds a change.
+    pub(super) async fn take_at_load(connection: &mut PgConnection) -> Result<Self, sqlx::Error> {
+        let rows = sqlx::raw_sql(concat!(
+            transactions!(),
+            ";",
+            include_str!("queries/changes.sql")
+        ))
+        .fetch_all(connection)
+        .await?;
+        let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+            return Err(sqlx::Error::RowNotFound);
+        };
+        let transactions: Option<String> = first.try_get(0)?;
+        let is_same = transactions.is_some() && transactions == last.try_get("transactions")?;
+        let fingerprint: String = last.try_get("fingerprint")?;
+        Ok(Self {
+            transactions,
+            fingerprint: is_same.then_some(fingerprint),
+        })
+    }
+
+    /// Compares the schema now with the one of the mark.
+    pub async fn compare(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<CatalogComparison, sqlx::Error> {
         if self.transactions.is_some() {
-            let row = sqlx::raw_sql(TRANSACTIONS)
+            let row = sqlx::raw_sql(transactions!())
                 .fetch_one(&mut *connection)
                 .await?;
             if row.try_get::<Option<String>, _>(0)? == self.transactions {
-                return Ok(Some(self.clone()));
+                return Ok(CatalogComparison::Same(self.clone()));
             }
         }
         let now = Self::take(connection).await?;
-        Ok((now.fingerprint == self.fingerprint).then_some(now))
+        Ok(if now.fingerprint == self.fingerprint {
+            CatalogComparison::Same(now)
+        } else {
+            CatalogComparison::Changed(now)
+        })
     }
 }
 
@@ -310,6 +354,14 @@ mod tests {
         "create or replace trigger t before insert on temp for each row execute function tf()",
     ];
 
+    /// The mark for the same schema now, or `None` if it changed.
+    async fn renew(mark: &CatalogMark, connection: &mut PgConnection) -> Option<CatalogMark> {
+        match mark.compare(connection).await.unwrap() {
+            CatalogComparison::Same(mark) => Some(mark),
+            CatalogComparison::Changed(_) => None,
+        }
+    }
+
     async fn execute(db: impl Executor<'_, Database = sqlx::Postgres>, sql: &str) {
         db.execute(AssertSqlSafe(sql.to_string())).await.unwrap();
     }
@@ -329,7 +381,7 @@ mod tests {
         let mut mark = CatalogMark::take(&mut connection).await.unwrap();
         for change in CHANGES {
             execute(&mut *other, &change.replace("{role}", &role)).await;
-            assert_eq!(mark.renew(&mut connection).await.unwrap(), None, "{change}");
+            assert_eq!(renew(&mark, &mut connection).await, None, "{change}");
             mark = CatalogMark::take(&mut connection).await.unwrap();
         }
     }
@@ -346,7 +398,7 @@ mod tests {
             loop {
                 let mark = CatalogMark::take(&mut connection).await.unwrap();
                 execute(&mut *other, write).await;
-                if mark.renew(&mut connection).await.unwrap().is_some() {
+                if renew(&mark, &mut connection).await.is_some() {
                     break;
                 }
                 attempts += 1;
@@ -365,38 +417,44 @@ mod tests {
         // A transaction that starts later and finishes earlier.
         execute(&mut *connection, "create temporary table t (id int)").await;
         transaction.commit().await.unwrap();
-        assert_eq!(during.renew(&mut connection).await.unwrap(), None);
+        assert_eq!(renew(&during, &mut connection).await, None);
     }
 
-    /// The mark is from before every query of the load that reads a catalog, so a change while they
-    /// run is noticed after it.
+    /// The mark of a load on a quiet server knows its fingerprint, and one that another transaction
+    /// overtakes doesn't pretend to.
     #[pgls_test_utils::db_test]
     async fn a_change_during_a_load_is_noticed(test_db: PgPool) {
         let options = test_db.connect_options().as_ref().clone();
         let pool = PgPoolOptions::new().connect_lazy_with(options);
-        let mut lock = test_db.begin().await.unwrap();
-        // The query for the extensions waits, and not the mark: it reads the catalog as well, but
-        // before the lock.
-        execute(&mut *lock, "create table changed (id int)").await;
-        let load = Snapshot::load_with_mark(&pool);
-        let change = async {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            lock.commit().await.unwrap();
-        };
-        let (loaded, ()) = futures_util::future::join(load, change).await;
-        let (snapshot, mark) = loaded.unwrap();
-        let mut connection = test_db.acquire().await.unwrap();
-        let unchanged = mark
-            .unwrap()
-            .renew(&mut connection)
+        // While tables are created all the time, no load may miss one without the mark saying so.
+        for round in 0..20 {
+            let create = async {
+                for table in 0..20 {
+                    let create = format!("create table t_{round}_{table} (id int)");
+                    execute(&test_db, &create).await;
+                }
+            };
+            let load = Snapshot::load_with_mark(&pool);
+            let ((), loaded) = futures_util::future::join(create, load).await;
+            let (snapshot, mark) = loaded.unwrap();
+            let mut connection = pool.acquire().await.unwrap();
+            let is_same = renew(&mark.unwrap(), &mut connection).await.is_some();
+            let tables = snapshot.tables.iter();
+            let seen = tables.filter(|table| table.name.starts_with("t_")).count();
+            assert!(!is_same || seen == (round + 1) * 20, "{seen} in {round}");
+        }
+
+        // Other tests commit on the server as well.
+        let mut attempts = 0;
+        while Snapshot::load_with_mark(&pool)
             .await
             .unwrap()
-            .is_some();
-        let seen = snapshot.tables.iter().any(|table| table.name == "changed");
-        assert!(
-            seen || !unchanged,
-            "a table is missing, and nothing says so"
-        );
+            .1
+            .is_none_or(|mark| mark.fingerprint.is_none())
+        {
+            attempts += 1;
+            assert!(attempts < 50, "no load has a fingerprint");
+        }
     }
 
     /// A server that doesn't tell the mark still loads the snapshot.

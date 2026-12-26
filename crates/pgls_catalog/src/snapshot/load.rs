@@ -35,9 +35,12 @@ macro_rules! store_in {
     };
 }
 
-/// The queries of a snapshot, in the order in which they start. The first [`UNMARKED_QUERIES`] read
-/// no catalog, so they don't have to wait for the mark.
+/// The queries of a snapshot, in the order in which they start.
 const LOAD_QUERIES: [LoadQuery; 14] = [
+    store_in!(schemas, Schema),
+    store_in!(tables, Table),
+    store_in!(functions, Function),
+    store_in!(types, PostgresType),
     |connection| {
         Box::pin(async move {
             let versions = Version::load(connection).await?;
@@ -48,10 +51,6 @@ const LOAD_QUERIES: [LoadQuery; 14] = [
             Ok(Box::new(move |snapshot: &mut Snapshot| snapshot.version = version) as Store)
         })
     },
-    store_in!(schemas, Schema),
-    store_in!(tables, Table),
-    store_in!(functions, Function),
-    store_in!(types, PostgresType),
     store_in!(columns, Column),
     store_in!(policies, Policy),
     store_in!(triggers, Trigger),
@@ -62,9 +61,6 @@ const LOAD_QUERIES: [LoadQuery; 14] = [
     store_in!(casts, PostgresCast),
     store_in!(operators, PostgresOperator),
 ];
-
-/// How many of the [`LOAD_QUERIES`] can start before the [`CatalogMark`] is taken.
-const UNMARKED_QUERIES: usize = 1;
 
 /// A connection of the load. Dropping it closes it, also in the middle of a query when the load
 /// fails or is cancelled, unless it was [kept](Self::keep).
@@ -98,15 +94,6 @@ enum Step {
     Queried(LoadConnection, Result<Store, sqlx::Error>),
 }
 
-/// Whether the load took its [`CatalogMark`].
-enum Marking {
-    /// The next connection takes it.
-    Next,
-    Running,
-    /// `None` without one.
-    Done(Option<CatalogMark>),
-}
-
 async fn connect(pool: &PgPool) -> Step {
     Step::Connected(pool.acquire().await.map(|connection| LoadConnection {
         connection,
@@ -119,10 +106,10 @@ async fn run(mut connection: LoadConnection, query: LoadQuery) -> Step {
     Step::Queried(connection, result)
 }
 
-/// Reads the state of the catalogs before the load. If that fails, the load goes on without it; if
-/// it failed because the connection died, the next query on it fails the load.
+/// Reads the state of the catalogs at the start of the load. If that fails, the load goes on without
+/// it; if it failed because the connection died, the next query on it fails the load.
 async fn mark(mut connection: LoadConnection) -> Step {
-    let mark = CatalogMark::take(&mut connection.connection)
+    let mark = CatalogMark::take_at_load(&mut connection.connection)
         .await
         .inspect_err(|error| {
             tracing::debug!("Loading the snapshot without a way to notice changes: {error}");
@@ -141,9 +128,9 @@ async fn mark(mut connection: LoadConnection) -> Step {
 /// A connection that can't be opened fails the load only if no other can: the rest runs all the
 /// queries. A query that fails, also because its connection died, fails the load at once.
 ///
-/// If `with_mark`, the first connection takes the [`CatalogMark`], and the queries that read
-/// a catalog start after it, so that they see every change that the mark has: one round trip, and
-/// what [`CatalogMark::take`] takes.
+/// If `with_mark`, the connection that opens first starts with the [`CatalogMark`]. The queries on
+/// the others don't wait for it, but still read the catalogs after it: they are sent later, and
+/// take a round trip to prepare before they run.
 pub(super) async fn load(
     pool: &PgPool,
     with_mark: bool,
@@ -154,60 +141,46 @@ pub(super) async fn load(
         steps.push(Box::pin(connect(pool)));
     }
 
-    let mut queue = LOAD_QUERIES.into_iter().enumerate().peekable();
+    let mut queue = LOAD_QUERIES.into_iter();
     let mut running = 0_usize;
     let mut snapshot = Snapshot::default();
     let mut connect_error = None;
-    let mut marking = if with_mark {
-        Marking::Next
-    } else {
-        Marking::Done(None)
-    };
-    // The connections with nothing to do, which only wait for the mark.
-    let mut free = Vec::new();
+    let mut to_mark = with_mark;
+    let mut taken_mark = None;
     while let Some(step) = steps.next().await {
-        match step {
-            Step::Connected(Ok(connection)) => free.push(connection),
+        let connection = match step {
+            Step::Connected(Ok(connection)) if to_mark => {
+                to_mark = false;
+                running += 1;
+                steps.push(Box::pin(mark(connection)));
+                continue;
+            }
+            Step::Connected(Ok(connection)) => connection,
+            Step::Marked(connection, mark) => {
+                taken_mark = mark;
+                running -= 1;
+                connection
+            }
             Step::Connected(Err(error)) => {
                 tracing::debug!("Loading the snapshot with a connection less: {error}");
                 connect_error.get_or_insert(error);
-            }
-            Step::Marked(connection, mark) => {
-                marking = Marking::Done(mark);
-                free.push(connection);
+                continue;
             }
             Step::Queried(connection, result) => {
                 result?(&mut snapshot);
                 running -= 1;
-                free.push(connection);
+                connection
             }
-        }
-        while let Some(connection) = free.pop() {
-            if matches!(marking, Marking::Next) {
-                marking = Marking::Running;
-                steps.push(Box::pin(mark(connection)));
-                continue;
-            }
-            let may_start = |query: &(usize, LoadQuery)| {
-                matches!(marking, Marking::Done(_)) || query.0 < UNMARKED_QUERIES
-            };
-            if let Some((_, query)) = queue.next_if(may_start) {
-                running += 1;
-                steps.push(Box::pin(run(connection, query)));
-            } else if queue.peek().is_some() {
-                free.push(connection);
-                break;
-            } else if running == 0 {
-                // The workers that still wait for a connection aren't needed anymore.
-                drop(steps);
-                connection.keep().await;
-                snapshot.typing_metadata = true;
-                let mark = match marking {
-                    Marking::Done(mark) => mark,
-                    Marking::Next | Marking::Running => None,
-                };
-                return Ok((snapshot, mark));
-            }
+        };
+        if let Some(query) = queue.next() {
+            running += 1;
+            steps.push(Box::pin(run(connection, query)));
+        } else if running == 0 {
+            // The workers that still wait for a connection aren't needed anymore.
+            drop(steps);
+            connection.keep().await;
+            snapshot.typing_metadata = true;
+            return Ok((snapshot, taken_mark));
         }
     }
     // Every worker failed to connect: one that connects goes on until the queue is empty.
