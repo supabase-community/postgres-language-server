@@ -185,10 +185,10 @@ impl SimulatedDatabase {
         }
     }
 
-    /// The workspace saw that `database` has the schema `schema`.
-    fn seen(&self, database: &str, schema: usize) {
+    /// The workspace saw `database` as it was at `then`.
+    fn seen(&self, database: &str, then: Database) {
         if let Some(database) = self.databases.lock().get_mut(database)
-            && database.schema == schema
+            && (database.schema, database.changes) == (then.schema, then.changes)
         {
             database.migrated = false;
         }
@@ -279,12 +279,12 @@ impl SimulatedDatabase {
             );
             loading.push(name.clone());
         }
-        let schema = self.schema(name);
+        let then = self.database(name);
         let catalog = self.catalog(name);
         let loaded = self.io(&Io::LoadCatalog(name.clone()));
         self.loading.lock().retain(|loading| loading != name);
         loaded?;
-        self.seen(name, schema);
+        self.seen(name, then);
         let catalog =
             catalog.ok_or_else(|| WorkspaceError::runtime("The recording has no catalog."))?;
         Ok(LoadedCatalog {
@@ -301,13 +301,13 @@ impl SimulatedDatabase {
         loaded: &Arc<Snapshot>,
     ) -> CatalogChange {
         let name = &settings.database;
-        let schema = self.schema(name);
+        let then = self.database(name);
         let catalog = self.catalog(name);
         let checked = self.io(&Io::CheckCatalog(name.clone()));
         let (Ok(()), Some(catalog)) = (checked, catalog) else {
             return CatalogChange::Unknown;
         };
-        self.seen(name, schema);
+        self.seen(name, then);
         let mark = CatalogMark::default();
         if Arc::ptr_eq(&catalog, loaded) {
             CatalogChange::None(mark)
