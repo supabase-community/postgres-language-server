@@ -147,7 +147,7 @@ for (const msg of responses) {
 
 ### Warm-up
 
-The first completion or hover compiles queries, which takes about 200 ms, and later ones a few
+The first completion or hover compiles queries, which takes more than 100 ms, and later ones a few
 milliseconds. `warmUp()` does that work ahead of time. It is optional, and there is no use for it if
 you only lint, parse or format:
 
