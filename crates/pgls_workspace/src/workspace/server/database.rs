@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::str::FromStr;
 #[cfg(feature = "testing")]
 use std::sync::Arc;
@@ -11,7 +10,7 @@ use sqlx::{Connection, PgPool, Postgres, pool::PoolOptions, postgres::PgConnectO
 
 use crate::{
     WorkspaceError,
-    settings::{DEFAULT_DATABASE_PASSWORD, DatabaseSettings},
+    settings::{DEFAULT_DATABASE_PASSWORD, DatabaseSettings, connection_hostaddr},
 };
 
 use super::catalogs::POOL_IDLE_TIMEOUT;
@@ -153,7 +152,10 @@ impl Database {
         };
         let _runtime = self.runtime.enter()?;
         let created = DatabasePools {
-            address: DatabaseAddress::new(&options, Self::hostaddr(settings)),
+            address: DatabaseAddress::new(
+                &options,
+                connection_hostaddr(settings.connection_string.as_deref()),
+            ),
             pool: pool_options()
                 .max_connections(POOL_CONNECTIONS_MAX)
                 // PgBouncer refuses a login with this parameter by default.
@@ -240,24 +242,6 @@ impl Database {
             .username(&settings.username)
             .password(&password)
             .database(&settings.database))
-    }
-
-    /// The IP address that sqlx connects to instead of the host: `hostaddr` of the connection
-    /// string, or else `PGHOSTADDR`.
-    fn hostaddr(settings: &DatabaseSettings) -> Option<IpAddr> {
-        let url = settings
-            .connection_string
-            .as_ref()
-            .and_then(|uri| url::Url::parse(uri).ok());
-        let parameter = url.and_then(|url| {
-            url.query_pairs()
-                .filter(|(key, _)| key == "hostaddr")
-                .last()
-                .map(|(_, value)| value.into_owned())
-        });
-        parameter
-            .or_else(|| std::env::var("PGHOSTADDR").ok())
-            .and_then(|hostaddr| hostaddr.parse().ok())
     }
 
     /// sqlx looks up the password file for a connection string too, but unlike libpq it does not
