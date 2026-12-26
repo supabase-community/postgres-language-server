@@ -222,9 +222,6 @@ pub struct Function {
     /// Comma-separated list of argument types, in the form required for a CREATE FUNCTION statement. For example, `"text, smallint"`. `None` if the function doesn't take any arguments.
     pub argument_types: Option<String>,
 
-    /// Comma-separated list of argument types, in the form required to identify a function in an ALTER FUNCTION statement. For example, `"text, smallint"`. `None` if the function doesn't take any arguments.
-    pub identity_argument_types: Option<String>,
-
     /// An ID identifying the return type. For example, `2275` refers to `cstring`. 2278 refers to `void`.
     pub return_type_id: Option<i64>,
 
@@ -617,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_a_schema_json_with_the_body() {
+    fn loads_a_schema_json_with_removed_fields() {
         let mut function = serde_json::to_value(Function {
             name: "greet".into(),
             definition: Some("create function greet() ...".into()),
@@ -625,6 +622,7 @@ mod tests {
         })
         .unwrap();
         function["body"] = "select 1".into();
+        function["identity_argument_types"] = "a integer".into();
         let mut json = serde_json::to_value(Snapshot::default()).unwrap();
         json["typing_metadata"] = true.into();
         json["functions"] = serde_json::json!([function]);
