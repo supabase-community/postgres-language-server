@@ -47,11 +47,16 @@ pub(super) fn emit_sec_label_stmt(e: &mut EventEmitter, n: &SecLabelStmt) {
         }
     }
 
-    // Emit IS 'label'
+    // Emit IS 'label' or IS NULL. The AST has `""` for both NULL and `''`, and a statement with
+    // `''` is refused, see `FormatError::LostEmptyString`.
     e.line(LineType::SoftOrSpace);
     e.token(TokenKind::IS_KW);
     e.space();
-    emit_single_quoted_str(e, &n.label);
+    if n.label.is_empty() {
+        e.token(TokenKind::NULL_KW);
+    } else {
+        emit_single_quoted_str(e, &n.label);
+    }
 
     e.group_end();
 }
