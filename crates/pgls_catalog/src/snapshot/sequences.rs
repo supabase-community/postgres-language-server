@@ -1,5 +1,5 @@
 #[cfg(feature = "db")]
-use sqlx::PgPool;
+use sqlx::PgConnection;
 
 #[cfg(feature = "db")]
 use super::SnapshotItem;
@@ -18,9 +18,9 @@ pub struct Sequence {
 impl SnapshotItem for Sequence {
     type Item = Sequence;
 
-    async fn load(pool: &PgPool) -> Result<Vec<Sequence>, sqlx::Error> {
+    async fn load(connection: &mut PgConnection) -> Result<Vec<Sequence>, sqlx::Error> {
         sqlx::query_file_as!(Sequence, "src/snapshot/queries/sequences.sql")
-            .fetch_all(pool)
+            .fetch_all(connection)
             .await
     }
 }

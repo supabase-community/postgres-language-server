@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "db")]
-use sqlx::PgPool;
+use sqlx::PgConnection;
 
 #[cfg(feature = "db")]
 use super::SnapshotItem;
@@ -27,9 +27,9 @@ impl Extension {
 impl SnapshotItem for Extension {
     type Item = Extension;
 
-    async fn load(pool: &PgPool) -> Result<Vec<Extension>, sqlx::Error> {
+    async fn load(connection: &mut PgConnection) -> Result<Vec<Extension>, sqlx::Error> {
         sqlx::query_file_as!(Extension, "src/snapshot/queries/extensions.sql")
-            .fetch_all(pool)
+            .fetch_all(connection)
             .await
     }
 }

@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The size of the tables, indexes and materialized views of one schema, see `sizes.rs`. No row if\n-- the schema with this oid has another name or doesn't exist; null if it has more than $3 of them.\n-- Each size waits for a lock for at most $4, see `table_size.sql`.\nwith lock_timeout as materialized (\n  select\n    set_config('lock_timeout', $4, true) as value\n)\nselect\n  case\n    when (\n      select\n        count(*)\n      from\n        pg_class c\n      where\n        c.relnamespace = n.oid\n        and c.relkind in ('r', 'i', 'm')\n    ) <= $3 then coalesce(\n      (\n        select\n          pg_size_pretty(sum(\n            pg_total_relation_size(case when l.value is not null then c.oid end)\n          ))\n        from\n          pg_class c\n        where\n          c.relnamespace = n.oid\n          and c.relkind in ('r', 'i', 'm')\n      ),\n      '0 bytes'\n    )\n  end as \"size\"\nfrom\n  pg_namespace n\n  cross join lock_timeout l\nwhere\n  n.oid = $1 :: int8 :: oid\n  and n.nspname = $2\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "size",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Name",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "043400a2cdce32e2f3b12a01a5c965af6fd2a474377b6e6d882c8b1f2c830776"
+}

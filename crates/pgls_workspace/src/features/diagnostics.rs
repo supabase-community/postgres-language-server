@@ -69,9 +69,12 @@ impl PullDiagnosticsResult {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CheckDatabaseConnectionParams {
-    /// The project whose databases are checked: the one of its root settings and of every
-    /// nested configuration file.
+    /// The project whose databases are checked.
     pub project_key: crate::workspace::ProjectKey,
+    /// The file whose database is checked: the one of the settings that apply to it. Without a
+    /// path, the databases of the root settings and of every nested configuration file are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PgLSPath>,
 }
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]

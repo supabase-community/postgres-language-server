@@ -1,18 +1,22 @@
 use crate::cli_options::CliOptions;
 use crate::commands::{Targets, enforce_exit_codes, print_diagnostics, read_stdin_payload};
 use crate::diagnostics::DatabaseUnavailable;
-use crate::execute::{run_files, run_stdin};
+use crate::execute::{ConnectionCheck, run_files, run_stdin};
 use crate::reporter::{Report, ReportConfig};
 use crate::{CliDiagnostic, CliSession, VcsIntegration};
 use crate::{ExecutionConfig, ExecutionMode};
 use pgls_configuration::{PartialConfiguration, RuleSelector};
 use pgls_diagnostics::{Error, category};
+use pgls_workspace::Workspace;
 use pgls_workspace::features::code_actions::FixFileMode;
 use pgls_workspace::features::diagnostics::CheckDatabaseConnectionParams;
+use pgls_workspace::workspace::ProjectKey;
 
 pub(crate) struct CheckArgs {
     pub configuration: Option<PartialConfiguration>,
     pub targets: Targets,
+    /// Whether paths were given, also those that `--staged` and `--changed` ignore.
+    pub has_paths: bool,
     pub fix: bool,
     pub unsafe_: bool,
     pub only: Vec<RuleSelector>,
@@ -52,14 +56,23 @@ pub(crate) fn check(
         only: args.only.clone(),
         skip: args.skip.clone(),
     };
+    // Most commits stage no SQL, so a pre-commit hook only loads the schema if there is a file to
+    // check.
+    let connection_check = if args.targets.is_vcs() && !args.has_paths {
+        ConnectionCheck::WithFiles
+    } else {
+        ConnectionCheck::Always
+    };
     let execution = ExecutionConfig::new(mode, max_diagnostics, &args.targets)
         .with_skip_errors(cli_options.skip_errors)
-        .with_report_config(ReportConfig::from_cli_options(cli_options));
+        .with_report_config(ReportConfig::from_cli_options(cli_options))
+        .with_connection_check(connection_check);
 
-    let database_errors = check_database_connection(&session)?;
     if let Some(stdin_path) = args.targets.stdin_file_path() {
         // Stdout gets the checked code, so the diagnostics go to stderr. The errors of nested
         // configuration files and of the database also fail the command.
+        let database_errors =
+            check_database_connection(session.workspace(), session.project_key())?;
         print_diagnostics(session.console(), &configuration_errors);
         print_diagnostics(session.console(), &database_errors);
         let payload = read_stdin_payload(stdin_path, session.console(), "check")?;
@@ -73,9 +86,6 @@ pub(crate) fn check(
         enforce_exit_codes(cli_options, &report, category!("check"))
     } else {
         let mut report: Report = run_files(&mut session, &execution, paths)?;
-        for error in database_errors.into_iter().rev() {
-            report.prepend_diagnostic(error);
-        }
         for error in configuration_errors.into_iter().rev() {
             report.prepend_diagnostic(error);
         }
@@ -88,15 +98,93 @@ pub(crate) fn check(
 
 /// A configured database that cannot be reached is an error: the checks that need it would
 /// otherwise be skipped silently.
-fn check_database_connection(session: &CliSession) -> Result<Vec<Error>, CliDiagnostic> {
-    let result = session
-        .workspace()
-        .check_database_connection(CheckDatabaseConnectionParams {
-            project_key: session.project_key(),
-        })?;
+pub(crate) fn check_database_connection(
+    workspace: &dyn Workspace,
+    project_key: ProjectKey,
+) -> Result<Vec<Error>, CliDiagnostic> {
+    let result = workspace.check_database_connection(CheckDatabaseConnectionParams {
+        project_key,
+        path: None,
+    })?;
     Ok(result
         .errors
         .into_iter()
         .map(|message| Error::from(DatabaseUnavailable::new(message)))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{CliSession, pg_l_s_command};
+    use pgls_console::BufferConsole;
+    use pgls_workspace::TransportError;
+    use pgls_workspace::workspace::{
+        ProjectKey, TransportRequest, WorkspaceClient, WorkspaceTransport,
+    };
+    use serde::Serialize;
+    use serde::de::DeserializeOwned;
+    use serde_json::json;
+    use std::ffi::OsString;
+    use std::sync::{Arc, Mutex};
+
+    /// A server that is gone once the database connection is checked. Records the requests.
+    struct LostServer {
+        methods: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl WorkspaceTransport for LostServer {
+        fn request<P, R>(&self, request: TransportRequest<P>) -> Result<R, TransportError>
+        where
+            P: Serialize,
+            R: DeserializeOwned,
+        {
+            self.methods.lock().unwrap().push(request.method);
+            let response = match request.method {
+                "initialize" => json!({}),
+                "pgls/register_project_folder" => json!(ProjectKey::default()),
+                "pgls/update_settings" => json!(null),
+                "pgls/update_nested_settings" => json!({ "applied": [], "errors": [] }),
+                "pgls/is_path_ignored" => json!(false),
+                _ => return Err(TransportError::ChannelClosed),
+            };
+            serde_json::from_value(response)
+                .map_err(|error| TransportError::SerdeError(error.to_string()))
+        }
+    }
+
+    /// When the check of the connection itself fails, `check` stops before it opens or fixes a
+    /// file.
+    #[test]
+    fn a_failed_connection_check_stops_before_the_files() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("postgres-language-server.jsonc");
+        std::fs::write(&config, "{}").unwrap();
+        let file = root.path().join("a.sql");
+        std::fs::write(&file, "select 1;\n").unwrap();
+
+        let methods = Arc::new(Mutex::new(Vec::new()));
+        let workspace = WorkspaceClient::new(LostServer {
+            methods: Arc::clone(&methods),
+        })
+        .unwrap();
+        let args = [
+            OsString::from("check"),
+            "--fix".into(),
+            "--config-path".into(),
+            config.into(),
+            file.into(),
+        ];
+        let command = pg_l_s_command().run_inner(&args[..]).unwrap();
+        let mut console = BufferConsole::default();
+        let result = CliSession::new(&workspace, &mut console).run(command);
+
+        assert!(result.is_err());
+        let methods = methods.lock().unwrap();
+        assert_eq!(
+            methods.last(),
+            Some(&"pgls/check_database_connection"),
+            "{methods:?}"
+        );
+        assert!(!methods.contains(&"pgls/open_file"), "{methods:?}");
+    }
 }
