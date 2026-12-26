@@ -2,7 +2,6 @@ with functions as (
   select
     oid,
     proname,
-    prosrc,
     prorettype,
     proretset,
     pronargdefaults,
@@ -45,10 +44,6 @@ select
   f.proname as "name!",
   l.lanname as "language!",
   f.prokind as "kind!",
-  case
-    when l.lanname = 'internal' then null
-    else f.prosrc
-  end as body,
   case
     when l.lanname = 'internal' then null
     else pg_get_functiondef(f.oid)
