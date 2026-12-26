@@ -110,6 +110,7 @@ Every command, including `lsp-proxy`, stops at startup while a removed variable 
 | A schema JSON without `typing_metadata`, exported before 0.27 | Export it again with `postgres-language-server schema-export` | No |
 | `security_qualification` and `with_check` of a policy, in the schema JSON and the WASM type `Policy` | Nothing: read `qual` and `with_check` of `pg_catalog.pg_policies` from the database. An older schema JSON with them still loads. | No |
 | `body` of a function, in the schema JSON and the WASM type `Function` | `definition`, the whole `CREATE FUNCTION` statement, which contains the same code. `body` was already empty for a function with a `BEGIN ATOMIC` body. An older schema JSON with it still loads. | No |
+| `identity_argument_types` of a function, in the schema JSON and the WASM type `Function` | Nothing: call `pg_get_function_identity_arguments(oid)` in the database, with the function's `id` as the `oid`. An older schema JSON with it still loads. | No |
 | `PullFileDiagnosticsParams.databaseChecks` and `DatabaseChecks` | Nothing: the database checks are gone, see below | No |
 | Diagnostic category `plpgsql_check` | The categories of the PL/pgSQL rules | No |
 
