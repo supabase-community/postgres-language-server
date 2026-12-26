@@ -3,7 +3,7 @@
 //! for every relation made the snapshot load several times slower on a large database. Hover asks
 //! for the one object it shows.
 
-use sqlx::PgPool;
+use sqlx::PgConnection;
 
 use super::{Schema, Table};
 
@@ -15,16 +15,19 @@ pub const SCHEMA_SIZE_RELATIONS_MAX: i64 = 10_000;
 /// How long a size waits for the lock of a relation, e.g. of an open migration, as a value of
 /// `lock_timeout`. The query then fails with `55P03` and gives its connection back.
 ///
-/// It must stay below `RELATION_SIZE_WAIT_MAX` of `pgls_workspace`, after which hover stops
-/// waiting: dropping the lookup doesn't cancel the query, so only this timeout ends it. The rest
-/// is for the connection and the round trip. It counts per lock: a [`schema_size`] fails at the
-/// first lock that isn't released in time, but several that are can add up.
+/// It is below `RELATION_SIZE_WAIT_MAX` of `pgls_workspace`, so that a hover on a near database
+/// still learns that there is no size, and short because the lookup holds one of the few that run
+/// at a time meanwhile. It counts per lock: a [`schema_size`] fails at the first lock that isn't
+/// released in time, but several that are can add up.
 const LOCK_TIMEOUT: &str = "400ms";
 
 /// The size of `table` with its indexes and TOAST, in bytes, or `None` if the database has no
 /// relation with its id and name. Fails if the relation stays locked for [`LOCK_TIMEOUT`]. One
 /// `pg_total_relation_size`: a few `stat` calls.
-pub async fn table_bytes(pool: &PgPool, table: &Table) -> Result<Option<i64>, sqlx::Error> {
+pub async fn table_bytes(
+    conn: &mut PgConnection,
+    table: &Table,
+) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_file_scalar!(
         "src/snapshot/queries/table_size.sql",
         table.id,
@@ -32,20 +35,23 @@ pub async fn table_bytes(pool: &PgPool, table: &Table) -> Result<Option<i64>, sq
         table.name,
         LOCK_TIMEOUT
     )
-    .fetch_optional(pool)
+    .fetch_optional(conn)
     .await
 }
 
 /// The size of the tables, indexes and materialized views of `schema`, as `pg_size_pretty`
 /// writes it, or `None` if the database has no schema with its id and name, or it has more than
 /// [`SCHEMA_SIZE_RELATIONS_MAX`] of them. One `pg_total_relation_size` for each relation.
-pub async fn schema_size(pool: &PgPool, schema: &Schema) -> Result<Option<String>, sqlx::Error> {
-    schema_size_of_at_most(pool, schema, SCHEMA_SIZE_RELATIONS_MAX).await
+pub async fn schema_size(
+    conn: &mut PgConnection,
+    schema: &Schema,
+) -> Result<Option<String>, sqlx::Error> {
+    schema_size_of_at_most(conn, schema, SCHEMA_SIZE_RELATIONS_MAX).await
 }
 
 /// [`schema_size`] of a schema of at most `relations_max` relations.
 async fn schema_size_of_at_most(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     schema: &Schema,
     relations_max: i64,
 ) -> Result<Option<String>, sqlx::Error> {
@@ -56,7 +62,7 @@ async fn schema_size_of_at_most(
         relations_max,
         LOCK_TIMEOUT
     )
-    .fetch_optional(pool)
+    .fetch_optional(conn)
     .await?;
     Ok(size.flatten())
 }
@@ -65,12 +71,11 @@ async fn schema_size_of_at_most(
 mod tests {
     use std::time::{Duration, Instant};
 
-    use crate::snapshot::load::Rows;
-    use sqlx::postgres::PgPoolOptions;
-    use sqlx::{Executor, PgPool};
+    use sqlx::{ConnectOptions, Executor, PgConnection, PgPool};
 
     use super::{schema_size, schema_size_of_at_most, table_bytes};
     use crate::snapshot::SnapshotItem;
+    use crate::snapshot::load::Rows;
     use crate::{Schema, Table};
 
     #[pgls_test_utils::db_test]
@@ -90,7 +95,8 @@ mod tests {
             .iter()
             .find(|t| t.schema == "sized" && t.name == "t")
             .expect("table sized.t");
-        let bytes = table_bytes(&test_db, table)
+        let mut conn = test_db.acquire().await.unwrap();
+        let bytes = table_bytes(&mut conn, table)
             .await
             .expect("table size")
             .expect("a size");
@@ -106,7 +112,7 @@ mod tests {
             name: "other".into(),
             ..table.clone()
         };
-        assert_eq!(table_bytes(&test_db, &renamed).await.unwrap(), None);
+        assert_eq!(table_bytes(&mut conn, &renamed).await.unwrap(), None);
 
         let schemas = Schema::load(&mut Rows::of(&mut test_db.acquire().await.unwrap()))
             .await
@@ -116,24 +122,24 @@ mod tests {
             .find(|s| s.name == "empty_schema")
             .expect("schema empty_schema");
         assert_eq!(
-            schema_size(&test_db, empty).await.unwrap().as_deref(),
+            schema_size(&mut conn, empty).await.unwrap().as_deref(),
             Some("0 bytes")
         );
         let sized = schemas.iter().find(|s| s.name == "sized").expect("sized");
-        let size = schema_size(&test_db, sized).await.unwrap();
+        let size = schema_size(&mut conn, sized).await.unwrap();
         assert!(
             size.as_deref().is_some_and(|size| size != "0 bytes"),
             "{size:?}"
         );
         // The table and its index, its TOAST table isn't counted on its own.
         assert!(
-            schema_size_of_at_most(&test_db, sized, 2)
+            schema_size_of_at_most(&mut conn, sized, 2)
                 .await
                 .unwrap()
                 .is_some()
         );
         assert_eq!(
-            schema_size_of_at_most(&test_db, sized, 1).await.unwrap(),
+            schema_size_of_at_most(&mut conn, sized, 1).await.unwrap(),
             None
         );
     }
@@ -159,29 +165,23 @@ mod tests {
             .expect("table sized.b");
         let schema = schemas.iter().find(|s| s.name == "sized").expect("sized");
 
-        // One connection, so that each query runs in the same session.
-        let session = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                test_db
-                    .connect_options()
-                    .as_ref()
-                    .clone()
-                    .options([("lock_timeout", "7s")]),
-            )
+        let options = test_db.connect_options().as_ref().clone();
+        let mut session = options
+            .options([("lock_timeout", "7s")])
+            .connect()
             .await
             .expect("session");
-        let lock_timeout = async || {
+        let lock_timeout = async |session: &mut PgConnection| {
             sqlx::query_scalar::<_, String>("show lock_timeout")
-                .fetch_one(&session)
+                .fetch_one(session)
                 .await
                 .expect("lock_timeout")
         };
 
-        assert!(table_bytes(&session, table).await.unwrap().is_some());
-        assert_eq!(lock_timeout().await, "7s");
-        assert!(schema_size(&session, schema).await.unwrap().is_some());
-        assert_eq!(lock_timeout().await, "7s");
+        assert!(table_bytes(&mut session, table).await.unwrap().is_some());
+        assert_eq!(lock_timeout(&mut session).await, "7s");
+        assert!(schema_size(&mut session, schema).await.unwrap().is_some());
+        assert_eq!(lock_timeout(&mut session).await, "7s");
 
         let mut migration = test_db.begin().await.unwrap();
         migration
@@ -190,8 +190,14 @@ mod tests {
             .expect("lock");
         let started = Instant::now();
         let errors = [
-            table_bytes(&session, table).await.map(drop).unwrap_err(),
-            schema_size(&session, schema).await.map(drop).unwrap_err(),
+            table_bytes(&mut session, table)
+                .await
+                .map(drop)
+                .unwrap_err(),
+            schema_size(&mut session, schema)
+                .await
+                .map(drop)
+                .unwrap_err(),
         ];
         let elapsed = started.elapsed();
         for error in errors {
@@ -200,7 +206,7 @@ mod tests {
         }
         // Less than the timeout of the session, which each would have waited for.
         assert!(elapsed < Duration::from_secs(7), "{elapsed:?}");
-        assert_eq!(lock_timeout().await, "7s");
+        assert_eq!(lock_timeout(&mut session).await, "7s");
         migration.rollback().await.unwrap();
     }
 }

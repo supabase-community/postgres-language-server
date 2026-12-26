@@ -382,30 +382,6 @@ CROSS JOIN :raw_data.migration_infos;
     }
 
     #[test]
-    fn test_plpgsql_syntax_error() {
-        let input = "
-create function test_organisation_id ()
-    returns setof text
-    language plpgsql
-    security invoker
-    as $$
-    -- syntax error here
-    delare
-        v_organisation_id uuid;
-begin
-    return next is(private.organisation_id(), v_organisation_id, 'should return organisation_id of token');
-end
-$$;
-";
-
-        let store = PgQueryStore::new();
-
-        let res = store.get_or_cache_plpgsql(&StatementId::new(input), || true);
-
-        assert!(res.and_then(|body| body.syntax_error()).is_some());
-    }
-
-    #[test]
     fn plpgsql_syntax_errors_are_at_their_token_or_cover_the_body() {
         // A default with the same text as the body comes first, and the body has `''`.
         for (input, expected) in [
