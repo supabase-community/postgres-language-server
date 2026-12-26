@@ -184,6 +184,7 @@ const WAITS: [Duration; 5] = [
 const BACKOFF: BackoffDurations = BackoffDurations {
     initial: Duration::from_secs(5),
     max: Duration::from_secs(60),
+    refused: Duration::from_secs(2),
 };
 
 /// The most statements a document opens with.
@@ -307,9 +308,10 @@ impl Picker {
                 fault: [
                     Fault::None,
                     Fault::Refused,
+                    Fault::TimedOut,
                     Fault::Denied,
                     Fault::Terminated,
-                ][self.pick(4)],
+                ][self.pick(5)],
             },
             16 | 17 => Act::Wait(self.pick(WAITS.len())),
             18 => Act::Execute {
@@ -1250,7 +1252,7 @@ mod tests {
         // The probes of both documents after the first backoff.
         walk.apply(Choice::AdvanceTo);
         run();
-        assert_eq!(walk.world.lock().now, BACKOFF.initial);
+        assert_eq!(walk.world.lock().now, BACKOFF.refused);
         assert_eq!(ran_without(), [false, true]);
 
         // The other document is checked again too once its database is back.

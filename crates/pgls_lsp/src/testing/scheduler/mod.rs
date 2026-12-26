@@ -585,6 +585,10 @@ impl World {
                 reachable,
                 retry_after,
             } => format!("probed reachable {reachable} retry {retry_after:?}"),
+            Event::Refused {
+                address,
+                retry_after,
+            } => format!("probed refused by {address} retry {retry_after:?}"),
             Event::AnsweredWithoutDatabase { uri } => {
                 format!("answered without the database {}", doc(uri))
             }

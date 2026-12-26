@@ -103,6 +103,10 @@ pub struct CheckDatabaseConnectionResult {
     /// if they are backed off. A check before then finds them unusable without connecting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
+    /// The host and port of a database that refuses connections, if there is one. It's tried again
+    /// at a fixed interval, so it can be checked for as long as it's down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_by: Option<String>,
     /// Whether another request still loads the catalog of a database, for longer than the check
     /// waited. It's one of the errors, but says nothing about the connection.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

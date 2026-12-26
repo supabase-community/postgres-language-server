@@ -1585,6 +1585,7 @@ impl Workspace for WorkspaceServer {
                     ),
                     code: None,
                     connection_failure: false,
+                    refused: false,
                     loading: false,
                 },
             ));
@@ -1805,20 +1806,23 @@ impl Workspace for WorkspaceServer {
         // The earliest end of the backoffs of the databases that can't be used.
         let mut retry_after: Option<Duration> = None;
         let mut loading = false;
+        let mut refused_by = None;
         for ((db, folders), result) in connections.iter().zip(results) {
             match result {
                 None | Some(Ok(())) => {}
-                Some(Err(err @ WorkspaceError::DatabaseConnectionError(_))) => {
-                    loading |= matches!(
-                        &err,
-                        WorkspaceError::DatabaseConnectionError(error) if error.is_loading()
-                    );
-                    // A check that failed just now started the backoff, one during it found it.
+                Some(Err(WorkspaceError::DatabaseConnectionError(error))) => {
+                    loading |= error.is_loading();
+                    if error.refused {
+                        refused_by = Some(format!("{}:{}", db.host, db.port));
+                    }
+                    let err = WorkspaceError::DatabaseConnectionError(error);
+                    // A check that failed just now started the backoff, one during it found it. If
+                    // that ended since the check started, the database can be tried again now.
                     let checked_at = self.now();
                     let retry = self
                         .state
                         .lock()
-                        .retry_at(&ConnectionKey::from(db), checked_at)
+                        .retry_at(&ConnectionKey::from(db), now)
                         .map(|at| at.saturating_sub(checked_at));
                     retry_after = match (retry_after, retry) {
                         (Some(first), Some(retry)) => Some(first.min(retry)),
@@ -1845,7 +1849,11 @@ impl Workspace for WorkspaceServer {
         Ok(CheckDatabaseConnectionResult {
             errors,
             retry_after_ms: retry_after
-                .map(|retry| u64::try_from(retry.as_millis()).unwrap_or(u64::MAX)),
+                // Rounded up, as a check before the backoff ends doesn't connect.
+                .map(|retry| {
+                    u64::try_from(retry.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
+                }),
+            refused_by,
             loading,
         })
     }

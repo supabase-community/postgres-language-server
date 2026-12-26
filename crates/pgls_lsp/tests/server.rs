@@ -4676,6 +4676,7 @@ async fn is_answered_like_by_a_waiting_server(
     let backoff = BackoffDurations {
         initial: BACKOFF,
         max: BACKOFF,
+        refused: BACKOFF,
     };
     let workspace = Arc::new(WorkspaceServer::with_clock(backoff, clock.clone()));
     let factory = ServerFactory::default().with_workspace(workspace);
@@ -4999,6 +5000,7 @@ async fn test_diagnostics_are_checked_again_when_the_database_becomes_reachable(
         BackoffDurations {
             initial: Duration::ZERO,
             max: Duration::ZERO,
+            refused: Duration::ZERO,
         },
     )));
     let mut fs = MemoryFileSystem::default();

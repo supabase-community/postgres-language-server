@@ -32,7 +32,7 @@ use pgls_workspace::features::diagnostics::{
     CheckDatabaseConnectionResult, PullFileDiagnosticsParams,
 };
 use pgls_workspace::workspace::{ChangeFileParams, CloseFileParams, OpenFileParams, ProjectKey};
-use rustc_hash::{FxHashMap, FxHasher};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use tower_lsp_server::ls_types::{self as lsp, Uri};
 use tracing::{debug, error};
 
@@ -46,7 +46,17 @@ use crate::utils;
 /// each database, so the probes of the documents of one database make one connection attempt per
 /// backoff together. A database that stays down longer is checked again on the next edit, save,
 /// settings reload or request, as without the retries.
+///
+/// A database that refuses connections has no such limit, see [`Event::Refused`]: the interval at
+/// which the workspace tries it again bounds the attempts per minute, and a close of its
+/// documents ends them.
 const PROBE_RETRIES_MAX: u32 = 8;
+
+/// How long the documents of an address that refuses connections leave the probe to one of them,
+/// see [`Slot::refused_by`]. Its answer says when they are due next; without one, e.g. because its
+/// document was closed, the next document probes after this. As long as the workspace waits
+/// between two attempts, so nothing is probed more often than that.
+const REFUSED_PROBE_WAIT: Duration = Duration::from_secs(2);
 
 /// The most documents whose probe waits for the one in flight, see [`SessionState::waiting`]. A
 /// probe answers at once unless its connection times out, so the queue holds about the documents
@@ -112,6 +122,9 @@ struct Slot {
     /// document that finds the database ends it. A workspace that doesn't say when it retries
     /// (`retry_after_ms`) gets no retry, as before.
     retry: Option<Duration>,
+    /// The address that refused the connection in the probe that set `retry`. One probe checks the
+    /// address for all of its documents, and once it finds the database, probes the others.
+    refused_by: Option<String>,
     /// The probes of `retry` in a row, at most [`PROBE_RETRIES_MAX`]. Any other probe of the
     /// document, e.g. after a run, starts the count again.
     retries: u32,
@@ -207,6 +220,14 @@ pub(crate) enum Event {
         reachable: bool,
         retry_after: Option<Duration>,
     },
+    /// The [`Effect::Probe`] in flight found that the database at `address` refuses connections, and
+    /// that the workspace tries it again in `retry_after`. Like an unreachable one, but it's probed for as
+    /// long as the document is open: a refusal costs a round trip, and the database is usually
+    /// one that isn't started yet.
+    Refused {
+        address: String,
+        retry_after: Duration,
+    },
     /// A request of `uri` found the database unreachable, and answered without it.
     AnsweredWithoutDatabase {
         uri: Uri,
@@ -219,15 +240,24 @@ pub(crate) enum Event {
 }
 
 impl Event {
-    /// The [`Event::Probed`] of what the check of the connection of a probe returned. A check
-    /// that failed finds the database unreachable, and so does a workspace that doesn't say when
-    /// it retries (`retry_after_ms`), without a time to probe again.
+    /// The [`Event::Probed`] or [`Event::Refused`] of what the check of the connection of a probe
+    /// returned. A check that failed finds the database unreachable, and so does a workspace that
+    /// doesn't say when it retries (`retry_after_ms`), without a time to probe again.
     pub(crate) fn probed(checked: Result<CheckDatabaseConnectionResult, WorkspaceError>) -> Self {
         match checked {
-            Ok(connection) => Event::Probed {
-                reachable: connection.errors.is_empty(),
-                retry_after: connection.retry_after_ms.map(Duration::from_millis),
-            },
+            Ok(connection) => {
+                let retry_after = connection.retry_after_ms.map(Duration::from_millis);
+                match (connection.refused_by, retry_after) {
+                    (Some(address), Some(retry_after)) => Event::Refused {
+                        address,
+                        retry_after,
+                    },
+                    _ => Event::Probed {
+                        reachable: connection.errors.is_empty(),
+                        retry_after,
+                    },
+                }
+            }
             Err(_) => Event::Probed {
                 reachable: false,
                 retry_after: None,
@@ -484,9 +514,16 @@ impl SessionState {
                 self.publish(slot, (None, Vec::new()), effects);
             }
             Event::Timer => {
+                let mut refused_by = FxHashSet::default();
                 for slot in 0..self.slots.len() {
                     let retried = self.slots.get_mut(slot).and_then(|s| {
                         s.retry.take_if(|at| *at <= now)?;
+                        if let Some(address) = &s.refused_by
+                            && !refused_by.insert(address.clone())
+                        {
+                            s.retry = Some(now + REFUSED_PROBE_WAIT);
+                            return None;
+                        }
                         s.retries += 1;
                         s.lacks_database().then(|| s.uri.clone())
                     });
@@ -593,54 +630,17 @@ impl SessionState {
             Event::Probed {
                 reachable,
                 retry_after,
+            } => self.probed(now, reachable, retry_after, None, effects),
+            Event::Refused {
+                address,
+                retry_after,
             } => {
-                let probed = self.probing.take();
-                if let Some(uri) = self.waiting.pop_front() {
-                    effects.push(Effect::Probe { uri: uri.clone() });
-                    self.probing = Some(uri);
-                }
-                let Some(slot) = probed.and_then(|uri| self.open_slot(&uri)) else {
-                    // The document was closed since, but the others may have its database.
-                    if reachable {
-                        self.probe_flagged(None, effects);
+                for s in &mut self.slots {
+                    if s.retry.is_some() && s.refused_by.as_ref() == Some(&address) {
+                        s.retry = Some(now + retry_after);
                     }
-                    return;
-                };
-                let Some(s) = self.slots.get_mut(slot as usize) else {
-                    return;
-                };
-                if !reachable {
-                    // A probe during the backoff of a database that is back finds it unreachable
-                    // too, and nothing else may come until the backoff ends.
-                    s.checked_without_database = true;
-                    s.retry = None;
-                    if s.retries < PROBE_RETRIES_MAX {
-                        s.retry = retry_after.map(|retry| now + retry);
-                    } else {
-                        debug!(
-                            "not probing the database of {} again after {PROBE_RETRIES_MAX} probes in a row",
-                            s.uri.as_str()
-                        );
-                    }
-                    // The run finds the failure that the workspace remembers, and doesn't wait
-                    // for the catalog any more.
-                    if std::mem::take(&mut s.provisional) {
-                        self.start(slot, now, effects);
-                    }
-                    return;
                 }
-                s.retry = None;
-                s.retries = 0;
-                s.provisional = false;
-                let answered = std::mem::take(&mut s.answered_while_loading);
-                let checked = std::mem::take(&mut s.checked_without_database);
-                if checked {
-                    self.start(slot, now, effects);
-                }
-                if checked || answered {
-                    effects.push(Effect::RefreshEditorFeatures);
-                }
-                self.probe_flagged(Some(slot), effects);
+                self.probed(now, false, Some(retry_after), Some(address), effects);
             }
             Event::AnsweredWithoutDatabase { uri } => {
                 // The database may be back already, which a probe before this didn't know.
@@ -664,6 +664,69 @@ impl SessionState {
                 self.probe(uri, effects);
             }
         }
+    }
+
+    /// The probe in flight found its database `reachable` or not, see [`Event::Probed`] and, if
+    /// `refused_by` an address, [`Event::Refused`].
+    fn probed(
+        &mut self,
+        now: Duration,
+        reachable: bool,
+        retry_after: Option<Duration>,
+        refused_by: Option<String>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let probed = self.probing.take();
+        if let Some(uri) = self.waiting.pop_front() {
+            effects.push(Effect::Probe { uri: uri.clone() });
+            self.probing = Some(uri);
+        }
+        let Some(slot) = probed.and_then(|uri| self.open_slot(&uri)) else {
+            // The document was closed since, but the others may have its database.
+            if reachable {
+                self.probe_flagged(None, effects);
+            }
+            return;
+        };
+        let Some(s) = self.slots.get_mut(slot as usize) else {
+            return;
+        };
+        if !reachable {
+            if refused_by.is_some() {
+                s.retries = 0;
+            }
+            s.refused_by = refused_by;
+            // A probe during the backoff of a database that is back finds it unreachable too, and
+            // nothing else may come until the backoff ends.
+            s.checked_without_database = true;
+            s.retry = None;
+            if s.retries < PROBE_RETRIES_MAX {
+                s.retry = retry_after.map(|retry| now + retry);
+            } else {
+                debug!(
+                    "not probing the database of {} again after {PROBE_RETRIES_MAX} probes in a row",
+                    s.uri.as_str()
+                );
+            }
+            // The run finds the failure that the workspace remembers, and doesn't wait for the
+            // catalog any more.
+            if std::mem::take(&mut s.provisional) {
+                self.start(slot, now, effects);
+            }
+            return;
+        }
+        s.retry = None;
+        s.retries = 0;
+        s.provisional = false;
+        let answered = std::mem::take(&mut s.answered_while_loading);
+        let checked = std::mem::take(&mut s.checked_without_database);
+        if checked {
+            self.start(slot, now, effects);
+        }
+        if checked || answered {
+            effects.push(Effect::RefreshEditorFeatures);
+        }
+        self.probe_flagged(Some(slot), effects);
     }
 
     /// When the next debounced run or the next probe after a backoff is due, see
@@ -710,6 +773,7 @@ impl SessionState {
             pending: None,
             shown: None,
             retry: None,
+            refused_by: None,
             retries: 0,
             checked_without_database: false,
             answered_while_loading: false,
@@ -923,7 +987,7 @@ impl SessionState {
             s.analysis.hash(state);
             s.wanted.map(|at| at.saturating_sub(now)).hash(state);
             let retry = s.retry.map(|at| at.saturating_sub(now));
-            (retry, s.retries, s.provisional, s.shown).hash(state);
+            (retry, &s.refused_by, s.retries, s.provisional, s.shown).hash(state);
             // `found_database` only decides whether the task loads the catalog early.
             (s.checked_without_database, s.answered_while_loading).hash(state);
             if let Some((version, diagnostics)) = &s.pending {
@@ -1569,6 +1633,162 @@ mod tests {
             step(&mut session, unreachable(Some(backoff)));
         }
         assert_eq!(session.next_deadline(), None);
+    }
+
+    /// A database that refuses connections, e.g. one that starts after the editor, is probed for as
+    /// long as the document is open, and once it's back, the document is checked again at the next
+    /// probe. A database that times out afterwards gets its limited probes.
+    #[test]
+    fn a_database_that_refuses_connections_is_probed_until_it_is_back() {
+        let retry_after = Duration::from_secs(2);
+        let refused = || Event::Refused {
+            address: "localhost:5432".to_string(),
+            retry_after,
+        };
+        let down = |state: &mut SessionState| {
+            let run = open(state, 0);
+            analysed(state, run);
+            // An hour.
+            for _ in 0..1_800 {
+                assert!(step(state, refused()).is_empty());
+                let probes = timer(state);
+                assert!(matches!(probes.as_slice(), [Effect::Probe { .. }]));
+            }
+        };
+        let probed = |reachable| Event::Probed {
+            reachable,
+            retry_after: (!reachable).then_some(retry_after),
+        };
+
+        let mut session = state();
+        down(&mut session);
+        let back = step(&mut session, probed(true));
+        assert!(matches!(
+            back.as_slice(),
+            [Effect::Analyse(_), Effect::RefreshEditorFeatures]
+        ));
+        assert_eq!(session.next_deadline(), None);
+
+        let mut session = state();
+        down(&mut session);
+        step(&mut session, refused());
+        close(&mut session);
+        assert_eq!(session.next_deadline(), None);
+
+        let mut session = state();
+        down(&mut session);
+        step(&mut session, refused());
+        for _ in 0..PROBE_RETRIES_MAX {
+            assert_eq!(timer(&mut session).len(), 1);
+            step(&mut session, probed(false));
+        }
+        assert_eq!(session.next_deadline(), None);
+    }
+
+    /// The documents of an address that refuses connections are probed by one of them per
+    /// interval, another address by its own. If the one that probes is closed, another takes over,
+    /// and once the database is back, all of them are checked again.
+    #[test]
+    fn one_probe_checks_a_refusing_address_for_its_documents() {
+        let retry_after = Duration::from_secs(2);
+        let document =
+            |name: &str| Uri::from_str(&format!("file:///workspace/{name}.sql")).unwrap();
+        let address = |uri: &Uri| {
+            if *uri == document("other") {
+                "b:1"
+            } else {
+                "a:1"
+            }
+        };
+        // Steps `event` at `now` and answers its effects until nothing is left to do, with the database of
+        // `a:1` reachable if `back`. Returns the documents that were probed and checked.
+        let drive = |state: &mut SessionState, now: Duration, event: Event, back: bool| {
+            let (mut events, mut probed, mut checked) = (VecDeque::from([event]), vec![], vec![]);
+            while let Some(event) = events.pop_front() {
+                let mut effects = Vec::new();
+                state.step(now, event, |w| generation_of(&w), &mut effects);
+                for effect in effects {
+                    events.push_back(match effect {
+                        Effect::Analyse(analyse) => {
+                            let up = back && address(&analyse.uri) == "a:1";
+                            checked.push(analyse.uri.clone());
+                            Event::Analysed {
+                                slot: analyse.slot,
+                                run: analyse.run,
+                                found: Found {
+                                    diagnostics: Some(Vec::new()),
+                                    without_database: !up,
+                                    provisional: false,
+                                },
+                            }
+                        }
+                        Effect::Send { .. } => Event::Sent,
+                        Effect::Probe { uri } => {
+                            let address = address(&uri);
+                            probed.push(uri);
+                            if back && address == "a:1" {
+                                Event::Probed {
+                                    reachable: true,
+                                    retry_after: None,
+                                }
+                            } else {
+                                Event::Refused {
+                                    address: address.to_string(),
+                                    retry_after,
+                                }
+                            }
+                        }
+                        Effect::RefreshEditorFeatures => continue,
+                    });
+                }
+            }
+            (probed, checked)
+        };
+        let timer = |state: &mut SessionState, back: bool| {
+            let now = state.next_deadline().expect("the next probe");
+            drive(state, now, Event::Timer, back)
+        };
+
+        let mut state = state();
+        let names = ["first", "second", "third", "other"];
+        for name in names {
+            let opened = Event::DidOpen {
+                uri: document(name),
+                version: 0,
+                text: "select 1;".into(),
+            };
+            drive(&mut state, Duration::ZERO, opened, false);
+        }
+        for _ in 0..10 {
+            let (probed, checked) = timer(&mut state, false);
+            assert_eq!(probed, [document("first"), document("other")]);
+            assert_eq!(checked, []);
+        }
+
+        // The probe of `first` is in flight when it's closed, so its answer says nothing.
+        let now = state.next_deadline().expect("the next probe");
+        step_at(&mut state, now, Event::Timer);
+        let closed = Event::DidClose {
+            uri: document("first"),
+        };
+        step_at(&mut state, now, closed);
+        drive(
+            &mut state,
+            now,
+            Event::Probed {
+                reachable: false,
+                retry_after: None,
+            },
+            false,
+        );
+        let (probed, _) = timer(&mut state, false);
+        assert!(probed.contains(&document("second")), "{probed:?}");
+
+        let mut rechecked = Vec::new();
+        for _ in 0..2 {
+            rechecked.extend(timer(&mut state, true).1);
+        }
+        assert_eq!(rechecked, [document("second"), document("third")]);
     }
 
     /// Seeds 19706 and 77553 of the seeded simulation with faults: a run without the database,

@@ -437,6 +437,10 @@ export interface CheckDatabaseConnectionResult {
    */
   loading: boolean;
   /**
+   * The host and port of a database that refuses connections, if there is one. It's tried again at a fixed interval, so it can be checked for as long as it's down.
+   */
+  refused_by?: string;
+  /**
    * In how many milliseconds the first of the databases that can't be used is tried again, if they are backed off. A check before then finds them unusable without connecting.
    */
   retry_after_ms?: number;

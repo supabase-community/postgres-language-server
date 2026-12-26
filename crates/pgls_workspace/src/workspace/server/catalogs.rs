@@ -156,8 +156,10 @@ impl Failure {
         previous: Option<&Failure>,
         durations: BackoffDurations,
         now: Duration,
+        refused: bool,
     ) -> Backoff {
-        Backoff::after_failure(previous.map(|failure| &failure.backoff), durations, now)
+        let previous = previous.map(|failure| &failure.backoff);
+        Backoff::after_failure(previous, durations, now, refused)
     }
 }
 
@@ -288,11 +290,14 @@ impl Catalogs {
             if *failed_with != fingerprint {
                 connection.health = Health::Healthy;
             } else if failure.backoff.is_active(now) {
-                tracing::debug!(
-                    "Skipping database connection retry during backoff until {:?} after the start: {}",
-                    failure.backoff.next_retry_at(),
-                    failure.error.message
-                );
+                // A refused connection was logged when it was refused first.
+                if !failure.error.refused {
+                    tracing::debug!(
+                        "Skipping database connection retry during backoff until {:?} after the start: {}",
+                        failure.backoff.next_retry_at(),
+                        failure.error.message
+                    );
+                }
                 return;
             }
         }
@@ -388,7 +393,7 @@ impl Catalogs {
                 used_at: now,
             },
             Err(CatalogError::Query(error)) => {
-                let backoff = Failure::next_backoff(failed.as_ref(), self.backoff, now);
+                let backoff = Failure::next_backoff(failed.as_ref(), self.backoff, now, false);
                 tracing::warn!(
                     "Failed to load the schema snapshot. Retrying after {:?}: {}",
                     backoff.delay(),
@@ -444,8 +449,11 @@ impl Catalogs {
                     Health::Failing { failure, .. } => Some(failure),
                     Health::Healthy => None,
                 };
-                let backoff = Failure::next_backoff(previous, self.backoff, now);
-                if previous.is_some() {
+                let backoff = Failure::next_backoff(previous, self.backoff, now, error.refused);
+                if error.refused && previous.is_some_and(|failure| failure.error.refused) {
+                    // Every two seconds for as long as the database is down.
+                    tracing::trace!("Database connection refused again.");
+                } else if previous.is_some() {
                     tracing::debug!(
                         "Database connection failed again. Retrying after {:?}: {}",
                         backoff.delay(),
@@ -649,8 +657,10 @@ impl Catalogs {
         health
             .into_iter()
             .chain(catalog)
-            .filter(|failure| failure.backoff.is_active(now))
-            .map(|failure| failure.backoff.next_retry_at())
+            .map(|failure| &failure.backoff)
+            // Without a backoff, there is nothing to wait for.
+            .filter(|backoff| backoff.is_active(now) && !backoff.delay().is_zero())
+            .map(Backoff::next_retry_at)
             .max()
     }
 
@@ -778,6 +788,7 @@ mod tests {
             message: "permission denied for table pg_proc".to_string(),
             code: Some("42501".to_string()),
             connection_failure: false,
+            refused: false,
             loading: false,
         })
     }
@@ -787,6 +798,7 @@ mod tests {
             message: "password authentication failed".to_string(),
             code: Some("28P01".to_string()),
             connection_failure: true,
+            refused: false,
             loading: false,
         }
     }
