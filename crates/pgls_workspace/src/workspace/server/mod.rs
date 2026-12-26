@@ -58,7 +58,7 @@ use crate::{
         references::{FindReferencesParams, FindReferencesResult},
         semantic_tokens::{PullSemanticTokensParams, PullSemanticTokensResult, SemanticToken},
     },
-    settings::{SchemaFiles, Settings, WorkspaceSettings},
+    settings::{FormatterSettings, SchemaFiles, Settings, WorkspaceSettings},
 };
 
 use super::{
@@ -748,6 +748,29 @@ impl WorkspaceServer {
     pub fn clear_schema(&self) {
         let now = self.now();
         self.step(&mut self.state.lock(), now, Event::SchemaJson(None));
+    }
+
+    /// Formats a file with `formatter`, whatever its own formatter settings are, their paths
+    /// included. The settings don't change, so the open documents keep their caches, which
+    /// [`Workspace::update_settings`] followed by [`Workspace::pull_file_formatting`] drops.
+    #[ignored_path(project=params.project_key, path=&params.path)]
+    pub fn format_file_with(
+        &self,
+        params: PullFileFormattingParams,
+        formatter: &FormatterSettings,
+    ) -> Result<PullFormattingResult, WorkspaceError> {
+        let snapshot = self.snapshot(params.project_key, &params.path);
+        let doc: &Document = snapshot.document(params.generation)?;
+        let should_stop = self.should_stop(&params.path, doc);
+        let result = formatting::format_document(
+            doc,
+            formatter,
+            params.range,
+            &params.path.as_path().display().to_string(),
+            &should_stop,
+        );
+        self.charge_document_caches(&params.path, doc);
+        Ok(result.unwrap_or_default())
     }
 
     /// Split raw SQL into byte ranges of individual statements.
