@@ -1302,9 +1302,12 @@ mod tests {
     fn random_orders_of_generated_sessions() {
         let sessions = std::env::var("PGLS_RANDOM_SESSIONS")
             .ok()
-            .and_then(|sessions| sessions.parse().ok())
-            .unwrap_or(RANDOM_SESSIONS_DEFAULT);
-        for seed in 0..sessions {
+            .and_then(|seeds| {
+                let (start, end) = seeds.split_once("..").unwrap_or(("0", &seeds));
+                Some(start.parse().ok()?..end.parse().ok()?)
+            })
+            .unwrap_or(0..RANDOM_SESSIONS_DEFAULT);
+        for seed in sessions {
             if let Err(panic) = std::panic::catch_unwind(|| World::run_random(seed)) {
                 eprintln!("seed {seed}");
                 std::panic::resume_unwind(panic);
