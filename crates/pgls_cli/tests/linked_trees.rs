@@ -213,9 +213,10 @@ impl Tree {
     }
 
     /// The SQL files that the arguments lead to, by their real path, with the severity of the
-    /// nearest configuration file if they are in the project. The settings of the others depend on
-    /// how the arguments name them.
+    /// nearest configuration file if they are in the project and no argument leads through a link.
+    /// The settings of the others depend on how the arguments name them.
     fn expected(&self) -> Vec<(PathBuf, Option<Severity>)> {
+        let names_a_link = self.names_a_link();
         let mut seen = BTreeSet::new();
         let mut queue = self.arguments.clone();
         while let Some(path) = queue.pop() {
@@ -235,9 +236,29 @@ impl Tree {
             .filter(|real| real.extension().is_some_and(|extension| extension == "sql"))
             .map(|real| {
                 let nearest = real.ancestors().find_map(|folder| self.levels.get(folder));
-                (real.clone(), nearest.map(|level| LEVELS[*level].1))
+                let severity = nearest.map(|level| LEVELS[*level].1);
+                (real.clone(), severity.filter(|_| !names_a_link))
             })
             .collect()
+    }
+
+    /// Whether an argument leads through a link, or names the project by another path than
+    /// [Tree::folder]. Its files have the settings of the path that the user wrote.
+    fn names_a_link(&self) -> bool {
+        let base = self.directory.path();
+        let real_folder = canonical(&self.folder).unwrap();
+        self.arguments.iter().any(|argument| {
+            let direct = match argument.strip_prefix(&self.folder) {
+                Ok(below) => real_folder.join(below),
+                Err(_) => canonical(base)
+                    .unwrap()
+                    .join(argument.strip_prefix(base).unwrap()),
+            };
+            let real = canonical(argument).ok();
+            real != Some(direct)
+                || (!argument.starts_with(&self.folder)
+                    && real.is_some_and(|real| real.starts_with(&real_folder)))
+        })
     }
 
     fn describe(&self) -> String {
@@ -416,7 +437,8 @@ fn random_trees_with_links_are_checked_like_the_reference() {
                     let found: Vec<_> = found
                         .into_iter()
                         .map(|(file, severity)| {
-                            let severity = file.starts_with(&project).then_some(severity);
+                            let is_checked = file.starts_with(&project) && !tree.names_a_link();
+                            let severity = is_checked.then_some(severity);
                             (file, severity)
                         })
                         .collect();

@@ -365,11 +365,11 @@ pub fn find_nested_configurations(
     // The folders between the root and a path that were looked at, with their ancestors.
     let mut looked_at = FxHashSet::default();
     while let Some(path) = queue.pop() {
-        let mut links = vec![path.clone()];
+        let mut links = Vec::new();
         if fs.path_is_dir(&path) {
             let (found, found_links) = find(&path);
             directories.extend(found);
-            links.extend(found_links);
+            links = found_links;
         }
         // A file behind a link has the settings of the folder that it is in. The search of the
         // whole root finds those of every folder.

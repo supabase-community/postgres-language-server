@@ -278,6 +278,8 @@ struct Entry {
 #[derive(Default)]
 struct Found<'scope> {
     links: Mutex<Vec<(&'scope dyn TraversalContext, Entry)>>,
+    /// The inputs that lead through a symbolic link, with the type of their target.
+    named_links: Mutex<Vec<(&'scope dyn TraversalContext, Entry, FileType)>>,
     /// Whether an entry was left out because of its [Entry::origin_path].
     ignored_by_link: AtomicBool,
 }
@@ -301,6 +303,9 @@ impl<'scope> OsTraversalScope<'_, 'scope> {
                 found: Arc::clone(&found),
             })
         });
+        for (ctx, entry, file_type) in std::mem::take(&mut *found.named_links.lock()) {
+            scope(|scope| handle_any_file(scope, ctx, &found, entry, file_type));
+        }
         loop {
             let mut links = std::mem::take(&mut *found.links.lock());
             if links.is_empty() {
@@ -331,20 +336,16 @@ impl<'scope> TraversalScope<'scope> for OsTraversalScope<'_, 'scope> {
         let folder = self.fs.working_directory.as_deref();
         let absolute = normalize_path(&folder.unwrap_or(Path::new("")).join(&path));
         let is_behind_link = absolute != *in_project.as_ref().unwrap_or(&real_path);
-        let origin_path = is_behind_link.then(|| path.clone());
-        // The user can name a file or folder by a link that is skipped by its own name.
-        let is_handled = if file_type.is_dir() {
-            !is_skipped_directory(&real_path)
-        } else {
-            ctx.can_handle_file_name(&real_path)
-        };
+        // It keeps the path that the user wrote, also for its settings.
         let entry = Entry {
-            path: in_project
-                .filter(|_| is_behind_link && is_handled)
-                .unwrap_or(path),
+            origin_path: is_behind_link.then(|| path.clone()),
+            path,
             real_path,
-            origin_path,
         };
+        if is_behind_link {
+            self.found.named_links.lock().push((ctx, entry, file_type));
+            return;
+        }
         handle_any_file(self.scope, ctx, &self.found, entry, file_type);
     }
 

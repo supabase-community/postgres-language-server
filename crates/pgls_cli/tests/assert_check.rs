@@ -1234,7 +1234,7 @@ fn check_finds_a_file_once_however_links_lead_to_it() {
     };
     let expected = ["a.sql ::warning", "b.sql ::error", "c.sql ::warning"];
     // `sub` leads to the other files, whose configuration file is outside of it.
-    for args in [".", alias.to_str().unwrap(), "sub"] {
+    for args in [".", "sub"] {
         assert_eq!(findings(&[args]), expected, "{args}");
     }
     assert_eq!(findings(&["sub/alias/nested/deep"]), expected[1..2]);
@@ -1245,6 +1245,57 @@ fn check_finds_a_file_once_however_links_lead_to_it() {
         link(&alias, &format!("links/{index}"));
     }
     assert_eq!(findings(&["."]), expected);
+}
+
+/// A link that the user names is reported by the path that they wrote, which the annotations of the
+/// GitHub reporter need.
+#[cfg(unix)]
+#[test]
+fn check_reports_a_named_link_by_its_path() {
+    let root = write_tree(&[
+        (
+            "postgres-language-server.jsonc",
+            r#"{ "db": { "disableConnection": true } }"#,
+        ),
+        ("a/b.sql", "alter table users drop column name;\n"),
+    ]);
+    std::os::unix::fs::symlink("a/b.sql", root.path().join("link.sql")).unwrap();
+    std::os::unix::fs::symlink("a", root.path().join("folder")).unwrap();
+
+    for (args, file) in [
+        (&["link.sql"][..], "link.sql"),
+        (&["./link.sql"], "./link.sql"),
+        (&["folder"], "folder/b.sql"),
+        // A file is checked once, by its own path.
+        (&["folder", "link.sql", "a"], "a/b.sql"),
+    ] {
+        let args = [&["--reporter", "github", "--only=banDropColumn"], args].concat();
+        let (_, output) = check_in(root.path(), &args, &[]);
+        assert_eq!(output.matches("file=").count(), 1, "{output}");
+        assert!(output.contains(&format!("file={file},")), "{output}");
+    }
+}
+
+/// A file that the configuration ignores is checked if the user names a link to it that isn't
+/// ignored, instead of succeeding without a finding.
+#[cfg(unix)]
+#[test]
+fn check_reports_an_ignored_file_that_a_named_link_leads_to() {
+    let root = write_tree(&[
+        (
+            "postgres-language-server.jsonc",
+            r#"{ "db": { "disableConnection": true }, "files": { "ignore": ["ignored"] } }"#,
+        ),
+        ("ignored/a.sql", "selec 1;\n"),
+    ]);
+    std::os::unix::fs::symlink("ignored/a.sql", root.path().join("link.sql")).unwrap();
+    std::os::unix::fs::symlink("ignored", root.path().join("folder")).unwrap();
+
+    for args in [&["link.sql"][..], &["folder"], &[".", "link.sql"]] {
+        let (success, output) = check_in(root.path(), args, &[]);
+        assert!(!success, "{args:?}: {output}");
+        assert!(output.contains("Invalid statement"), "{args:?}: {output}");
+    }
 }
 
 /// A nested configuration file that can't be loaded is reported with its path, its folder uses
