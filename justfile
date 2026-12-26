@@ -89,9 +89,14 @@ clean:
 test:
 	cargo test --workspace --no-fail-fast
 
-# Run tests for the crate passed as argument e.g. just test-crate pgls_cli
-test-crate name:
-	cargo test -p {{name}} --no-fail-fast
+# How long `just test-crate` lets the tests of a crate run before it stops them. They took up to
+# four minutes in past sessions, on a machine that several worktrees kept busy.
+test_limit := env("PGLS_TEST_LIMIT", "15m")
+
+# Runs the tests of a crate, e.g. just test-crate pgls_cli or just test-crate pgls_lsp --test server, and stops them after 15 minutes (PGLS_TEST_LIMIT), so that a deadlocked test can't hang forever. The build doesn't count.
+test-crate name *args:
+	cargo test -p {{name}} --no-fail-fast --no-run {{args}}
+	timeout --verbose --kill-after=10s {{test_limit}} cargo test -p {{name}} --no-fail-fast {{args}}
 
 # Run doc tests
 test-doc:
