@@ -131,8 +131,13 @@ pub(super) fn format_document(
         collapses_blank_lines: range.is_none(),
         as_written_until: 0,
         rest_as_written: None,
+        copy_data_end: 0,
         ends_in_block_comment: false,
     };
+
+    // Whether a `CREATE FUNCTION … BEGIN ATOMIC` that doesn't parse is open: the splitter cuts it at
+    // the `;` in it, and its `END` alone would be printed as the `COMMIT` that it also means.
+    let mut in_broken_routine = false;
 
     for (stmt, ast_result) in &format_candidates {
         let (stmt_range, text) = (stmt.range(), doc.sql(stmt));
@@ -146,14 +151,33 @@ pub(super) fn format_document(
         // Preserve the standalone comments that precede this statement, with at most one
         // blank line between statements and none before the first.
         gaps.push(&mut formatted_output, last_end, stmt_start);
-        let as_written = stmt_start < gaps.as_written_until;
-        let terminator = doc.terminator(stmt_range);
+        let mut as_written = stmt_start < gaps.as_written_until;
+        if in_broken_routine && is_end(text) {
+            as_written = true;
+            in_broken_routine = false;
+        } else if ast_result.is_err() {
+            in_broken_routine |= pgls_lexer::Lexer::without_copy_data(text)
+                .lex()
+                .end_state()
+                .in_block();
+        }
+        let mut terminator = doc.terminator(stmt_range);
+        match &**ast_result {
+            Ok(ast) if reads_copy_data(ast) => {
+                if text.trim_end().ends_with(';') {
+                    gaps.follow_copy(stmt_range);
+                } else {
+                    gaps.keep_rest(stmt_range, Gaps::UNCLEAR_DATA);
+                    // With a `;`, psql would read the text after it as data, instead of nothing.
+                    terminator = terminator.map(|_| pgls_pretty_print::Terminator::Omitted);
+                }
+            }
+            // It may hold the first rows.
+            Err(_) if reads_copy_data_once_corrected(text) => gaps.follow_copy(stmt_range),
+            _ => {}
+        }
         if terminator.is_none() {
             gaps.follow_unterminated(stmt_range);
-        } else if let Ok(ast) = &**ast_result
-            && reads_copy_data(ast)
-        {
-            gaps.follow_copy(stmt_range);
         }
         last_end = stmt_end;
         // The statement as written in the file, without the placeholders of the host.
@@ -307,8 +331,10 @@ pub(super) fn format_document(
     gaps.push(&mut formatted_output, last_end, source.len());
     if gaps.trims_end() {
         let rest = formatted_output.get(rest_start..).unwrap_or_default();
-        formatted_output.truncate(rest_start + rest.trim_end().len());
-        if source.ends_with('\n') && !formatted_output.is_empty() {
+        let end = rest_start + rest.trim_end().len();
+        formatted_output.truncate(end.max(gaps.copy_data_end));
+        // A statement up to the end, with a quote that nothing closes, has it already.
+        if source.ends_with('\n') && last_end < source.len() && !formatted_output.is_empty() {
             formatted_output.push('\n');
         }
     }
@@ -346,6 +372,36 @@ fn reads_copy_data(ast: &pgls_query::NodeEnum) -> bool {
     )
 }
 
+fn is_end(statement: &str) -> bool {
+    let word = statement.trim_end().trim_end_matches(';').trim_end();
+    word.eq_ignore_ascii_case("end")
+}
+
+/// Whether a statement that doesn't parse starts with or ends in a `COPY … FROM STDIN`, e.g. one with
+/// a typo in its options, one without a `;` before the next statement, or one after a statement
+/// without a `;` or with an open parenthesis. The server refuses it, but the lines after it are
+/// data: psql 18.6 skips them up to the `\.`, and they are read as soon as it's corrected.
+///
+/// Cost: a lex of the statement, and of its text from the first and from the last `COPY` on.
+fn reads_copy_data_once_corrected(statement: &str) -> bool {
+    use pgls_lexer::{Lexer, SyntaxKind};
+
+    let lexed = Lexer::without_copy_data(statement).lex();
+    let copies: Vec<_> = lexed
+        .tokens()
+        .enumerate()
+        .filter(|(_, kind)| *kind == SyntaxKind::COPY_KW)
+        .filter_map(|(idx, _)| statement.get(usize::from(lexed.range(idx).start())..))
+        .collect();
+    [copies.first(), copies.last()]
+        .into_iter()
+        .flatten()
+        .any(|copy| {
+            let with_data = format!("{copy}\n\\.");
+            Lexer::file(&with_data).lex().copy_data().next().is_some()
+        })
+}
+
 /// Writes the text between the statements of a file: whitespace, comments, psql meta-commands and
 /// COPY data. Only the blank lines between them change.
 struct Gaps<'a> {
@@ -365,6 +421,8 @@ struct Gaps<'a> {
     as_written_until: usize,
     /// The COPY after which the rest of the file stays as written, and why.
     rest_as_written: Option<(TextRange, &'static str)>,
+    /// Where the last COPY data ends in the output.
+    copy_data_end: usize,
     /// Whether the text written last ends in a block comment, which may be unterminated.
     ends_in_block_comment: bool,
 }
@@ -374,6 +432,8 @@ impl Gaps<'_> {
         "no `\\.` line ends the data of the COPY, so psql reads the rest of the file as data";
     const COPY_BEFORE_DATA: &'static str =
         "the COPY comes before the data of another one, so psql reads its data after that";
+    const UNCLEAR_DATA: &'static str = "a missing `;`, or an open parenthesis, string or comment \
+                                        before the data of the COPY, makes it unclear where it ends";
 
     /// Keeps the file as written from `copy` to its end.
     fn keep_rest(&mut self, copy: TextRange, reason: &'static str) {
@@ -390,26 +450,60 @@ impl Gaps<'_> {
         let next = self
             .statements
             .partition_point(|other| other.start() < range.end());
-        if let Some(next) = self.statements.get(next) {
-            self.as_written_until = self.as_written_until.max(usize::from(next.start()));
-        }
+        let end = self
+            .statements
+            .get(next)
+            .map_or(usize::MAX, |next| usize::from(next.start()));
+        self.as_written_until = self.as_written_until.max(end);
     }
 
     /// Keeps the file as written from the `COPY … FROM STDIN` at `copy` to its data, or to the end
-    /// of the file if there's no `\.` after it. So does a second one before the data of the first:
-    /// psql reads its data after that of the first, where the lexer reads SQL.
+    /// of the file if there's no `\.` after it. So does a second one, or a `\copy`, before the data of the first:
+    /// psql reads its data after that of the first, where the lexer reads SQL. And so does one whose
+    /// data the lexer doesn't find on the next line, though a `\.` comes: the statement before it
+    /// isn't ended, or a string or comment on its line goes on after the data.
     ///
-    /// Cost: a binary search.
+    /// Cost: a binary search, and a lex of the text up to the data, or a search, once for a `\.` in the
+    /// rest of the file.
     fn follow_copy(&mut self, copy: TextRange) {
         let next = self
             .copy_data
             .partition_point(|data| data.start() < copy.end());
         match self.copy_data.get(next) {
-            None => self.keep_rest(copy, Self::NO_COPY_END),
+            None if self.rest_as_written.is_some() => {}
+            None => {
+                let rest = self.source.get(usize::from(copy.end())..);
+                let has_end = rest.is_some_and(pgls_lexer::Lexer::has_copy_end);
+                self.keep_rest(
+                    copy,
+                    if has_end {
+                        Self::UNCLEAR_DATA
+                    } else {
+                        Self::NO_COPY_END
+                    },
+                )
+            }
             Some(_) if usize::from(copy.start()) < self.as_written_until => {
                 self.keep_rest(copy, Self::COPY_BEFORE_DATA)
             }
-            Some(data) => self.as_written_until = usize::from(data.start()),
+            Some(data) => {
+                let line = self
+                    .source
+                    .get(usize::from(copy.end())..usize::from(data.start()))
+                    .unwrap_or_default();
+                let lexed = pgls_lexer::Lexer::without_copy_data(line).lex();
+                let holds_copy = lexed.tokens().enumerate().any(|(idx, kind)| {
+                    kind == pgls_lexer::SyntaxKind::META_COMMAND
+                        && pgls_lexer::Lexer::reads_copy_data(lexed.text(idx))
+                });
+                if line.trim_end_matches('\n').contains('\n') {
+                    self.keep_rest(copy, Self::UNCLEAR_DATA);
+                } else if holds_copy {
+                    self.keep_rest(copy, Self::COPY_BEFORE_DATA);
+                } else {
+                    self.as_written_until = usize::from(data.start());
+                }
+            }
         }
     }
 
@@ -438,6 +532,12 @@ impl Gaps<'_> {
             self.push_text(output, at, start);
             output.push_str(&self.source[start..end]);
             at = end;
+            // Postgres refuses the data if the line break after `\.` isn't that of the rows.
+            if self.source[end..to].starts_with("\r\n") {
+                output.push('\r');
+                at += 1;
+            }
+            self.copy_data_end = output.len();
         }
         self.push_text(output, at, to);
     }
