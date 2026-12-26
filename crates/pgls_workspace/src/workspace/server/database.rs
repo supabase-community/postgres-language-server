@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use parking_lot::RwLock;
 use pgls_catalog::{LOAD_CONNECTIONS_MAX, Snapshot};
-use sqlx::{PgPool, Postgres, pool::PoolOptions, postgres::PgConnectOptions};
+use sqlx::{Connection, PgPool, Postgres, pool::PoolOptions, postgres::PgConnectOptions};
 
 use crate::{
     WorkspaceError,
@@ -26,6 +26,18 @@ use super::runtime::WorkspaceRuntime;
 /// connection, so they would fail if a slow load used up the pool. The pool opens connections
 /// only as needed.
 pub(super) const POOL_CONNECTIONS_MAX: u32 = 2 * LOAD_CONNECTIONS_MAX;
+
+/// The longest wait for the ping that tests an idle connection before its use. A connection that a
+/// NAT timeout, a VPN drop or a sleep of the laptop cut off never answers it. Two seconds are far
+/// more than a round trip takes, also over a slow link, and leave most of the default connection
+/// timeout of ten to open a new connection.
+const IDLE_PING_TIMEOUT_MAX: Duration = Duration::from_secs(2);
+
+/// How long the ping of an idle connection may take if acquiring one may take `acquire_timeout`: at
+/// most half of it, so that a short one leaves time to open a new connection as well.
+fn idle_ping_timeout(acquire_timeout: Duration) -> Duration {
+    IDLE_PING_TIMEOUT_MAX.min(acquire_timeout / 2)
+}
 
 /// The connection pools of one database.
 #[derive(Clone)]
@@ -119,11 +131,25 @@ impl Database {
         }
 
         let timeout = settings.conn_timeout_secs;
+        let ping_timeout = idle_ping_timeout(timeout);
         let pool_options = || {
             PoolOptions::<Postgres>::new()
                 .acquire_timeout(timeout)
                 .acquire_slow_threshold(Duration::from_secs(2))
                 .idle_timeout(POOL_IDLE_TIMEOUT)
+                // sqlx's own ping has no limit, so on a silent connection it uses up the acquire
+                // timeout.
+                .test_before_acquire(false)
+                .before_acquire(move |connection, _| {
+                    Box::pin(async move {
+                        // On an error, sqlx drops the connection and opens a new one. On
+                        // `Ok(false)`, it would first send a goodbye on the silent connection.
+                        tokio::time::timeout(ping_timeout, connection.ping())
+                            .await
+                            .map_err(|_| sqlx::Error::Io(std::io::ErrorKind::TimedOut.into()))??;
+                        Ok(true)
+                    })
+                })
         };
         let _runtime = self.runtime.enter()?;
         let created = DatabasePools {
@@ -271,6 +297,7 @@ mod tests {
     use super::super::{
         WorkspaceServer,
         backoff::BackoffDurations,
+        relation_sizes::tests::{Proxy, Slow},
         state::{Effect, Event},
     };
     use super::*;
@@ -436,6 +463,74 @@ mod tests {
         };
         let (loaded, ()) = futures::future::join(Snapshot::load(&pool), other_queries).await;
         loaded.unwrap();
+    }
+
+    /// Opens `count` connections of `pool` and returns them to it.
+    async fn open_idle_connections(pool: &PgPool, count: usize) {
+        let mut connections = Vec::new();
+        for _ in 0..count {
+            connections.push(pool.acquire().await.unwrap());
+        }
+        for connection in &mut connections {
+            connection.return_to_pool().await;
+        }
+        assert_eq!(pool.num_idle(), count);
+    }
+
+    /// An acquire that finds a silent idle connection opens a new one after the limit of the ping,
+    /// from both pools. With a second silent connection, the next acquire waits that long as well.
+    #[pgls_test_utils::db_test]
+    async fn silent_idle_connections_are_replaced(test_db: PgPool) {
+        let timeout = DatabaseSettings::default().conn_timeout_secs;
+        let limit = idle_ping_timeout(timeout);
+        let proxy = Proxy::new(&test_db, Slow::Nothing, timeout);
+        let database = Database::default();
+        let pools = database.pools(&proxy.settings).unwrap().unwrap();
+        for (pool, silent) in [(&pools.pool, 2), (&pools.statement_pool, 1)] {
+            open_idle_connections(pool, silent).await;
+            proxy.silence();
+            let logins = proxy.logins();
+            let mut acquired = Vec::new();
+            for replaced in 1..=silent {
+                let start = Instant::now();
+                let mut connection = pool.acquire().await.unwrap();
+                let waited = start.elapsed();
+                assert!(waited >= limit && waited < 2 * limit, "{waited:?}");
+                connection.execute("select 1").await.unwrap();
+                acquired.push(connection);
+                assert_eq!(proxy.logins(), logins + replaced);
+            }
+        }
+    }
+
+    /// The ping leaves time for the login with the shortest connection timeout as well.
+    #[pgls_test_utils::db_test]
+    async fn silent_connections_are_replaced_within_a_short_timeout(test_db: PgPool) {
+        let proxy = Proxy::new(&test_db, Slow::Nothing, Duration::from_secs(1));
+        let database = Database::default();
+        let pools = database.pools(&proxy.settings).unwrap().unwrap();
+        for pool in [&pools.pool, &pools.statement_pool] {
+            open_idle_connections(pool, 1).await;
+            proxy.silence();
+            pool.execute("select 1").await.unwrap();
+        }
+        assert_eq!(proxy.logins(), 4);
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn healthy_idle_connections_are_reused(test_db: PgPool) {
+        let timeout = DatabaseSettings::default().conn_timeout_secs;
+        let proxy = Proxy::new(&test_db, Slow::Nothing, timeout);
+        let database = Database::default();
+        let pools = database.pools(&proxy.settings).unwrap().unwrap();
+        for pool in [&pools.pool, &pools.statement_pool] {
+            for _ in 0..3 {
+                let mut connection = pool.acquire().await.unwrap();
+                connection.execute("select 1").await.unwrap();
+                connection.return_to_pool().await;
+            }
+        }
+        assert_eq!(proxy.logins(), 2);
     }
 
     /// The `options` of a connection string whose connections run as `test_login`, a role of the

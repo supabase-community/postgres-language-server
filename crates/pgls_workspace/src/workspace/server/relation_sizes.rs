@@ -386,7 +386,7 @@ impl pgls_hover::RelationSizes for DatabaseSizes<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::{Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -456,7 +456,9 @@ mod tests {
 
     /// What the database behind a [`Proxy`] is slow at.
     #[derive(Clone, Copy)]
-    enum Slow {
+    pub(crate) enum Slow {
+        /// Nothing, until [`Proxy::silence`].
+        Nothing,
         /// The login, by this much.
         Login(Duration),
         /// It never answers.
@@ -467,14 +469,16 @@ mod tests {
 
     /// A proxy in front of the test database. It counts the logins, and the connections that the
     /// client has open; the connection that looks for a refusal sends nothing and isn't counted.
-    struct Proxy {
-        settings: DatabaseSettings,
+    pub(crate) struct Proxy {
+        pub(crate) settings: DatabaseSettings,
         logins: Arc<AtomicUsize>,
+        /// This many of the first connections are silent.
+        silent: Arc<AtomicUsize>,
         open: Arc<AtomicUsize>,
     }
 
     impl Proxy {
-        fn new(test_db: &PgPool, slow: Slow, conn_timeout: Duration) -> Self {
+        pub(crate) fn new(test_db: &PgPool, slow: Slow, conn_timeout: Duration) -> Self {
             let options = test_db.connect_options();
             let server = (options.get_host().to_string(), options.get_port());
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -494,21 +498,25 @@ mod tests {
                     })
                 },
                 logins: Arc::default(),
+                silent: Arc::default(),
                 open: Arc::default(),
             };
             let (logins, open) = (Arc::clone(&proxy.logins), Arc::clone(&proxy.open));
+            let silent = Arc::clone(&proxy.silent);
             thread::spawn(move || {
                 for client in listener.incoming().map_while(Result::ok) {
                     let (server, logins, open) = (server.clone(), logins.clone(), open.clone());
+                    let silent = Arc::clone(&silent);
                     thread::spawn(move || {
                         let mut first = [0; 1024];
                         let read = (&client).read(&mut first).unwrap_or(0);
                         if read == 0 {
                             return;
                         }
-                        logins.fetch_add(1, Ordering::SeqCst);
+                        let login = logins.fetch_add(1, Ordering::SeqCst);
+                        let is_silent = || login < silent.load(Ordering::SeqCst);
                         open.fetch_add(1, Ordering::SeqCst);
-                        let _ = Self::forward(&client, &first[..read], &server, slow);
+                        let _ = Self::forward(&client, &first[..read], &server, slow, is_silent);
                         open.fetch_sub(1, Ordering::SeqCst);
                     });
                 }
@@ -522,6 +530,7 @@ mod tests {
             first: &[u8],
             server: &(String, u16),
             slow: Slow,
+            is_silent: impl Fn() -> bool,
         ) -> std::io::Result<()> {
             if let Slow::Login(delay) = slow {
                 thread::sleep(delay);
@@ -546,10 +555,17 @@ mod tests {
                 let query = b"pg_total_relation_size";
                 hangs |= matches!(slow, Slow::Sizes)
                     && sent.windows(query.len()).any(|window| window == query);
+                hangs |= is_silent();
                 if !hangs {
                     server.write_all(sent)?;
                 }
             }
+        }
+
+        /// From now on, the connections that are open get no answers, like after a NAT timeout.
+        /// New ones do.
+        pub(crate) fn silence(&self) {
+            self.silent.store(self.logins(), Ordering::SeqCst);
         }
 
         fn workspace(&self) -> WorkspaceServer {
@@ -575,7 +591,7 @@ mod tests {
             matches!(status, CatalogStatus::Unavailable(_))
         }
 
-        fn logins(&self) -> usize {
+        pub(crate) fn logins(&self) -> usize {
             self.logins.load(Ordering::SeqCst)
         }
 
