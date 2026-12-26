@@ -1,7 +1,8 @@
 //! Everything that is cached for a document.
 //!
-//! - Per statement text: the parse results and the tree-sitter trees. An edit only drops what
-//!   was cached for the statements it removed, see [`DocumentCache::remove_statements`].
+//! - Per statement text: the parse results, with whether the statement is already formatted, and
+//!   the tree-sitter trees. An edit only drops what was cached for the statements it removed, see
+//!   [`DocumentCache::remove_statements`].
 //! - Per generation of the content: the walk input of all statements, which the analysis and the
 //!   editor features share, see [`DocumentCache::walk_input`].
 //! - Per [`CacheKey`]: what also depends on the settings and the database, like the analysis of
@@ -20,6 +21,7 @@ use std::sync::{
 use parking_lot::{Mutex, MutexGuard};
 use pgls_analyser::AnalysisCheckpoint;
 use pgls_catalog::CatalogBase;
+use pgls_pretty_print::FormatConfig;
 use pgls_query_ext::plpgsql_body::PlpgsqlBody;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -35,7 +37,7 @@ mod walk;
 
 pub(crate) use budget::CacheBudget;
 pub(crate) use lint::{LintCache, LintContext, LintResumption};
-pub(crate) use parse::{Embedded, ParameterScan, ParseResult};
+pub(crate) use parse::{Embedded, ParameterScan, ParseResult, StyleId};
 use parse::{ParseEntries, PgQueryStore};
 use tree::TreeSitterStore;
 pub(crate) use walk::{ContentChange, MigrationContext, ResolvedStatement, WalkCache};
@@ -189,6 +191,20 @@ impl PartialEq for CacheKey {
     }
 }
 
+/// The settings that the output of the formatter depends on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FormatStyle {
+    pub(crate) config: FormatConfig,
+    /// `format.skipFnBodies`.
+    pub(crate) skip_fn_bodies: bool,
+}
+
+/// A style with its id, which stands for it in the marks of [`DocumentCache::mark_formatted`].
+pub(crate) struct DocumentStyle {
+    pub(crate) id: StyleId,
+    pub(crate) style: FormatStyle,
+}
+
 /// The caches of a document.
 pub(crate) struct DocumentCache {
     /// The generation of the document's content that the caches are for, see
@@ -204,6 +220,11 @@ pub(crate) struct DocumentCache {
     generation: AtomicU64,
     parses: PgQueryStore,
     trees: TreeSitterStore,
+    /// The style the document was last formatted in, see [`Self::format_style`].
+    style: Mutex<Option<Arc<DocumentStyle>>>,
+    /// How many statements were printed, to test that formatted ones aren't printed again.
+    #[cfg(test)]
+    printed_statements: AtomicU64,
     keyed: Mutex<KeyedCaches>,
     /// The walk input of the content of a generation, see [`Self::walk_input`]. Only that of the
     /// current generation is kept.
@@ -237,6 +258,9 @@ impl DocumentCache {
             generation: AtomicU64::new(generation),
             parses: PgQueryStore::new(),
             trees: TreeSitterStore::new(),
+            style: Mutex::default(),
+            #[cfg(test)]
+            printed_statements: AtomicU64::default(),
             keyed: Mutex::default(),
             walk_input: Mutex::default(),
             building_walk_input: Mutex::default(),
@@ -476,6 +500,44 @@ impl DocumentCache {
     pub(crate) fn parse(&self, id: &StatementId, generation: u64) -> Arc<ParseResult> {
         self.parses
             .get_or_cache_ast(id, || self.is_current(generation))
+    }
+
+    /// `style` with its id, for [`Self::mark_formatted`] and [`Self::is_formatted`]. Another style
+    /// than the last one gets a new id, also one that the document had before, so what was marked
+    /// for the others no longer counts. An id would only be used again after 2^32 changes of the
+    /// style.
+    pub(crate) fn format_style(&self, style: FormatStyle) -> Arc<DocumentStyle> {
+        let mut current = self.style.lock();
+        let id = match &*current {
+            Some(current) if current.style == style => return Arc::clone(current),
+            Some(current) => current.id.next(),
+            None => StyleId::FIRST,
+        };
+        let style = Arc::new(DocumentStyle { id, style });
+        *current = Some(Arc::clone(&style));
+        style
+    }
+
+    /// Remembers that the statement `id` is formatted, see [`PgQueryStore::mark_formatted`]. It
+    /// only depends on the text of the statement, so a request on a previous generation may too.
+    pub(crate) fn mark_formatted(&self, id: &StatementId, style: StyleId) {
+        self.parses.mark_formatted(id, style);
+    }
+
+    /// Whether the statement `id` was marked with [`Self::mark_formatted`] for `style`.
+    pub(crate) fn is_formatted(&self, id: &StatementId, style: StyleId) -> bool {
+        self.parses.is_formatted(id, style)
+    }
+
+    /// Counts a statement that the formatter prints.
+    #[cfg(test)]
+    pub(crate) fn count_printed_statement(&self) {
+        self.printed_statements.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn printed_statements(&self) -> u64 {
+        self.printed_statements.load(Ordering::Relaxed)
     }
 
     /// What the scan of the statement `id` for client-side parameters found, see
