@@ -74,6 +74,19 @@ impl<'a> From<&'a pgls_catalog::PostgresType> for Hoverable<'a> {
 }
 
 impl Hoverable<'_> {
+    /// The schema of the object, `""` if it has none, and its name, for a column that of its table.
+    pub(crate) fn schema_and_name(&self) -> (&str, &str) {
+        match self {
+            Hoverable::Table(table) => (&table.table.schema, &table.table.name),
+            Hoverable::Column(column) => (&column.schema_name, &column.table_name),
+            Hoverable::Function(function) => (&function.schema, &function.name),
+            Hoverable::PostgresType(type_) => (&type_.schema, &type_.name),
+            Hoverable::Role(role) => ("", &role.name),
+            Hoverable::Schema(schema) => ("", &schema.schema.name),
+            Hoverable::DerivedColumn(_) | Hoverable::Variable(_) => ("", ""),
+        }
+    }
+
     /// Looks up the size of a table or schema in `sizes`, if `lookups_left` allows another
     /// lookup, and counts it.
     pub(crate) fn with_size(
