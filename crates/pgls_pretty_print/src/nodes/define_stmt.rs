@@ -122,7 +122,9 @@ pub(super) fn emit_define_stmt(e: &mut EventEmitter, n: &DefineStmt) {
         e.indent_start();
         e.line(LineType::Soft);
         if kind == ObjectType::ObjectAggregate {
+            e.group_start();
             emit_aggregate_args(e, &n.args);
+            e.group_end();
         } else {
             emit_comma_separated_list(e, &n.args, emit_node);
         }
@@ -172,56 +174,43 @@ fn emit_operator_def_elem(e: &mut EventEmitter, def: &DefElem) {
     });
 }
 
+/// Emits the arguments of an aggregate. The parser stores them as their list, which is missing for
+/// `*`, and the number of direct arguments, which `ORDER BY` follows, or -1 without `ORDER BY`.
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8720
 fn emit_aggregate_args(e: &mut EventEmitter, args: &[Node]) {
-    // Aggregate args can have ORDER BY for ordered-set aggregates
-    // The args list is: [direct_args..., sentinel_int, order_by_args...]
-    // where sentinel_int indicates the number of direct args
-    // A negative integer means ORDER BY args follow, positive is a type count
-
-    let mut first = true;
-    let mut i = 0;
-
-    while let Some(arg) = args.get(i) {
+    let mut items: &[Node] = &[];
+    let mut direct_args = None;
+    for arg in args {
         match arg.node.as_ref() {
-            Some(NodeEnum::TypeName(type_name)) => {
-                if !first {
-                    emit_list_comma(e, Some(arg), ListSeparatorSpacing::SoftOrSpace);
-                }
-                super::emit_type_name(e, type_name);
-                first = false;
-            }
-            Some(NodeEnum::Integer(int_node)) => {
-                // An integer signals ORDER BY boundary
-                // Positive integer followed by more args means ORDER BY
-                // Negative integers are skipped
-                if int_node.ival >= 0 && i + 1 < args.len() {
-                    // There are more args after this, so emit ORDER BY
-                    e.space();
-                    e.token(TokenKind::ORDER_KW);
-                    e.space();
-                    e.token(TokenKind::BY_KW);
-                    e.space();
-                    first = true; // Reset for ORDER BY args
-                }
-                // else: skip the integer sentinel
-            }
-            None => {
-                // A None node in aggregate args represents * (any type)
-                // e.g., CREATE AGGREGATE my_agg (*)
-                if !first {
-                    emit_list_comma(e, None, ListSeparatorSpacing::SoftOrSpace);
-                }
-                e.token(TokenKind::IDENT("*".to_string()));
-                first = false;
-            }
-            Some(_) => {
-                if !first {
-                    emit_list_comma(e, Some(arg), ListSeparatorSpacing::SoftOrSpace);
-                }
-                emit_node(e, arg);
-                first = false;
-            }
+            Some(NodeEnum::List(list)) => items = &list.items,
+            Some(NodeEnum::Integer(count)) => direct_args = usize::try_from(count.ival).ok(),
+            _ => {}
         }
-        i += 1;
     }
+
+    if items.is_empty() {
+        e.token(TokenKind::IDENT("*".to_string()));
+        return;
+    }
+    let Some((direct, ordered)) = direct_args.and_then(|count| items.split_at_checked(count))
+    else {
+        emit_comma_separated_list(e, items, emit_node);
+        return;
+    };
+    // A `VARIADIC` direct argument requires the same aggregated argument, which the parser drops.
+    let ordered = if ordered.is_empty() {
+        items.last().map_or(ordered, std::slice::from_ref)
+    } else {
+        ordered
+    };
+
+    if !direct.is_empty() {
+        emit_comma_separated_list(e, direct, emit_node);
+        e.line(LineType::SoftOrSpace);
+    }
+    e.token(TokenKind::ORDER_KW);
+    e.space();
+    e.token(TokenKind::BY_KW);
+    e.space();
+    emit_comma_separated_list(e, ordered, emit_node);
 }

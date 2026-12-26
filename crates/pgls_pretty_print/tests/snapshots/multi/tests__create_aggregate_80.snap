@@ -139,7 +139,7 @@ create aggregate cleast_agg (
 );
 
 create aggregate my_percentile_disc (
-  float8, anyelement
+  float8 order by anyelement
 ) (
   stype = internal,
   sfunc = ordered_set_transition,
@@ -149,7 +149,7 @@ create aggregate my_percentile_disc (
 );
 
 create aggregate my_rank (
-  variadic "any"
+  variadic "any" order by variadic "any"
 ) (
   stype = internal,
   sfunc = ordered_set_transition_multi,
@@ -298,7 +298,7 @@ create or replace aggregate myavg (
 );
 
 create or replace aggregate myavg (
-  numeric
+  order by numeric
 ) (
   stype = numeric,
   sfunc = numeric_add
