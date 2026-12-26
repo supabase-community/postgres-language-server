@@ -17,7 +17,7 @@
  * ```
  */
 
-import { allocateString, loadWasm, parseResult, readAndFreeString } from "./common.js";
+import { allocateString, loadWasm, parseResult, readAndFreeString, warmUp } from "./common.js";
 import type {
   CompletionItem,
   Configuration,
@@ -53,6 +53,15 @@ export class Workspace {
 
   constructor(module: PGLSModule) {
     this.module = module;
+  }
+
+  /**
+   * Do the work that the first completion would otherwise wait for, about 200 ms. Optional, and
+   * not useful if you only format, lint or parse. Call it once the page is idle, or in a worker once
+   * it is ready: it works in steps of up to 40 ms and lets the event loop run between them.
+   */
+  warmUp(): Promise<void> {
+    return warmUp(this.module);
   }
 
   /**

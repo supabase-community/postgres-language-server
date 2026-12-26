@@ -21,6 +21,9 @@
  *
  * const lsp = await createLanguageServer();
  *
+ * // Optional: spares the first completion a wait
+ * void lsp.warmUp();
+ *
  * // In a web worker
  * self.onmessage = (event) => {
  *   const responses = lsp.handleMessage(event.data);
@@ -31,7 +34,7 @@
  * ```
  */
 
-import { allocateString, loadWasm, readAndFreeString } from "./common.js";
+import { allocateString, loadWasm, readAndFreeString, warmUp } from "./common.js";
 import type { JsonRpcMessage, PGLSModule } from "./types.js";
 
 export type { PGLSModule, JsonRpcMessage };
@@ -44,6 +47,15 @@ export class LanguageServer {
 
   constructor(module: PGLSModule) {
     this.module = module;
+  }
+
+  /**
+   * Do the work that the first completion would otherwise wait for, about 200 ms. Optional, and
+   * not useful if you only format, lint or parse. Call it once the page is idle, or in a worker once
+   * it is ready: it works in steps of up to 40 ms and lets the event loop run between them.
+   */
+  warmUp(): Promise<void> {
+    return warmUp(this.module);
   }
 
   /**

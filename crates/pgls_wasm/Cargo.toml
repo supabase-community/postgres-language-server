@@ -23,6 +23,7 @@ pgls_fs            = { workspace = true }
 pgls_line_index    = { workspace = true }
 pgls_query         = { workspace = true }
 pgls_text_size     = { workspace = true }
+pgls_treesitter    = { workspace = true }
 pgls_workspace     = { path = "../pgls_workspace", default-features = false }
 
 lsp-types  = "0.97"

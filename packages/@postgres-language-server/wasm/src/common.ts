@@ -71,6 +71,18 @@ async function instantiate(): Promise<PGLSModule> {
 }
 
 /**
+ * Do the work that the first completion would otherwise wait for, one step per task, so that
+ * messages and input that arrive meanwhile are handled between the steps.
+ */
+export async function warmUp(module: PGLSModule): Promise<void> {
+  let step = 0;
+  do {
+    // A task, not a microtask: those run before the next message.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  } while (module._pgls_warm_up(step++) !== 0);
+}
+
+/**
  * Allocate a string in WASM memory.
  */
 export function allocateString(module: PGLSModule, str: string): number {

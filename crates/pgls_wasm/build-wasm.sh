@@ -92,6 +92,7 @@ EXPORTED_FUNCTIONS="[
   '_pgls_parse',
   '_pgls_split_statements',
   '_pgls_version',
+  '_pgls_warm_up',
   '_pgls_lsp_handle_message'
 ]"
 
