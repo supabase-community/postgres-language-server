@@ -413,7 +413,7 @@ struct ParseLog {
     /// doesn't tell the state it goes to.
     reused: bool,
     /// The state that the next step of each version has to be in, where the log tells it.
-    next_states: Vec<Option<u16>>,
+    next_states: [Option<u16>; VERSIONS_MAX],
     /// Whether a version of the stack got stuck since the last step of the first one.
     stuck: bool,
     /// Whether a version of the stack went on since then.
@@ -437,7 +437,7 @@ impl ParseLog {
         Self {
             end: (end.row, end.column),
             text_end: (text_end.row, text_end.column),
-            next_states: vec![Some(START_STATE)],
+            next_states: std::array::from_fn(|version| (version == 0).then_some(START_STATE)),
             ..Self::default()
         }
     }
@@ -476,7 +476,7 @@ impl ParseLog {
                 // The last step ended without a message, so its version is gone and the numbers
                 // of the others change.
                 if self.in_step {
-                    self.next_states.clear();
+                    self.next_states = Default::default();
                 }
                 let expected = self
                     .next_states
@@ -515,11 +515,8 @@ impl ParseLog {
                     _ => None,
                 };
                 self.went_on |= kind.starts_with("shift");
-                if self.step.version < VERSIONS_MAX {
-                    if self.next_states.len() <= self.step.version {
-                        self.next_states.resize(self.step.version + 1, None);
-                    }
-                    self.next_states[self.step.version] = next_state;
+                if let Some(state) = self.next_states.get_mut(self.step.version) {
+                    *state = next_state;
                 }
             }
             "lexed_lookahead"
@@ -569,7 +566,7 @@ impl ParseLog {
                 self.reused = true;
             }
             // Versions were merged, swapped or dropped.
-            "condense" => self.next_states.clear(),
+            "condense" => self.next_states = Default::default(),
             _ => self.garbled = true,
         }
     }
