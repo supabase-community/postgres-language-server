@@ -403,7 +403,7 @@ pub(crate) async fn execute_command(
              * Updating all diagnostics: the changes caused by the statement execution
              * might affect many files.
              */
-            session.send(Event::Refresh.into()).await;
+            session.send(Event::Refresh.into());
 
             let message_type = if result.error.is_some() {
                 MessageType::ERROR
@@ -438,7 +438,7 @@ pub(crate) async fn execute_command(
                     scope: SnapshotScope::All,
                 })?;
             // Everything that depends on the schema is out of date.
-            session.send(Event::Refresh.into()).await;
+            session.send(Event::Refresh.into());
 
             session
                 .client

@@ -5,7 +5,7 @@ use crate::session::{CoreMessage, DebounceDurations, Session, SessionHandle, Ses
 use crate::session_state::Event;
 use crate::utils::{into_lsp_error, panic_to_lsp_error};
 use futures::FutureExt;
-use futures::future::ready;
+use futures::future::{self, BoxFuture, ready};
 use parking_lot::Mutex;
 use pgls_configuration::database::PartialDatabaseConfiguration;
 use pgls_fs::{FileSystem, OsFileSystem};
@@ -15,11 +15,13 @@ use std::panic::RefUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
-use tower_lsp_server::jsonrpc::{self, Result as LspResult};
+use tower_lsp_server::jsonrpc::{self, Request, Result as LspResult};
 use tower_lsp_server::{ClientSocket, ls_types::*};
 use tower_lsp_server::{LanguageServer, LspService, Server};
+use tower_service::Service;
 use tracing::{Instrument, error, info};
 
 pub struct LSPServer {
@@ -192,7 +194,7 @@ impl LanguageServer for LSPServer {
         self.session.setup_capabilities().await;
 
         // Diagnostics are disabled by default, so update them after fetching workspace config
-        self.session.send(Event::Refresh.into()).await;
+        self.session.send(Event::Refresh.into());
     }
 
     #[tracing::instrument(level = "info", skip_all)]
@@ -235,37 +237,40 @@ impl LanguageServer for LSPServer {
         let TextDocumentItem {
             uri, version, text, ..
         } = params.text_document;
-        let event = Event::DidOpen { uri, version, text };
-        self.session.send(event.into()).await;
+        let event = Event::DidOpen {
+            uri: uri.clone(),
+            version,
+            text,
+        };
+        self.session.handle(event.into(), &uri).await;
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
         let _handled = self.session.activity.notification();
+        let uri = params.text_document.uri;
         let message = CoreMessage::Change {
-            uri: params.text_document.uri,
+            uri: uri.clone(),
             version: params.text_document.version,
             changes: params.content_changes,
         };
-        self.session.send(message).await;
+        self.session.handle(message, &uri).await;
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
         let _handled = self.session.activity.notification();
-        let event = Event::DidSave {
-            uri: params.text_document.uri,
-        };
-        self.session.send(event.into()).await;
+        let uri = params.text_document.uri;
+        let event = Event::DidSave { uri: uri.clone() };
+        self.session.handle(event.into(), &uri).await;
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         let _handled = self.session.activity.notification();
-        let event = Event::DidClose {
-            uri: params.text_document.uri,
-        };
-        self.session.send(event.into()).await;
+        let uri = params.text_document.uri;
+        let event = Event::DidClose { uri: uri.clone() };
+        self.session.handle(event.into(), &uri).await;
     }
 
     async fn did_change_workspace_folders(&self, params: DidChangeWorkspaceFoldersParams) {
@@ -292,7 +297,7 @@ impl LanguageServer for LSPServer {
         // ones of the removed folders.
         self.session.reload_workspace_settings().await;
         self.session.setup_capabilities().await;
-        self.session.send(Event::Refresh.into()).await;
+        self.session.send(Event::Refresh.into());
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
@@ -501,7 +506,7 @@ macro_rules! workspace_method {
                         .workspace
                         .invalidate_snapshot(params)
                         .map_err(into_lsp_error)?;
-                    session.send(Event::Refresh.into()).await;
+                    session.send(Event::Refresh.into());
                     LspResult::Ok(())
                 }
             },
@@ -719,6 +724,39 @@ impl ServerFactory {
     }
 }
 
+/// Starts the handler of each message when the message arrives, up to where it first waits. So the
+/// handlers send to the session's task in the order of the client ([`Session::send`]), and every
+/// request sees the changes before it, and no others.
+///
+/// The transport alone doesn't start them in order: it polls several in one task, and once that did
+/// as much as tokio allows at a time, tokio puts them off and wakes them in the reverse order.
+pub(crate) struct InOrder<S>(S);
+
+impl<S> Service<Request> for InOrder<S>
+where
+    S: Service<Request>,
+    S::Response: Send + 'static,
+    S::Error: Send + 'static,
+    S::Future: Unpin + Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = BoxFuture<'static, Result<S::Response, S::Error>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: Request) -> Self::Future {
+        let mut handled = self.0.call(request);
+        // The transport polls it again, which registers its waker.
+        match (&mut handled).now_or_never() {
+            Some(response) => future::ready(response).boxed(),
+            None => handled.boxed(),
+        }
+    }
+}
+
 /// Handle type created by the server for each incoming connection
 pub struct ServerConnection {
     socket: ClientSocket,
@@ -755,7 +793,7 @@ impl ServerConnection {
     {
         Server::new(stdin, stdout, self.socket)
             .concurrency_level(self.messages_concurrent_max)
-            .serve(self.service)
+            .serve(InOrder(self.service))
             .await;
     }
 }
@@ -829,6 +867,75 @@ mod tests {
             .expect("is_path_ignored")
     }
 
+    /// Once a task did as much as tokio lets it do at a time, tokio puts off what else runs in it,
+    /// and wakes that in the reverse order. The changes that the transport handles at once were
+    /// then applied last to first, and a request read the document before them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn messages_are_handled_in_the_order_they_arrive() {
+        for messages in [4, 32] {
+            let directory = tempfile::tempdir().expect("a directory");
+            let (mut service, session, socket) = session_in(directory.path());
+            tokio::spawn(socket.for_each(|_| ready(())));
+            let url = Uri::from_file_path(directory.path().join("test.sql")).expect("a URI");
+            let request =
+                |method: &'static str, params| Request::build(method).params(params).id(1).finish();
+            let notification =
+                |method: &'static str, params| Request::build(method).params(params).finish();
+            let mut handle = InOrder(&mut service);
+            handle
+                .call(request("initialize", json!({ "capabilities": {} })))
+                .await
+                .expect("initialize");
+            let document = json!({ "uri": url, "languageId": "sql", "version": 0, "text": "" });
+            let opened = notification("textDocument/didOpen", json!({ "textDocument": document }));
+            handle.call(opened).await.expect("didOpen");
+
+            // Each change inserts a character at the start.
+            let changes: Vec<_> = (1..=messages)
+                .map(|version| {
+                    let start = json!({ "line": 0, "character": 0 });
+                    let text = char::from(b'0' + (version % 10) as u8).to_string();
+                    let change = json!({ "range": { "start": start, "end": start }, "text": text });
+                    let document = json!({ "uri": url, "version": version });
+                    let params = json!({ "textDocument": document, "contentChanges": [change] });
+                    notification("textDocument/didChange", params)
+                })
+                .collect();
+            let expected: String = (1..=messages)
+                .rev()
+                .map(|version| char::from(b'0' + (version % 10) as u8))
+                .collect();
+            let handled = tokio::spawn(async move {
+                std::future::poll_fn(|cx| {
+                    // Until the task has nothing left of what it may do.
+                    while std::pin::pin!(tokio::task::coop::consume_budget())
+                        .poll(cx)
+                        .is_ready()
+                    {}
+                    Poll::Ready(())
+                })
+                .await;
+                let mut service = InOrder(service);
+                let mut handled = futures::stream::FuturesUnordered::new();
+                for change in changes {
+                    handled.push(service.call(change));
+                }
+                while handled.next().await.is_some() {}
+            });
+            handled.await.expect("the changes");
+            let doc = session.snapshot(&url).await.expect("an open document");
+            let text = session
+                .workspace
+                .get_file_content(GetFileContentParams {
+                    project_key: session.project_key(&directory.path().join("test.sql")),
+                    path: PgLSPath::new(directory.path().join("test.sql")),
+                    generation: doc.generation,
+                })
+                .expect("the text");
+            assert_eq!(text, expected, "{messages} changes");
+        }
+    }
+
     /// The transport handles several messages at once, so the client can close a document while a
     /// request on it runs. The workspace then no longer has the generation the handler reads, and
     /// the request answers `ContentModified`.
@@ -840,7 +947,7 @@ mod tests {
         tokio::spawn(stream.for_each(|_| ready(())));
         let url =
             Uri::from_file_path(working_directory.path().join("document.sql")).expect("a file url");
-        session.send(open_event(&url, "select 1;")).await;
+        session.send(open_event(&url, "select 1;"));
 
         let hovered = url.clone();
         let closing = Arc::clone(&session);
@@ -849,13 +956,11 @@ mod tests {
             .run_document_request(&url, move |session, doc| {
                 // The didClose of the document, while the handler runs.
                 let runtime = tokio::runtime::Handle::current();
-                runtime.block_on(
-                    closing.send(
-                        Event::DidClose {
-                            uri: hovered.clone(),
-                        }
-                        .into(),
-                    ),
+                closing.send(
+                    Event::DidClose {
+                        uri: hovered.clone(),
+                    }
+                    .into(),
                 );
                 assert!(runtime.block_on(closing.snapshot(&hovered)).is_none());
                 handlers::hover::on_hover(
@@ -892,7 +997,7 @@ mod tests {
         let url =
             Uri::from_file_path(working_directory.path().join("document.sql")).expect("a file url");
         // The end of the new text is inside the second `ä` of the old one.
-        session.send(open_event(&url, "select 'ää';")).await;
+        session.send(open_event(&url, "select 'ää';"));
 
         let changed = url.clone();
         let changing = Arc::clone(&session);
@@ -901,15 +1006,13 @@ mod tests {
             .run_document_request(&url, move |session, doc| {
                 // The didChange of the document, before the request reads the workspace.
                 let runtime = tokio::runtime::Handle::current();
-                runtime.block_on(
-                    changing.send(
-                        Event::DidChange {
-                            uri: changed.clone(),
-                            version: 1,
-                            text: "select 123;".into(),
-                        }
-                        .into(),
-                    ),
+                changing.send(
+                    Event::DidChange {
+                        uri: changed.clone(),
+                        version: 1,
+                        text: "select 123;".into(),
+                    }
+                    .into(),
                 );
                 let current = runtime.block_on(changing.snapshot(&changed));
                 assert_eq!(current.map(|doc| doc.version), Some(1));
@@ -979,12 +1082,10 @@ mod tests {
 
         // A transition refreshes the diagnostics of every open document, so give it one to publish.
         let document = working_directory.path().join("document.sql");
-        session
-            .send(open_event(
-                &Uri::from_file_path(&document).expect("a file url"),
-                "select 1;",
-            ))
-            .await;
+        session.send(open_event(
+            &Uri::from_file_path(&document).expect("a file url"),
+            "select 1;",
+        ));
 
         let (stream, _sink) = socket.split();
         tokio::spawn(stream.for_each(|_| ready(())));
