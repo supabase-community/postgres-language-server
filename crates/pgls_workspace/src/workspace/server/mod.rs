@@ -46,7 +46,10 @@ use crate::{
             self, CodeAction, CodeActionsParams, CodeActionsResult, ExecuteStatementParams,
             ExecuteStatementResult, FixFileParams, FixFileResult,
         },
-        completions::{CompletionsResult, GetCompletionsParams, get_statement_for_completions},
+        completions::{
+            CompletionsResult, GetCompletionsParams, get_statement_for_completions,
+            get_statement_with_closed_quote,
+        },
         diagnostics::{
             CheckDatabaseConnectionParams, CheckDatabaseConnectionResult, PullDiagnosticsResult,
             PullFileDiagnosticsParams,
@@ -1720,35 +1723,45 @@ impl Workspace for WorkspaceServer {
             return Ok(CompletionsResult::default());
         };
 
-        match get_statement_for_completions(doc, params.position) {
-            None => {
-                tracing::debug!("No statement found.");
-                Ok(CompletionsResult::default())
-            }
-            Some((stmt, cst, plpgsql_slot)) => {
-                let position = stmt.statement_offset(params.position);
-                let request =
-                    self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
-                let (snapshot, catalog) = self.catalog_before(&request, doc, &stmt);
-                let search_path = settings
-                    .map(|settings| settings.db.search_path.as_slice())
-                    .unwrap_or_default();
-
-                let items = pgls_completions::complete(pgls_completions::CompletionParams {
-                    position,
+        let request =
+            self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
+        let search_path = settings
+            .map(|settings| settings.db.search_path.as_slice())
+            .unwrap_or_default();
+        let complete =
+            |stmt: &crate::workspace::DocumentStatement, tree: &tree_sitter::Tree, plpgsql_slot| {
+                let (snapshot, catalog) = self.catalog_before(&request, doc, stmt);
+                pgls_completions::complete(pgls_completions::CompletionParams {
+                    position: stmt.statement_offset(params.position),
                     schema: snapshot.as_ref(),
                     catalog: catalog.as_deref(),
                     search_path,
-                    tree: &cst,
-                    text: doc.sql(&stmt).to_string(),
+                    tree,
+                    text: doc.sql(stmt).to_string(),
                     function: stmt.function(),
                     plpgsql_slot,
-                });
+                })
+            };
 
+        // An unfinished statement can have completions only because of the statements after it:
+        // the grammar doesn't read `grant select on table "a"` without its `to`, but recovers
+        // with more text. So if there are none with the quote closed, the whole text decides.
+        if let Some((stmt, tree)) = get_statement_with_closed_quote(doc, params.position) {
+            let items = complete(&stmt, &tree, None);
+            if !items.is_empty() {
                 self.charge_document_caches(&params.path, doc);
-                Ok(CompletionsResult::in_document(items, &stmt))
+                return Ok(CompletionsResult::in_document(items, &stmt));
             }
         }
+
+        let Some((stmt, tree, plpgsql_slot)) = get_statement_for_completions(doc, params.position)
+        else {
+            tracing::debug!("No statement found.");
+            return Ok(CompletionsResult::default());
+        };
+        let items = complete(&stmt, &tree, plpgsql_slot);
+        self.charge_document_caches(&params.path, doc);
+        Ok(CompletionsResult::in_document(items, &stmt))
     }
 
     #[ignored_path(project=params.project_key, path=&params.path)]

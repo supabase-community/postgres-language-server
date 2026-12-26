@@ -667,10 +667,6 @@ impl Document {
                 .map(|body| (self.parse(&stmt), body))
         };
         let Some((parsed, body)) = body else {
-            if let Some(stmt) = Self::close_quote(&stmt, position) {
-                let tree = self.cache.uncached_tree(&stmt.id);
-                return Some((stmt, tree, None));
-            }
             let tree = self.tree(&stmt);
             return Some((stmt, tree, None));
         };
@@ -708,20 +704,37 @@ impl Document {
     }
 
     /// The part of the top-level statement `stmt` that is the statement at `position` if the
-    /// quoted identifier there is closed. While its quote is open, the rest of the file is a part
-    /// of `stmt`, and its tree takes long, see [`pgls_completions::end_with_open_quote`]. `None`
-    /// if no quote is open or nothing is after the statement.
-    fn close_quote(stmt: &DocumentStatement, position: TextSize) -> Option<DocumentStatement> {
+    /// quoted identifier there is closed, with its tree. While its quote is open, the rest of the
+    /// file is a part of `stmt`, and its tree takes long, see
+    /// [`pgls_completions::end_with_open_quote`]. `None` if no quote is open, nothing is after
+    /// the statement, or `position` is in the body of a PL/pgSQL function.
+    pub(crate) fn completion_statement_with_closed_quote(
+        &self,
+        stmt: &DocumentStatement,
+        position: TextSize,
+    ) -> Option<(DocumentStatement, Arc<tree_sitter::Tree>)> {
+        let in_body = || {
+            self.cache
+                .plpgsql(&stmt.id, self.generation)
+                .is_some_and(|body| {
+                    (body.range() + stmt.range.start()).contains_inclusive(position)
+                })
+        };
         if stmt.is_embedded() {
             return None;
         }
         let sql = stmt.id.content();
         let end = pgls_completions::end_with_open_quote(sql, stmt.statement_offset(position))?;
         let closed = sql.get(..end.into()).filter(|closed| *closed != sql)?;
-        Some(DocumentStatement::top_level(
+        if in_body() {
+            return None;
+        }
+        let closed = DocumentStatement::top_level(
             StatementId::new(closed),
             TextRange::at(stmt.range.start(), end),
-        ))
+        );
+        let tree = self.cache.uncached_tree(&closed.id);
+        Some((closed, tree))
     }
 
     /// The first statement with the id `id`. Only the top-level statement that it is or that it
@@ -2036,25 +2049,20 @@ end $$;\n"
             let d = Document::new(format!("{before}{after}"), 1, &mut Generations::default());
             let position = TextSize::of(before);
             let stmt = d.statements_near(position).last().expect("a statement");
-            let (stmt, tree, slot) = d
-                .completion_statement(stmt, position)
-                .expect("a statement to complete");
-            assert_eq!(slot, None);
+            let (stmt, tree) = d.completion_statement_with_closed_quote(&stmt, position)?;
             assert_eq!(tree.root_node().end_byte(), d.sql(&stmt).len());
-            (stmt.range(), d.sql(&stmt).to_owned())
+            Some((stmt.range(), d.sql(&stmt).to_owned()))
         };
         assert_eq!(
             complete("select 1;\nselect \"", &format!(" from t;\n{rest}")),
-            (
+            Some((
                 TextRange::new(10.into(), 26.into()),
                 "select \" from t;".to_owned()
-            )
+            ))
         );
-        // With the quote closed, it is the statement as it is.
-        assert_eq!(
-            complete("select \"a", "\" from t;\nselect 2;").1,
-            "select \"a\" from t;"
-        );
+        // The quote is closed, or nothing is after the statement.
+        assert_eq!(complete("select \"a", "\" from t;\nselect 2;"), None);
+        assert_eq!(complete("select \"a", " from t;"), None);
     }
 
     #[test]

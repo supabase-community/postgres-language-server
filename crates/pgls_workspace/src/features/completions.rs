@@ -91,6 +91,16 @@ impl IntoIterator for CompletionsResult {
     }
 }
 
+/// The statement at `position` with the quoted identifier there closed, with its tree, see
+/// [`Document::completion_statement_with_closed_quote`]. Its completions are found much faster
+/// than those of [`get_statement_for_completions`], which are only needed if there are none.
+pub(crate) fn get_statement_with_closed_quote(
+    doc: &Document,
+    position: TextSize,
+) -> Option<(DocumentStatement, Arc<tree_sitter::Tree>)> {
+    doc.completion_statement_with_closed_quote(&statement_at(doc, position)?, position)
+}
+
 /// The statement that a completion at `position` completes, with its tree, and where it is in
 /// a PL/pgSQL body if it is a word there, see [`Document::completion_statement`].
 pub(crate) fn get_statement_for_completions(
@@ -101,6 +111,11 @@ pub(crate) fn get_statement_for_completions(
     Arc<tree_sitter::Tree>,
     Option<PlpgsqlSlot>,
 )> {
+    doc.completion_statement(statement_at(doc, position)?, position)
+}
+
+/// The innermost statement of the document that a completion at `position` can be in.
+fn statement_at(doc: &Document, position: TextSize) -> Option<DocumentStatement> {
     // Only whether the document has no statement, one, or more matters.
     let count = doc.statements().take(2).count();
     // no arms no cookies
@@ -110,7 +125,7 @@ pub(crate) fn get_statement_for_completions(
 
     let mut eligible_statements = doc.statements_near(position);
 
-    let stmt = if count == 1 {
+    if count == 1 {
         eligible_statements.next()
     } else {
         let mut prev_stmt: Option<DocumentStatement> = None;
@@ -138,8 +153,7 @@ pub(crate) fn get_statement_for_completions(
         }
 
         prev_stmt
-    }?;
-    doc.completion_statement(stmt, position)
+    }
 }
 
 #[cfg(test)]
