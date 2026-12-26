@@ -1,0 +1,20 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/multipleAlterTable
+ALTER TABLE authors ADD COLUMN age int;
+ALTER TABLE authors VALIDATE CONSTRAINT age_check, ADD COLUMN name text;
+
+```
+
+# Diagnostics
+lint/multipleAlterTable ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Multiple ALTER TABLE statements found for table public.authors.
+  
+  i Multiple ALTER TABLE statements on the same table require scanning and potentially rewriting the table multiple times.
+  
+  i Combine the ALTER TABLE statements into a single statement with comma-separated actions to scan the table only once.

@@ -32,6 +32,13 @@ pub enum TransactionMode {
     Autocommit,
 }
 
+/// Whether an `ALTER TABLE` does nothing but `VALIDATE CONSTRAINT`. It scans the table under a lock
+/// that doesn't block writes, so it belongs in a transaction of its own.
+pub fn only_validates_constraints(stmt: &protobuf::AlterTableStmt) -> bool {
+    stmt.commands()
+        .all(|cmd| cmd.subtype() == protobuf::AlterTableType::AtValidateConstraint)
+}
+
 /// The state of the session as we analyse the statements of a file.
 #[derive(Debug, Default, Clone)]
 pub struct Session {
@@ -39,7 +46,8 @@ pub struct Session {
     settings: Settings,
     /// Lock, timeout, and constraint state of the current transaction.
     locks: Locks,
-    /// Tables (schema, name) that an `ALTER TABLE` changed, also in earlier transactions.
+    /// Tables (schema, name) that an `ALTER TABLE` changed, also in earlier transactions, without
+    /// those that it only validated constraints of.
     altered_tables: QualifiedNames,
     /// Whether a `BEGIN` opened a transaction block that hasn't ended yet. Postgres doesn't nest
     /// transaction blocks: a `BEGIN` in one only warns, and savepoints don't end it.
@@ -177,7 +185,8 @@ impl Session {
         self.locks
             .has_created_relation(relation, catalog, self.search_path())
     }
-    /// Returns true if an earlier `ALTER TABLE` changed the table. `catalog` resolves its name,
+    /// Returns true if an earlier `ALTER TABLE` changed the table, not counting one that
+    /// [`only_validates_constraints`]. `catalog` resolves its name,
     /// like in [`Session::has_created_relation`].
     pub fn has_altered_table(&self, relation: &protobuf::RangeVar, catalog: &Catalog) -> bool {
         let (schema, name) = catalog.relation_name_of(relation, self.search_path());
@@ -228,7 +237,9 @@ impl Session {
                 self.settings.apply_variable_set(stmt);
             }
             NodeEnum::AlterTableStmt(alter) => {
-                if let Some(relation) = &alter.relation {
+                if let Some(relation) = &alter.relation
+                    && !only_validates_constraints(alter)
+                {
                     let (schema, name) = catalog.relation_name_of(relation, self.search_path());
                     self.altered_tables.insert(schema, name);
                 }
