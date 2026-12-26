@@ -42,7 +42,9 @@ pub use versions::Version;
 
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "db")]
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgPool;
+#[cfg(feature = "db")]
+use std::time::Duration;
 
 /// The objects of the connected database, loaded from the database or from JSON.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -76,7 +78,19 @@ impl Snapshot {
     /// one of them open.
     #[cfg(feature = "db")]
     pub async fn load(pool: &PgPool) -> Result<Snapshot, sqlx::Error> {
-        load::load(pool).await
+        load::load(pool, None).await
+    }
+
+    /// Like [`Snapshot::load`], but fails with an [`std::io::ErrorKind::TimedOut`] once the
+    /// database sent nothing for `silence_max` and doesn't say, on a new connection, that it works
+    /// on the load, e.g. because the network dropped the connections without closing them. A load
+    /// that is slow but gets rows continues.
+    #[cfg(feature = "db")]
+    pub async fn load_unless_silent(
+        pool: &PgPool,
+        silence_max: Duration,
+    ) -> Result<Snapshot, sqlx::Error> {
+        load::load(pool, Some(silence_max)).await
     }
 
     /// Reads a snapshot that `postgres-language-server schema-export` wrote. A snapshot without
@@ -173,7 +187,7 @@ impl Snapshot {
 pub(crate) trait SnapshotItem {
     type Item;
 
-    async fn load(connection: &mut PgConnection) -> Result<Vec<Self::Item>, sqlx::Error>;
+    async fn load(rows: &mut load::Rows<'_>) -> Result<Vec<Self::Item>, sqlx::Error>;
 }
 
 #[cfg(all(test, feature = "db"))]
