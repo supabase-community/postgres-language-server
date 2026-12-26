@@ -37,6 +37,10 @@ pub struct Recording {
     /// [`SimulatedDatabase::catalog_base`].
     #[serde(skip)]
     bases: Mutex<Vec<Arc<pgls_catalog::CatalogBase>>>,
+    /// The catalogs of each database, by its name and schema: like those that a workspace loads, the
+    /// catalogs of two databases have different revisions, also if they have the same schema.
+    #[serde(skip)]
+    loaded: Mutex<HashMap<(String, usize), Arc<Snapshot>>>,
 }
 
 /// What breaks a database of the simulation.
@@ -138,7 +142,18 @@ impl SimulatedDatabase {
 
     /// The catalog `database` has now, the same `Arc` for each schema.
     pub fn catalog(&self, database: &str) -> Option<Arc<Snapshot>> {
-        self.recording.catalogs.get(self.schema(database)).cloned()
+        let schema = self.schema(database);
+        let recorded = self.recording.catalogs.get(schema)?;
+        let mut loaded = self.recording.loaded.lock();
+        let revision = loaded.len() as u64 + 1;
+        let catalog = loaded
+            .entry((database.to_string(), schema))
+            .or_insert_with(|| {
+                let mut catalog = Snapshot::clone(recorded);
+                catalog.revision = revision;
+                Arc::new(catalog)
+            });
+        Some(Arc::clone(catalog))
     }
 
     /// Gives `database` the schema `schema`, e.g. to make a fresh workspace see what another
@@ -227,12 +242,7 @@ impl SimulatedDatabase {
         &self,
         snapshot: &Arc<Snapshot>,
     ) -> Option<Arc<pgls_catalog::CatalogBase>> {
-        if !self
-            .recording
-            .catalogs
-            .iter()
-            .any(|catalog| Arc::ptr_eq(catalog, snapshot))
-        {
+        if !(self.recording.loaded.lock().values()).any(|catalog| Arc::ptr_eq(catalog, snapshot)) {
             return None;
         }
         let mut bases = self.recording.bases.lock();
@@ -336,16 +346,6 @@ impl SimulatedDatabase {
 }
 
 impl Recording {
-    /// Reads a recording that [`Self::record`] made. Each catalog gets a revision of its own, which
-    /// the JSON doesn't have.
-    pub fn from_json(json: &str) -> serde_json::Result<Self> {
-        let mut recording: Self = serde_json::from_str(json)?;
-        for (catalog, revision) in recording.catalogs.iter_mut().zip(1..) {
-            Arc::make_mut(catalog).revision = revision;
-        }
-        Ok(recording)
-    }
-
     /// Records what the test database of `pool` answers. Each schema of `schemas` is made by
     /// running its statements after those of the schemas before it, and gets its catalog.
     /// `executions` are the statements that change one schema into another,
@@ -365,6 +365,7 @@ impl Recording {
             catalogs: Vec::new(),
             executions,
             bases: Mutex::default(),
+            loaded: Mutex::default(),
         };
         for schema in schemas {
             for statement in *schema {

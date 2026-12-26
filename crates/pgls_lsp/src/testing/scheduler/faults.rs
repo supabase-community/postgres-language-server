@@ -361,7 +361,7 @@ impl Faults {
             flate2::read::GzDecoder::new(RECORDING)
                 .read_to_string(&mut json)
                 .expect("the recording is gzipped");
-            Arc::new(Recording::from_json(&json).expect("the recording is valid"))
+            Arc::new(serde_json::from_str(&json).expect("the recording is valid"))
         }))
     }
 
