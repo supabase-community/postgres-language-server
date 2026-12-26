@@ -37,11 +37,16 @@ pub struct Recording {
     /// [`SimulatedDatabase::catalog_base`].
     #[serde(skip)]
     bases: Mutex<Vec<Arc<pgls_catalog::CatalogBase>>>,
-    /// The catalogs of each database, by its name and schema: like those that a workspace loads, the
-    /// catalogs of two databases have different revisions, also if they have the same schema.
+    /// The catalogs of each database, by its name, schema and [`Database::changes`]: like those that a
+    /// workspace loads, they have different revisions, also if a database has the schema of another
+    /// one or gets one again that it had before.
     #[serde(skip)]
-    loaded: Mutex<HashMap<(String, usize), Arc<Snapshot>>>,
+    loaded: Mutex<HashMap<(String, usize, usize), Arc<Snapshot>>>,
 }
+
+/// After how many changes of its schema a database has the same revision again. More changes than
+/// that between two settles are rare, and each catalog is copied and indexed once.
+const REVISIONS: usize = 8;
 
 /// What breaks a database of the simulation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -71,6 +76,8 @@ pub enum Io {
 #[derive(Clone, Copy, Debug, Default)]
 struct Database {
     schema: usize,
+    /// How often the schema changed, modulo [`REVISIONS`].
+    changes: usize,
     fault: Fault,
     /// Whether something else than the workspace changed the schema, and no load or look has seen
     /// it since.
@@ -142,12 +149,14 @@ impl SimulatedDatabase {
 
     /// The catalog `database` has now, the same `Arc` for each schema.
     pub fn catalog(&self, database: &str) -> Option<Arc<Snapshot>> {
-        let schema = self.schema(database);
+        let Database {
+            schema, changes, ..
+        } = self.database(database);
         let recorded = self.recording.catalogs.get(schema)?;
         let mut loaded = self.recording.loaded.lock();
         let revision = loaded.len() as u64 + 1;
         let catalog = loaded
-            .entry((database.to_string(), schema))
+            .entry((database.to_string(), schema, changes))
             .or_insert_with(|| {
                 let mut catalog = Snapshot::clone(recorded);
                 catalog.revision = revision;
@@ -159,11 +168,12 @@ impl SimulatedDatabase {
     /// Gives `database` the schema `schema`, e.g. to make a fresh workspace see what another
     /// executed.
     pub fn set_schema(&self, database: &str, schema: usize) {
-        self.databases
-            .lock()
-            .entry(database.to_string())
-            .or_default()
-            .schema = schema;
+        let mut databases = self.databases.lock();
+        let database = databases.entry(database.to_string()).or_default();
+        if database.schema != schema {
+            database.schema = schema;
+            database.changes = (database.changes + 1) % REVISIONS;
+        }
     }
 
     /// Gives `database` the schema `schema` as a migration outside of the workspace does, which the

@@ -160,8 +160,8 @@ enum Choice {
     DatabaseUp,
     /// The probe in flight finds the database reachable or not.
     Probed,
-    /// The look at the schema in flight answers.
-    SchemaChecked,
+    /// A look at the schema in flight answers.
+    SchemaChecked(usize),
     /// A request reads the workspace with its snapshot's generation, and converts what it read.
     Read(usize),
     /// The client, the configuration, the database or the clock of [`faults`] do something.
@@ -430,8 +430,8 @@ struct World {
     probing: bool,
     /// The document whose database the probe in flight checks.
     probe: Option<Uri>,
-    /// The document of the look at the schema in flight.
-    checking: Option<Uri>,
+    /// The looks at the schema in flight: the document and the catalog.
+    checking: Vec<(Uri, u64)>,
     /// Whether a probe finds the database as soon as it starts: when the database can't go
     /// down, the order of the probes only multiplies the states.
     probes_at_once: bool,
@@ -480,7 +480,7 @@ impl World {
             backoff: false,
             probing: false,
             probe: None,
-            checking: None,
+            checking: Vec::new(),
             probes_at_once: false,
             unrefreshed: vec![false; documents],
             ran_without: vec![false; documents],
@@ -596,9 +596,10 @@ impl World {
                 retry_after,
             } => format!("probed reachable {reachable} retry {retry_after:?}"),
             Event::SchemaChecked {
+                had,
                 catalog,
                 retry_after,
-            } => format!("schema checked {catalog:?} retry {retry_after:?}"),
+            } => format!("schema of catalog {had} checked {catalog:?} retry {retry_after:?}"),
             Event::AnsweredWithoutDatabase { uri } => {
                 format!("answered without the database {}", doc(uri))
             }
@@ -627,9 +628,7 @@ impl World {
         if self.probing {
             choices.push(Choice::Probed);
         }
-        if self.checking.is_some() {
-            choices.push(Choice::SchemaChecked);
-        }
+        choices.extend((0..self.checking.len()).map(Choice::SchemaChecked));
         for (index, request) in self.requests.iter().enumerate() {
             let Some(request) = request else {
                 continue;
@@ -814,10 +813,10 @@ impl World {
                 let probed = workspaces.probe(&uri);
                 self.probed_with(&uri, probed, workspaces);
             }
-            Choice::SchemaChecked => {
-                let uri = self.checking.take().unwrap();
-                let checked = workspaces.check_schema(&uri);
-                self.step(checked, workspaces);
+            Choice::SchemaChecked(index) => {
+                let (uri, had) = self.checking.remove(index);
+                let checked = workspaces.check_schema(&uri, had);
+                self.schema_checked(checked, workspaces);
             }
             Choice::Read(index) if workspaces.faults.is_some() => {
                 let request = self.requests[index].take().unwrap();
@@ -975,8 +974,8 @@ impl World {
                         format!("send {version:?} of {}", workspaces.doc(uri))
                     }
                     Effect::Probe { uri } => format!("probe {}", workspaces.doc(uri)),
-                    Effect::CheckSchema { uri } => {
-                        format!("check the schema of {}", workspaces.doc(uri))
+                    Effect::CheckSchema { uri, catalog } => {
+                        format!("check catalog {catalog} of {}", workspaces.doc(uri))
                     }
                     Effect::RefreshEditorFeatures => "refresh features".to_string(),
                 })
@@ -1019,12 +1018,12 @@ impl World {
                     self.probing = true;
                     self.probe = Some(uri);
                 }
-                Effect::CheckSchema { uri } => {
-                    let other = self.checking.replace(uri);
+                Effect::CheckSchema { uri, catalog } => {
                     assert!(
-                        other.is_none(),
-                        "a look at the schema started while another was in flight"
+                        self.checking.iter().all(|(_, other)| *other != catalog),
+                        "a look at a catalog started while another was in flight"
                     );
+                    self.checking.push((uri, catalog));
                 }
                 Effect::RefreshEditorFeatures => self.answered_without.fill(false),
             }
@@ -1091,7 +1090,7 @@ impl World {
             && self.in_flight.is_empty()
             && self.core.next_deadline().is_none()
             && !self.probing
-            && self.checking.is_none()
+            && self.checking.is_empty()
             && self.requests.iter().all(Option::is_none)
     }
 
