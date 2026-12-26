@@ -923,6 +923,7 @@ fn the_connection_check_says_when_a_backed_off_database_is_tried_again() {
                 crate::features::diagnostics::CheckDatabaseConnectionParams {
                     project_key,
                     path: None,
+                    paths: None,
                 },
             )
             .unwrap();
@@ -4869,7 +4870,11 @@ async fn executed_ddl_refreshes_the_snapshot(test_db: PgPool) {
 #[pgls_test_utils::db_test]
 async fn only_executed_statements_that_may_change_the_schema_drop_the_snapshot(test_db: PgPool) {
     sqlx::raw_sql(
-        "create table refreshed (id int); create materialized view refreshed_view as select id from refreshed;",
+        "create table refreshed (id int); create materialized view refreshed_view as select id from refreshed;
+        create table duplicated (id int); insert into duplicated values (1), (1);
+        create procedure commit_and_fail() language plpgsql as $$
+            begin create table created_by_call (id int); commit; raise exception 'failed'; end
+        $$;",
     )
     .execute(&test_db)
     .await
@@ -4915,6 +4920,40 @@ async fn only_executed_statements_that_may_change_the_schema_drop_the_snapshot(t
     assert!(!Arc::ptr_eq(&analyzed, &after));
     assert!(analyzed.find_tables("created_by_explain", None).is_empty());
     assert_eq!(after.find_tables("created_by_explain", None).len(), 1);
+
+    let fail = |sql: &str| {
+        let (_, result) = execute_sql(&workspace, project_key, sql);
+        assert!(result.error.is_some(), "{sql}");
+    };
+
+    for sql in [
+        "create table not_created (id intt);",
+        "create unique index not_created on duplicated (id);",
+    ] {
+        fail(sql);
+        assert!(Arc::ptr_eq(&after, &snapshot()), "{sql}");
+    }
+
+    // These commit the table before they fail.
+    fail("call commit_and_fail();");
+    assert_eq!(snapshot().find_tables("created_by_call", None).len(), 1);
+    fail(
+        "do $$ begin create table created_by_do (id int); commit; raise exception 'failed'; end $$;",
+    );
+    assert_eq!(snapshot().find_tables("created_by_do", None).len(), 1);
+
+    // Leaves an invalid index.
+    let before = snapshot();
+    fail("create unique index concurrently invalid_index on duplicated (id);");
+    let after = snapshot();
+    let has_index = |snapshot: &pgls_catalog::Snapshot| {
+        snapshot
+            .indexes
+            .iter()
+            .any(|index| index.name == "invalid_index")
+    };
+    assert!(!has_index(&before));
+    assert!(has_index(&after));
 }
 
 /// A workspace with the section markers of a migration tool.
@@ -8480,6 +8519,7 @@ async fn the_connection_check_of_a_path_checks_only_its_database(test_db: PgPool
             .check_database_connection(CheckDatabaseConnectionParams {
                 project_key,
                 path: path.map(PgLSPath::new),
+                paths: None,
             })
             .unwrap()
     };
@@ -8509,10 +8549,121 @@ async fn the_connection_check_of_a_path_checks_only_its_database(test_db: PgPool
     assert_eq!(all.errors.len(), 1, "{all:?}");
 }
 
-/// Clients and servers of versions with and without the path of the connection check understand
+/// With several paths, the check of the connection tries each database that they use once, and
+/// none that they don't use. Past the limit of paths, it tries every database of the project.
+#[test]
+fn the_connection_check_of_several_paths_checks_each_of_their_databases_once() {
+    use crate::features::diagnostics::{CONNECTION_CHECK_PATHS_MAX, CheckDatabaseConnectionParams};
+
+    // Ports that refuse connections. Both listeners are open at once, so the ports differ.
+    let listeners = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let [root_port, shared_port] =
+        [&listeners[0], &listeners[1]].map(|listener| listener.local_addr().unwrap().port());
+    drop(listeners);
+    let database = |port: u16| PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            host: Some("127.0.0.1".to_string()),
+            port: Some(port),
+            conn_timeout_secs: Some(1),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut root = PartialConfiguration::init();
+    root.merge_with(database(root_port));
+
+    let workspace = WorkspaceServer::new();
+    let project_key = workspace
+        .register_project_folder(RegisterProjectFolderParams {
+            path: Some(PathBuf::from("/repo")),
+            real_path: None,
+        })
+        .unwrap();
+    workspace
+        .update_settings(UpdateSettingsParams {
+            project_key,
+            configuration: root,
+            gitignore_matches: vec![],
+            vcs_base_path: None,
+            workspace_directory: Some(PathBuf::from("/repo")),
+            replace: true,
+        })
+        .unwrap();
+    let nested = |folder: &str, configuration| crate::workspace::NestedSettingsParams {
+        directory: PathBuf::from("/repo").join(folder),
+        configuration,
+        vcs_base_path: None,
+        gitignore_matches: vec![],
+    };
+    workspace
+        .update_nested_settings(UpdateNestedSettingsParams {
+            project_key,
+            nested: vec![
+                nested("one", database(shared_port)),
+                nested("two", database(shared_port)),
+                nested(
+                    "none",
+                    serde_json::from_str(r#"{ "db": { "disableConnection": true } }"#).unwrap(),
+                ),
+            ],
+        })
+        .unwrap();
+    let check = |path: Option<&str>, paths: Option<Vec<PgLSPath>>| {
+        workspace
+            .check_database_connection(CheckDatabaseConnectionParams {
+                project_key,
+                path: path.map(PgLSPath::new),
+                paths,
+            })
+            .unwrap()
+            .errors
+    };
+    let paths = |paths: &[&str]| Some(paths.iter().map(PgLSPath::new).collect::<Vec<_>>());
+    let root_address = format!("127.0.0.1:{root_port}/");
+    let shared_address = format!("127.0.0.1:{shared_port}/");
+
+    assert_eq!(check(None, paths(&[])), Vec::<String>::new());
+    assert_eq!(
+        check(None, paths(&["/repo/none/a.sql"])),
+        Vec::<String>::new()
+    );
+
+    // One error for the database of both folders, which names only the folders that are used.
+    let errors = check(None, paths(&["/repo/one/a.sql", "/repo/two/sub/a.sql"]));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains(&shared_address), "{errors:?}");
+    assert!(
+        errors[0].contains("one") && errors[0].contains("two"),
+        "{errors:?}"
+    );
+    let errors = check(None, paths(&["/repo/one/a.sql", "/repo/one/b.sql"]));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(!errors[0].contains("two"), "{errors:?}");
+
+    let errors = check(None, paths(&["/repo/a.sql"]));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains(&root_address), "{errors:?}");
+    // `path` and `paths` add up.
+    assert_eq!(
+        check(Some("/repo/a.sql"), paths(&["/repo/one/a.sql"])).len(),
+        2
+    );
+
+    let many = |count: usize| {
+        Some(
+            (0..count)
+                .map(|index| PgLSPath::new(format!("/repo/none/{index}/a.sql")))
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(check(None, many(CONNECTION_CHECK_PATHS_MAX)).len(), 0);
+    assert_eq!(check(None, many(CONNECTION_CHECK_PATHS_MAX + 1)).len(), 2);
+}
+
+/// Clients and servers of versions with and without the paths of the connection check understand
 /// each other.
 #[test]
-fn the_path_of_the_connection_check_is_optional() {
+fn the_paths_of_the_connection_check_are_optional() {
     use crate::features::diagnostics::CheckDatabaseConnectionParams;
 
     /// The parameters before the path.
@@ -8524,11 +8675,13 @@ fn the_path_of_the_connection_check_is_optional() {
     let old = serde_json::to_value(Old { project_key }).unwrap();
     let read: CheckDatabaseConnectionParams = serde_json::from_value(old.clone()).unwrap();
     assert_eq!(read.path, None);
+    assert_eq!(read.paths, None);
     assert_eq!(serde_json::to_value(read).unwrap(), old);
 
     let new = serde_json::to_value(CheckDatabaseConnectionParams {
         project_key,
         path: Some(PgLSPath::new("/repo/a.sql")),
+        paths: Some(vec![PgLSPath::new("/repo/b.sql")]),
     })
     .unwrap();
     let read: Old = serde_json::from_value(new).unwrap();
@@ -8585,6 +8738,7 @@ async fn the_connection_of_a_removed_configuration_is_dropped(test_db: PgPool) {
             crate::features::diagnostics::CheckDatabaseConnectionParams {
                 project_key,
                 path: None,
+                paths: None,
             },
         )
         .unwrap();
