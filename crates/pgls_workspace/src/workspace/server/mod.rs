@@ -675,7 +675,7 @@ impl WorkspaceServer {
 
     /// Runs `operation` on the connection of the database in `settings` for a request that came
     /// in at `now`, and steps its result. `None` if connections are disabled, the connection
-    /// failed recently, or `operation` didn't run.
+    /// failed recently, or `operation` has no result yet or didn't run.
     #[cfg(feature = "db")]
     fn with_connection<T>(
         &self,
@@ -1791,7 +1791,8 @@ impl Workspace for WorkspaceServer {
                     .map(|settings| settings.db.search_path.as_slice())
                     .unwrap_or_default();
                 // The sizes come from the database, if hover can reach it: one small query for
-                // each table or schema it shows that isn't cached, see `relation_sizes`.
+                // each table or schema it shows that isn't cached, which hover waits for only
+                // shortly, see `relation_sizes`.
                 #[cfg(feature = "db")]
                 let database_sizes = settings.map(|settings| relation_sizes::DatabaseSizes {
                     workspace: self,
