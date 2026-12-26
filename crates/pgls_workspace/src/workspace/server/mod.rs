@@ -117,6 +117,12 @@ use state::{Effect, Event, FileSnapshot, WorkspaceState};
 #[cfg(feature = "db")]
 const CATALOG_WAIT_CONNECTION_TIMEOUTS_MAX: u32 = 2;
 
+/// How often a request that waits for the catalog checks whether it was cancelled. A cancelled one
+/// gives its thread back then, so the requests that a client gave up while a database doesn't
+/// answer don't add up: at most as many wait as the language server handles at a time.
+#[cfg(feature = "db")]
+const CANCELLATION_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
 /// How long after a schema change a request of the language server waits for the new catalog before
 /// it answers with the one from before the change. A local database is loaded again by then, with
 /// 5,000 tables too, also on a busy machine. With a slow one, only the requests right after the
@@ -620,12 +626,13 @@ impl WorkspaceServer {
                 }
                 CatalogStatus::Loading => {
                     let remaining = self.reload_wait(&state, &key, waiting_since.elapsed());
-                    if remaining.is_zero() {
+                    if remaining.is_zero() || crate::cancellation::is_cancelled() {
                         return Some(Err(WorkspaceError::DatabaseConnectionError(
                             DatabaseConnectionError::still_loading(),
                         )));
                     }
-                    self.catalog_loaded.wait_for(&mut state, remaining);
+                    let wait = remaining.min(CANCELLATION_CHECK_INTERVAL);
+                    self.catalog_loaded.wait_for(&mut state, wait);
                 }
             }
         }
@@ -654,18 +661,19 @@ impl WorkspaceServer {
 
             // Another request loads it.
             let remaining = wait_max.saturating_sub(waiting_since.elapsed());
-            if remaining.is_zero()
-                || self
-                    .catalog_loaded
-                    .wait_for(&mut state, remaining)
-                    .timed_out()
-            {
-                tracing::warn!(
-                    "Waited {wait_max:?} for another request to load the catalog of {}:{}/{}",
-                    key.host,
-                    key.port,
-                    key.database
-                );
+            let cancelled = crate::cancellation::is_cancelled();
+            if !remaining.is_zero() && !cancelled {
+                let wait = remaining.min(CANCELLATION_CHECK_INTERVAL);
+                self.catalog_loaded.wait_for(&mut state, wait);
+            } else {
+                if !cancelled {
+                    tracing::warn!(
+                        "Waited {wait_max:?} for another request to load the catalog of {}:{}/{}",
+                        key.host,
+                        key.port,
+                        key.database
+                    );
+                }
                 return Some(Err(WorkspaceError::DatabaseConnectionError(
                     DatabaseConnectionError::still_loading(),
                 )));
@@ -1554,6 +1562,7 @@ impl Workspace for WorkspaceServer {
             version: Some(doc.version()),
             without_database: settings.db.enable_connection && !analysis.with_database(),
             provisional: analysis.is_provisional(),
+            database: ConnectionKey::id(&settings.db),
             ..PullDiagnosticsResult::limited(diagnostics, params.max_diagnostics)
         })
     }
