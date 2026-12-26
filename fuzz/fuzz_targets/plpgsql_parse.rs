@@ -11,6 +11,9 @@
 //! - the body still parses, with its statements on the same lines, after a space is added at the
 //!   end of a line picked from its bytes.
 //!
+//! The body of a function with up to [`ARGUMENTS_MAX`] arguments, as many as its bytes pick, is
+//! rejected if Postgres doesn't allow that many, whatever the body.
+//!
 //! The inputs that an oracle skips are counted (`Skips`).
 
 #![no_main]
@@ -27,6 +30,9 @@ const INPUT_LEN_MAX: usize = 3000;
 /// The most statements and expressions a parsed body may have. Each of them takes at least a
 /// byte of the body, except for a few that PL/pgSQL adds, like a `RETURN` at the end.
 const NODES_MAX: usize = INPUT_LEN_MAX + 16;
+
+/// The most arguments of a function that a body is parsed in. Postgres allows 100.
+const ARGUMENTS_MAX: u64 = 400;
 
 static TAG_IN_INPUT: Skip = Skip::new("every dollar tag tried would end the body early");
 static PARSE_ERROR: Skip = Skip::new("a DO block or a function with the body doesn't parse");
@@ -57,6 +63,15 @@ fuzz_target!(init: SKIPS.print_at_exit(), |data: &[u8]| {
         .chain([body.len()])
         .nth((hash % (body.matches('\n').count() as u64 + 1)) as usize)
         .unwrap_or(body.len());
+    let arguments = (hash % (ARGUMENTS_MAX + 1)) as usize;
+    let result = pgls_query::parse_plpgsql(&format!(
+        "CREATE FUNCTION f({}) RETURNS void LANGUAGE plpgsql AS {tag}{body}{tag}",
+        vec!["int"; arguments].join(", ")
+    ));
+    assert!(
+        arguments <= 100 || result.is_err(),
+        "plpgsql_parse: a function with {arguments} arguments parses\ninput: {body:?}"
+    );
     // A space is no part of a tag, so the tag quotes this body too.
     let spaced = format!("{} {}", &body[..line_end], &body[line_end..]);
     let spaced = Body { text: &spaced, tag };
