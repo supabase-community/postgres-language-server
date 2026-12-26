@@ -58,7 +58,7 @@ export class Workspace {
   /**
    * Do the work that the first completion would otherwise wait for, about 200 ms. Optional, and
    * not useful if you only format, lint or parse. Call it once the page is idle, or in a worker once
-   * it is ready: it works in steps of up to 40 ms and lets the event loop run between them.
+   * it is ready: it works in steps of up to 50 ms and lets the event loop run between them.
    */
   warmUp(): Promise<void> {
     return warmUp(this.module);

@@ -156,7 +156,7 @@ const lsp = await createLanguageServer(); // or createWorkspace()
 void lsp.warmUp();
 ```
 
-It works in steps of up to 40 ms and lets the event loop run in between, so messages that arrive
+It works in steps of up to 50 ms and lets the event loop run in between, so messages that arrive
 meanwhile are handled. On the main thread of a page, call it when the page is idle.
 
 ### Web Worker Integration

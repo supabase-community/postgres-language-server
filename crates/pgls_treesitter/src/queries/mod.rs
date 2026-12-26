@@ -30,7 +30,9 @@ const COMPILERS: [fn() -> bool; 10] = [
 /// compiled: a query that doesn't finds nothing.
 pub fn compile_queries() -> bool {
     // Not short-circuiting: each is compiled.
-    COMPILERS.iter().fold(true, |all, compiler| compiler() && all)
+    COMPILERS
+        .iter()
+        .fold(true, |all, compiler| compiler() && all)
 }
 
 /// Compiles the query at `index`, for a host with a single thread that does other work in between,
