@@ -6,8 +6,8 @@
 //! - If the statement has a syntax error, as it mostly has while it is typed, one parse of the
 //!   text before the cursor tells in which states the parser reaches the cursor, and with them
 //!   the few keywords it can read there. The others aren't parsed, see [`Accepted`].
-//! - The parse of a long text stops soon after its first syntax error, instead of recovering from
-//!   it to the end of the statement: a keyword that leads to an error isn't offered.
+//! - A parse stops within a few tokens of its first syntax error, instead of recovering from it to
+//!   the end of the statement: a keyword that leads to an error isn't offered.
 //!
 //! Cost: a request parses the text before the cursor once, and then the statement at most once
 //! per keyword that the grammar can read at the cursor, each reusing the tree before the cursor.
@@ -30,9 +30,9 @@ use tree_sitter::{InputEdit, Language, LogType, ParseOptions, ParseState, Parser
 
 use crate::providers::helper::word_at_cursor;
 
-/// The length of a text from which on a parse stops at an error. tree-sitter only tells of the
-/// error in its log, which costs more than parsing the rest of a shorter text.
-const LOGGED_BYTES_MIN: usize = 500;
+/// How much text has to be after the cursor for a parse to stop at an error in it. tree-sitter
+/// only tells of the error in its log, which costs more than parsing the rest of a shorter text.
+const LOGGED_BYTES_MIN: usize = 100;
 
 /// The most keywords that a state of the grammar reads, except for the one of the error recovery,
 /// which reads all. A test checks it.
@@ -42,6 +42,10 @@ const STATE_KEYWORDS_MAX: usize = 111;
 /// parse per keyword, which is hundreds of times slower than the completion for a long text.
 #[cfg(debug_assertions)]
 const CHECKED_BYTES_MAX: usize = 2_000;
+
+/// How much of the text the parser gets at a time, about three tokens. It reads on for at
+/// most this much after an error.
+const READ_BYTES_MAX: usize = 16;
 
 pub(crate) struct KeywordParser<'a> {
     text: &'a str,
@@ -182,7 +186,7 @@ impl<'a> KeywordParser<'a> {
         };
         self.tree.edit(&edit);
         self.parses += 1;
-        let tree = if self.replaced.len() < LOGGED_BYTES_MIN {
+        let tree = if after.len() < LOGGED_BYTES_MIN {
             parser.parse(&self.replaced, Some(&self.tree))
         } else {
             parse_until_error(parser, &self.replaced, Some(&self.tree)).0
@@ -220,13 +224,21 @@ fn parse_until_error(
     })));
 
     let bytes = text.as_bytes();
+    // After an error the text ends for the parser. It then has nothing left to recover with and
+    // stops within a few tokens, much sooner than it asks `stop_at_error`.
+    let mut read = |byte: usize, _: Point| match log.lock() {
+        Ok(log) if log.failed() => &[],
+        _ => bytes
+            .get(byte..)
+            .map_or(&[][..], |rest| rest.get(..READ_BYTES_MAX).unwrap_or(rest)),
+    };
     // tree-sitter asks this every 100 steps.
     let mut stop_at_error = |_: &ParseState| match log.lock() {
         Ok(log) if log.failed() => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
     };
     let tree = parser.parse_with_options(
-        &mut |byte, _| bytes.get(byte..).unwrap_or_default(),
+        &mut read,
         old_tree,
         Some(ParseOptions::new().progress_callback(&mut stop_at_error)),
     );
@@ -236,7 +248,8 @@ fn parse_until_error(
     }
     parser.set_logger(None);
     let log = log.lock().map(|mut log| mem::take(&mut *log));
-    (tree, log.unwrap_or_default())
+    let log = log.unwrap_or_default();
+    (tree.filter(|_| !log.failed()), log)
 }
 
 /// The keywords that the grammar can read after a text.
@@ -271,7 +284,8 @@ impl Accepted {
     ///
     /// The grammar is ambiguous, so the parser can be in several states at once, and the tree has
     /// only one of them, if any. The log has all of them: before each token, the parser logs the
-    /// state and the position of each version of its stack.
+    /// state and the position of each version of its stack. Nothing in the API of tree-sitter tells
+    /// them: the state after the last leaf of the tree misses keywords in a fifth of the texts.
     fn after(parser: &mut Parser, before: &str) -> Self {
         let (_, log) = parse_until_error(parser, before, None);
         let accepted = Self::from_log(&log);
