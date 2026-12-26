@@ -414,10 +414,10 @@ struct ParseLog {
     reused: bool,
     /// The state that the next step of each version has to be in, where the log tells it.
     next_states: Vec<Option<u16>>,
-    /// Whether a version of the stack went on since then.
-    went_on: bool,
     /// Whether a version of the stack got stuck since the last step of the first one.
     stuck: bool,
+    /// Whether a version of the stack went on since then.
+    went_on: bool,
 }
 
 /// `process version:0, version_count:1, state:12, row:0, col:7`: the parser goes on with a version
