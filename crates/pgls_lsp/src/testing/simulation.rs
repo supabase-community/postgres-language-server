@@ -15,9 +15,9 @@
 //!
 //! The server runs in process on a multi-threaded runtime, with short debounces and backoffs, on
 //! the real clock. The client talks to it through tower-lsp's transport over in-memory pipes, as
-//! an editor does over stdio: it sends its messages without waiting for their handlers, and the
-//! transport handles up to four at once, so a later message can overtake an earlier one that
-//! waits. The client pauses before it reads the server's messages, like a slow editor, so the
+//! an editor does over stdio: it sends its messages without waiting for their handlers, also
+//! hundreds in one write ([`Action::Burst`]), and the transport handles several at once
+//! ([`Session::SLOTS`]). Still every request sees the changes sent before it. The client pauses before it reads the server's messages, like a slow editor, so the
 //! pipe fills and the server's writes wait. The server's messages are read
 //! after every action, in the order the server sent them, and checked:
 //! - every request answers within [`REQUEST_TIMEOUT`], with a result for the text the client had
@@ -86,6 +86,7 @@ use tower_lsp_server::ls_types::{
 };
 
 use super::Server;
+use crate::server::MESSAGES_CONCURRENT_MAX;
 use crate::{Activity, DebounceDurations, ServerFactory};
 
 /// The longest session.
@@ -606,6 +607,13 @@ pub(super) enum Action {
     Configure(Setting),
     /// Tells the server that the configuration file changed.
     ReloadConfiguration,
+    /// Sends `messages` edits, with a request after some of them, and then a request that no edit
+    /// follows, all in one write: the server gets them faster than it handles them.
+    Burst {
+        document: usize,
+        seed: u64,
+        messages: usize,
+    },
     /// Checks the server as the end of the session does, see [`Simulation::settle`].
     Settle,
     /// Points the server at a database with the fault, through the client's overrides.
@@ -618,10 +626,14 @@ impl Action {
     /// The actions without a database and their weights, see [`Action::generate`]. Waits,
     /// configuration changes and settles are frequent: the server's concurrent work interleaves
     /// at them, and a settle checks the result before later actions replace it.
-    const EDITOR_WEIGHTS: [u32; 11] = [3, 8, 1, 1, 1, 1, 6, 4, 6, 2, 2];
+    const EDITOR_WEIGHTS: [u32; 12] = [3, 8, 1, 1, 1, 1, 6, 4, 6, 2, 1, 2];
 
     /// The most characters an edit replaces.
     const EDIT_LENGTH_MAX: usize = 4;
+
+    /// The most edits of a burst: more than tokio lets a task do before it has to yield, and than
+    /// the transport queues.
+    const BURST_MESSAGES_MAX: usize = 300;
 
     /// The weight of the database faults against all of [`Action::EDITOR_WEIGHTS`].
     const DATABASE_WEIGHTS: [u32; 3] = [20, 2, 1];
@@ -715,6 +727,11 @@ impl Action {
             },
             8 => Action::Configure(Setting::generate(u)?),
             9 => Action::ReloadConfiguration,
+            10 => Action::Burst {
+                document: index(u)?,
+                seed: u.arbitrary()?,
+                messages: u.int_in_range(1..=Self::BURST_MESSAGES_MAX)?,
+            },
             _ => Action::Settle,
         })
     }
@@ -728,6 +745,8 @@ pub struct Session {
     seed: u64,
     /// The longest of the client's [`ReadPauses`]; zero without pauses.
     delay_max: Duration,
+    /// How many messages the transport handles at once, one of [`Session::SLOTS`].
+    slots: usize,
     pub(super) actions: Vec<Action>,
 }
 
@@ -742,6 +761,10 @@ impl Session {
         Duration::from_millis(50),
     ];
 
+    /// How many messages the transport handles at once: tower-lsp's default, the server's, and far
+    /// more, which makes a wrong order likely.
+    const SLOTS: [usize; 3] = [4, MESSAGES_CONCURRENT_MAX, 128];
+
     /// Reads a session from `u`, with the database faults if `database`: the client's pauses
     /// from [`HEADER_BYTES`], then an action from each [`ACTION_BYTES`] until the data ends, at
     /// most [`ACTIONS_MAX`].
@@ -749,6 +772,7 @@ impl Session {
         let mut header = Unstructured::new(u.bytes(HEADER_BYTES.min(u.len()))?);
         let seed = header.arbitrary()?;
         let delay_max = *header.choose(&Self::DELAYS_MAX)?;
+        let slots = *header.choose(&Self::SLOTS)?;
         let mut actions = Vec::new();
         while actions.len() < ACTIONS_MAX && !u.is_empty() {
             let mut action = Unstructured::new(u.bytes(ACTION_BYTES.min(u.len()))?);
@@ -757,6 +781,7 @@ impl Session {
         Ok(Session {
             seed,
             delay_max,
+            slots,
             actions,
         })
     }
@@ -1160,6 +1185,8 @@ struct Connection {
     /// The client's end of the pipe to the server, shared with `reader`, which answers the
     /// server's requests.
     writer: Arc<Mutex<DuplexStream>>,
+    /// The messages of a burst, which [`Connection::end_burst`] sends in one write.
+    burst: Option<Vec<u8>>,
     /// The server's responses and notifications that `reader` read, in the order it read them.
     messages: mpsc::Receiver<Value>,
     /// The messages that arrived while the client waited for a response, see
@@ -1185,6 +1212,7 @@ impl Connection {
         database: Option<&TestDatabase>,
         overrides: &Overrides,
         pauses: Option<ReadPauses>,
+        slots: usize,
     ) -> Self {
         let factory = ServerFactory::default()
             .with_workspace(std::sync::Arc::new(WorkspaceServer::with_backoff(BACKOFF)))
@@ -1212,7 +1240,9 @@ impl Connection {
                 .into_owned(),
             serde_json::to_string_pretty(&configuration).unwrap(),
         );
-        let server = factory.create_with_fs(None, DynRef::Owned(Box::new(fs)));
+        let server = factory
+            .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+            .with_messages_concurrent_max(slots);
         let activity = server.activity();
         let (writer, server_input) = tokio::io::duplex(CLIENT_PIPE_BYTES);
         let (server_output, reader) = tokio::io::duplex(SERVER_PIPE_BYTES);
@@ -1222,6 +1252,7 @@ impl Connection {
         let reader = tokio::spawn(Self::read(reader, Arc::clone(&writer), pauses, sender));
         let mut connection = Self {
             writer,
+            burst: None,
             messages,
             received: VecDeque::new(),
             reader,
@@ -1309,14 +1340,29 @@ impl Connection {
 
     /// Writes `message` to the server, framed as the transport reads it.
     async fn write(writer: &Mutex<DuplexStream>, message: &Value) {
+        let frame = Self::frame(message);
+        writer.lock().await.write_all(&frame).await.unwrap();
+    }
+
+    /// `message` as the transport reads it.
+    fn frame(message: &Value) -> Vec<u8> {
         let body = message.to_string();
-        let frame = format!("Content-Length: {}\r\n\r\n{body}", body.len());
-        writer
-            .lock()
-            .await
-            .write_all(frame.as_bytes())
-            .await
-            .unwrap();
+        format!("Content-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+    }
+
+    /// Sends `message` of the client, or adds it to the burst.
+    async fn send(&mut self, message: &Value) {
+        match &mut self.burst {
+            Some(burst) => burst.extend(Self::frame(message)),
+            None => Self::write(&self.writer, message).await,
+        }
+    }
+
+    /// Sends the messages since `burst` was set.
+    async fn end_burst(&mut self) {
+        if let Some(burst) = self.burst.take() {
+            self.writer.lock().await.write_all(&burst).await.unwrap();
+        }
     }
 
     /// Sends a notification, without waiting for its handler.
@@ -1326,7 +1372,7 @@ impl Connection {
             self.notifications_sent += 1;
         }
         let message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
-        Self::write(&self.writer, &message).await;
+        self.send(&message).await;
     }
 
     /// Sends a request, without waiting for its response, and returns its id.
@@ -1334,7 +1380,7 @@ impl Connection {
         self.request_id += 1;
         let message =
             json!({ "jsonrpc": "2.0", "id": self.request_id, "method": method, "params": params });
-        Self::write(&self.writer, &message).await;
+        self.send(&message).await;
         self.request_id
     }
 
@@ -1528,13 +1574,54 @@ impl Simulation {
             .unwrap();
         runtime.block_on(async {
             let settings = Setting::initial(session.seed);
-            let mut simulation = Self::start(database, session.pauses(), settings).await;
+            let mut simulation =
+                Self::start(database, session.pauses(), session.slots, settings).await;
             for action in session.actions {
                 simulation.act(action).await;
                 simulation.check_panics();
             }
             simulation.finish().await;
         });
+    }
+
+    /// Runs sessions that open a document and send one burst, with each number of slots of
+    /// [`Session::SLOTS`] in turn. `BURST_SESSIONS` (`start..end`) picks others than the first
+    /// `cases` seeds.
+    pub fn run_bursts(cases: u64) {
+        let seeds = std::env::var("BURST_SESSIONS")
+            .ok()
+            .and_then(|seeds| {
+                let (start, end) = seeds.split_once("..")?;
+                Some(start.parse().ok()?..end.parse().ok()?)
+            })
+            .unwrap_or(0..cases);
+        for seed in seeds {
+            let mut random = SplitMix64(seed);
+            let session = Session {
+                seed,
+                delay_max: Duration::ZERO,
+                slots: Session::SLOTS[(seed % Session::SLOTS.len() as u64) as usize],
+                actions: vec![
+                    Action::Open {
+                        slot: 0,
+                        text: "select 1;\n".to_string(),
+                    },
+                    Action::Burst {
+                        document: 0,
+                        seed: random.next(),
+                        messages: random.pick(&[50, 150, Action::BURST_MESSAGES_MAX]),
+                    },
+                ],
+            };
+            let slots = session.slots;
+            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| Self::run(None, session))) {
+                eprintln!(
+                    "BURST_SESSIONS={seed}..{} fails, with {slots} slots",
+                    seed + 1
+                );
+                std::panic::resume_unwind(panic);
+            }
+        }
     }
 
     /// Counts the panics of the test binary in [`PANICS`], including those the server catches,
@@ -1563,13 +1650,15 @@ impl Simulation {
     async fn start(
         database: Option<TestDatabase>,
         pauses: ReadPauses,
+        slots: usize,
         settings: Vec<Setting>,
     ) -> Self {
         let mut overrides = Overrides::default();
         for setting in settings {
             overrides.set(setting);
         }
-        let connection = Connection::start(database.as_ref(), &overrides, Some(pauses)).await;
+        let connection =
+            Connection::start(database.as_ref(), &overrides, Some(pauses), slots).await;
         Self {
             connection,
             database,
@@ -1784,6 +1873,41 @@ impl Simulation {
                         .await;
                 }
             }
+            Action::Burst {
+                document,
+                seed,
+                messages,
+            } => {
+                if self.pick(document).is_none() {
+                    return;
+                }
+                let mut random = SplitMix64(seed);
+                let request = |random: &mut SplitMix64| Action::Request {
+                    document,
+                    request: random.pick(&RequestKind::ALL),
+                    at: random.next() as usize,
+                    out_of_range: false,
+                    cancel: false,
+                    wait: false,
+                };
+                // The more requests, the sooner the transport's task has to yield.
+                let edits_per_request = random.pick(&[1, 2, 7]);
+                self.connection.burst = Some(Vec::new());
+                for _ in 0..messages {
+                    let edit = Action::Edit {
+                        document,
+                        start: random.next() as usize,
+                        length: 0,
+                        text: random.pick(&["a", " ", "1", "\n", "b,"]).to_string(),
+                    };
+                    Box::pin(self.act(edit)).await;
+                    if random.next().is_multiple_of(edits_per_request) {
+                        Box::pin(self.act(request(&mut random))).await;
+                    }
+                }
+                Box::pin(self.act(request(&mut random))).await;
+                self.connection.end_burst().await;
+            }
             Action::Wait { millis } => {
                 tokio::time::sleep(Duration::from_millis(millis)).await;
             }
@@ -1915,7 +2039,13 @@ impl Simulation {
         self.receive_until_idle().await;
 
         // The fresh server is the reference, without delays.
-        let mut fresh = Connection::start(self.database.as_ref(), &self.overrides, None).await;
+        let mut fresh = Connection::start(
+            self.database.as_ref(),
+            &self.overrides,
+            None,
+            MESSAGES_CONCURRENT_MAX,
+        )
+        .await;
         for (index, slot) in self.documents.iter().enumerate() {
             if let Some(document) = slot.open() {
                 fresh
@@ -1973,6 +2103,7 @@ mod tests {
         let session = Session {
             seed: 0,
             delay_max: Duration::ZERO,
+            slots: MESSAGES_CONCURRENT_MAX,
             actions: vec![
                 Action::Open {
                     slot: 0,
