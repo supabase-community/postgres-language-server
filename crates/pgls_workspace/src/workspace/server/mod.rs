@@ -1116,7 +1116,7 @@ impl Workspace for WorkspaceServer {
         let doc: &Document = document;
 
         let stmt = doc.statement(&params.statement_id).map(|stmt| {
-            let ast = doc.parse(&stmt).as_ref().as_ref().ok().cloned();
+            let ast = doc.parse(&stmt).as_ref().clone();
             (stmt.range(), doc.sql(&stmt).to_owned(), ast)
         });
         // Finding the statement parsed it, or the statement it is embedded in.
@@ -1135,11 +1135,19 @@ impl Workspace for WorkspaceServer {
             });
         };
 
-        let Some(ast) = ast else {
-            return Ok(ExecuteStatementResult {
-                message: "Statement is invalid.".into(),
-                ..Default::default()
-            });
+        let ast = match ast {
+            Ok(ast) => ast,
+            Err(error) => {
+                let message = if error.is_too_deep() {
+                    "Statement is nested too deeply for us to read, so it can't be executed from here."
+                } else {
+                    "Statement is invalid."
+                };
+                return Ok(ExecuteStatementResult {
+                    message: message.into(),
+                    ..Default::default()
+                });
+            }
         };
 
         if touches_placeholder {
@@ -1362,21 +1370,20 @@ impl Workspace for WorkspaceServer {
             .collect();
         covering.sort_unstable_by_key(|span| (span.start(), span.end()));
         for diagnostic in analysis.syntax_diagnostics() {
-            let covered = diagnostic.location().span.is_some_and(|syntax_span| {
-                let first = covering.partition_point(|span| span.start() < syntax_span.start());
-                covering
-                    .get(first..)
-                    .unwrap_or_default()
-                    .iter()
-                    .take_while(|span| span.start() <= syntax_span.end())
-                    .any(|span| span.end() <= syntax_span.end())
-            });
+            // That a statement isn't checked is no less true with other diagnostics in it.
+            let covered = !diagnostic.is_too_deep()
+                && diagnostic.location().span.is_some_and(|syntax_span| {
+                    let first = covering.partition_point(|span| span.start() < syntax_span.start());
+                    covering
+                        .get(first..)
+                        .unwrap_or_default()
+                        .iter()
+                        .take_while(|span| span.start() <= syntax_span.end())
+                        .any(|span| span.end() <= syntax_span.end())
+                });
             if !covered {
                 diagnostics.push(SDiagnostic::new(
-                    diagnostic
-                        .clone()
-                        .with_file_path(path.clone())
-                        .with_severity(Severity::Error),
+                    diagnostic.clone().with_file_path(path.clone()),
                 ));
             }
         }

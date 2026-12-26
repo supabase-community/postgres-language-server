@@ -297,6 +297,54 @@ fn format_without_write_says_why_a_plpgsql_body_is_left_as_written_snapshot() {
     assert_snapshot!(run_format(&[PLPGSQL_LEFT_AS_WRITTEN_PATH]));
 }
 
+/// A statement that is nested too deeply to be read stays as written, with an information that
+/// says why. The others are formatted, and the run succeeds, also with `--skip-errors`.
+#[test]
+fn format_leaves_deeply_nested_statements_as_written() {
+    let deep = format!("SELECT  a{};\n", " || a".repeat(60));
+    for (args, content, expected) in [
+        (
+            &["--write"][..],
+            format!("{deep}SELECT  1;\n"),
+            format!("{deep}select 1;\n"),
+        ),
+        (
+            &["--write", "--skip-errors"],
+            format!("{deep}SELECT  1;\n"),
+            format!("{deep}select 1;\n"),
+        ),
+        (&[], deep.clone(), deep.clone()),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deep.sql");
+        std::fs::write(&path, content).unwrap();
+        let output = cargo_bin_cmd!("postgres-language-server")
+            .args([
+                "format",
+                "--config-path",
+                CONFIG_PATH,
+                "--log-level",
+                "none",
+            ])
+            .args(args)
+            .arg(&path)
+            .output()
+            .expect("failed to run CLI");
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{args:?}: {report}");
+        assert!(report.contains("nested too deeply"), "{args:?}: {report}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            expected,
+            "{report}"
+        );
+    }
+}
+
 /// With `--skip-errors`, a file with a syntax error is left as it is, and doesn't fail the run.
 #[test]
 fn format_write_skip_errors_leaves_files_with_syntax_errors() {

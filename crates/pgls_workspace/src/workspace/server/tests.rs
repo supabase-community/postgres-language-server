@@ -1522,6 +1522,79 @@ fn test_plpgsql_syntax_error_is_at_its_token() {
     assert_eq!(&content[span], "decare");
 }
 
+/// A statement that is nested too deeply to be read is one statement with an information, and not
+/// a syntax error, wherever it is.
+#[test]
+fn deeply_nested_statements_are_reported_as_not_checked() {
+    let operands = format!("a{}", " || ', ' || a".repeat(30));
+    let joins = (0..60)
+        .map(|index| format!("\n  join t t{index} on true"))
+        .collect::<String>();
+    let unions = "\n\nunion all\n\nselect 1".repeat(100);
+    let nested_ifs = format!("{}null;{}", "if a then ".repeat(60), " end if;".repeat(60));
+    for (content, reported) in [
+        (format!("select {operands} from t;"), None),
+        (format!("select 1 from t{joins};"), None),
+        (format!("select 1{unions};"), None),
+        (format!("create view v as select {operands} from t;"), None),
+        // Only the statement of the body that is too deep.
+        (
+            format!(
+                "create function f() returns text language sql as $$ select 1; select {operands} from t; $$;"
+            ),
+            Some(format!("select {operands} from t;")),
+        ),
+        (
+            format!(
+                "create function f(a text) returns text language plpgsql as $$begin return {operands}; end$$;"
+            ),
+            Some(operands.clone()),
+        ),
+        (
+            format!(
+                "create function f(a bool) returns void language plpgsql as $$begin {nested_ifs} end$$;"
+            ),
+            Some(format!("begin {nested_ifs} end")),
+        ),
+    ] {
+        let (workspace, project_key) = get_offline_test_workspace("{}");
+        let diagnostics = pull_diagnostics_of(&workspace, project_key, &content);
+        let [diagnostic] = diagnostics.as_slice() else {
+            panic!("expected one diagnostic: {diagnostics:#?}\n{content}");
+        };
+        assert_eq!(diagnostic.severity(), Severity::Information, "{content}");
+        assert_eq!(diagnostic.category().map(|c| c.name()), Some("check"));
+        let span = diagnostic.location().span.expect("a span");
+        assert_eq!(&content[span], reported.as_deref().unwrap_or(&content));
+    }
+}
+
+/// Syntax errors next to a statement that is nested too deeply stay errors, also in one that is as
+/// deep.
+#[test]
+fn syntax_errors_next_to_deeply_nested_statements_stay_errors() {
+    let (workspace, project_key) = get_offline_test_workspace("{}");
+    let deep = format!("select 1{}", " + 1".repeat(60));
+    let content = format!("{deep};\nselect from where;\n{deep} +;\n");
+    let severities = pull_diagnostics_of(&workspace, project_key, &content)
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic.category().map(|c| c.name()),
+                diagnostic.severity(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        severities,
+        [
+            (Some("check"), Severity::Information),
+            (Some("syntax"), Severity::Error),
+            (Some("syntax"), Severity::Error),
+        ]
+    );
+}
+
 /// A trigger function is checked without a trigger.
 #[test]
 fn test_plpgsql_syntax_error_of_a_trigger_function() {

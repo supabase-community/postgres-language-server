@@ -26,7 +26,7 @@ pub fn parse(statement: &str) -> Result<ParseResult> {
         let message = unsafe { CStr::from_ptr((*result.error).message) }
             .to_string_lossy()
             .to_string();
-        Err(Error::Parse(message))
+        Err(Error::from_parser(message))
     } else {
         let data = unsafe {
             std::slice::from_raw_parts(result.parse_tree.data as *const u8, result.parse_tree.len)
@@ -191,9 +191,19 @@ mod tests {
         assert!(parse(&format!("select 1{};", " + 1".repeat(40))).is_ok());
         let err = parse(&format!("select 1{};", " + 1".repeat(60))).unwrap_err();
         assert_eq!(err, crate::Error::TooDeep);
+        assert!(err.is_too_deep());
         assert_eq!(
             err.to_string(),
-            "The statement is nested too deeply to parse"
+            "The statement is valid as far as we know, but nested too deeply for us to read"
         );
+    }
+
+    /// libpg_query runs out of its stack before prost sees such a tree.
+    #[test]
+    fn statements_nested_deeper_than_the_stack_are_too_deep() {
+        for terms in [5_000, 100_000] {
+            let sql = format!("select 1{};", " + 1".repeat(terms));
+            assert_eq!(parse(&sql).unwrap_err(), crate::Error::TooDeep, "{terms}");
+        }
     }
 }

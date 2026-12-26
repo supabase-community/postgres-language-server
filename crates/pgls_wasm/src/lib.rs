@@ -694,10 +694,12 @@ impl Workspace {
     /// * `sql` - The SQL string to parse
     ///
     /// # Returns
-    /// A list of parse error messages, empty if parsing succeeded.
+    /// A list of parse error messages, empty if parsing succeeded. SQL that parses but is nested
+    /// too deeply for us to read its tree has no parse error.
     pub fn parse(&self, sql: &str) -> Vec<String> {
         match pgls_query::parse(sql) {
             Ok(_) => vec![],
+            Err(e) if e.is_too_deep() => vec![],
             Err(e) => vec![e.to_string()],
         }
     }
@@ -734,6 +736,14 @@ mod tests {
         let diagnostics = workspace.lint("/test.sql").unwrap();
         // No diagnostics expected for valid SQL
         assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn deeply_nested_sql_has_no_parse_errors() {
+        let workspace = Workspace::new();
+        let deep = format!("select 1{}", " + 1".repeat(60));
+        assert!(workspace.parse(&deep).is_empty());
+        assert_eq!(workspace.parse(&format!("{deep} +")).len(), 1);
     }
 
     #[test]

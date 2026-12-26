@@ -192,10 +192,12 @@ impl RuleFix {
             .is_some_and(|sql| Self::parses(&sql))
     }
 
-    /// Whether the SQL parses with its placeholders converted to parameters. The conversion
+    /// Whether the SQL parses with its placeholders converted to parameters, also if its tree is
+    /// too deep for us to read. The conversion
     /// keeps the length of the text, so the fix edits apply to the source text unchanged.
     fn parses(sql: &str) -> bool {
-        pgls_query::parse(&pgls_lexer::convert_to_positional_params(sql)).is_ok()
+        pgls_query::parse(&pgls_lexer::convert_to_positional_params(sql))
+            .map_or_else(|error| error.is_too_deep(), |_| true)
     }
 
     /// The range covered by all edits.

@@ -843,7 +843,8 @@ impl Document {
     /// What the walk takes of `stmt`: the statement if it parses, its syntax error, and the
     /// statement again if it is a top-level statement that doesn't parse. A statement of a
     /// PL/pgSQL body has no syntax error of its own, since the body compiled: one that doesn't
-    /// parse, or whose function can't be read, is left out. Constant dynamic SQL, which
+    /// parse, or whose function can't be read, is left out, but one that is nested too deeply to
+    /// be read has the information that it isn't checked. Constant dynamic SQL, which
     /// Postgres only parses when it runs, has its own.
     pub(crate) fn walk_input(&self, stmt: DocumentStatement) -> StatementWalkInput {
         let plpgsql = stmt.is_plpgsql();
@@ -877,7 +878,7 @@ impl Document {
                     (Some(node.clone()), None)
                 }
             }
-            Err(_) if plpgsql && !dynamic => (None, None),
+            Err(diag) if plpgsql && !dynamic && !diag.is_too_deep() => (None, None),
             Err(diag) => (None, Some(diag.clone().span(range))),
         };
         // A template placeholder that can't be read where it is makes the statement a syntax

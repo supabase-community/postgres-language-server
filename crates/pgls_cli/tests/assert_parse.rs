@@ -70,6 +70,17 @@ impl ParseRun {
     }
 }
 
+/// There is no tree to write, but the message doesn't call the statement invalid.
+#[test]
+fn parse_says_that_a_statement_is_nested_too_deeply() {
+    let root = tempfile::tempdir().unwrap();
+    let sql = format!("select 1{};", " + 1".repeat(60));
+    let run = ParseRun::new(root.path(), &[], &sql);
+    assert!(!run.success);
+    assert!(run.stderr.contains("nested too deeply"), "{}", run.stderr);
+    assert!(!run.stderr.contains("Invalid statement"), "{}", run.stderr);
+}
+
 #[test]
 fn parse_reads_templates_like_check() {
     let root = tempfile::tempdir().unwrap();

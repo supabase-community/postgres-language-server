@@ -787,6 +787,38 @@ fn check_skip_errors_skips_files_with_syntax_errors() {
     assert!(output.contains("Invalid statement"), "{output}");
 }
 
+/// A statement that is nested too deeply to be read is reported as not checked, which neither
+/// fails the run nor makes `--skip-errors` skip the file.
+#[test]
+fn check_succeeds_on_deeply_nested_statements() {
+    let content = format!(
+        "select a{} from t;\nalter table users drop column name;\n",
+        " || a".repeat(60)
+    );
+    let root = write_tree(&[
+        (
+            "postgres-language-server.jsonc",
+            r#"{ "db": { "disableConnection": true } }"#,
+        ),
+        ("deep.sql", content.as_str()),
+    ]);
+    for args in [
+        &["deep.sql"][..],
+        &["--error-on-warnings", "--skip=lint", "deep.sql"],
+        &["--skip-errors", "deep.sql"],
+    ] {
+        let (success, output) = check_in(root.path(), args, &[]);
+        assert!(success, "{args:?}: {output}");
+        assert!(output.contains("nested too deeply"), "{args:?}: {output}");
+        assert!(!output.contains("Skipped file"), "{args:?}: {output}");
+        assert_eq!(
+            output.contains("lint/banDropColumn"),
+            !args.contains(&"--skip=lint"),
+            "{args:?}: {output}"
+        );
+    }
+}
+
 #[test]
 fn check_reads_the_sql_around_template_directives() {
     let query = "alter table users drop column name;\nselect * from %s.users where id = %d and name like '%%a';\n";
