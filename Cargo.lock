@@ -2304,6 +2304,7 @@ dependencies = [
  "tokio",
  "tower",
  "tower-lsp-server",
+ "tower-service",
  "tracing",
 ]
 

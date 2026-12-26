@@ -42,7 +42,7 @@ use tower_lsp_server::ls_types::{
 };
 use tower_lsp_server::ls_types::{MessageType, Registration};
 use tower_lsp_server::ls_types::{Unregistration, WorkspaceFolder};
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 /// How long the server waits before it reacts to a burst of events. The defaults suit editors;
 /// tests set them short.
@@ -103,9 +103,9 @@ pub(crate) struct Session {
     pub(crate) fs: DynRef<'static, dyn FileSystem>,
 
     /// Sends to the task that owns the [`SessionState`], see [`Session::send`].
-    core: mpsc::Sender<(CoreMessage, Job)>,
+    core: mpsc::UnboundedSender<(CoreMessage, Job)>,
     /// The receiver of `core`, until the task starts.
-    core_receiver: Mutex<Option<mpsc::Receiver<(CoreMessage, Job)>>>,
+    core_receiver: Mutex<Option<mpsc::UnboundedReceiver<(CoreMessage, Job)>>>,
 
     pub(crate) cancellation: Arc<Notify>,
 
@@ -247,7 +247,7 @@ impl Session {
         environment: Option<PartialDatabaseConfiguration>,
         debounce: DebounceDurations,
     ) -> Self {
-        let (core, core_receiver) = mpsc::channel(EVENTS_QUEUED_MAX);
+        let (core, core_receiver) = mpsc::unbounded_channel();
         Self {
             key,
             client,
@@ -456,7 +456,7 @@ impl Session {
             session.reload_scheduled.store(false, Ordering::Release);
             session.reload_workspace_settings().await;
             session.setup_capabilities().await;
-            session.send(Event::Refresh.into()).await;
+            session.send(Event::Refresh.into());
         });
     }
 
@@ -518,14 +518,12 @@ impl Session {
     }
 
     /// Sends `message` to the task that owns the [`SessionState`], and starts the task with the
-    /// first message. The task handles the messages in the order they are sent. A handler sends
-    /// its message before anything else: the transport starts the handlers in the order the
-    /// client sent the messages, and tokio's bounded channel hands out its places in the order
-    /// they are asked for, so the task sees them in the client's order.
+    /// first message. The task handles the messages in the order they are sent.
     ///
-    /// While the channel is full, the sender waits, and with it the transport, which then stops
-    /// reading the client's messages.
-    pub(crate) async fn send(self: &Arc<Self>, message: CoreMessage) {
+    /// It doesn't wait, so that nothing can come between: the handlers of the client's messages
+    /// start in the order the messages arrive ([`crate::server::InOrder`]) and send theirs before
+    /// they wait for anything. See [`EVENTS_QUEUED_MAX`] for what limits the queue.
+    pub(crate) fn send(self: &Arc<Self>, message: CoreMessage) {
         if let Some(receiver) = self.core_receiver.lock().take() {
             // The client's messages come after `initialize`, which negotiates the encoding.
             let core = CoreTask {
@@ -535,13 +533,16 @@ impl Session {
             };
             tokio::spawn(core.run(Arc::downgrade(self), receiver));
         }
-        let job = self.activity.job();
-        if self.core.capacity() == 0 {
-            debug!("{EVENTS_QUEUED_MAX} events are queued, waiting for the session to handle one");
-        }
-        if self.core.send((message, job)).await.is_err() {
+        if self.core.send((message, self.activity.job())).is_err() {
             error!("the task of the session's documents stopped");
         }
+    }
+
+    /// Sends `message`, a notification of the client about `uri`, and waits until the task handled
+    /// it, which limits the queue, see [`EVENTS_QUEUED_MAX`].
+    pub(crate) async fn handle(self: &Arc<Self>, message: CoreMessage, uri: &Uri) {
+        self.send(message);
+        self.snapshot(uri).await;
     }
 
     /// The current state of the document `uri`, if it is open, after every message sent before.
@@ -550,8 +551,7 @@ impl Session {
         self.send(CoreMessage::Snapshot {
             uri: uri.clone(),
             reply,
-        })
-        .await;
+        });
         answer.await.ok().flatten()
     }
 
@@ -568,7 +568,7 @@ impl Session {
         let write: FileWrite = Box::new(move |workspace| {
             let _ = reply.send(workspace.and_then(write));
         });
-        self.send(CoreMessage::Write { path, write }).await;
+        self.send(CoreMessage::Write { path, write });
         answer
             .await
             .unwrap_or_else(|_| Err(WorkspaceError::runtime("the write of the file panicked")))
@@ -650,7 +650,7 @@ impl Session {
             diagnostics,
             without_database,
         };
-        self.send(analysed.into()).await;
+        self.send(analysed.into());
     }
 
     /// Sends the diagnostics of `uri` to the client.
@@ -664,7 +664,7 @@ impl Session {
             .publish_diagnostics(uri, diagnostics, version)
             .await;
         self.activity.diagnostics_published();
-        self.send(Event::Sent.into()).await;
+        self.send(Event::Sent.into());
     }
 
     /// Checks whether the database of `uri` is reachable, see [`Effect::Probe`].
@@ -680,7 +680,7 @@ impl Session {
             .spawn_blocking(move || workspace.check_database_connection(params))
             .await
             .unwrap_or_else(|_| Err(WorkspaceError::runtime("the connection check panicked")));
-        self.send(Event::probed(checked).into()).await;
+        self.send(Event::probed(checked).into());
     }
 
     /// Runs `work` on the runtime, as a job of [`Activity`].
@@ -711,11 +711,7 @@ impl Session {
     /// back.
     pub(crate) fn answered_without_database(&self, uri: &Uri) {
         let event = Event::AnsweredWithoutDatabase { uri: uri.clone() }.into();
-        if self
-            .core
-            .blocking_send((event, self.activity.job()))
-            .is_err()
-        {
+        if self.core.send((event, self.activity.job())).is_err() {
             error!("the task of the session's documents stopped");
         }
     }
@@ -1122,7 +1118,7 @@ impl Session {
         #[cfg(test)]
         tokio::task::yield_now().await;
         self.load_workspace_settings().await;
-        self.send(Event::Refresh.into()).await;
+        self.send(Event::Refresh.into());
         self.configuration_status()
     }
 
@@ -1202,11 +1198,14 @@ impl Session {
     }
 }
 
-/// How many messages the task of the [`SessionState`] queues at most, see [`Session::send`]. A full
-/// queue makes the handlers wait instead of dropping a message, which pushes back on the
-/// transport and so on the client. An editor sends a few messages per keystroke, so 1024 is far
-/// more than a burst queues, and it bounds the text the queued changes hold.
-const EVENTS_QUEUED_MAX: usize = 1024;
+/// The most messages that wait for the task of the [`SessionState`], see [`Session::send`].
+///
+/// The sender can't wait for a place, so what limits the queue is who sends. A handler of a client's
+/// message sends at most two and is done once the task handled them ([`Session::handle`]), and
+/// tower-lsp stops reading at 100 handlers that wait for a place among those that run
+/// ([`crate::server::MESSAGES_CONCURRENT_MAX`]). That's about 270. A run, a publish and a probe send
+/// one each when they are done. More than this means that a sender doesn't wait, and is logged.
+pub(crate) const EVENTS_QUEUED_MAX: usize = 512;
 
 /// A message to the task that owns the [`SessionState`].
 pub(crate) enum CoreMessage {
@@ -1255,7 +1254,7 @@ impl CoreTask {
     async fn run(
         mut self,
         session: Weak<Session>,
-        mut receiver: mpsc::Receiver<(CoreMessage, Job)>,
+        mut receiver: mpsc::UnboundedReceiver<(CoreMessage, Job)>,
     ) {
         let mut effects = Vec::new();
         loop {
@@ -1264,6 +1263,11 @@ impl CoreTask {
                 Some(deadline) => tokio::time::timeout_at(deadline, receiver.recv()).await,
                 None => Ok(receiver.recv().await),
             };
+            let queued = receiver.len();
+            debug_assert!(queued <= EVENTS_QUEUED_MAX, "{queued} messages are queued");
+            if queued > EVENTS_QUEUED_MAX {
+                error!("{queued} messages wait for the session, more than {EVENTS_QUEUED_MAX}");
+            }
             let (message, _job) = match received {
                 Ok(Some((message, job))) => (message, Some(job)),
                 Ok(None) => return,
