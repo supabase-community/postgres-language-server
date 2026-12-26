@@ -468,3 +468,28 @@ fn format_changed_without_changed_files_snapshot() {
         &["--changed", "--since", "HEAD"]
     ));
 }
+
+/// The reports for CI list an unformatted file too, although it has no position.
+#[test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "snapshot expectations only validated on unix-like platforms"
+)]
+fn format_ci_reporters_list_unformatted_files_snapshot() {
+    let directory = tempfile::tempdir().expect("Failed to create a directory");
+    std::fs::write(directory.path().join("f.sql"), "SELECT a,b FROM t;\n")
+        .expect("Failed to write the file");
+    let outputs = ["gitlab", "junit"]
+        .map(|reporter| run_format_in(directory.path(), &["--reporter", reporter, "f.sql"]));
+    assert_snapshot!(normalize_junit_time(&outputs.join("\n")));
+}
+
+/// Replaces the `time` attribute of the JUnit reports.
+fn normalize_junit_time(output: &str) -> String {
+    let mut parts = output.split(" time=\"");
+    let first = parts.next().unwrap_or_default().to_string();
+    parts.fold(first, |result, part| {
+        let rest = part.split_once('"').map_or(part, |(_, rest)| rest);
+        format!("{result} time=\"<duration>\"{rest}")
+    })
+}
