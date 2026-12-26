@@ -429,6 +429,10 @@ export interface CheckDatabaseConnectionResult {
    */
   errors: string[];
   /**
+   * Why the databases that rejected the login did, and how to try again: one message for each, to show to the user. `errors` has them too.
+   */
+  rejected_logins?: string[];
+  /**
    * In how many milliseconds the first of the databases that can't be used is tried again, if they are backed off. A check before then finds them unusable without connecting.
    */
   retry_after_ms?: number;

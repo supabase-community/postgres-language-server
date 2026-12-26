@@ -4626,16 +4626,18 @@ async fn execute_statement_times_out(test_db: PgPool) {
     );
 }
 
-#[pgls_test_utils::db_test]
-async fn execute_statement_can_be_cancelled(test_db: PgPool) {
-    let (workspace, project_key) =
-        get_statement_execution_workspace(&test_db, &allow_test_host(&test_db));
+/// Opens a file with the single statement in `sql`, and returns how to execute it.
+fn open_statement(
+    workspace: &WorkspaceServer,
+    project_key: ProjectKey,
+    sql: &str,
+) -> ExecuteStatementParams {
     let path = PgLSPath::new("execute.sql");
     workspace
         .open_file(OpenFileParams {
             project_key,
             path: path.clone(),
-            content: "select pg_sleep(30);".into(),
+            content: sql.into(),
             version: 1,
         })
         .unwrap();
@@ -4658,11 +4660,18 @@ async fn execute_statement_can_be_cancelled(test_db: PgPool) {
             _ => None,
         })
         .unwrap();
-    let params = ExecuteStatementParams {
+    ExecuteStatementParams {
         project_key,
         path,
         statement_id,
-    };
+    }
+}
+
+#[pgls_test_utils::db_test]
+async fn execute_statement_can_be_cancelled(test_db: PgPool) {
+    let (workspace, project_key) =
+        get_statement_execution_workspace(&test_db, &allow_test_host(&test_db));
+    let params = open_statement(&workspace, project_key, "select pg_sleep(30);");
 
     let start = Instant::now();
     let result = std::thread::scope(|scope| {
@@ -4690,6 +4699,260 @@ async fn execute_statement_can_be_cancelled(test_db: PgPool) {
         start.elapsed()
     );
     assert!(workspace.running_statements.is_empty());
+}
+
+/// A login that the server rejects drops the pools, but a statement that still runs on them can be
+/// cancelled: its cancel needs a connection of them.
+#[pgls_test_utils::db_test]
+async fn a_running_statement_can_be_cancelled_after_a_rejected_login(test_db: PgPool) {
+    let (workspace, project_key) =
+        get_statement_execution_workspace(&test_db, &allow_test_host(&test_db));
+    let params = open_statement(&workspace, project_key, "select pg_sleep(30);");
+    let db = workspace
+        .settings()
+        .get_settings(project_key)
+        .unwrap()
+        .db
+        .clone();
+
+    let start = Instant::now();
+    let workspace = Arc::new(workspace);
+    let execution = std::thread::spawn({
+        let (workspace, params) = (Arc::clone(&workspace), params.clone());
+        move || workspace.execute_statement(params)
+    });
+    let running = "select exists (select from pg_stat_activity where datname = current_database() \
+         and state = 'active' and query like '%pg_sleep(30)%' and pid <> pg_backend_pid())";
+    while !sqlx::query_scalar::<_, bool>(running)
+        .fetch_one(&test_db)
+        .await
+        .unwrap()
+    {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let rejected = crate::diagnostics::DatabaseConnectionError {
+        message: "password authentication failed".to_string(),
+        code: Some("28P01".to_string()),
+        connection_failure: true,
+    };
+    workspace.record_result::<()>(
+        &mut workspace.state.lock(),
+        workspace.now(),
+        ConnectionKey::from(&db),
+        ConnectionKey::fingerprint(&db),
+        &Err(WorkspaceError::DatabaseConnectionError(rejected)),
+    );
+    assert_eq!(workspace.database.pool_count(), 0);
+    workspace.cancel_statement_execution(params).unwrap();
+    let result = execution.join().unwrap().unwrap();
+    assert_eq!(
+        result.error.map(|error| error.code).as_deref(),
+        Some("57014")
+    );
+    assert!(start.elapsed() < Duration::from_secs(20));
+}
+
+/// A statement can raise the code of a rejected login itself, which says nothing about the
+/// connection.
+#[pgls_test_utils::db_test]
+async fn a_statement_that_raises_a_rejected_login_keeps_the_connection(test_db: PgPool) {
+    let (workspace, project_key) =
+        get_statement_execution_workspace(&test_db, &allow_test_host(&test_db));
+    let raise = "do $$ begin raise exception 'wrong password' using errcode = '28P01'; end $$;";
+    let (_, result) = execute_sql(&workspace, project_key, raise);
+    assert_eq!(
+        result.error.map(|error| error.code).as_deref(),
+        Some("28P01")
+    );
+    let (_, result) = execute_sql(&workspace, project_key, "select 1 as one;");
+    assert_eq!(result.rows, [[Some("1".to_string())]]);
+}
+
+/// The settings of a server that rejects every login, without a password.
+fn rejecting_database(port: u16) -> PartialDatabaseConfiguration {
+    PartialDatabaseConfiguration {
+        host: Some("127.0.0.1".to_string()),
+        port: Some(port),
+        allow_statement_executions_against: Some(StringSet::from_iter(["127.0.0.1/*".to_string()])),
+        ..Default::default()
+    }
+}
+
+/// After a rejected login, nothing logs in until the wait ends: executing a statement says why
+/// instead, and how to try again. Invalidating the snapshot does, at once.
+#[test]
+fn nothing_logs_in_after_a_rejected_login_until_the_user_retries() {
+    use super::backoff::REJECTED_LOGIN_RETRY;
+    use crate::features::diagnostics::CheckDatabaseConnectionParams;
+    use crate::workspace::{InvalidateSnapshotParams, SnapshotScope};
+
+    let server = pgls_test_utils::rejecting_server::RejectingServer::start(
+        "28P01",
+        "password authentication failed for user \"postgres\"",
+    )
+    .unwrap();
+    let clock = Clock::default();
+    let workspace = WorkspaceServer::with_clock(BackoffDurations::default(), clock.clone());
+    let project_key = workspace
+        .register_project_folder(RegisterProjectFolderParams {
+            path: None,
+            real_path: None,
+        })
+        .unwrap();
+    let mut configuration = PartialConfiguration::init();
+    configuration.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            password: Some("hunter2".to_string()),
+            ..rejecting_database(server.port)
+        }),
+        ..Default::default()
+    });
+    workspace
+        .update_settings(UpdateSettingsParams {
+            project_key,
+            configuration,
+            gitignore_matches: vec![],
+            vcs_base_path: None,
+            workspace_directory: None,
+            replace: false,
+        })
+        .unwrap();
+    let check = || {
+        workspace
+            .check_database_connection(CheckDatabaseConnectionParams {
+                project_key,
+                path: None,
+                paths: None,
+            })
+            .unwrap()
+    };
+    let message = format!(
+        "The login to postgres@127.0.0.1:{}/postgres was rejected: password authentication failed for user \"postgres\". Correct the password or the connection settings, then run the command \"Invalidate Snapshot\" (`pgls.invalidateSnapshot`) to try again.",
+        server.port
+    );
+
+    assert_eq!(check().rejected_logins, std::slice::from_ref(&message));
+    let logins = server.passwords().len();
+    assert!(logins > 0);
+
+    clock.advance(REJECTED_LOGIN_RETRY - Duration::from_millis(1));
+    let (disabled, result) = execute_sql(&workspace, project_key, "select 1;");
+    assert_eq!((disabled, &result.message), (None, &message));
+    let checked = check();
+    assert_eq!(checked.rejected_logins, [message]);
+    assert_eq!(checked.retry_after_ms, Some(1));
+    assert_eq!(server.passwords().len(), logins);
+
+    // The command is offered during the wait.
+    let path = PgLSPath::new("test.sql");
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: "select 1;".into(),
+            version: 1,
+        })
+        .unwrap();
+    let actions = workspace
+        .pull_code_actions(CodeActionsParams {
+            generation: None,
+            project_key,
+            path,
+            cursor_position: TextSize::new(0),
+            only: vec![],
+            skip: vec![],
+        })
+        .unwrap()
+        .actions;
+    assert!(actions.iter().any(|action| matches!(
+        action.kind,
+        CodeActionKind::Command(CommandAction {
+            category: CommandActionCategory::InvalidateSnapshot,
+        })
+    ) && action.disabled_reason.is_none()));
+    assert_eq!(server.passwords().len(), logins);
+
+    workspace
+        .invalidate_snapshot(InvalidateSnapshotParams {
+            scope: SnapshotScope::All,
+        })
+        .unwrap();
+    check();
+    let retried = server.passwords().len();
+    assert!(retried > logins);
+
+    clock.advance(REJECTED_LOGIN_RETRY);
+    check();
+    assert!(server.passwords().len() > retried);
+}
+
+/// The pools keep the password they were created with, so an explicit retry after a rejected
+/// login reads the password file again.
+#[test]
+fn a_retry_uses_the_corrected_password_file() {
+    use crate::features::diagnostics::CheckDatabaseConnectionParams;
+    use crate::workspace::{InvalidateSnapshotParams, SnapshotScope};
+
+    // The password file is an environment variable of the process, so the test runs in its own.
+    const CHILD: &str = "PGLS_TEST_PASSWORD_FILE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let passfile = tempfile::NamedTempFile::new().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "workspace::server::tests::a_retry_uses_the_corrected_password_file",
+            ])
+            .env(CHILD, "1")
+            .env("PGPASSFILE", passfile.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let passfile = std::env::var_os("PGPASSFILE").unwrap();
+    let write = |password| std::fs::write(&passfile, format!("*:*:*:*:{password}\n")).unwrap();
+    let server = pgls_test_utils::rejecting_server::RejectingServer::start(
+        "28P01",
+        "password authentication failed",
+    )
+    .unwrap();
+    let (workspace, project_key) = get_test_workspace(Some(PartialConfiguration {
+        db: Some(rejecting_database(server.port)),
+        ..Default::default()
+    }))
+    .unwrap();
+    let check = || {
+        workspace
+            .check_database_connection(CheckDatabaseConnectionParams {
+                project_key,
+                path: None,
+                paths: None,
+            })
+            .unwrap()
+    };
+
+    write("wrong");
+    check();
+    write("corrected");
+    check();
+    let passwords = server.passwords();
+    assert!(!passwords.is_empty() && passwords.iter().all(|password| password == "wrong"));
+
+    workspace
+        .invalidate_snapshot(InvalidateSnapshotParams {
+            scope: SnapshotScope::All,
+        })
+        .unwrap();
+    check();
+    let retried = server.passwords().split_off(passwords.len());
+    assert!(!retried.is_empty() && retried.iter().all(|password| password == "corrected"));
 }
 
 #[pgls_test_utils::db_test]

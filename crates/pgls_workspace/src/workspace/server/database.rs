@@ -173,6 +173,13 @@ impl Database {
         }
     }
 
+    /// Drops the pools of the connection of `key` without closing them, so that the next request
+    /// creates new ones. Their idle connections close once the last clone is dropped, e.g. of a
+    /// statement that still runs and may be cancelled.
+    pub(super) fn forget_pools(&self, key: &ConnectionKey) {
+        self.pools.write().remove(key);
+    }
+
     /// The number of connections with pools.
     #[cfg(test)]
     pub(crate) fn pool_count(&self) -> usize {

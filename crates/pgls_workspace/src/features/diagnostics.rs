@@ -96,6 +96,10 @@ pub struct CheckDatabaseConnectionResult {
     /// if they are backed off. A check before then finds them unusable without connecting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
+    /// Why the databases that rejected the login did, and how to try again: one message for each,
+    /// to show to the user. `errors` has them too.
+    #[serde(default)]
+    pub rejected_logins: Vec<String>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

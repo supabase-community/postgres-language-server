@@ -25,8 +25,6 @@ use parking_lot::{Condvar, MutexGuard};
 #[cfg(feature = "db")]
 use pgls_analyse::{AnalysisFilter, RuleCategories, RuleFilter};
 use pgls_catalog::CatalogBase;
-#[cfg(feature = "db")]
-use sqlx::PgPool;
 
 use pgls_analyser::FileKind;
 use pgls_catalog::Snapshot;
@@ -197,6 +195,22 @@ impl RefUnwindSafe for WorkspaceServer {}
 impl Default for WorkspaceServer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Why the database of `db` can't be used until its backoff ends, and how to try again before.
+/// `error` is what the server or the connection attempt returned, which never has the password.
+#[cfg(feature = "db")]
+fn unavailable_message(db: &DatabaseSettings, error: &DatabaseConnectionError) -> String {
+    let database = format!("{}@{}:{}/{}", db.username, db.host, db.port, db.database);
+    let reason = error.message();
+    let retry = "run the command \"Invalidate Snapshot\" (`pgls.invalidateSnapshot`) to try again";
+    if error.is_rejected_login() {
+        format!(
+            "The login to {database} was rejected: {reason}. Correct the password or the connection settings, then {retry}."
+        )
+    } else {
+        format!("Could not connect to {database}: {reason}. Once the database is up, {retry}.")
     }
 }
 
@@ -442,6 +456,7 @@ impl WorkspaceServer {
         for effect in effects {
             match effect {
                 Effect::DropConnection { key } => self.database.drop_connection(&key),
+                Effect::ForgetPools { key } => self.database.forget_pools(&key),
                 Effect::LoadCatalog { .. } => request = Some(effect),
             }
         }
@@ -648,19 +663,8 @@ impl WorkspaceServer {
         );
     }
 
-    /// Runs `operation` with the pool of the database in `settings` for a request that came in
+    /// Runs `operation` with the pools of the database in `settings` for a request that came in
     /// at `now`. `None` if connections are disabled or the connection failed recently.
-    #[cfg(feature = "db")]
-    fn with_pool<T>(
-        &self,
-        settings: &DatabaseSettings,
-        now: Duration,
-        operation: impl FnOnce(&PgPool) -> Result<T, WorkspaceError>,
-    ) -> Option<Result<T, WorkspaceError>> {
-        self.with_pools(settings, now, |pools| operation(&pools.pool))
-    }
-
-    /// Like [`Self::with_pool`], but passes the pool for executed statements as well.
     #[cfg(feature = "db")]
     fn with_pools<T>(
         &self,
@@ -1046,13 +1050,8 @@ impl Workspace for WorkspaceServer {
 
         #[cfg(feature = "db")]
         let invalidate_disabled_reason = match settings {
-            Some(settings)
-                if self
-                    .with_pool(&settings.db, now, |_| Ok::<(), WorkspaceError>(()))
-                    .is_some() =>
-            {
-                None
-            }
+            // Also during a backoff, which the command ends.
+            Some(settings) if settings.db.enable_connection => None,
             _ => Some("No database connection available.".into()),
         };
 
@@ -1212,7 +1211,14 @@ impl Workspace for WorkspaceServer {
         });
 
         let Some(result) = result else {
-            return Ok(no_connection);
+            let status = self.state.lock().catalog(&ConnectionKey::from(&db), now);
+            return Ok(match status {
+                CatalogStatus::Unavailable(error) => ExecuteStatementResult {
+                    message: unavailable_message(&db, &error),
+                    ..Default::default()
+                },
+                _ => no_connection,
+            });
         };
 
         let mut result = result?;
@@ -1267,6 +1273,8 @@ impl Workspace for WorkspaceServer {
 
     fn invalidate_snapshot(&self, params: InvalidateSnapshotParams) -> Result<(), WorkspaceError> {
         let now = self.now();
+        #[cfg(feature = "db")]
+        self.relation_sizes.forget_failures();
         self.step(
             &mut self.state.lock(),
             now,
@@ -1660,10 +1668,15 @@ impl Workspace for WorkspaceServer {
 
         // The earliest end of the backoffs of the databases that can't be used.
         let mut retry_after: Option<Duration> = None;
+        let mut rejected_logins = Vec::new();
         for ((db, folders), result) in connections.iter().zip(results) {
             match result {
                 None | Some(Ok(())) => {}
-                Some(Err(err @ WorkspaceError::DatabaseConnectionError(_))) => {
+                Some(Err(WorkspaceError::DatabaseConnectionError(error))) => {
+                    if error.is_rejected_login() {
+                        rejected_logins.push(unavailable_message(db, &error));
+                    }
+                    let err = WorkspaceError::DatabaseConnectionError(error);
                     // A check that failed just now started the backoff, one during it found it.
                     let checked_at = self.now();
                     let retry = self
@@ -1697,6 +1710,7 @@ impl Workspace for WorkspaceServer {
             errors,
             retry_after_ms: retry_after
                 .map(|retry| u64::try_from(retry.as_millis()).unwrap_or(u64::MAX)),
+            rejected_logins,
         })
     }
 

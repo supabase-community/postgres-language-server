@@ -287,16 +287,26 @@ async fn run(
     };
 
     match collect_result(conn, &query, sql).await {
-        Err(err) if !is_connection_failure(&err) => match err
-            .as_database_error()
-            .and_then(|err| err.try_downcast_ref::<PgDatabaseError>())
+        // The login is over, so an error of class 28 is one that the statement raised, e.g. a
+        // function that checks a password.
+        Err(err)
+            if !is_connection_failure(&err)
+                || err
+                    .as_database_error()
+                    .and_then(|err| err.code())
+                    .is_some_and(|code| code.starts_with("28")) =>
         {
-            Some(err) => {
-                let offset = if is_query { prefix.len() } else { 0 };
-                Ok(rejected(err, sql, offset))
+            match err
+                .as_database_error()
+                .and_then(|err| err.try_downcast_ref::<PgDatabaseError>())
+            {
+                Some(err) => {
+                    let offset = if is_query { prefix.len() } else { 0 };
+                    Ok(rejected(err, sql, offset))
+                }
+                None => Err(err),
             }
-            None => Err(err),
-        },
+        }
         result => result,
     }
 }

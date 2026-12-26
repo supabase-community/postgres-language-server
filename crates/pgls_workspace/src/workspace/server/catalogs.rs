@@ -201,7 +201,7 @@ impl Catalogs {
     }
 
     /// Drops the catalogs of `scope`. A load in flight finishes, but doesn't install what it
-    /// loaded.
+    /// loaded. The user asked for it, so it also ends the backoffs: the next request connects.
     pub(super) fn invalidate(&mut self, scope: SnapshotScope) {
         // DB completions take precedence when a connection is available, so clearing the JSON
         // schema with the others keeps the behavior consistent. Without a database there are no
@@ -211,6 +211,7 @@ impl Catalogs {
         }
         #[cfg(feature = "db")]
         for connection in self.connections.values_mut() {
+            connection.health = Health::Healthy;
             connection.invalidate();
         }
         #[cfg(feature = "db")]
@@ -370,6 +371,10 @@ impl Catalogs {
     /// ends that. A query that fails, e.g. on a division by zero, says nothing about the
     /// connection.
     ///
+    /// A rejected login also drops the pools, which keep the password they were created with: the
+    /// next attempt reads the password file again. What still runs on them ends without changing
+    /// the health, so it neither ends nor shortens the wait.
+    ///
     /// The pools of a connection that is no longer kept, because no settings use it or it was
     /// idle, may have been created again by a request that used it meanwhile: they are dropped.
     #[cfg(feature = "db")]
@@ -396,7 +401,13 @@ impl Catalogs {
                     Health::Failing { failure, .. } => Some(failure),
                     Health::Healthy => None,
                 };
-                let backoff = Failure::next_backoff(previous, self.backoff, now);
+                let backoff = if error.is_rejected_login() {
+                    connection.used_at = None;
+                    effects.push(Effect::ForgetPools { key });
+                    Backoff::after_rejected_login(now)
+                } else {
+                    Failure::next_backoff(previous, self.backoff, now)
+                };
                 if previous.is_some() {
                     tracing::debug!(
                         "Database connection failed again. Retrying after {:?}: {}",
@@ -643,7 +654,7 @@ mod tests {
     use pgls_configuration::{PartialConfiguration, database::PartialDatabaseConfiguration};
 
     use super::super::{
-        backoff::BackoffDurations,
+        backoff::{BackoffDurations, REJECTED_LOGIN_RETRY},
         connection_key::ConnectionKey,
         state::{Effect, Event, WorkspaceState},
     };
@@ -684,8 +695,16 @@ mod tests {
 
     fn connection_failed() -> DatabaseConnectionError {
         DatabaseConnectionError {
+            message: "database \"postgres\" does not exist".to_string(),
+            code: Some("3D000".to_string()),
+            connection_failure: true,
+        }
+    }
+
+    fn login_rejected(code: &str) -> DatabaseConnectionError {
+        DatabaseConnectionError {
             message: "password authentication failed".to_string(),
-            code: Some("28P01".to_string()),
+            code: Some(code.to_string()),
             connection_failure: true,
         }
     }
@@ -889,9 +908,66 @@ mod tests {
         assert_eq!(core.connect(failed_again_at + secs(1), FINGERPRINT), None);
         assert_eq!(core.state.next_deadline(), Some(START + POOL_IDLE_TIMEOUT));
 
-        // A corrected password connects right away.
+        // Changed settings connect right away.
         assert!(core.connect(failed_again_at, FINGERPRINT + 1).is_some());
         assert!(!unavailable(&core, failed_again_at));
+    }
+
+    /// A rejected login isn't tried again for [`REJECTED_LOGIN_RETRY`], each time, and its pools
+    /// are dropped with their password. What still ran on them doesn't change that. Changed
+    /// settings and an invalidation, the explicit retry, connect right away.
+    #[test]
+    fn rejected_logins_wait_for_a_correction() {
+        for code in ["28P01", "28000"] {
+            let mut core = Core::new();
+            let rejected = |core: &mut Core, now, load| {
+                core.loaded(now, load, Err(CatalogError::Unavailable));
+                assert_eq!(
+                    core.connection_result(now, FINGERPRINT, Err(login_rejected(code))),
+                    [Effect::ForgetPools { key: key() }]
+                );
+            };
+
+            let load = core.connect(START, FINGERPRINT).expect("a load");
+            rejected(&mut core, START, load);
+            core.connection_result(secs(1), FINGERPRINT, Err(connection_failed()));
+            core.connection_result(secs(1), FINGERPRINT, Ok(()));
+            let retry_at = START + REJECTED_LOGIN_RETRY;
+            assert_eq!(core.connect(retry_at - millis(1), FINGERPRINT), None);
+            assert!(matches!(
+                core.status(retry_at - millis(1)),
+                CatalogStatus::Unavailable(error) if error.code.as_deref() == Some(code)
+            ));
+
+            let load = core.connect(retry_at, FINGERPRINT).expect("a retry");
+            rejected(&mut core, retry_at, load);
+            let now = retry_at + REJECTED_LOGIN_RETRY - millis(1);
+            assert_eq!(core.connect(now, FINGERPRINT), None);
+
+            let mut changed = Core {
+                state: core.state.clone(),
+                project_key: core.project_key,
+            };
+            assert!(changed.connect(now, FINGERPRINT + 1).is_some());
+
+            let scope = SnapshotScope::All;
+            assert_eq!(core.step(now, Event::InvalidateCatalog { scope }), []);
+            assert!(core.connect(now, FINGERPRINT).is_some());
+        }
+    }
+
+    /// The explicit retry also ends the backoff of a database that is down.
+    #[test]
+    fn an_invalidation_ends_the_backoff_of_a_failed_connection() {
+        let mut core = Core::new();
+        let load = core.connect(START, FINGERPRINT).expect("a load");
+        core.loaded(START, load, Err(CatalogError::Unavailable));
+        core.connection_result(START, FINGERPRINT, Err(connection_failed()));
+        assert_eq!(core.connect(secs(1), FINGERPRINT), None);
+
+        let scope = SnapshotScope::All;
+        core.step(secs(1), Event::InvalidateCatalog { scope });
+        assert!(core.connect(secs(1), FINGERPRINT).is_some());
     }
 
     /// The pools of a connection are dropped [`POOL_IDLE_TIMEOUT`] after its last use, and its
