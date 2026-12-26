@@ -685,11 +685,11 @@ impl Session {
 
     /// Checks whether the database of `uri` is reachable, see [`Effect::Probe`]. That loads its
     /// catalog, or waits while another request does.
-    async fn probe(self: Arc<Self>, uri: Uri) {
+    async fn probe(self: Arc<Self>, probe: usize, uri: Uri) {
         for _ in 0..PROBE_LOADS_MAX {
             let checked = self.check_database(&uri).await;
             if !checked.as_ref().is_ok_and(|checked| checked.loading) {
-                self.send(Event::probed(checked).into());
+                self.send(Event::probed(probe, checked).into());
                 return;
             }
         }
@@ -698,12 +698,12 @@ impl Session {
             uri.as_str()
         );
         let gave_up = Err(WorkspaceError::runtime("the catalog is still loading"));
-        self.send(Event::probed(gave_up).into());
+        self.send(Event::probed(probe, gave_up).into());
     }
 
     /// Looks on the blocking thread pool whether the schema of the database of `uri` changed, see
     /// [`Effect::CheckSchema`].
-    async fn check_schema(self: Arc<Self>, uri: Uri, catalog: u64) {
+    async fn check_schema(self: Arc<Self>, uri: Uri, database: u64) {
         let workspace = Arc::clone(&self.workspace);
         let path = PgLSPath::new(document_path(&uri));
         let params = features::diagnostics::CheckSchemaParams {
@@ -718,7 +718,7 @@ impl Session {
                 error!("Couldn't check the schema: {err}");
                 Default::default()
             });
-        self.send(Event::schema_checked(catalog, checked).into());
+        self.send(Event::schema_checked(database, checked).into());
     }
 
     /// Checks the connection to the database of `uri` on the blocking thread pool, and loads its
@@ -1447,11 +1447,11 @@ impl CoreTask {
             } => {
                 session.spawn(Arc::clone(session).publish(uri, version, diagnostics));
             }
-            Effect::Probe { uri } => {
-                session.spawn(Arc::clone(session).probe(uri));
+            Effect::Probe { probe, uri } => {
+                session.spawn(Arc::clone(session).probe(probe, uri));
             }
-            Effect::CheckSchema { uri, catalog } => {
-                session.spawn(Arc::clone(session).check_schema(uri, catalog));
+            Effect::CheckSchema { uri, database } => {
+                session.spawn(Arc::clone(session).check_schema(uri, database));
             }
             Effect::RefreshEditorFeatures => session.refresh_editor_features(),
         }

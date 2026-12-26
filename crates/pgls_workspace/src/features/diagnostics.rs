@@ -42,6 +42,10 @@ pub struct PullDiagnosticsResult {
     /// [`CheckSchemaResult::catalog`]. `None` without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<u64>,
+    /// Which database the settings of the path use: the same number for the same database, for as
+    /// long as the process lives. `None` without one. Only for callers in the same process.
+    #[serde(skip)]
+    pub database: Option<u64>,
 }
 
 impl PullDiagnosticsResult {
@@ -74,6 +78,7 @@ impl PullDiagnosticsResult {
             without_database: false,
             provisional: false,
             catalog: None,
+            database: None,
         }
     }
 }

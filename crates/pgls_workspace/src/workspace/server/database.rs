@@ -842,6 +842,36 @@ mod tests {
         assert!(is_loading(result));
     }
 
+    /// A cancelled request stops waiting for the catalog that another one loads, so it gives its
+    /// thread back long before the load ends.
+    #[test]
+    fn a_cancelled_request_does_not_wait_for_the_catalog() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let timeout = Duration::from_secs(5);
+        let (hanging, settings) = hanging_database(timeout);
+        let workspace = WorkspaceServer::new();
+        workspace.state.lock().use_database(&settings);
+        std::thread::scope(|scope| {
+            let loading = scope.spawn(|| workspace.catalog(&settings, START));
+            let _connection = wait_for_a_connection(&hanging, timeout);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let waiting = scope.spawn({
+                let cancelled = Arc::clone(&cancelled);
+                || {
+                    crate::cancellation::with_cancellation(cancelled, || {
+                        workspace.catalog(&settings, START)
+                    })
+                }
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!waiting.is_finished(), "it didn't wait");
+            cancelled.store(true, Ordering::Relaxed);
+            assert!(matches!(waiting.join().unwrap(), Some(Err(_))));
+            assert!(!loading.is_finished(), "it waited for the load");
+        });
+    }
+
     /// After a schema change, a request that doesn't wait still waits for the new catalog for a
     /// moment, and then takes the one from before it and says so. It waits once for each change, not
     /// once for each request, and not at all at the first load.
