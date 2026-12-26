@@ -1193,6 +1193,71 @@ fn check_only_loads_the_configuration_files_of_its_paths() {
     }
 }
 
+/// A traversal checks the SQL files of the project that aren't ignored, once each, and skips the
+/// other files silently, also if they are given as arguments.
+#[cfg(unix)]
+#[test]
+fn check_finds_the_sql_files_among_others() {
+    const DROP: &str = "alter table users drop column name;\n";
+    let outside = write_tree(&[("h.sql", DROP), ("i.ts", DROP)]);
+    let root = write_tree(&[
+        (
+            "postgres-language-server.jsonc",
+            r#"{ "db": { "disableConnection": true }, "files": { "ignore": ["ignored", "ignored.sql", "links/ignored_link"] } }"#,
+        ),
+        (
+            "nested/postgres-language-server.jsonc",
+            r#"{ "db": { "disableConnection": true }, "linter": { "rules": { "banDropColumn": "error" } } }"#,
+        ),
+        ("a.sql", DROP),
+        ("b.pg", DROP),
+        ("c.ts", DROP),
+        ("no_extension", DROP),
+        ("ignored.sql", DROP),
+        ("ignored/d.sql", DROP),
+        ("folder.ts/e.sql", DROP),
+        ("nested/f.sql", DROP),
+        ("nested/g.ts", DROP),
+        ("links/.gitkeep", ""),
+    ]);
+    // The temporary folder is behind a symbolic link on macOS. The cycle has to lead back to the
+    // path of the working directory, or the traversal takes it for another folder.
+    let root_path = root.path().canonicalize().unwrap();
+    for (target, link) in [
+        (outside.path().to_path_buf(), "folder"),
+        (root_path.join("folder.ts"), "ignored_link"),
+        (root_path.clone(), "cycle"),
+        (root_path.join("missing.ts"), "broken.ts"),
+    ] {
+        std::os::unix::fs::symlink(target, root_path.join("links").join(link)).unwrap();
+    }
+
+    let (_, output) = check_in(&root_path, &["--reporter", "github"], &[]);
+    let level_of = |path: &Path| {
+        let file = format!("file={},", path.display());
+        output
+            .lines()
+            .filter(|line| line.contains("title=lint/banDropColumn") && line.contains(&file))
+            .map(|line| line.split(' ').next().unwrap())
+            .collect::<Vec<_>>()
+    };
+    for file in ["a.sql", "b.pg", "folder.ts/e.sql"] {
+        let level = level_of(&root_path.join(file));
+        assert_eq!(level, ["::warning"], "{file}: {output}");
+    }
+    assert_eq!(level_of(&root_path.join("nested/f.sql")), ["::error"]);
+    let findings = output.matches("title=lint/banDropColumn").count();
+    assert_eq!(findings, 4, "{output}");
+
+    let (_, output) = check_in(&root_path, &[], &[]);
+    assert!(output.contains("broken.ts"), "{output}");
+
+    let args = ["--reporter", "github", "a.sql", "c.ts", "no_extension"];
+    let (_, output) = check_in(&root_path, &args, &[]);
+    let findings = output.matches("title=lint/banDropColumn").count();
+    assert_eq!(findings, 1, "{output}");
+}
+
 /// A nested configuration file that can't be loaded is reported with its path, its folder uses
 /// the default settings, and the other files are still checked.
 #[test]

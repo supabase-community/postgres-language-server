@@ -445,13 +445,13 @@ impl TraversalContext for TraversalOptions<'_, '_> {
     fn can_handle(&self, pgls_path: &PgLSPath) -> bool {
         let path = pgls_path.as_path();
 
-        let is_valid_file = self.fs.path_is_file(path)
-            && path
-                .extension()
-                .is_some_and(|ext| ext == "sql" || ext == "pg");
-
-        if self.fs.path_is_dir(path) || self.fs.path_is_symlink(path) || is_valid_file {
+        // Each check stats the path, so the one that most paths pass comes first.
+        if (self.can_handle_file_name(path) && self.fs.path_is_file(path))
+            || self.fs.path_is_dir(path)
+            || self.fs.path_is_symlink(path)
+        {
             // handle:
+            // - SQL files
             // - directories
             // - symlinks
             // - unresolved symlinks
@@ -470,12 +470,13 @@ impl TraversalContext for TraversalOptions<'_, '_> {
             return can_handle;
         }
 
-        // bail on fifo and socket files
-        if !is_valid_file {
-            return false;
-        }
+        // bail on other files, and on fifo and socket files
+        false
+    }
 
-        true
+    fn can_handle_file_name(&self, path: &Path) -> bool {
+        path.extension()
+            .is_some_and(|ext| ext == "sql" || ext == "pg")
     }
 
     fn handle_path(&self, path: PgLSPath) {
