@@ -53,7 +53,15 @@ pub(crate) fn text_edits(
         edits = join_edits(edits, edits_max, touch, old, line_index);
         tracing::debug!("Joined {count} edits to {}", edits.len());
     }
+    to_text_edits(edits, line_index, encoding)
+}
 
+/// The LSP TextEdits of `edits`, ranges of the text of `line_index` and their new text.
+fn to_text_edits(
+    edits: Vec<(TextRange, String)>,
+    line_index: &LineIndex,
+    encoding: PositionEncoding,
+) -> Result<Vec<ls_types::TextEdit>> {
     edits
         .into_iter()
         .map(|(changed, mut new_text)| {
@@ -180,7 +188,11 @@ fn join_edits(
             // An edit can reach into the next blocks, whose edit then starts at its end.
             let first_line = block.first().map_or(0, |line| line - line % block_lines);
             let start = line_start(first_line).max(last_end).min(range.start());
-            let end = line_start(first_line + block_lines).max(range.end());
+            let mut end = line_start(first_line + block_lines).max(range.end());
+            // Not between a `\r` and its `\n`, which this edit and the next would both take in.
+            if line_index.splits_crlf(end) {
+                end += TextSize::from(1);
+            }
             last_end = end;
             let before = old.get(usize::from(start)..usize::from(range.start()))?;
             let after = old.get(usize::from(range.end())..usize::from(end))?;
@@ -195,7 +207,7 @@ mod tests {
     use pgls_text_edit::TextEdit;
     use tower_lsp_server::ls_types as lsp;
 
-    use super::{changed_ranges, join_edits, text_edits};
+    use super::{changed_ranges, join_edits, text_edits, to_text_edits};
 
     /// A limit that a formatting has, see `handlers::formatting::edits_max`.
     const EDITS_MAX: usize = 1_000;
@@ -397,8 +409,12 @@ line 7 new";
     /// The edits of neighbouring blocks touch in a file that VS Code would compare for too long.
     #[test]
     fn joined_edits_touch_in_a_long_file() {
-        for (lines, touch) in [(10_000, false), (40_000, true)] {
-            let old = "a  b\n".repeat(lines);
+        for (lines, touch, line) in [
+            (10_000, false, "a  b\n"),
+            (40_000, true, "a  b\n"),
+            (40_000, true, "a  b\r\n"),
+        ] {
+            let old = line.repeat(lines);
             let new = "a b\n".repeat(lines);
             let index = LineIndex::new(&old);
             let diff = TextEdit::from_unicode_words(&old, &new);
@@ -492,8 +508,12 @@ line 7 new";
             range in any::<Option<(prop::sample::Index, prop::sample::Index)>>(),
             utf8 in any::<bool>(),
             edits_max in 1usize..=20,
+            crlf in any::<bool>(),
         )| {
-            let file = psql_file(&parts).text;
+            let mut file = psql_file(&parts).text;
+            if crlf {
+                file = file.replace("\r\n", "\n").replace('\n', "\r\n");
+            }
             let index = LineIndex::new(&file);
             let encoding = if utf8 {
                 PositionEncoding::Utf8
@@ -519,12 +539,10 @@ line 7 new";
             prop_assert_eq!(applied.as_deref(), Some(&formatted[..]), "{:?}", file);
             for touch in [false, true] {
                 let edits = changed_ranges(&diff, &file, &index).unwrap();
-                let edits: Vec<RangeEdit> = join_edits(edits, edits_max, touch, &file, &index)
-                    .into_iter()
-                    .map(|(range, text)| RangeEdit::new(range, text))
-                    .collect();
+                let edits = join_edits(edits, edits_max, touch, &file, &index);
                 prop_assert!(edits.len() <= edits_max);
-                let applied = RangeEdit::apply_all(&file, 0u32.into(), &edits);
+                let edits = to_text_edits(edits, &index, encoding).unwrap();
+                let applied = apply(&file, &index, encoding, edits);
                 prop_assert_eq!(applied.as_deref(), Some(&formatted[..]), "{:?}", file);
             }
         });
