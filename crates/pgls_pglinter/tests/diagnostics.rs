@@ -13,12 +13,13 @@
 )]
 #![cfg(target_os = "linux")]
 
-use pgls_analyse::AnalysisFilter;
+use pgls_analyse::{AnalysisFilter, RuleFilter};
 use pgls_catalog::Snapshot;
 use pgls_console::fmt::{Formatter, HTML};
 use pgls_diagnostics::{Diagnostic, LogCategory, Visit};
-use pgls_pglinter::{PglinterParams, run_pglinter};
+use pgls_pglinter::{PglinterDiagnostic, PglinterParams, run_pglinter};
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use std::fmt::Write;
 use std::io;
 
@@ -223,4 +224,138 @@ async fn multiple_issues(test_db: PgPool) {
     }
     .test()
     .await;
+}
+
+/// A table that violates B001.
+const SETUP: &str = "
+    create extension if not exists pglinter;
+    create table public.no_pk (name text);
+";
+
+/// Replaces pglinter.get_violations() with one that fails.
+const FAILING_VIOLATIONS: &str = "
+    alter extension pglinter drop function pglinter.get_violations();
+    drop function pglinter.get_violations();
+    create function pglinter.get_violations()
+    returns table (rule_code text, classid int, objid int, objsubid int, message text)
+    language plpgsql as $$ begin raise exception 'no violations today'; end $$;
+";
+
+/// A pool that may open more connections than a run needs, as that of the workspace.
+fn client(test_db: &PgPool) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(4)
+        .connect_lazy_with(test_db.connect_options().as_ref().clone())
+}
+
+/// Runs `setup`, and then the rule B001 on the connections of `pool`.
+async fn run_b001(
+    test_db: &PgPool,
+    pool: &PgPool,
+    setup: &'static str,
+) -> Result<Vec<PglinterDiagnostic>, sqlx::Error> {
+    sqlx::raw_sql(setup).execute(test_db).await.unwrap();
+    let snapshot = Snapshot::load(test_db).await.unwrap();
+    run_pglinter(
+        PglinterParams {
+            conn: pool,
+            snapshot: &snapshot,
+        },
+        &AnalysisFilter::from_enabled_rules(&[RuleFilter::Rule(
+            "base",
+            "howManyTableWithoutPrimaryKey",
+        )]),
+    )
+    .await
+}
+
+fn categories(diagnostics: &[PglinterDiagnostic]) -> Vec<&str> {
+    diagnostics.iter().map(|d| d.category.name()).collect()
+}
+
+/// Opening a second connection takes longer than all the queries, and small databases have few.
+#[pgls_test_utils::db_test]
+async fn a_run_uses_one_connection(test_db: PgPool) {
+    sqlx::raw_sql(SETUP).execute(&test_db).await.unwrap();
+    let pool = client(&test_db);
+    let diagnostics = run_b001(&test_db, &pool, "").await.unwrap();
+    assert_eq!(
+        categories(&diagnostics),
+        ["pglinter/base/howManyTableWithoutPrimaryKey"]
+    );
+    assert_eq!(pool.size(), 1);
+    pool.close().await;
+}
+
+/// pglinter has the table with the messages since v1.1.0. Without it, ours are used. The installed
+/// version reads the table in get_violations() too, so the test replaces the function.
+#[pgls_test_utils::db_test]
+async fn reports_violations_without_rule_messages(test_db: PgPool) {
+    sqlx::raw_sql(SETUP).execute(&test_db).await.unwrap();
+    let with_messages = run_b001(&test_db, &test_db, "").await.unwrap();
+    let without_messages = run_b001(
+        &test_db,
+        &test_db,
+        "alter table pglinter.rule_messages rename to not_rule_messages;
+        alter extension pglinter drop function pglinter.get_violations();
+        drop function pglinter.get_violations();
+        create function pglinter.get_violations()
+        returns table (rule_code text, classid int, objid int, objsubid int)
+        language sql as $$
+            select 'B001', 'pg_class'::regclass::oid::int, 'public.no_pk'::regclass::oid::int, 0
+        $$;",
+    )
+    .await
+    .unwrap();
+    assert_eq!(categories(&with_messages), categories(&without_messages));
+    assert_eq!(with_messages[0].db_object, without_messages[0].db_object);
+    assert_ne!(with_messages[0].message, without_messages[0].message);
+}
+
+/// If the extension disables every rule of the configuration, the violations aren't queried.
+#[pgls_test_utils::db_test]
+async fn reports_disabled_rules_without_querying_violations(test_db: PgPool) {
+    sqlx::raw_sql(SETUP).execute(&test_db).await.unwrap();
+    sqlx::raw_sql(FAILING_VIOLATIONS)
+        .execute(&test_db)
+        .await
+        .unwrap();
+    let diagnostics = run_b001(&test_db, &test_db, "select pglinter.disable_rule('B001')")
+        .await
+        .unwrap();
+    assert_eq!(
+        diagnostics,
+        [PglinterDiagnostic::rule_disabled_in_extension("B001")]
+    );
+}
+
+#[pgls_test_utils::db_test]
+async fn reports_a_missing_extension_without_connecting(test_db: PgPool) {
+    let pool = client(&test_db);
+    let diagnostics = run_b001(&test_db, &pool, "drop extension if exists pglinter")
+        .await
+        .unwrap();
+    assert_eq!(diagnostics, [PglinterDiagnostic::extension_not_installed()]);
+    assert_eq!(pool.size(), 0);
+}
+
+/// The violations fail after the messages of the same round trip arrived. The run fails too, and
+/// leaves a connection that works.
+#[pgls_test_utils::db_test]
+async fn a_failing_query_fails_the_run(test_db: PgPool) {
+    sqlx::raw_sql(SETUP).execute(&test_db).await.unwrap();
+    let pool = client(&test_db);
+    let error = run_b001(&test_db, &pool, FAILING_VIOLATIONS)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no violations today"), "{error}");
+
+    let mut connection = pool.acquire().await.unwrap();
+    let one: i32 = sqlx::query_scalar("select 1")
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+    assert_eq!(one, 1);
+    drop(connection);
+    pool.close().await;
 }

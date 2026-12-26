@@ -2346,6 +2346,7 @@ dependencies = [
 name = "pgls_pglinter"
 version = "0.0.0"
 dependencies = [
+ "futures-util",
  "insta",
  "pgls_analyse",
  "pgls_catalog",
