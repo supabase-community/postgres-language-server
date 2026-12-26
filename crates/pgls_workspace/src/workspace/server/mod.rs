@@ -1562,6 +1562,7 @@ impl Workspace for WorkspaceServer {
             version: Some(doc.version()),
             without_database: settings.db.enable_connection && !analysis.with_database(),
             provisional: analysis.is_provisional(),
+            #[cfg(feature = "db")]
             database: ConnectionKey::id(&settings.db),
             ..PullDiagnosticsResult::limited(diagnostics, params.max_diagnostics)
         })

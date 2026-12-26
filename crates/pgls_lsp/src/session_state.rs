@@ -1102,7 +1102,7 @@ mod tests {
                     diagnostics: Some(Vec::new()),
                     without_database: false,
                     provisional: false,
-                    database: None,
+                    ..Found::default()
                 },
             },
         )
@@ -1158,7 +1158,7 @@ mod tests {
                 diagnostics: Some(Vec::new()),
                 without_database: false,
                 provisional: false,
-                database: None,
+                ..Found::default()
             },
         };
         step_at(&mut state, took, finished);
@@ -1208,7 +1208,7 @@ mod tests {
                 diagnostics: Some(Vec::new()),
                 without_database: false,
                 provisional: false,
-                database: None,
+                ..Found::default()
             },
         };
         step_at(&mut state, Duration::from_millis(400), finished);
@@ -1220,7 +1220,7 @@ mod tests {
                 diagnostics: None,
                 without_database: false,
                 provisional: false,
-                database: None,
+                ..Found::default()
             },
         };
         step_at(&mut state, Duration::from_millis(1001), stopped);
@@ -1251,7 +1251,7 @@ mod tests {
                 diagnostics: Some(Vec::new()),
                 without_database: false,
                 provisional: false,
-                database: None,
+                ..Found::default()
             },
         };
         assert_eq!(sent(&step_at(&mut state, ms(5), finished)), [Some(0)]);
@@ -1403,7 +1403,7 @@ mod tests {
                 diagnostics: None,
                 without_database: false,
                 provisional: false,
-                database: None,
+                ..Found::default()
             },
         };
         assert!(sent(&step(&mut state, failed)).is_empty());
@@ -1672,7 +1672,7 @@ mod tests {
                 diagnostics: Some(Vec::new()),
                 without_database: true,
                 provisional: false,
-                database: None,
+                ..Found::default()
             },
         };
         let probes = step(&mut state, analysed);
@@ -1855,7 +1855,7 @@ mod tests {
             diagnostics: Some(Vec::new()),
             without_database,
             provisional,
-            database: None,
+            ..Found::default()
         };
         step(state, Event::Analysed { slot, run, found })
     }
@@ -2016,7 +2016,7 @@ mod tests {
                             diagnostics: Some(Vec::new()),
                             without_database: analyse.uri == down,
                             provisional: false,
-                            database: None,
+                            ..Found::default()
                         },
                     }
                 }
@@ -2100,7 +2100,7 @@ mod tests {
                                     diagnostics: Some(Vec::new()),
                                     without_database: analyse.uri == down && !back,
                                     provisional: false,
-                                    database: None,
+                                    ..Found::default()
                                 },
                             }
                         }
@@ -2198,7 +2198,7 @@ mod tests {
                 diagnostics: Some(Vec::new()),
                 without_database: true,
                 provisional: false,
-                database: None,
+                ..Found::default()
             },
         };
         step(&mut state, without);
