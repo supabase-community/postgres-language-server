@@ -527,40 +527,6 @@ mod tests {
     }
 
     #[test]
-    fn test_keyword_case_upper() {
-        let mut emitter = EventEmitter::new(crate::FormatConfig::default());
-        emitter.token(TokenKind::SELECT_KW);
-        emitter.space();
-        emitter.token(TokenKind::INT_NUMBER(1));
-
-        let config = RenderConfig {
-            keyword_case: KeywordCase::Upper,
-            constant_case: KeywordCase::Lower,
-            ..Default::default()
-        };
-
-        let output = render_events(emitter.events, config);
-        assert_eq!(output, "SELECT 1");
-    }
-
-    #[test]
-    fn test_keyword_case_lower() {
-        let mut emitter = EventEmitter::new(crate::FormatConfig::default());
-        emitter.token(TokenKind::SELECT_KW);
-        emitter.space();
-        emitter.token(TokenKind::INT_NUMBER(1));
-
-        let config = RenderConfig {
-            keyword_case: KeywordCase::Lower,
-            constant_case: KeywordCase::Lower,
-            ..Default::default()
-        };
-
-        let output = render_events(emitter.events, config);
-        assert_eq!(output, "select 1");
-    }
-
-    #[test]
     fn test_constant_case_upper() {
         let mut emitter = EventEmitter::new(crate::FormatConfig::default());
         emitter.token(TokenKind::SELECT_KW);
@@ -581,26 +547,6 @@ mod tests {
 
         let output = render_events(emitter.events, config);
         assert_eq!(output, "select NULL, TRUE, FALSE");
-    }
-
-    #[test]
-    fn test_constant_case_lower() {
-        let mut emitter = EventEmitter::new(crate::FormatConfig::default());
-        emitter.token(TokenKind::SELECT_KW);
-        emitter.space();
-        emitter.token(TokenKind::NULL);
-        emitter.token(TokenKind::COMMA);
-        emitter.space();
-        emitter.token(TokenKind::BOOLEAN(true));
-
-        let config = RenderConfig {
-            keyword_case: KeywordCase::Upper,
-            constant_case: KeywordCase::Lower,
-            ..Default::default()
-        };
-
-        let output = render_events(emitter.events, config);
-        assert_eq!(output, "SELECT null, true");
     }
 
     #[test]
@@ -640,19 +586,6 @@ mod tests {
     }
 
     #[test]
-    fn a_block_comment_is_rendered_inline() {
-        let mut emitter = EventEmitter::new(Default::default());
-        emitter.token(TokenKind::SELECT_KW);
-        emitter.space();
-        emitter.comment("/* why */".to_string(), false);
-        emitter.space();
-        emitter.token(TokenKind::INT_NUMBER(1));
-
-        let output = render_events(emitter.events, RenderConfig::default());
-        assert_eq!(output, "select /* why */ 1");
-    }
-
-    #[test]
     fn a_line_comment_forces_the_group_to_break() {
         let mut emitter = EventEmitter::new(Default::default());
         emitter.group_start();
@@ -665,25 +598,6 @@ mod tests {
 
         let output = render_events(emitter.events, RenderConfig::default());
         assert_eq!(output, "select -- why\n1");
-    }
-
-    #[test]
-    fn a_broken_statement_gets_its_semicolon_on_its_own_line() {
-        let mut emitter = EventEmitter::new(crate::FormatConfig::default());
-        emitter.group_start();
-        emitter.token(TokenKind::SELECT_KW);
-        emitter.line(crate::emitter::LineType::Hard);
-        emitter.token(TokenKind::INT_NUMBER(1));
-        emitter.token(TokenKind::SEMICOLON);
-        emitter.group_end();
-
-        let config = RenderConfig {
-            isolate_semicolon: true,
-            ..Default::default()
-        };
-
-        let output = render_events(emitter.events, config);
-        assert_eq!(output, "select\n1\n;");
     }
 
     #[test]

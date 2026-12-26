@@ -411,9 +411,13 @@ export interface PullDatabaseDiagnosticsParams {
 }
 export interface CheckDatabaseConnectionParams {
   /**
-   * The file whose database is checked: the one of the settings that apply to it. Without a path, the databases of the root settings and of every nested configuration file are.
+   * The file whose database is checked: the one of the settings that apply to it. Without a path and `paths`, the databases of the root settings and of every nested configuration file are.
    */
   path?: PgLSPath;
+  /**
+   * More files whose databases are checked, each database once. An empty list adds none. With more than 10,000 paths, every database of the project is checked.
+   */
+  paths?: PgLSPath[];
   /**
    * The project whose databases are checked.
    */

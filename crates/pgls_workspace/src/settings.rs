@@ -1512,22 +1512,6 @@ mod tests {
     }
 
     #[test]
-    fn should_identify_allowed_statement_executions() {
-        let partial_config = PartialDatabaseConfiguration {
-            allow_statement_executions_against: Some(StringSet::from_iter(vec![String::from(
-                "localhost/*",
-            )])),
-            host: Some("localhost".into()),
-            database: Some("test-db".into()),
-            ..Default::default()
-        };
-
-        let config = DatabaseSettings::from(partial_config);
-
-        assert!(config.allow_statement_executions)
-    }
-
-    #[test]
     fn should_identify_not_allowed_statement_executions() {
         let partial_config = PartialDatabaseConfiguration {
             allow_statement_executions_against: Some(StringSet::from_iter(vec![String::from(

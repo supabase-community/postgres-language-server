@@ -11,6 +11,7 @@ use pgls_fs::PgLSPath;
 use pgls_workspace::features::code_actions::{FixFileMode, FixFileParams};
 use pgls_workspace::features::format::PullFileFormattingParams;
 use pgls_workspace::workspace::{FileGuard, OpenFileParams};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub(crate) fn process(
@@ -30,6 +31,15 @@ pub(crate) fn process(
     Ok(Report::new(diagnostics, start.elapsed(), 0, None))
 }
 
+/// The path of `--stdin-file-path` as the check opens it. The settings of the project apply to
+/// absolute paths, like those of the traversal.
+pub(crate) fn absolute_stdin_path(session: &CliSession, path: &Path) -> PathBuf {
+    session
+        .fs()
+        .working_directory()
+        .map_or_else(|| path.to_path_buf(), |cwd| cwd.join(path))
+}
+
 /// Checks the content read from stdin and prints it to stdout, with the fixes applied with
 /// `--fix`. Returns the diagnostics, which it prints to stderr.
 fn check(
@@ -40,12 +50,7 @@ fn check(
     only: Vec<RuleSelector>,
     skip: Vec<RuleSelector>,
 ) -> Result<Vec<Error>, CliDiagnostic> {
-    // The settings of the project apply to absolute paths, like those of the traversal.
-    let path = session
-        .fs()
-        .working_directory()
-        .map_or_else(|| payload.path.clone(), |cwd| cwd.join(&payload.path));
-    let pgls_path = PgLSPath::new(&path);
+    let pgls_path = PgLSPath::new(absolute_stdin_path(session, &payload.path));
     let project_key = session.project_key();
     let workspace = session.workspace();
 

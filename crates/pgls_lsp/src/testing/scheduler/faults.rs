@@ -574,7 +574,11 @@ impl Workspaces {
         let project_key = Self::project_key(live, fallback, uri);
         let path = Some(PgLSPath::new(document_path(uri)));
         Event::probed(
-            live.check_database_connection(CheckDatabaseConnectionParams { project_key, path }),
+            live.check_database_connection(CheckDatabaseConnectionParams {
+                project_key,
+                path,
+                paths: None,
+            }),
         )
     }
 

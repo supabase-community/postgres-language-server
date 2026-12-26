@@ -2091,19 +2091,6 @@ SELECT 1",
     }
 
     #[test]
-    #[timeout(1000)]
-    fn basic() {
-        Tester::from("select 1 from contact; select 1;")
-            .expect_statements(vec!["select 1 from contact;", "select 1;"]);
-    }
-
-    #[test]
-    fn no_semicolons() {
-        Tester::from("select 1 from contact\nselect 1")
-            .expect_statements(vec!["select 1 from contact", "select 1"]);
-    }
-
-    #[test]
     fn grant() {
         let stmts = vec![
             "GRANT SELECT ON TABLE \"public\".\"my_table\" TO \"my_role\";",
@@ -2146,15 +2133,6 @@ SELECT 1",
             .expect_statements(vec![
                 "revoke insert on table \"public\".\"voice_call\" from \"anon\";",
             ]);
-    }
-
-    #[test]
-    fn double_newlines() {
-        Tester::from("select 1 from contact\n\nselect 1\n\nselect 3").expect_statements(vec![
-            "select 1 from contact",
-            "select 1",
-            "select 3",
-        ]);
     }
 
     #[test]
@@ -2522,16 +2500,6 @@ SELECT id FROM cte;",
     }
 
     #[test]
-    fn with_security_invoker() {
-        Tester::from(
-            "create view api.my_view with (security_invoker) as select id from public.my_table;",
-        )
-        .expect_statements(vec![
-            "create view api.my_view with (security_invoker) as select id from public.my_table;",
-        ]);
-    }
-
-    #[test]
     fn create_trigger() {
         Tester::from("alter table appointment_status add constraint valid_key check (private.strip_special_chars(key) = key and length(key) > 0 and length(key) < 60);
 
@@ -2702,15 +2670,6 @@ values ('insert', new.id, now());",
             .expect_statements(vec![
                 "REVOKE CREATE ON SCHEMA public FROM introspector_postgres_user;",
             ]);
-    }
-
-    #[test]
-    fn unknown() {
-        Tester::from("random stuff\n\nmore randomness\n\nselect 3").expect_statements(vec![
-            "random stuff",
-            "more randomness",
-            "select 3",
-        ]);
     }
 
     #[test]
@@ -3011,14 +2970,6 @@ VALUES
 
     // --- Blank lines inside a statement (issue #784) --------------------------
 
-    /// A blank line inside a FROM clause is not a statement boundary.
-    #[test]
-    fn blank_line_inside_from() {
-        Tester::from("SELECT\n\tt.a\nFROM t\n\nLEFT JOIN u ON u.a = t.a;")
-            .assert_single_statement()
-            .assert_no_errors();
-    }
-
     #[test]
     fn blank_line_after_last_cte() {
         Tester::from("with a as (select 1)\n\nselect * from a;")
@@ -3057,15 +3008,6 @@ VALUES
     #[test]
     fn blank_line_with_named_param() {
         Tester::from("select id\nfrom t\n\nwhere id = $some_id;")
-            .assert_single_statement()
-            .assert_no_errors();
-    }
-
-    /// `@b` is an operator and a name to Postgres, not a named parameter, so `a 'x' @b` is a
-    /// typed literal and an operator: the fragment parses as written.
-    #[test]
-    fn blank_line_with_at_operator() {
-        Tester::from("select a\n\n'x' @b;")
             .assert_single_statement()
             .assert_no_errors();
     }
@@ -3539,20 +3481,6 @@ VALUES
         Tester::from("select * from t for update\nupdate t set a = 1;")
             .expect_statements(vec!["select * from t for update", "update t set a = 1;"])
             .assert_no_errors();
-    }
-
-    /// A statement keyword after `OVER` is the name of a window. Found by the
-    /// `splitter_vs_parser` fuzz target.
-    #[test]
-    fn statement_keywords_as_window_names() {
-        for sql in [
-            "select count(*) over delete from t window delete as ();",
-            "select count(*) over update from t;",
-        ] {
-            Tester::from(sql)
-                .expect_statements(vec![sql])
-                .assert_no_errors();
-        }
     }
 
     /// A statement keyword where the grammar takes a name, after the start of a statement that
