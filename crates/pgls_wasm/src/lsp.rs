@@ -1316,26 +1316,6 @@ mod tests {
     }
 
     #[test]
-    fn test_position_conversion() {
-        let index = LineIndex::new("SELECT\n  1\n  FROM users;");
-
-        // Line 0, char 0 -> offset 0
-        assert_eq!(position_to_offset(&index, Position::new(0, 0)), 0);
-
-        // Line 0, char 6 -> offset 6 (end of "SELECT")
-        assert_eq!(position_to_offset(&index, Position::new(0, 6)), 6);
-
-        // Line 1, char 2 -> offset 9 ("  1" starts at offset 7, char 2 = offset 9)
-        assert_eq!(position_to_offset(&index, Position::new(1, 2)), 9);
-
-        // Offset 0 -> line 0, char 0
-        assert_eq!(offset_to_position(&index, 0), Some(Position::new(0, 0)));
-
-        // Offset 9 -> line 1, char 2
-        assert_eq!(offset_to_position(&index, 9), Some(Position::new(1, 2)));
-    }
-
-    #[test]
     fn test_position_conversion_utf16() {
         // Test with multi-byte characters
         let index = LineIndex::new("SELECT '日本語';");

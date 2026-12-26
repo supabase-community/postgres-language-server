@@ -1130,6 +1130,16 @@ fn check_says_how_many_diagnostics_are_not_shown() {
 /// Runs `check` in `cwd` without the connection settings of the environment but with `envs`.
 /// Returns whether it succeeded and its output.
 fn check_in(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> (bool, String) {
+    check_in_with_stdin(cwd, args, envs, "")
+}
+
+/// Like [`check_in`], with `stdin` piped to the command.
+fn check_in_with_stdin(
+    cwd: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    stdin: &str,
+) -> (bool, String) {
     let mut cmd = cargo_bin_cmd!("postgres-language-server");
     for var in [
         "DATABASE_URL",
@@ -1147,6 +1157,7 @@ fn check_in(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> (bool, String) 
         .current_dir(cwd)
         .args(["check", "--log-level", "none"])
         .args(args)
+        .write_stdin(stdin)
         .output()
         .expect("failed to run CLI");
     (
@@ -1523,6 +1534,164 @@ fn check_reports_every_unreachable_database_at_once() {
         elapsed < std::time::Duration::from_secs(5),
         "the connection checks ran one after the other: {elapsed:?}"
     );
+}
+
+/// A server that rejects every login like Postgres does, which isn't retried, and counts the
+/// connections.
+struct BrokenDatabase {
+    port: u16,
+    connections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl BrokenDatabase {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = std::sync::Arc::<std::sync::atomic::AtomicUsize>::default();
+        let counter = std::sync::Arc::clone(&connections);
+        // Ends with the process of the test.
+        std::thread::spawn(move || {
+            for connection in listener.incoming() {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // A connection that only probes the port sends no startup message.
+                let _ = connection.and_then(reject_login);
+            }
+        });
+        Self { port, connections }
+    }
+
+    fn config(&self) -> String {
+        format!(
+            r#"{{ "db": {{ "connectionString": "postgres://postgres:postgres@127.0.0.1:{}/postgres?sslmode=disable" }} }}"#,
+            self.port
+        )
+    }
+
+    /// How many connections there were since the last call.
+    fn take_connections(&self) -> usize {
+        // The server handles one connection after the other, so once it closes this one, it has
+        // counted those before it.
+        let mut last = std::net::TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        last.shutdown(std::net::Shutdown::Write).unwrap();
+        std::io::Read::read_to_end(&mut last, &mut Vec::new()).unwrap();
+        self.connections
+            .swap(0, std::sync::atomic::Ordering::SeqCst)
+            - 1
+    }
+
+    /// Whether `output` reports that this database can't be used.
+    fn is_reported(&self, output: &str) -> bool {
+        output.contains(&format!("127.0.0.1:{}/", self.port))
+    }
+}
+
+/// Answers the startup message with an error, as Postgres does for an unknown database.
+fn reject_login(mut connection: std::net::TcpStream) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+
+    let mut startup = [0; 1024];
+    if connection.read(&mut startup)? == 0 {
+        return Ok(());
+    }
+    let fields = b"SFATAL\0VFATAL\0C3D000\0Mthe database is down\0\0";
+    let length = u32::try_from(fields.len() + 4).unwrap();
+    connection.write_all(b"E")?;
+    connection.write_all(&length.to_be_bytes())?;
+    connection.write_all(fields)
+}
+
+/// `check` only connects to the databases that the checked files use, so the one of the root
+/// configuration can be down if every file has another one.
+#[cfg(target_os = "linux")]
+#[pgls_test_utils::db_test]
+async fn check_only_connects_to_the_databases_of_its_files(test_db: PgPool) {
+    let down = BrokenDatabase::start();
+    let reachable = format!(
+        r#"{{ "db": {{ "connectionString": "{}" }} }}"#,
+        get_database_url(&test_db)
+    );
+    let repo = git_repo(&[
+        ("postgres-language-server.jsonc", &down.config()),
+        ("db1/postgres-language-server.jsonc", &reachable),
+        ("db1/a.sql", "select 1;\n"),
+        ("db1/sub/b.sql", "select 1;\n"),
+        ("empty/notes.txt", "notes\n"),
+    ]);
+    let passes = |args: &[&str]| {
+        let (success, output) = check_in_with_stdin(repo.path(), args, &[], "select 1;\n");
+        assert!(success, "{args:?}: {output}");
+        assert_eq!(down.take_connections(), 0, "{args:?}: {output}");
+    };
+    let fails = |args: &[&str]| {
+        let (success, output) = check_in_with_stdin(repo.path(), args, &[], "select 1;\n");
+        assert!(!success, "{args:?}: {output}");
+        assert!(output.contains("database/connection"), "{args:?}: {output}");
+        assert!(down.is_reported(&output), "{args:?}: {output}");
+        assert!(down.take_connections() > 0, "{args:?}: {output}");
+    };
+
+    passes(&[]);
+    passes(&["."]);
+    passes(&["db1/a.sql"]);
+    passes(&["--stdin-file-path", "db1/new.sql"]);
+    fails(&["--stdin-file-path", "new.sql"]);
+    // Without a file to check, every database is.
+    fails(&["empty"]);
+
+    std::fs::write(repo.path().join("db1/a.sql"), "select 2;\n").unwrap();
+    git(repo.path(), &["add", "--all"]);
+    passes(&["--staged"]);
+
+    // A file that uses the database of the root configuration, next to those that don't.
+    std::fs::write(repo.path().join("root.sql"), "select 1;\n").unwrap();
+    git(repo.path(), &["add", "--all"]);
+    fails(&["--staged"]);
+    fails(&[]);
+    fails(&["db1", "root.sql"]);
+    passes(&["db1"]);
+}
+
+/// `check` tests a database that several folders use once, and reports it once.
+#[test]
+fn check_tests_a_database_that_several_folders_use_once() {
+    let (root_down, shared) = (BrokenDatabase::start(), BrokenDatabase::start());
+    let root = write_tree(&[
+        ("postgres-language-server.jsonc", &root_down.config()),
+        ("db1/postgres-language-server.jsonc", &shared.config()),
+        ("db2/postgres-language-server.jsonc", &shared.config()),
+        ("db1/a.sql", "select 1;\n"),
+        ("db2/a.sql", "select 1;\n"),
+    ]);
+    let (success, output) = check_in(root.path(), &[], &[]);
+    assert!(!success, "{output}");
+    assert_eq!(root_down.take_connections(), 0, "{output}");
+    assert!(!root_down.is_reported(&output), "{output}");
+    // Each test that fails has its own message, which names the folders that it is for.
+    let errors: Vec<_> = output
+        .lines()
+        .filter(|line| line.contains("Could not connect to"))
+        .collect();
+    assert_eq!(errors.len(), 1, "{output}");
+    for folder in ["db1", "db2"] {
+        let folder = root.path().join(folder).display().to_string();
+        assert!(errors[0].contains(&folder), "{output}");
+    }
+}
+
+/// Without a file to check, `check` reports the databases of the root and the nested configuration
+/// files.
+#[test]
+fn check_without_files_connects_to_every_database() {
+    let (root_down, nested_down) = (BrokenDatabase::start(), BrokenDatabase::start());
+    let root = write_tree(&[
+        ("postgres-language-server.jsonc", &root_down.config()),
+        ("db1/postgres-language-server.jsonc", &nested_down.config()),
+        ("db1/notes.txt", "notes\n"),
+    ]);
+    let (success, output) = check_in(root.path(), &["."], &[]);
+    assert!(!success, "{output}");
+    assert!(root_down.is_reported(&output), "{output}");
+    assert!(nested_down.is_reported(&output), "{output}");
 }
 
 /// Without `vcs.enabled`, `.gitignore` doesn't hide nested configuration files, like it doesn't

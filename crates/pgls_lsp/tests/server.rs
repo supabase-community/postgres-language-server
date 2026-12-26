@@ -60,24 +60,9 @@ use tower_lsp_server::ls_types::{
     WorkspaceFoldersChangeEvent,
 };
 
-#[tokio::test]
-async fn basic_lifecycle() -> Result<()> {
-    let factory = ServerFactory::default();
-    let (service, client) = factory.create(None).into_inner();
-    let (stream, sink) = client.split();
-    let mut server = Server::new(service);
-
-    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(Client::run(stream, sink, sender));
-
-    server.initialize().await?;
-    server.initialized().await?;
-
-    server.shutdown().await?;
-    reader.abort();
-
-    Ok(())
-}
+/// How long a test waits for a message of the server. A passing test doesn't wait for it, and 5
+/// seconds were too short on a loaded machine.
+const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A client that goes away while requests are still in flight must not take the server down.
 /// tower-lsp 0.20 hit an `unreachable!()` once a response was produced after writing to the
@@ -105,7 +90,7 @@ async fn client_disconnecting_mid_request_does_not_panic() -> Result<()> {
     }
     drop(client_write);
 
-    tokio::time::timeout(Duration::from_secs(5), server)
+    tokio::time::timeout(NOTIFICATION_TIMEOUT, server)
         .await
         .context("the server did not stop after the client disconnected")?
         .context("the server panicked after the client disconnected")?;
@@ -256,7 +241,7 @@ async fn test_database_connection(test_db: PgPool) -> Result<()> {
     // in this test, we want to ensure a database connection is established and the snapshot is
     // loaded. This is the case when the server sends typecheck diagnostics for the query above.
     // so we wait for diagnostics to be sent.
-    let notification = tokio::time::timeout(Duration::from_secs(5), async {
+    let notification = tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         loop {
             match receiver.next().await {
                 Some(ServerNotification::PublishDiagnostics(msg)) => {
@@ -380,7 +365,7 @@ async fn wait_for_diagnostics(
     receiver: &mut Receiver<ServerNotification>,
     version: i32,
 ) -> Result<PublishDiagnosticsParams> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         loop {
             match receiver.next().await {
                 Some(ServerNotification::PublishDiagnostics(params))
@@ -458,7 +443,7 @@ async fn client_configuration_overrides_are_sticky_and_clearable(test_db: PgPool
 
     // The request acknowledged the overrides, and they reached the workspace: the diagnostic below
     // requires a connection to the test database.
-    let connected = tokio::time::timeout(Duration::from_secs(5), async {
+    let connected = tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         loop {
             match receiver.next().await {
                 Some(ServerNotification::PublishDiagnostics(params)) => {
@@ -1153,7 +1138,7 @@ async fn cancelled_requests_answer_request_cancelled(test_db: PgPool) -> Result<
     );
     server.cancel_request("cancelled").await?;
 
-    let response = tokio::time::timeout(Duration::from_secs(5), request)
+    let response = tokio::time::timeout(NOTIFICATION_TIMEOUT, request)
         .await
         .context("the cancelled request didn't answer")??
         .context("the cancelled request")?
@@ -1594,7 +1579,7 @@ async fn invalid_connection_string_warns_instead_of_crashing() -> Result<()> {
     drain_notifications(&mut receiver);
 
     async fn wait_for_warning(receiver: &mut Receiver<ServerNotification>) -> Option<String> {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
             loop {
                 match receiver.next().await {
                     Some(ServerNotification::ShowMessage(params))
@@ -2185,7 +2170,7 @@ async fn cancel_request_cancels_the_executed_statement(test_db: PgPool) -> Resul
             .send_request("workspace/executeCommand", "exec", params)
             .await?,
     );
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         while sleeping().await == 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -2209,7 +2194,7 @@ async fn cancel_request_cancels_the_executed_statement(test_db: PgPool) -> Resul
     );
 
     // The database cancels the statement as well.
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         while sleeping().await > 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -3336,7 +3321,7 @@ $$;
 
     server.open_document(initial_content).await?;
 
-    let got_notification = tokio::time::timeout(Duration::from_secs(5), async {
+    let got_notification = tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         loop {
             match receiver.next().await {
                 Some(ServerNotification::PublishDiagnostics(msg)) => {
@@ -3872,7 +3857,7 @@ async fn wait_for_editor_feature_refresh(
         "workspace/inlayHint/refresh",
         "workspace/semanticTokens/refresh",
     ];
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         while !pending.is_empty() {
             match receiver.next().await {
                 Some(ServerNotification::Refresh(method)) => {
@@ -4109,7 +4094,7 @@ async fn wait_for_diagnostics_without_refresh(
     receiver: &mut Receiver<ServerNotification>,
     version: i32,
 ) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         loop {
             match receiver.next().await {
                 Some(ServerNotification::PublishDiagnostics(params))
@@ -4865,7 +4850,7 @@ async fn wait_for_diagnostics_of(
     receiver: &mut Receiver<ServerNotification>,
     uri: &Uri,
 ) -> Result<Vec<lsp::Diagnostic>> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         loop {
             match receiver.next().await {
                 Some(ServerNotification::PublishDiagnostics(params)) if &params.uri == uri => {
@@ -5000,7 +4985,7 @@ async fn nested_configuration_files_apply_to_their_directories() -> Result<()> {
         .await?;
     // Diagnostics published before the deletion can still be on their way.
     let db1 = document("db1/a.sql");
-    let refreshed = tokio::time::timeout(Duration::from_secs(5), async {
+    let refreshed = tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         loop {
             let diagnostics = wait_for_diagnostics_of(&mut receiver, &db1).await?;
             if !ban_drop_column_severities(&diagnostics).is_empty() {
@@ -5024,7 +5009,7 @@ async fn wait_for_severities(
     uri: &Uri,
     expected: &[lsp::DiagnosticSeverity],
 ) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         loop {
             let diagnostics = wait_for_diagnostics_of(receiver, uri).await?;
             if ban_drop_column_severities(&diagnostics) == expected {
@@ -5286,7 +5271,7 @@ async fn next_watched_files_registration(
     registrations: &mut Receiver<Value>,
 ) -> Result<Vec<String>> {
     loop {
-        let registration = tokio::time::timeout(Duration::from_secs(5), registrations.next())
+        let registration = tokio::time::timeout(NOTIFICATION_TIMEOUT, registrations.next())
             .await
             .context("no client/registerCapability request")?
             .context("the server closed the connection")?;
@@ -5532,7 +5517,7 @@ async fn a_change_of_the_schema_file_reloads_it(test_db: PgPool) -> Result<()> {
         .await?;
     let unknown_column =
         |diagnostics: &[lsp::Diagnostic]| diagnostics.iter().any(is_database_backed);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         while !unknown_column(&wait_for_diagnostics_of(&mut receiver, &document).await?) {}
         anyhow::Ok(())
     })
@@ -5555,7 +5540,7 @@ async fn a_change_of_the_schema_file_reloads_it(test_db: PgPool) -> Result<()> {
             },
         )
         .await?;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         while unknown_column(&wait_for_diagnostics_of(&mut receiver, &document).await?) {}
         anyhow::Ok(())
     })

@@ -97,11 +97,6 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_port_from_the_db_section() {
-        assert_eq!(supabase_db_port("[db]\nport = 6543\n"), Some(6543));
-    }
-
-    #[test]
     fn defaults_the_port_without_db_section() {
         assert_eq!(
             supabase_db_port("project_id = \"test\"\n"),

@@ -85,9 +85,9 @@ fn read_stamp(stamp_path: &Path) -> String {
 }
 
 /// How often the build script runs `tree-sitter generate` before it gives up. The generator needs
-/// about 2.5 GB of memory and up to four minutes on a loaded machine. When it gets killed, e.g. by
-/// the OOM killer while several worktrees build at once, it exits without any output, and running
-/// it again is the fix.
+/// about 0.7 GB of memory (2.7 GB before tree-sitter 0.27) and up to a minute on a loaded machine.
+/// When it gets killed, e.g. by the OOM killer while several worktrees build at once, it exits
+/// without any output, and running it again is the fix.
 const GENERATE_ATTEMPTS_MAX: u32 = 3;
 
 fn generate_grammar(grammar_file: &Path, config_file: &Path, generated_dir: &Path) {
@@ -112,7 +112,7 @@ fn generate_grammar(grammar_file: &Path, config_file: &Path, generated_dir: &Pat
             generated_dir.display(),
             failure.status,
             if failure.status.code().is_none() {
-                " (killed by a signal; tree-sitter generate needs about 2.5 GB of memory, so check for the OOM killer)"
+                " (killed by a signal; tree-sitter generate needs about 0.7 GB of memory, so check for the OOM killer)"
             } else {
                 ""
             },

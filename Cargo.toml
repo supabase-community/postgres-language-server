@@ -131,11 +131,25 @@ pgls_test_utils  = { path = "./crates/pgls_test_utils" }
 [profile.dev]
 debug = "line-tables-only"
 
+# The dependencies are compiled once and run in every test, so they are worth optimizing: the
+# crates we work on stay unoptimized and compile as fast as before.
 [profile.dev.package."*"]
-debug = false
+debug     = false
+opt-level = 1
 
 [profile.dev.package.insta]
 opt-level = 3
+
+# These also set the level of the C code their build scripts compile: Postgres' parser and the
+# generated tree-sitter parser, where the tests spend much of their time.
+[profile.dev.package.pgls_query]
+opt-level = 2
+
+[profile.dev.package.pgls_treesitter_grammar]
+opt-level = 2
+
+[profile.dev.package.tree-sitter]
+opt-level = 2
 
 [profile.dev.build-override]
 debug = false
