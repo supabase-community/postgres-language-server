@@ -577,6 +577,10 @@ mod test {
                                 TextSize::try_from(i * line).unwrap_or_default(),
                                 TextSize::of(original),
                             ),
+                            formatted_range: TextRange::at(
+                                TextSize::try_from(i * (formatted.len() + 1)).unwrap_or_default(),
+                                TextSize::of(formatted),
+                            ),
                         })
                         .collect(),
                     diagnostics: Vec::new(),

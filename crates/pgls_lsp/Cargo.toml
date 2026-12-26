@@ -42,6 +42,7 @@ tracing                  = { workspace = true, features = ["attributes"] }
 [dev-dependencies]
 pgls_catalog            = { workspace = true }
 pgls_lsp                = { workspace = true, features = ["testing"] }
+pgls_postgres_regress   = { workspace = true }
 pgls_statement_splitter = { workspace = true }
 pgls_test_utils         = { workspace = true }
 sqlx                    = { workspace = true }
