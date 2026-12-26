@@ -656,6 +656,32 @@ pub(super) mod tests {
         assert_eq!(proxy.logins(), 1);
     }
 
+    /// A hover whose size can't be looked up, because the database is gone since the schema was
+    /// loaded, doesn't take the schema away: the next edit and completion would go without it until
+    /// the backoff ends. The backoff still keeps the next hover from connecting.
+    #[pgls_test_utils::db_test]
+    async fn a_hover_without_the_database_keeps_the_loaded_schema(test_db: PgPool) {
+        let tables = tables(&test_db, 2).await;
+        let proxy = Proxy::new(&test_db, Slow::Nothing, Duration::from_secs(3));
+        let workspace = proxy.workspace();
+        let loaded = || {
+            let catalog = workspace.catalog(&proxy.settings, workspace.now());
+            catalog.is_some_and(|catalog| catalog.is_ok())
+        };
+        assert!(loaded());
+
+        // From now on, nothing answers.
+        proxy.silent.store(usize::MAX, Ordering::SeqCst);
+        proxy.hover(&workspace, &tables[0]);
+        wait_until(|| running(&workspace) == 0);
+        proxy.hover(&workspace, &tables[0]);
+        assert!(proxy.backed_off(&workspace));
+        assert!(loaded());
+        let logins = proxy.logins();
+        assert_eq!(proxy.hover(&workspace, &tables[1]).0, None);
+        assert_eq!(proxy.logins(), logins);
+    }
+
     /// Of ten hovers over a database that hangs, two start a lookup and wait. Both end at the
     /// connection timeout and close their connections, and the next hover backs off.
     #[pgls_test_utils::db_test]
