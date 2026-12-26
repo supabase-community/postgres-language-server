@@ -239,7 +239,8 @@ pub fn on_hover(params: OnHoverParams) -> Option<Vec<String>> {
 
 /// The first [`HOVER_MATCHES_MAX`] of `items`, which are sorted by their score, and the number of
 /// the others. Up to the limit, the items stay as they are. Above it, those with the same score
-/// are sorted by their schema, in the order of the search path, then `public`, then by name.
+/// are sorted by their schema, in the order of the search path, then `public`, then `pg_catalog`,
+/// then by name.
 ///
 /// Cost: O(n log n) comparisons of the n items, only above the limit.
 fn limit_matches<'a>(
@@ -249,8 +250,9 @@ fn limit_matches<'a>(
 ) -> (Vec<Hoverable<'a>>, usize) {
     let total = items.len();
     if limit_position(&items).is_some() {
-        // Ends with `public`.
-        let search_path = snapshot.expand_search_path(search_path);
+        // Ends with `public`. Postgres always looks in `pg_catalog` too.
+        let mut search_path = snapshot.expand_search_path(search_path);
+        search_path.push("pg_catalog".to_owned());
         items.sort_by_cached_key(|(item, score)| {
             let (schema, name) = item.schema_and_name();
             let position = search_path.iter().position(|s| s == schema);

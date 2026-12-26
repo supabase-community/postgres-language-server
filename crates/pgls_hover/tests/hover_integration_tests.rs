@@ -1303,6 +1303,19 @@ fn schemas_of(blocks: &[String]) -> Vec<&str> {
     schemas
 }
 
+/// The search path always has `pg_catalog`, so its columns come before those of
+/// `information_schema`.
+#[pgls_test_utils::db_test]
+async fn shows_columns_of_the_catalog_first(test_db: PgPool) {
+    let snapshot = Snapshot::load(&test_db).await.unwrap();
+    let marker = QueryWithCursorPosition::cursor_marker();
+    let blocks = hover_by_name(&snapshot, &format!("select rel{marker}name"), &[]);
+    assert!(
+        blocks[0].starts_with("**`pg_catalog.pg_class.relname`"),
+        "{blocks:?}"
+    );
+}
+
 /// A table, column or function that every tenant's schema has shows the most relevant matches and
 /// the number of the others.
 #[pgls_test_utils::db_test]
