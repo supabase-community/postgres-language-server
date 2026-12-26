@@ -1,7 +1,7 @@
 use parking_lot::RwLock;
 use rustc_hash::FxHashSet;
 use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The paths a traversal has seen, so that it handles each path once, also when it reaches it
 /// through a symbolic link.
@@ -17,5 +17,10 @@ impl PathInterner {
     /// Returns `true` if the path was not previously inserted.
     pub fn intern_path(&self, path: PathBuf) -> bool {
         self.storage.write().insert(path)
+    }
+
+    /// Lets the path be handled again.
+    pub fn forget_path(&self, path: &Path) {
+        self.storage.write().remove(path);
     }
 }

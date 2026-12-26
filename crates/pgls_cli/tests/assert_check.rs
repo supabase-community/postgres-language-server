@@ -1192,6 +1192,61 @@ fn check_finds_the_sql_files_among_others() {
     assert_eq!(findings, 1, "{output}");
 }
 
+/// Links that lead back into the project check each file once, with the settings of its nearest
+/// configuration file. `linked_trees.rs` checks this on random trees.
+#[cfg(unix)]
+#[test]
+fn check_finds_a_file_once_however_links_lead_to_it() {
+    const DROP: &str = "alter table users drop column name;\n";
+    const ROOT: &str = r#"{ "db": { "disableConnection": true } }"#;
+    let guard = write_tree(&[
+        ("project/postgres-language-server.jsonc", ROOT),
+        (
+            "project/nested/postgres-language-server.jsonc",
+            r#"{ "linter": { "rules": { "banDropColumn": "error" } } }"#,
+        ),
+        ("project/a.sql", DROP),
+        ("project/nested/deep/b.sql", DROP),
+        ("project/sub/c.sql", DROP),
+    ]);
+    let project = guard.path().join("project");
+    let alias = guard.path().join("alias");
+    let link = |target: &Path, path: &str| {
+        std::os::unix::fs::symlink(target, project.join(path)).unwrap();
+    };
+    link(&project, "../alias");
+    link(&alias, "sub/alias");
+    link(Path::new(".."), "nested/up");
+
+    let findings = |args: &[&str]| {
+        let args = [&["--reporter", "github"], args].concat();
+        let (_, output) = check_in(&project, &args, &[]);
+        let mut findings: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("title=lint/banDropColumn"))
+            .map(|line| {
+                let file = line.split(['/', ',']).find(|part| part.ends_with(".sql"));
+                format!("{} {}", file.unwrap(), line.split(' ').next().unwrap())
+            })
+            .collect();
+        findings.sort();
+        findings
+    };
+    let expected = ["a.sql ::warning", "b.sql ::error", "c.sql ::warning"];
+    // `sub` leads to the other files, whose configuration file is outside of it.
+    for args in [".", alias.to_str().unwrap(), "sub"] {
+        assert_eq!(findings(&[args]), expected, "{args}");
+    }
+    assert_eq!(findings(&["sub/alias/nested/deep"]), expected[1..2]);
+
+    // Following a link doesn't take long if thousands lead to the same folder.
+    std::fs::create_dir(project.join("links")).unwrap();
+    for index in 0..3_000 {
+        link(&alias, &format!("links/{index}"));
+    }
+    assert_eq!(findings(&["."]), expected);
+}
+
 /// A nested configuration file that can't be loaded is reported with its path, its folder uses
 /// the default settings, and the other files are still checked.
 #[test]

@@ -346,6 +346,7 @@ impl FileSystem for MemoryFileSystem {
         }
         FoundFiles {
             files: found,
+            links: Vec::new(),
             truncated,
         }
     }
