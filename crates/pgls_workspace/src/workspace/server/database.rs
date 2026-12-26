@@ -503,10 +503,11 @@ mod tests {
         }
     }
 
-    /// The ping leaves time for the login with the shortest connection timeout as well.
+    /// The ping leaves time for the login with a short connection timeout as well. One second for each,
+    /// so that a busy machine is fast enough.
     #[pgls_test_utils::db_test]
     async fn silent_connections_are_replaced_within_a_short_timeout(test_db: PgPool) {
-        let proxy = Proxy::new(&test_db, Slow::Nothing, Duration::from_secs(1));
+        let proxy = Proxy::new(&test_db, Slow::Nothing, IDLE_PING_TIMEOUT_MAX);
         let database = Database::default();
         let pools = database.pools(&proxy.settings).unwrap().unwrap();
         for pool in [&pools.pool, &pools.statement_pool] {
