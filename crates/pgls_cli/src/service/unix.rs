@@ -3,11 +3,12 @@ use std::{
     env, fs,
     io::{self, ErrorKind},
     os::fd::AsRawFd,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
 
+use super::{DAEMON_START_DURATION_MAX, daemon_exited, daemon_not_ready, poll_interval};
 use crate::commands::LogOptions;
 use pgls_lsp::{ServerConnection, ServerFactory};
 use tokio::{
@@ -28,9 +29,7 @@ fn get_socket_name() -> PathBuf {
 }
 
 /// Try to connect to the global socket and wait for the connection to become ready
-async fn try_connect() -> io::Result<UnixStream> {
-    let socket_name = get_socket_name();
-    info!("Trying to connect to socket {}", socket_name.display());
+async fn try_connect(socket_name: &Path) -> io::Result<UnixStream> {
     let stream = UnixStream::connect(socket_name).await?;
     stream
         .ready(Interest::READABLE | Interest::WRITABLE)
@@ -87,43 +86,47 @@ fn spawn_daemon(
     Ok(child)
 }
 
+/// Whether `error` of [try_connect] says that no daemon is running. The OS returns
+/// `ConnectionRefused` if the socket file exists but no server process is listening on it
+fn is_not_running(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+    )
+}
+
 /// Open a connection to the daemon server process, returning [None] if the
 /// server is not running
 pub(crate) async fn open_socket() -> io::Result<Option<(OwnedReadHalf, OwnedWriteHalf)>> {
-    match try_connect().await {
+    let socket_name = get_socket_name();
+    info!("Trying to connect to socket {}", socket_name.display());
+    match try_connect(&socket_name).await {
         Ok(socket) => Ok(Some(socket.into_split())),
-        Err(err)
-            // The OS will return `ConnectionRefused` if the socket file exists
-            // but no server process is listening on it
-            if matches!(
-                err.kind(),
-                ErrorKind::NotFound | ErrorKind::ConnectionRefused
-            ) =>
-        {
-            Ok(None)
-        }
+        Err(err) if is_not_running(&err) => Ok(None),
         Err(err) => Err(err),
     }
 }
 
-/// How many times [lock_daemon_start] tries to take the lock while another process holds it,
-/// 50 ms apart.
-const START_LOCK_ATTEMPTS_MAX: usize = 100;
+/// How long [lock_daemon_start] waits for another process to release the lock: longer than that
+/// process waits for its daemon.
+const START_LOCK_DURATION_MAX: Duration =
+    DAEMON_START_DURATION_MAX.saturating_add(Duration::from_secs(5));
 
 /// Takes the lock that lets one process at a time start the daemon. Two processes that both find
 /// no daemon would otherwise both start one, and the second would take the socket of the first,
 /// which then runs without clients forever.
 ///
 /// The lock is held until the returned file is dropped, or the process ends.
-async fn lock_daemon_start() -> io::Result<fs::File> {
-    let mut path = get_socket_name().into_os_string();
+async fn lock_daemon_start(socket_name: &Path) -> io::Result<fs::File> {
+    let mut path = socket_name.as_os_str().to_owned();
     path.push(".lock");
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&path)?;
-    for _ in 0..START_LOCK_ATTEMPTS_MAX {
+    let start = time::Instant::now();
+    loop {
         // SAFETY: `flock` only takes the descriptor of `file`, which stays open.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             return Ok(file);
@@ -132,16 +135,45 @@ async fn lock_daemon_start() -> io::Result<fs::File> {
         if error.kind() != ErrorKind::WouldBlock {
             return Err(error);
         }
-        time::sleep(Duration::from_millis(50)).await;
+        let waited = start.elapsed();
+        if waited >= START_LOCK_DURATION_MAX {
+            break;
+        }
+        time::sleep(poll_interval(waited)).await;
     }
     warn!(
-        "Another process held {} for {START_LOCK_ATTEMPTS_MAX} attempts",
+        "Another process held {} for {START_LOCK_DURATION_MAX:?}",
         PathBuf::from(&path).display()
     );
     Err(io::Error::new(
         ErrorKind::TimedOut,
         "another process is starting the daemon",
     ))
+}
+
+/// Waits until `daemon`, which was just started, accepts connections on the socket.
+///
+/// Fails at once if it exits, and stops it if it isn't ready after [DAEMON_START_DURATION_MAX]:
+/// the next start would otherwise start a second one next to it.
+async fn wait_for_daemon(daemon: &mut Child, socket_name: &Path) -> io::Result<()> {
+    let start = time::Instant::now();
+    loop {
+        let error = match try_connect(socket_name).await {
+            Ok(_) => return Ok(()),
+            Err(error) if is_not_running(&error) => error,
+            Err(error) => return Err(error),
+        };
+        let waited = start.elapsed();
+        if waited >= DAEMON_START_DURATION_MAX {
+            warn!("The daemon wasn't ready after {DAEMON_START_DURATION_MAX:?}");
+            daemon.start_kill()?;
+            return Err(daemon_not_ready(&error));
+        }
+        tokio::select! {
+            status = daemon.wait() => return Err(daemon_exited(status?)),
+            () = time::sleep(poll_interval(waited)) => {}
+        }
+    }
 }
 
 /// Ensure the server daemon is running and ready to receive connections
@@ -153,63 +185,19 @@ pub(crate) async fn ensure_daemon(
     config_path: Option<PathBuf>,
     log_options: Option<&LogOptions>,
 ) -> io::Result<bool> {
-    let _lock = lock_daemon_start().await?;
-    let mut current_child: Option<Child> = None;
-    let mut last_error = None;
+    let socket_name = get_socket_name();
+    let _lock = lock_daemon_start(&socket_name).await?;
 
-    // Try to initialize the connection a few times
-    for _ in 0..10 {
-        // Try to open a connection on the global socket
-        match try_connect().await {
-            // The connection is open and ready
-            Ok(_) => {
-                return Ok(current_child.is_some());
-            }
-
-            // There's no process listening on the global socket
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
-                ) =>
-            {
-                last_error = Some(err);
-
-                match &mut current_child {
-                    Some(current_child) => {
-                        // If we have a handle to the daemon process, wait for a few
-                        // milliseconds for it to exit, or retry the connection
-                        tokio::select! {
-                            result = current_child.wait() => {
-                                let _status = result?;
-                                return Err(io::Error::new(
-                                    io::ErrorKind::ConnectionReset,
-                                    "the server process exited before the connection could be established",
-                                ));
-                            }
-                            _ = time::sleep(Duration::from_millis(50)) => {}
-                        }
-                    }
-                    _ => {
-                        // Spawn the daemon process and wait a few milliseconds for
-                        // it to become ready then retry the connection
-                        current_child = Some(spawn_daemon(
-                            stop_on_disconnect,
-                            config_path.clone(),
-                            log_options,
-                        )?);
-                        time::sleep(Duration::from_millis(50)).await;
-                    }
-                }
-            }
-
-            Err(err) => return Err(err),
-        }
+    info!("Trying to connect to socket {}", socket_name.display());
+    match try_connect(&socket_name).await {
+        Ok(_) => return Ok(false),
+        Err(error) if is_not_running(&error) => {}
+        Err(error) => return Err(error),
     }
 
-    // If the connection couldn't be opened after 10 tries fail with the last
-    // error message from the OS, or a generic error message otherwise
-    Err(last_error.unwrap_or_else(|| io::Error::other("could not connect to the daemon socket")))
+    let mut daemon = spawn_daemon(stop_on_disconnect, config_path, log_options)?;
+    wait_for_daemon(&mut daemon, &socket_name).await?;
+    Ok(true)
 }
 
 /// Ensure the server daemon is running and ready to receive connections and
@@ -251,4 +239,73 @@ pub(crate) async fn run_daemon(
 async fn run_server(connection: ServerConnection, stream: UnixStream) {
     let (read, write) = stream.into_split();
     connection.accept(read, write).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A process that runs until the test ends, in place of a daemon.
+    fn running_process() -> Child {
+        Command::new("sleep")
+            .arg("600")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    /// How long [wait_for_daemon] waits, in the paused time of the test, for a daemon that listens
+    /// after `start_duration`.
+    async fn wait_for_start(start_duration: Duration) -> Duration {
+        let folder = tempfile::tempdir_in("/tmp").unwrap();
+        let socket_name = folder.path().join("socket");
+        let listener = tokio::spawn({
+            let socket_name = socket_name.clone();
+            async move {
+                time::sleep(start_duration).await;
+                UnixListener::bind(socket_name).unwrap()
+            }
+        });
+
+        let start = time::Instant::now();
+        wait_for_daemon(&mut running_process(), &socket_name)
+            .await
+            .unwrap();
+        let waited = start.elapsed();
+        drop(listener.await.unwrap());
+        waited
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connects_soon_after_the_daemon_listens() {
+        for start_ms in [1, 20, 100, 400] {
+            let start_duration = Duration::from_millis(start_ms);
+            let waited = wait_for_start(start_duration).await;
+            // A tenth of the wait, the shortest pause, and tokio's timer, which rounds up to a
+            // millisecond. Not taken from `poll_interval`, which this tests.
+            let late_max = start_duration / 10 + Duration::from_millis(4);
+            assert!(
+                waited <= start_duration + late_max,
+                "waited {waited:?} for a start of {start_duration:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_for_a_slow_daemon() {
+        wait_for_start(Duration::from_secs(20)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stops_a_daemon_that_never_listens() {
+        let folder = tempfile::tempdir_in("/tmp").unwrap();
+        let mut daemon = running_process();
+
+        let error = wait_for_daemon(&mut daemon, &folder.path().join("socket"))
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+        assert!(!daemon.wait().await.unwrap().success());
+    }
 }
