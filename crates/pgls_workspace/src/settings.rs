@@ -1266,7 +1266,7 @@ pub fn migrations_problems(configuration: &PartialConfiguration) -> Vec<String> 
         return Vec::new();
     };
     let tool = migrations.migration_tool();
-    // `0`, the default, ignores nothing.
+    // `0` ignores at most a first migration `0000`, so it is fine for every tool.
     migrations
         .after
         .as_ref()
@@ -1293,7 +1293,7 @@ fn to_migration_settings(
         path: working_directory.map(|working_directory| {
             MigrationsDir::new(working_directory.join(conf.migrations_dir))
         }),
-        after: Some(conf.after),
+        after: conf.after,
         lint_down: conf.lint_down,
     }
 }

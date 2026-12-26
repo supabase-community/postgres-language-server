@@ -19,7 +19,7 @@ pub struct MigrationsConfiguration {
     /// number like `20250301120000`, or a string like `"0042"`. The version of a migration is the
     /// number its file name starts with.
     #[partial(bpaf(long("after"), argument("VERSION")))]
-    pub after: MigrationVersion,
+    pub after: Option<MigrationVersion>,
 
     /// The migration tool that runs the migration files: "supabase", "dbmate", "goose" or "none".
     /// The marker comments of the tool split a migration file into up and down sections, which
@@ -38,7 +38,7 @@ impl Default for MigrationsConfiguration {
     fn default() -> Self {
         Self {
             migrations_dir: String::new(),
-            after: MigrationVersion::default(),
+            after: None,
             tool: None,
             lint_down: true,
         }

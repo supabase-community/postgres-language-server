@@ -8447,6 +8447,29 @@ fn migrations_after_is_a_number_or_a_string() {
     assert!(!ignored(r#""v1""#, "/repo/migrations/0001_a.sql"));
 }
 
+/// Without `after`, no migration is ignored, also not the first one of tools that count from 0,
+/// like `0000_init.sql` of Drizzle.
+#[test]
+fn no_migration_is_ignored_without_after() {
+    for config in [
+        "{}",
+        r#"{ "migrations": { "migrationsDir": "migrations" } }"#,
+        r#"{ "migrations": { "migrationsDir": "migrations", "tool": "goose" } }"#,
+    ] {
+        let mut fs = MemoryFileSystem::default();
+        fs.insert(
+            Path::new("/repo").join(ConfigName::pgls_jsonc()),
+            config.to_string(),
+        );
+        let fs: DynRef<'_, dyn FileSystem> = DynRef::Owned(Box::new(fs));
+        let project = TestProject::without_nested_configurations(&fs, Path::new("/repo"));
+        for path in ["0000_init.sql", "0_init.sql", "0001_next.sql"] {
+            let path = format!("/repo/migrations/{path}");
+            assert!(!project.is_ignored(&path), "{path} with {config}");
+        }
+    }
+}
+
 /// With a path, the check of the connection loads only the database of the settings that apply to
 /// it, and an unreachable database of another folder isn't its error. Without one, it checks
 /// every database of the project.
