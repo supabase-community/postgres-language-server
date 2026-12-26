@@ -24,6 +24,8 @@ use std::{
 };
 
 use pgls_treesitter::context::TreesitterContext;
+#[cfg(debug_assertions)]
+use pgls_treesitter::goto_node_at_position;
 use tree_sitter::{InputEdit, Language, LogType, ParseOptions, ParseState, Parser, Point, Tree};
 
 use crate::providers::helper::word_at_cursor;
@@ -35,6 +37,11 @@ const LOGGED_BYTES_MIN: usize = 500;
 /// The most keywords that a state of the grammar reads, except for the one of the error recovery,
 /// which reads all. A test checks it.
 const STATE_KEYWORDS_MAX: usize = 111;
+
+/// The longest text whose keywords are checked in a build with debug assertions. A check takes a
+/// parse per keyword, which is hundreds of times slower than the completion for a long text.
+#[cfg(debug_assertions)]
+const CHECKED_BYTES_MAX: usize = 2_000;
 
 pub(crate) struct KeywordParser<'a> {
     text: &'a str,
@@ -83,6 +90,57 @@ impl<'a> KeywordParser<'a> {
     /// The tree of the statement with `keyword` in place of the word at the cursor, or `None` if
     /// it has a syntax error or the grammar can't read the keyword there.
     pub(crate) fn parse(&mut self, keyword: &str) -> Option<Tree> {
+        let tree = self.parse_accepted(keyword);
+        #[cfg(debug_assertions)]
+        self.check(keyword, tree.as_ref());
+        tree
+    }
+
+    /// Compares `tree`, from [`Self::parse`], with that of a parse of the whole statement from
+    /// scratch, so that every completion of the tests and the fuzzers checks the shortcuts of
+    /// this module, and with them the messages of tree-sitter they rely on.
+    #[cfg(debug_assertions)]
+    fn check(&self, keyword: &str, tree: Option<&Tree>) {
+        if self.text.len() > CHECKED_BYTES_MAX || self.parser.is_none() {
+            return;
+        }
+        let (Some(before), Some(after)) = (
+            self.text.get(..self.word.start),
+            self.text.get(self.word.end..),
+        ) else {
+            return;
+        };
+        // The grammar reads some keywords in the middle of a word, like `null` and `check` in
+        // `nullcheck`, which Postgres doesn't.
+        if before.chars().next_back().is_some_and(is_word) {
+            debug_assert!(tree.is_none(), "{keyword} after a word: {before}");
+            return;
+        }
+        let mut parser = Parser::new();
+        if parser
+            .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
+            .is_err()
+        {
+            return;
+        }
+        let expected = parser.parse(format!("{before}{keyword}{after}"), None);
+        // The filter rejects a keyword that is read as a name.
+        let accepted = |tree: &&Tree| {
+            !tree.root_node().has_error()
+                && goto_node_at_position(tree, self.word.start)
+                    .is_none_or(|node| node.kind().starts_with("keyword_"))
+        };
+        let nodes = |tree: &Tree| tree.root_node().to_sexp();
+        debug_assert_eq!(
+            tree.filter(accepted).map(nodes),
+            expected.as_ref().filter(accepted).map(nodes),
+            "`{keyword}` at {} of: {}",
+            self.word.start,
+            self.text
+        );
+    }
+
+    fn parse_accepted(&mut self, keyword: &str) -> Option<Tree> {
         let parser = self.parser.as_mut()?;
         let (before, after) = (
             self.text.get(..self.word.start)?,
