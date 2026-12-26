@@ -91,6 +91,7 @@ pub(crate) fn get_test_params<'a>(
         schema: snapshot,
         catalog: None,
         search_path: &[],
+        session_search_path: &[],
         tree,
         text,
         function: None,
@@ -196,6 +197,7 @@ pub(crate) async fn assert_complete_results(
     let params = CompletionParams {
         catalog: Some(&catalog),
         search_path: &["public".to_owned()],
+        session_search_path: &["public".to_owned()],
         ..get_test_params(&tree, &cache, query.into())
     };
     let items = complete(params);
@@ -237,6 +239,7 @@ pub(crate) async fn assert_no_complete_results(query: &str, setup: Option<&str>,
     let params = CompletionParams {
         catalog: Some(&catalog),
         search_path: &["public".to_owned()],
+        session_search_path: &["public".to_owned()],
         ..get_test_params(&tree, &cache, query.into())
     };
     let items = complete(params);
@@ -558,6 +561,7 @@ impl TestCompletionsCase {
             schema,
             catalog: Some(&catalog),
             search_path: &["public".to_owned()],
+            session_search_path: &["public".to_owned()],
             tree: &tree,
             function: None,
             plpgsql_slot: None,

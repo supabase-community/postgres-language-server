@@ -240,6 +240,7 @@ impl Harness {
                 schema: snapshot,
                 catalog: Some(catalog),
                 search_path,
+                session_search_path: search_path,
                 text: cut.text.to_owned(),
                 tree: &tree,
                 function: None,

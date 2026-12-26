@@ -1,5 +1,8 @@
+use std::collections::{HashMap, HashSet};
+
 use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
 
+use pgls_catalog::{Catalog, Column, Snapshot};
 use pgls_migrations::{History, MigrationTool};
 use pgls_treesitter::context::{TreesitterContext, WrappingClause};
 
@@ -57,6 +60,66 @@ impl TypedInput {
     }
 }
 
+/// What a candidate gets if the statement names its table without a schema.
+const MENTIONED_TABLE_SCORE: i32 = 30;
+
+/// The tables that the statement names without a schema and that several schemas have, like in a
+/// database with a schema per tenant. Each has the schema of the table that the search path finds,
+/// `None` if it finds none.
+#[derive(Default)]
+pub(crate) struct SharedTableNames(HashMap<String, Option<String>>);
+
+impl SharedTableNames {
+    /// Cost: O(tables of the snapshot) lookups of their name, and a lookup in the catalog for
+    /// each name found.
+    pub(crate) fn new(
+        ctx: &TreesitterContext,
+        snapshot: &Snapshot,
+        catalog: Option<&Catalog>,
+        search_path: &[String],
+    ) -> Self {
+        let Some(mentioned) = ctx.get_mentioned_relations(&None) else {
+            return Self::default();
+        };
+        let mut schemas: HashMap<&str, &str> = HashMap::new();
+        let mut shared: HashSet<&str> = HashSet::new();
+        for table in &snapshot.tables {
+            if mentioned.contains(&table.name)
+                && *schemas.entry(&table.name).or_insert(&table.schema) != table.schema
+            {
+                shared.insert(&table.name);
+            }
+        }
+        Self(
+            shared
+                .into_iter()
+                .map(|name| {
+                    let found = catalog
+                        .and_then(|catalog| catalog.relation(None, name, search_path).found());
+                    (name.to_owned(), found.map(|relation| relation.schema))
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether the search path finds none of the tables of some name.
+    pub(crate) fn has_unresolved(&self) -> bool {
+        self.0.values().any(Option::is_none)
+    }
+
+    /// Whether a name that finds a table of another schema hides the table of `column`.
+    fn hides(&self, column: &Column) -> bool {
+        !is_derived(column)
+            && matches!(self.0.get(&column.table_name), Some(Some(schema)) if *schema != column.schema_name)
+    }
+}
+
+/// Whether the column is one of a CTE, a subquery or a record rather than of a table, see
+/// [`crate::providers::DerivedColumns`].
+fn is_derived(column: &Column) -> bool {
+    column.table_oid == 0
+}
+
 #[derive(Debug)]
 pub(crate) struct CompletionScore<'a> {
     score: i32,
@@ -83,7 +146,12 @@ impl CompletionScore<'_> {
         self.score
     }
 
-    pub(crate) fn calc_score(&mut self, ctx: &TreesitterContext, input: &TypedInput) {
+    pub(crate) fn calc_score(
+        &mut self,
+        ctx: &TreesitterContext,
+        input: &TypedInput,
+        shared: &SharedTableNames,
+    ) {
         self.check_is_keyword();
         self.check_is_user_defined();
         self.check_matches_schema(ctx);
@@ -91,7 +159,7 @@ impl CompletionScore<'_> {
         self.check_is_invocation(ctx);
         self.check_matching_clause_type(ctx);
         self.check_without_content(ctx, input);
-        self.check_relations_in_stmt(ctx);
+        self.check_relations_in_stmt(ctx, shared);
         self.check_columns_in_stmt(ctx);
         self.check_is_not_wellknown_migration(ctx);
     }
@@ -437,7 +505,7 @@ impl CompletionScore<'_> {
         }
     }
 
-    fn check_relations_in_stmt(&mut self, ctx: &TreesitterContext) {
+    fn check_relations_in_stmt(&mut self, ctx: &TreesitterContext, shared: &SharedTableNames) {
         match self.data {
             CompletionRelevanceData::Table(_) | CompletionRelevanceData::Function(_) => return,
             // The parameters and variables are in scope like the columns of the relations of the
@@ -467,8 +535,29 @@ impl CompletionScore<'_> {
             .get_mentioned_relations(&None)
             .is_some_and(|tables| tables.contains(table_name))
         {
-            self.score += 30;
+            if matches!(self.data, CompletionRelevanceData::Column(column) if shared.hides(column))
+            {
+                return;
+            }
+            self.score += MENTIONED_TABLE_SCORE;
         }
+    }
+
+    /// The table of the column, if the statement names it without a schema, several schemas have
+    /// a table of that name, and the search path finds none of them.
+    pub(crate) fn unresolved_table(&self, shared: &SharedTableNames) -> Option<&str> {
+        match self.data {
+            CompletionRelevanceData::Column(column) if !is_derived(column) => {
+                matches!(shared.0.get(&column.table_name), Some(None))
+                    .then_some(column.table_name.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// Takes back what the candidate got for its table being named in the statement.
+    pub(crate) fn rank_as_not_mentioned(&mut self) {
+        self.score -= MENTIONED_TABLE_SCORE;
     }
 
     fn check_is_user_defined(&mut self) {

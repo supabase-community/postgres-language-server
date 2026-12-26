@@ -392,6 +392,7 @@ mod tests {
             schema: leaked_cache,
             catalog: None,
             search_path: &[],
+            session_search_path: &[],
             text: input.into(),
             tree: leaked_tree,
             function: None,

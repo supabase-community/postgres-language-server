@@ -11,6 +11,7 @@ use crate::{
         complete_named_arguments, complete_parameters, complete_plpgsql_keywords,
         complete_policies, complete_roles, complete_schemas, complete_tables, complete_types,
     },
+    relevance::scoring::SharedTableNames,
     sanitization::SanitizedCompletionParams,
 };
 
@@ -22,8 +23,12 @@ pub struct CompletionParams<'a> {
     /// The catalog as the statement sees it, to find the columns of its CTEs and subqueries.
     /// Without it, only the columns of `schema` are offered.
     pub catalog: Option<&'a pgls_catalog::Catalog>,
-    /// The explicit search path of the session.
+    /// The configured search path, to resolve the CTEs and subqueries of the statement.
     pub search_path: &'a [String],
+    /// The explicit search path at the statement, with what `set search_path` before it in the
+    /// file changed. Of the tables of a name that several schemas have, the columns of the one it
+    /// finds are ranked first.
+    pub session_search_path: &'a [String],
     pub text: String,
     pub tree: &'a tree_sitter::Tree,
     /// The SQL function whose body the statement is in. Its parameters are completed.
@@ -46,9 +51,10 @@ pub fn complete(params: CompletionParams) -> Vec<CompletionItem> {
         .filter(|word| word.chars().all(|c| c.is_alphabetic()))
         .any(|t| t == t.to_ascii_uppercase());
 
-    let (catalog, search_path, function, plpgsql_slot) = (
+    let (catalog, search_path, session_search_path, function, plpgsql_slot) = (
         params.catalog,
         params.search_path,
+        params.session_search_path,
         params.function,
         params.plpgsql_slot,
     );
@@ -64,7 +70,7 @@ pub fn complete(params: CompletionParams) -> Vec<CompletionItem> {
     let mut builder = CompletionBuilder::new(&ctx);
     if plpgsql_slot == Some(PlpgsqlSlot::DataType) {
         complete_types(sanitized_params.schema, &mut builder);
-        return builder.finish();
+        return builder.finish(&SharedTableNames::default());
     }
 
     let derived_columns = DerivedColumns::new(&ctx, catalog, search_path, function);
@@ -82,5 +88,10 @@ pub fn complete(params: CompletionParams) -> Vec<CompletionItem> {
         complete_plpgsql_keywords(&mut builder, uses_upper_case);
     }
 
-    builder.finish()
+    builder.finish(&SharedTableNames::new(
+        &ctx,
+        sanitized_params.schema,
+        catalog,
+        session_search_path,
+    ))
 }

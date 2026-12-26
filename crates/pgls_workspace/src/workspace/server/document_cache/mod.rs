@@ -38,7 +38,9 @@ pub(crate) use lint::{LintCache, LintContext, LintResumption};
 pub(crate) use parse::{Embedded, ParameterScan, ParseResult};
 use parse::{ParseEntries, PgQueryStore};
 use tree::TreeSitterStore;
-pub(crate) use walk::{ContentChange, MigrationContext, ResolvedStatement, WalkCache};
+pub(crate) use walk::{
+    ContentChange, MigrationContext, ResolvedStatement, SessionCatalog, WalkCache,
+};
 
 /// The number of cache entries that all open documents keep together, beyond the document in
 /// use, see [`DocumentCache::usage`]. When they keep more, the caches of the least recently used
