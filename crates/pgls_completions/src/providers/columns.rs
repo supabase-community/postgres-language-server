@@ -1307,6 +1307,7 @@ mod tests {
             let items = complete(crate::CompletionParams {
                 catalog: Some(&catalog),
                 search_path: &["public".to_owned()],
+                session_search_path: &["public".to_owned()],
                 ..get_test_params(&tree, &snapshot, query.as_str().into())
             });
 
@@ -1354,6 +1355,7 @@ mod tests {
         let items = complete(crate::CompletionParams {
             catalog: Some(&catalog),
             search_path: &["public".to_owned()],
+            session_search_path: &["public".to_owned()],
             function: Some(&function),
             ..get_test_params(&tree, &snapshot, query.as_str().into())
         });
@@ -1370,5 +1372,146 @@ mod tests {
             .collect();
         found.sort();
         assert_eq!(found, [("first_name", "text"), ("twice", "int4")]);
+    }
+
+    /// The columns offered for `query`, in their order, with the schema they are of, when the
+    /// search path at the statement is `search_path`.
+    fn offered_columns(
+        snapshot: &pgls_catalog::Snapshot,
+        query: &str,
+        search_path: &[&str],
+    ) -> Vec<(String, String)> {
+        let query = query.replace('|', &QueryWithCursorPosition::cursor_marker().to_string());
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
+            .expect("the SQL grammar");
+        let sql = QueryWithCursorPosition::from(query.as_str());
+        let tree = parser.parse(sql.to_string(), None).expect("a tree");
+        let catalog = pgls_catalog::Catalog::from_snapshot(snapshot.clone());
+        let search_path: Vec<String> = search_path.iter().map(|s| (*s).to_owned()).collect();
+        complete(crate::CompletionParams {
+            catalog: Some(&catalog),
+            search_path: &search_path,
+            session_search_path: &search_path,
+            ..get_test_params(&tree, snapshot, sql)
+        })
+        .into_iter()
+        .filter(|item| item.kind == CompletionItemKind::Column)
+        .map(|item| (item.label, item.description))
+        .collect()
+    }
+
+    /// The first items are exactly the columns of `table`.
+    fn assert_first(items: &[(String, String)], table: &str, columns: &[&str], query: &str) {
+        let first: Vec<_> = items
+            .iter()
+            .take(columns.len())
+            .map(|(label, description)| (label.as_str(), description.as_str()))
+            .collect();
+        let expected: Vec<_> = columns.iter().map(|column| (*column, table)).collect();
+        assert_eq!(first, expected, "{query}");
+    }
+
+    /// Every tenant's schema has the same tables, more of them than there are items.
+    #[pgls_test_utils::db_test]
+    async fn offers_the_columns_of_the_table_that_the_search_path_finds(pool: PgPool) {
+        let setup: String = (0..60)
+            .map(|n| {
+                format!(
+                    "create schema tenant_{n};
+                    create table tenant_{n}.orders (id int, amount int, note text);
+                    create table tenant_{n}.items (id int, order_id int, price int);"
+                )
+            })
+            .collect();
+        pool.execute(sqlx::AssertSqlSafe(setup)).await.unwrap();
+        let snapshot = pgls_catalog::Snapshot::load(&pool).await.unwrap();
+        let orders = ["amount", "id", "note"];
+        let columns = |query: &str, path: &[&str]| offered_columns(&snapshot, query, path);
+
+        for query in [
+            "select | from orders",
+            "select * from orders where |",
+            "select * from orders o where o.|",
+            "insert into orders (|",
+        ] {
+            let items = columns(query, &["tenant_7", "public"]);
+            assert_first(&items, "tenant_7.orders", &orders, query);
+
+            // The search path finds none: each name comes once before one repeats.
+            let items = columns(query, &["public"]);
+            let labels: Vec<_> = items.iter().take(3).map(|(label, _)| label).collect();
+            assert_eq!(labels, orders, "{query}");
+        }
+
+        let query = "select | from tenant_3.orders";
+        assert_first(
+            &columns(query, &["tenant_7"]),
+            "tenant_3.orders",
+            &orders,
+            query,
+        );
+
+        // The table with a schema and the one without.
+        let query = "select | from tenant_3.orders join items on true";
+        let items = columns(query, &["tenant_7"]);
+        assert_first(&items, "tenant_3.orders", &orders, query);
+        let mut rest = items[3..6].to_vec();
+        rest.sort();
+        let of_items = |label: &str| (label.to_owned(), "tenant_7.items".to_owned());
+        assert_eq!(rest, ["id", "order_id", "price"].map(of_items));
+
+        // Both without a schema.
+        let query = "select | from orders o join items i on true";
+        let items = columns(query, &["tenant_7"]);
+        assert!(
+            items[..6]
+                .iter()
+                .all(|(_, table)| table.starts_with("tenant_7.")),
+            "{items:?}"
+        );
+
+        // A CTE that shadows the tables.
+        let query = "with orders as (select 1 as total) select | from orders";
+        let items = columns(query, &["tenant_7"]);
+        let position = |item: (&str, &str)| {
+            items
+                .iter()
+                .position(|(label, table)| (label.as_str(), table.as_str()) == item)
+        };
+        assert!(
+            position(("total", "orders")).is_some_and(|at| at < 4),
+            "{items:?}"
+        );
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn prefers_the_users_of_the_search_path_to_auth_users(pool: PgPool) {
+        let setup = "
+            create schema auth;
+            create table auth.users (id uuid, aud text, email text);
+            create table public.users (id uuid, name text);
+        ";
+        pool.execute(setup).await.unwrap();
+        let snapshot = pgls_catalog::Snapshot::load(&pool).await.unwrap();
+        for (path, first, columns) in [
+            (["public", "auth"], "public.users", &["id", "name"][..]),
+            (
+                ["auth", "public"],
+                "auth.users",
+                &["aud", "email", "id"][..],
+            ),
+        ] {
+            let query = "select | from users";
+            let items = offered_columns(&snapshot, query, &path);
+            assert_first(&items, first, columns, query);
+        }
+        // What only the other table has is still found.
+        let items = offered_columns(&snapshot, "select em| from users", &["public"]);
+        assert!(
+            items.contains(&("email".into(), "auth.users".into())),
+            "{items:?}"
+        );
     }
 }

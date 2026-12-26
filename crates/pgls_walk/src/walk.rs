@@ -93,6 +93,8 @@ impl WalkState {
 pub struct Walk {
     /// The catalog as a statement at [`WalkParams::end`] sees it.
     pub catalog: Catalog,
+    /// The explicit search path of the session there.
+    pub search_path: Vec<String>,
     /// The state of the walk at each of [`WalkParams::checkpoints`] that it got to: before the
     /// first statement that starts at or after it. Resuming from it walks like walking from the
     /// start of the file, as long as the text before it doesn't change.
@@ -161,6 +163,7 @@ pub fn walk_statements(
         .map(|from| from.catalog_functions.clone())
         .unwrap_or_default();
     let mut visited = 0usize;
+    let mut search_path = params.search_path.to_vec();
     for unit in migration_units(params.stmts, params.sections) {
         if unit.start >= params.end {
             break;
@@ -290,6 +293,7 @@ pub fn walk_statements(
             visited += 1;
             if visited.is_multiple_of(STOP_CHECK_INTERVAL) && (params.should_stop)() {
                 return Walk {
+                    search_path: file_context.session().search_path().to_vec(),
                     catalog: file_context.into_catalog(),
                     checkpoints,
                     stopped: true,
@@ -397,17 +401,20 @@ pub fn walk_statements(
         // The section that contains `end` decides what a statement there sees.
         if params.end < unit.end {
             return Walk {
+                search_path: file_context.session().search_path().to_vec(),
                 catalog: file_context.into_catalog(),
                 checkpoints,
                 stopped: false,
             };
         }
+        search_path = file_context.session().search_path().to_vec();
         if !is_down {
             catalog = file_context.into_catalog();
         }
     }
     Walk {
         catalog,
+        search_path,
         checkpoints,
         stopped: false,
     }

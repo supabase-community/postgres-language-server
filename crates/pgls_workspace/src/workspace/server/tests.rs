@@ -3243,6 +3243,65 @@ select * from auth.users;
     );
 }
 
+/// The columns of the table that the search path at the statement finds come first, whether it is
+/// configured or set by a statement before it.
+#[pgls_test_utils::db_test]
+async fn completions_follow_the_search_path_at_the_statement(test_db: PgPool) {
+    let setup: String = (0..60)
+        .map(|n| format!("create schema t{n}; create table t{n}.orders (id int, note text);"))
+        .collect();
+    test_db.execute(sqlx::AssertSqlSafe(setup)).await.unwrap();
+
+    let database = test_db.connect_options().get_database().map(str::to_owned);
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database,
+            search_path: Some(StringSet::from_iter(["t7".to_owned()])),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("test.sql");
+    let content = "select  from orders;\nset search_path = t31;\nselect  from orders;\n";
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+
+    let first = content.find(" from").unwrap();
+    let second = content.rfind(" from").unwrap();
+    // The second request of a statement reads what the first one cached.
+    for (offset, table) in [
+        (first, "t7.orders"),
+        (second, "t31.orders"),
+        (second, "t31.orders"),
+        (first, "t7.orders"),
+    ] {
+        let items = workspace
+            .get_completions(crate::features::completions::GetCompletionsParams {
+                generation: None,
+                project_key,
+                path: path.clone(),
+                position: TextSize::new(offset as u32),
+            })
+            .expect("Unable to request completions")
+            .items;
+        let first: Vec<_> = items
+            .iter()
+            .take(2)
+            .map(|item| (item.label.as_str(), item.description.as_str()))
+            .collect();
+        assert_eq!(first, [("id", table), ("note", table)], "at {offset}");
+    }
+}
+
 #[pgls_test_utils::db_test]
 async fn completions_after_the_end_of_an_unterminated_statement(test_db: PgPool) {
     test_db

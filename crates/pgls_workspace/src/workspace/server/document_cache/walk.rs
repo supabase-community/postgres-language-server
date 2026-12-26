@@ -146,6 +146,14 @@ pub(crate) struct WalkCache {
     lookahead: Option<TextSize>,
 }
 
+/// The catalog as a statement sees it, and the explicit search path of the session there, which
+/// `set search_path` before the statement changes.
+#[derive(Clone)]
+pub(crate) struct SessionCatalog {
+    pub(crate) catalog: Arc<Catalog>,
+    pub(crate) search_path: Arc<[String]>,
+}
+
 struct SnapshotBefore {
     /// The start of the top-level statement.
     at: TextSize,
@@ -154,7 +162,7 @@ struct SnapshotBefore {
     in_body: bool,
     snapshot: Arc<Snapshot>,
     /// The catalog that `snapshot` is built from.
-    catalog: Arc<Catalog>,
+    catalog: SessionCatalog,
 }
 
 impl WalkCache {
@@ -214,11 +222,11 @@ impl WalkCache {
         &self,
         at: TextSize,
         in_body: bool,
-    ) -> Option<(Arc<Snapshot>, Arc<Catalog>)> {
+    ) -> Option<(Arc<Snapshot>, SessionCatalog)> {
         self.snapshot
             .as_ref()
             .filter(|cached| cached.at == at && cached.in_body == in_body)
-            .map(|cached| (Arc::clone(&cached.snapshot), Arc::clone(&cached.catalog)))
+            .map(|cached| (Arc::clone(&cached.snapshot), cached.catalog.clone()))
     }
 
     pub(crate) fn record_snapshot(
@@ -226,7 +234,7 @@ impl WalkCache {
         at: TextSize,
         in_body: bool,
         snapshot: Arc<Snapshot>,
-        catalog: Arc<Catalog>,
+        catalog: SessionCatalog,
     ) {
         self.snapshot = Some(SnapshotBefore {
             at,

@@ -1760,12 +1760,16 @@ impl Workspace for WorkspaceServer {
                 let search_path = settings
                     .map(|settings| settings.db.search_path.as_slice())
                     .unwrap_or_default();
+                let (catalog, session_search_path) = catalog
+                    .map(|session| (session.catalog, session.search_path))
+                    .unzip();
 
                 let items = pgls_completions::complete(pgls_completions::CompletionParams {
                     position,
                     schema: snapshot.as_ref(),
                     catalog: catalog.as_deref(),
                     search_path,
+                    session_search_path: session_search_path.as_deref().unwrap_or_default(),
                     tree: &cst,
                     text: doc.sql(&stmt).to_string(),
                     function: stmt.function(),
@@ -1813,7 +1817,8 @@ impl Workspace for WorkspaceServer {
                     .iter()
                     .any(|reference| matches!(reference, pgls_resolve::Reference::Field { .. }))
                     .then(|| self.catalog_before(&request, doc, &stmt).1)
-                    .flatten();
+                    .flatten()
+                    .map(|session| session.catalog);
                 let search_path = settings
                     .map(|settings| settings.db.search_path.as_slice())
                     .unwrap_or_default();

@@ -18,7 +18,7 @@ use pgls_walk::{
 use super::{
     WorkspaceServer,
     document::{Document, DocumentStatement},
-    document_cache::{CacheKey, MigrationContext, ResolvedStatement, WalkCache},
+    document_cache::{CacheKey, MigrationContext, ResolvedStatement, SessionCatalog, WalkCache},
 };
 use crate::settings::Settings;
 
@@ -145,9 +145,9 @@ impl WorkspaceServer {
     /// checkpoint before the top-level statement that contains `start` or comes after it, and
     /// records checkpoints there and at the statement where the last edit starts, so that the
     /// next keystroke there resumes close to it. `visit` gets each statement with the file
-    /// context as it is before it. Returns the catalog as a statement at `end` sees it, and the
-    /// statements that were walked. `None` if the walk stopped because the document changed or
-    /// the request was cancelled; it then records nothing.
+    /// context as it is before it. Returns the catalog and the search path as a statement at `end`
+    /// sees them, and the statements that were walked. `None` if the walk stopped because the
+    /// document changed or the request was cancelled; it then records nothing.
     ///
     /// The walk is given all statements of the file, like lint's: those before the checkpoint
     /// and from `end` on aren't visited, but a statement sees them as in a walk of the whole
@@ -169,7 +169,7 @@ impl WorkspaceServer {
         start: TextSize,
         end: TextSize,
         visit: impl FnMut(&AnalysableStatement, &AnalysedFileContext),
-    ) -> Option<(Catalog, Vec<AnalysableStatement>)> {
+    ) -> Option<(Catalog, Vec<String>, Vec<AnalysableStatement>)> {
         let should_stop = self.should_stop(request.path, doc);
         let search_path = request
             .settings
@@ -271,7 +271,7 @@ impl WorkspaceServer {
             }
         });
         let visited = stmts.get(visited_stmts).unwrap_or_default().to_vec();
-        Some((walk.catalog, visited))
+        Some((walk.catalog, walk.search_path, visited))
     }
 
     /// The statements of the top-level statements that intersect `range` and start before its
@@ -334,7 +334,7 @@ impl WorkspaceServer {
         });
 
         // An outdated or cancelled request has no result.
-        let Some((_, stmts)) = walked else {
+        let Some((_, _, stmts)) = walked else {
             return Vec::new();
         };
         // The statements were visited in order, so the references are in the same order.
@@ -382,8 +382,8 @@ impl WorkspaceServer {
     }
 
     /// The database snapshot as `stmt` sees it, see [`Self::snapshot_before`], and the catalog
-    /// it is built from. No catalog if the request is outdated or cancelled; its result is
-    /// discarded.
+    /// it is built from with the search path of the session there. Neither if the request is
+    /// outdated or cancelled; its result is discarded.
     ///
     /// Cost: a lookup if it was the last one built for the document. Otherwise a walk to the
     /// statement, see [`Self::walk`], and building the snapshot, which is linear in the objects
@@ -393,7 +393,7 @@ impl WorkspaceServer {
         request: &EditorRequest,
         doc: &Document,
         stmt: &DocumentStatement,
-    ) -> (Arc<Snapshot>, Option<Arc<Catalog>>) {
+    ) -> (Arc<Snapshot>, Option<SessionCatalog>) {
         let ranges = doc.statement_ranges();
         let top = ranges
             .get(ranges.partition_point(|range| range.end() <= stmt.range().start()))
@@ -404,16 +404,20 @@ impl WorkspaceServer {
         {
             return (snapshot, Some(catalog));
         }
-        let Some((catalog, _)) = self.walk(request, doc, top, stmt.range().start(), |_, _| {})
+        let Some((catalog, search_path, _)) =
+            self.walk(request, doc, top, stmt.range().start(), |_, _| {})
         else {
             return (Arc::clone(&request.snapshot), None);
         };
         let snapshot = catalog
             .snapshot()
             .unwrap_or_else(|| Arc::clone(&request.snapshot));
-        let catalog = Arc::new(catalog);
+        let catalog = SessionCatalog {
+            catalog: Arc::new(catalog),
+            search_path: search_path.into(),
+        };
         request.with_walk(doc, |walk| {
-            walk.record_snapshot(top, in_body, Arc::clone(&snapshot), Arc::clone(&catalog))
+            walk.record_snapshot(top, in_body, Arc::clone(&snapshot), catalog.clone())
         });
         (snapshot, Some(catalog))
     }

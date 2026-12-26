@@ -1,4 +1,8 @@
-use std::{borrow::Cow, cmp::Ordering};
+use std::{
+    borrow::Cow,
+    cmp::Ordering,
+    collections::{HashMap, hash_map::Entry},
+};
 
 use crate::{
     CompletionItemKind,
@@ -10,6 +14,7 @@ use crate::{
     },
 };
 
+use crate::relevance::scoring;
 use pgls_treesitter::TreesitterContext;
 
 /// A candidate. Its strings borrow from the catalog where they can, and its text is built only
@@ -24,6 +29,18 @@ pub(crate) struct PossibleCompletionItem<'a> {
     pub filter: CompletionFilter<'a>,
     pub completion_text: ItemText<'a>,
     pub detail: Option<Cow<'a, str>>,
+}
+
+impl PossibleCompletionItem<'_> {
+    /// The order of the items: the best first.
+    fn compare(&self, other: &Self) -> Ordering {
+        other
+            .score
+            .get_score()
+            .cmp(&self.score.get_score())
+            .then_with(|| self.label.cmp(&other.label))
+            .then_with(|| self.description.compare(&other.description))
+    }
 }
 
 /// The description of a candidate, in parts that are joined only for the items returned. It is
@@ -109,26 +126,21 @@ impl<'a> CompletionBuilder<'a> {
     ///
     /// Cost: O(n log n) comparisons of the n items that pass their filter and score, which are
     /// sorted by reference rather than moved.
-    pub(crate) fn finish(self) -> Vec<CompletionItem> {
+    pub(crate) fn finish(self, shared: &scoring::SharedTableNames) -> Vec<CompletionItem> {
         let mut items = self.items;
 
         let input = TypedInput::new(self.ctx);
         for item in items.iter_mut() {
-            item.score.calc_score(self.ctx, &input);
+            item.score.calc_score(self.ctx, &input, shared);
         }
+        rank_repeated_columns_low(&mut items, shared);
 
         let mut ranked: Vec<&PossibleCompletionItem> = items
             .iter()
             .filter(|item| !item.score.should_skip())
             .collect();
 
-        ranked.sort_by(|a, b| {
-            b.score
-                .get_score()
-                .cmp(&a.score.get_score())
-                .then_with(|| a.label.cmp(&b.label))
-                .then_with(|| a.description.compare(&b.description))
-        });
+        ranked.sort_by(|a, b| a.compare(b));
 
         // Only the same object offered twice is a duplicate, e.g. the overloads of a function.
         // Same-named columns of different tables differ in their description.
@@ -168,6 +180,48 @@ impl<'a> CompletionBuilder<'a> {
                 }
             })
             .collect()
+    }
+}
+
+/// Ranks a column low if another schema has the same column in its table of the same name, and
+/// the search path finds neither table: the best of them stands for all, so that every column
+/// name is offered before one repeats.
+///
+/// Cost: O(items), and nothing unless the statement names such a table.
+fn rank_repeated_columns_low(
+    items: &mut [PossibleCompletionItem],
+    shared: &scoring::SharedTableNames,
+) {
+    if !shared.has_unresolved() {
+        return;
+    }
+    let mut best: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut repeated = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let Some(table) = item.score.unresolved_table(shared) else {
+            continue;
+        };
+        if item.score.should_skip() {
+            continue;
+        }
+        match best.entry((table, item.label.as_ref())) {
+            Entry::Vacant(entry) => {
+                entry.insert(index);
+            }
+            Entry::Occupied(mut entry) => {
+                let other = items.get(*entry.get());
+                if other.is_some_and(|other| item.compare(other) == Ordering::Less) {
+                    repeated.push(entry.insert(index));
+                } else {
+                    repeated.push(index);
+                }
+            }
+        }
+    }
+    for index in repeated {
+        if let Some(item) = items.get_mut(index) {
+            item.score.rank_as_not_mentioned();
+        }
     }
 }
 
