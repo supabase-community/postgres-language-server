@@ -601,44 +601,45 @@ impl WorkspaceServer {
         let waiting_since = Instant::now();
 
         let mut state = self.lock_state(now);
-        // A loop for the wait after a schema change only.
         let wait = crate::catalog_wait::current();
         // The load that such a request waits for was started for it, so it reports its failure, as
         // the request that loads does.
         let report_backoff = report_backoff
             || matches!(wait, CatalogWait::Until(deadline) if deadline > waiting_since);
-        while wait != CatalogWait::Load {
-            let mut status = state.catalog_without_waiting(&key, fingerprint);
-            // A user waits for the answer, and the database may be back.
-            if matches!(wait, CatalogWait::Until(_))
-                && matches!(
-                    status,
-                    CatalogStatus::Unavailable(_) | CatalogStatus::Failed(_)
-                )
-                && state.retry_at(&key, now).is_none()
-            {
-                status = CatalogStatus::Loading;
-            }
-            match status {
-                // The loop returns it, after noting the use.
-                CatalogStatus::Loaded(_) => break,
-                CatalogStatus::Unavailable(error) => {
-                    return report_backoff
-                        .then_some(Err(WorkspaceError::DatabaseConnectionError(error)));
+        if wait != CatalogWait::Load {
+            loop {
+                let mut status = state.catalog_without_waiting(&key, fingerprint);
+                // A user waits for the answer, and the database may be back.
+                if matches!(wait, CatalogWait::Until(_))
+                    && matches!(
+                        status,
+                        CatalogStatus::Unavailable(_) | CatalogStatus::Failed(_)
+                    )
+                    && state.retry_at(&key, now).is_none()
+                {
+                    status = CatalogStatus::Loading;
                 }
-                CatalogStatus::Failed(error) => {
-                    return Some(Err(WorkspaceError::DatabaseConnectionError(error)));
-                }
-                CatalogStatus::Loading => {
-                    let remaining =
-                        self.remaining_wait(&state, &key, wait, waiting_since.elapsed());
-                    if !remaining.is_zero() {
-                        self.catalog_loaded.wait_for(&mut state, remaining);
-                        continue;
+                match status {
+                    // The loop below returns it, after noting the use.
+                    CatalogStatus::Loaded(_) => break,
+                    CatalogStatus::Unavailable(error) => {
+                        return report_backoff
+                            .then_some(Err(WorkspaceError::DatabaseConnectionError(error)));
                     }
-                    return Some(Err(WorkspaceError::DatabaseConnectionError(
-                        DatabaseConnectionError::still_loading(),
-                    )));
+                    CatalogStatus::Failed(error) => {
+                        return Some(Err(WorkspaceError::DatabaseConnectionError(error)));
+                    }
+                    CatalogStatus::Loading => {
+                        let remaining =
+                            self.remaining_wait(&state, &key, wait, waiting_since.elapsed());
+                        if !remaining.is_zero() {
+                            self.catalog_loaded.wait_for(&mut state, remaining);
+                            continue;
+                        }
+                        return Some(Err(WorkspaceError::DatabaseConnectionError(
+                            DatabaseConnectionError::still_loading(),
+                        )));
+                    }
                 }
             }
         }
