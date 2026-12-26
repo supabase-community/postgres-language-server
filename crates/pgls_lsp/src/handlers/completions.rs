@@ -6,8 +6,7 @@ use crate::{
 };
 use anyhow::Result;
 use pgls_workspace::{
-    WorkspaceError,
-    catalog_wait::{self, BRIEF_WAIT_MAX},
+    WorkspaceError, catalog_wait,
     features::completions::{CompletionsResult, GetCompletionsParams},
 };
 use tower_lsp_server::ls_types::{
@@ -15,8 +14,8 @@ use tower_lsp_server::ls_types::{
 };
 use tracing::warn;
 
-/// The completions at the position of `params`, `None` if the database can't be reached. If its
-/// catalog takes long to load, they are only those that don't need it.
+/// The completions at the position of `params`, `None` if the database can't be reached. After a
+/// schema change, they are those from before it if the new catalog takes long to load.
 #[tracing::instrument(level = "debug", skip(session, doc))]
 pub(crate) fn pull_completions(
     session: &Session,
@@ -29,23 +28,19 @@ pub(crate) fn pull_completions(
 
     let position = get_cursor_position(session, doc, params.text_document_position.position)?;
 
-    // Nothing asks the client to request them again, so an answer without the catalog would stay
-    // until the next keystroke.
-    let completions = catalog_wait::waiting_briefly(
-        BRIEF_WAIT_MAX,
-        || {
-            session.workspace.get_completions(GetCompletionsParams {
-                project_key,
-                path: path.clone(),
-                position,
-                generation: doc.generation,
-            })
-        },
-        |result| result.as_ref().is_ok_and(|result| result.provisional),
-        || session.load_catalog(&url),
-    );
-    match completions {
-        Ok(result) => Ok(Some(result)),
+    let params = GetCompletionsParams {
+        project_key,
+        path,
+        position,
+        generation: doc.generation,
+    };
+    match catalog_wait::unless_outdated(|| session.workspace.get_completions(params)) {
+        Ok(result) => {
+            if result.provisional {
+                session.load_catalog(&url);
+            }
+            Ok(Some(result))
+        }
         Err(WorkspaceError::DatabaseConnectionError(_)) => Ok(None),
         Err(e) => Err(e.into()),
     }

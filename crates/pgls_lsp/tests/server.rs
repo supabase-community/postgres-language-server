@@ -37,7 +37,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tower_lsp_server::jsonrpc;
 use tower_lsp_server::jsonrpc::Response;
 use tower_lsp_server::ls_types as lsp;
@@ -584,8 +584,6 @@ async fn test_completions(test_db: PgPool) -> Result<()> {
     server
         .open_document("alter table appointment alter column end_time drop not null;\n")
         .await?;
-    // Requests don't wait for the catalog.
-    server.wait_until_idle(IDLE_TIMEOUT).await?;
 
     server
         .change_document(
@@ -730,13 +728,7 @@ async fn hover_reports_why_the_schema_could_not_be_loaded(test_db: PgPool) -> Re
     )
     .await?;
 
-    // Hover doesn't wait for the load that fails.
-    let mut text = hover_text(&mut server, Position::new(0, 7)).await?;
-    let start = std::time::Instant::now();
-    while text == "The database schema is still loading." && start.elapsed() < IDLE_TIMEOUT {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        text = hover_text(&mut server, Position::new(0, 7)).await?;
-    }
+    let text = hover_text(&mut server, Position::new(0, 7)).await?;
     assert!(
         text.starts_with("Cannot load the database schema: permission denied for table pg_proc"),
         "unexpected hover: {text}"
@@ -1238,8 +1230,6 @@ async fn test_completions_is_incomplete_when_truncated(test_db: PgPool) -> Resul
     server.load_configuration().await?;
 
     server.open_document("select * from t\n").await?;
-    // Requests don't wait for the catalog.
-    server.wait_until_idle(IDLE_TIMEOUT).await?;
 
     let res = server
         .get_completion(CompletionParams {
@@ -2096,8 +2086,6 @@ async fn test_expand_star_code_action(test_db: PgPool) -> Result<()> {
     server
         .open_named_document(doc_content.to_string(), doc_url.clone(), "sql")
         .await?;
-    // Requests don't wait for the catalog.
-    server.wait_until_idle(IDLE_TIMEOUT).await?;
 
     let code_actions_response = server
         .request::<CodeActionParams, CodeActionResponse>(
@@ -2279,8 +2267,6 @@ async fn test_invalidate_snapshot(test_db: PgPool) -> Result<()> {
     // Open a document to get completions from
     let doc_content = "select  from public.users;";
     server.open_document(doc_content).await?;
-    // Requests don't wait for the catalog.
-    server.wait_until_idle(IDLE_TIMEOUT).await?;
 
     // Get completions before adding the column - 'name' should NOT be present
     let completions_before = server
@@ -2448,8 +2434,6 @@ async fn test_completion_edit_contains_cursor_after_closing_quote(test_db: PgPoo
         server
             .open_named_document(text.as_str(), uri.clone(), "sql")
             .await?;
-        // Requests don't wait for the catalog.
-        server.wait_until_idle(IDLE_TIMEOUT).await?;
 
         // The cursor follows `"na"`.
         let cursor = text.find(" from").unwrap();
@@ -2814,8 +2798,6 @@ async fn multiple_projects(test_db: PgPool) -> Result<()> {
             "sql",
         )
         .await?;
-    // Requests don't wait for the catalog.
-    server.wait_until_idle(IDLE_TIMEOUT).await?;
 
     server
         .change_named_document(
@@ -2863,8 +2845,6 @@ async fn multiple_projects(test_db: PgPool) -> Result<()> {
             "sql",
         )
         .await?;
-    // Requests don't wait for the catalog.
-    server.wait_until_idle(IDLE_TIMEOUT).await?;
 
     server
         .change_named_document(
@@ -3015,8 +2995,6 @@ async fn extends_config(test_db: PgPool) -> Result<()> {
             "sql",
         )
         .await?;
-    // Requests don't wait for the catalog.
-    server.wait_until_idle(IDLE_TIMEOUT).await?;
 
     server
         .change_named_document(
@@ -3064,8 +3042,6 @@ async fn extends_config(test_db: PgPool) -> Result<()> {
             "sql",
         )
         .await?;
-    // Requests don't wait for the catalog.
-    server.wait_until_idle(IDLE_TIMEOUT).await?;
 
     server
         .change_named_document(
@@ -4378,14 +4354,12 @@ async fn a_stopped_diagnostics_pull_publishes_nothing() -> Result<()> {
     Ok(())
 }
 
-/// While the database doesn't answer, the document is checked without it at once, and requests
-/// answer without waiting: completions are those that need no database, and incomplete, so that
-/// the client asks again. The first diagnostics leave out what the database might refute, here that
+/// While the database doesn't answer, the document is checked without it at once. The first
+/// diagnostics leave out what the database might refute, here that
 /// a suppression is unused. Once the connection timed out, one more publish adds it.
 #[tokio::test]
-async fn the_first_answers_do_not_wait_for_the_database() -> Result<()> {
-    // Completions and hover wait a moment each.
-    const TIMEOUT_SECS: u16 = 8;
+async fn the_first_diagnostics_do_not_wait_for_the_database() -> Result<()> {
+    const TIMEOUT_SECS: u16 = 5;
     // Accepts connections, but never answers.
     let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
     let mut conf = PartialConfiguration::init();
@@ -4446,30 +4420,6 @@ async fn the_first_answers_do_not_wait_for_the_database() -> Result<()> {
     };
     assert!(!unused(&first), "{first:#?}");
 
-    let completions: Option<CompletionResponse> = server
-        .request(
-            "textDocument/completion",
-            "completion",
-            CompletionParams {
-                text_document_position: TextDocumentPositionParams {
-                    text_document: TextDocumentIdentifier {
-                        uri: Server::uri("document.sql"),
-                    },
-                    position: Position::new(3, 3),
-                },
-                context: None,
-                partial_result_params: PartialResultParams::default(),
-                work_done_progress_params: WorkDoneProgressParams::default(),
-            },
-        )
-        .await?;
-    let Some(CompletionResponse::List(completions)) = completions else {
-        bail!("expected a list, got {completions:?}");
-    };
-    assert!(completions.is_incomplete);
-    assert!(!completions.items.is_empty());
-    let hover = hover_text(&mut server, Position::new(2, 7)).await?;
-    assert_eq!(hover, "The database schema is still loading.");
     let timeout = Duration::from_secs(TIMEOUT_SECS.into());
     assert!(start.elapsed() < timeout, "{:?}", start.elapsed());
 
@@ -4711,6 +4661,8 @@ impl UserRequest {
 enum Cold {
     /// So long after opening the first document.
     Opened(Duration),
+    /// While the catalog takes longer to load than a request waits after a schema change.
+    SlowLoad,
     /// After the server idled so long that it dropped the catalog.
     Idle,
     /// Once the database is back that was down when the document was opened, and the backoff
@@ -4741,8 +4693,21 @@ async fn is_answered_like_by_a_waiting_server(
     let factory = ServerFactory::default().with_workspace(workspace);
     let (mut server, _receiver, reader) =
         server_of_database_at(factory, test_db, Some(proxy.port)).await?;
+    let mut migration = None;
+    if matches!(cold, Cold::SlowLoad) {
+        // The load waits for the lock of a migration.
+        let mut transaction = test_db.begin().await?;
+        transaction
+            .execute("lock table pg_catalog.pg_description in access exclusive mode")
+            .await?;
+        migration = Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            transaction.commit().await
+        }));
+    }
     server.open_document(UserRequest::TEXT).await?;
     match cold {
+        Cold::SlowLoad => {}
         Cold::Opened(delay) => tokio::time::sleep(delay).await,
         Cold::Idle => {
             server.wait_until_idle(IDLE_TIMEOUT).await?;
@@ -4769,6 +4734,10 @@ async fn is_answered_like_by_a_waiting_server(
         }
     }
     let first = request.answer(&mut server).await?;
+    if let Some(migration) = migration {
+        assert!(migration.is_finished(), "the load didn't wait for the lock");
+        migration.await??;
+    }
     server.wait_until_idle(IDLE_TIMEOUT).await?;
     let settled = request.answer(&mut server).await?;
     let expected = match cold {
@@ -4798,7 +4767,12 @@ async fn the_first_answers_are_those_of_a_server_that_waits(test_db: PgPool) -> 
         .execute("create table public.users (id int, name text);")
         .await?;
     let opened = [0, 100, 200].map(|millis| Cold::Opened(Duration::from_millis(millis)));
-    let others = [Cold::Idle, Cold::Restarted, Cold::SchemaChanged];
+    let others = [
+        Cold::SlowLoad,
+        Cold::Idle,
+        Cold::Restarted,
+        Cold::SchemaChanged,
+    ];
     let mut worse = Vec::new();
     for cold in opened.into_iter().chain(others) {
         for request in UserRequest::ALL {
@@ -4907,6 +4881,128 @@ async fn the_catalog_refreshes_an_open_document_once(test_db: PgPool) -> Result<
 
     server.shutdown().await?;
     reader.abort();
+    Ok(())
+}
+
+/// Requests that wait for a database that doesn't answer hold back neither an edit nor its
+/// diagnostics, and one that the client cancels is answered at once.
+#[tokio::test]
+async fn requests_that_wait_hold_back_no_edit() -> Result<()> {
+    /// More than the messages that tower-lsp handles at once by default.
+    const REQUESTS: u64 = 8;
+    // Accepts connections, but never answers. The requests wait far longer than the test takes.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            host: Some("127.0.0.1".to_string()),
+            port: Some(silent.local_addr()?.port()),
+            conn_timeout_secs: Some(30),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let mut fs = MemoryFileSystem::default();
+    fs.insert(
+        Server::uri("postgres-language-server.jsonc")
+            .to_file_path()
+            .unwrap()
+            .into_owned(),
+        serde_json::to_string_pretty(&conf).unwrap(),
+    );
+    let connection = ServerFactory::default().create_with_fs(None, DynRef::Owned(Box::new(fs)));
+    let (mut client_write, server_read) = tokio::io::duplex(64 * 1024);
+    let (server_write, client_read) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(connection.accept(server_read, server_write));
+
+    async fn send(client: &mut tokio::io::DuplexStream, message: serde_json::Value) -> Result<()> {
+        let body = message.to_string();
+        let framed = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+        Ok(client.write_all(framed.as_bytes()).await?)
+    }
+    /// Reads messages until `is_expected` one, at most [`NOTIFICATION_TIMEOUT`].
+    async fn wait_for(
+        client: &mut BufReader<tokio::io::DuplexStream>,
+        is_expected: impl Fn(&serde_json::Value) -> bool,
+    ) -> Result<serde_json::Value> {
+        let read = async {
+            loop {
+                let (mut length, mut line) = (0, String::new());
+                while client.read_line(&mut line).await? > 0 && line != "\r\n" {
+                    if let Some(value) = line.strip_prefix("Content-Length: ") {
+                        length = value.trim().parse()?;
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; length];
+                client.read_exact(&mut body).await?;
+                let message = serde_json::from_slice(&body)?;
+                if is_expected(&message) {
+                    return anyhow::Ok(message);
+                }
+            }
+        };
+        tokio::time::timeout(NOTIFICATION_TIMEOUT, read)
+            .await
+            .context("the message didn't come")?
+    }
+    let mut client_read = BufReader::new(client_read);
+    let (root, uri) = (Server::uri(""), Server::uri("document.sql"));
+    let message =
+        |method: &str, params| json!({ "jsonrpc": "2.0", "method": method, "params": params });
+    let request = |id: u64, method: &str, params| json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+    let initialize = json!({ "rootUri": root, "capabilities": {} });
+    send(&mut client_write, request(0, "initialize", initialize)).await?;
+    wait_for(&mut client_read, |message| message["id"] == 0).await?;
+    send(&mut client_write, message("initialized", json!({}))).await?;
+    let document = |version: i32, text: &str| json!({ "uri": uri, "languageId": "sql", "version": version, "text": text });
+    let opened = json!({ "textDocument": document(1, "select 1;\n") });
+    send(&mut client_write, message("textDocument/didOpen", opened)).await?;
+    let is_checked = |version: i32| {
+        move |message: &serde_json::Value| {
+            message["method"] == "textDocument/publishDiagnostics"
+                && message["params"]["version"] == version
+        }
+    };
+    wait_for(&mut client_read, is_checked(1)).await?;
+
+    let position =
+        json!({ "textDocument": { "uri": uri }, "position": { "line": 0, "character": 3 } });
+    for id in 1..=REQUESTS {
+        let completion = request(id, "textDocument/completion", position.clone());
+        send(&mut client_write, completion).await?;
+    }
+    let changed = json!({
+        "textDocument": { "uri": uri, "version": 2 },
+        "contentChanges": [{ "text": "drop table t;\n" }],
+    });
+    send(
+        &mut client_write,
+        message("textDocument/didChange", changed),
+    )
+    .await?;
+    let checked = wait_for(&mut client_read, |message| {
+        // One that didn't read the old text yet gets an error.
+        assert!(message["result"].is_null(), "it didn't wait: {message}");
+        is_checked(2)(message)
+    })
+    .await?;
+    assert!(checked.to_string().contains("banDropTable"), "{checked}");
+
+    let last = REQUESTS + 1;
+    let completion = request(last, "textDocument/completion", position);
+    send(&mut client_write, completion).await?;
+    send(
+        &mut client_write,
+        message("$/cancelRequest", json!({ "id": last })),
+    )
+    .await?;
+    let cancelled = wait_for(&mut client_read, |message| message["id"] == last).await?;
+    assert_eq!(cancelled["error"]["code"], -32800, "{cancelled}");
+
+    // Resets the connections, so that the load ends, which the runtime waits for.
+    drop(silent);
+    server.abort();
     Ok(())
 }
 

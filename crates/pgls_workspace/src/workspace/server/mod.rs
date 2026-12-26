@@ -8,7 +8,7 @@ use std::{
 };
 
 #[cfg(feature = "db")]
-use crate::catalog_wait::{BRIEF_WAIT_MAX, CatalogWait};
+use crate::catalog_wait::CatalogWait;
 #[cfg(feature = "db")]
 use crate::diagnostics::DatabaseConnectionError;
 #[cfg(feature = "db")]
@@ -122,12 +122,12 @@ use state::{Effect, Event, FileSnapshot, WorkspaceState};
 #[cfg(feature = "db")]
 const CATALOG_WAIT_CONNECTION_TIMEOUTS_MAX: u32 = 2;
 
-/// How long after a schema change a request that doesn't wait still waits for the new catalog before
-/// it answers with the one from before the change. A local database is mostly loaded again by then,
-/// with 5,000 tables too, so that its findings change once. The requests that a user waits for wait
-/// up to [`BRIEF_WAIT_MAX`].
+/// How long after a schema change a request of the language server waits for the new catalog before
+/// it answers with the one from before the change. A local database is loaded again by then, with
+/// 5,000 tables too, also on a busy machine. With a slow one, only the requests right after the
+/// change wait, and not every one until it's loaded.
 #[cfg(feature = "db")]
-const RELOAD_WAIT_MAX: Duration = Duration::from_millis(500);
+const RELOAD_WAIT_MAX: Duration = Duration::from_secs(2);
 
 pub struct WorkspaceServer {
     /// The settings, the open documents and the catalogs. Every change holds the lock for the
@@ -604,44 +604,33 @@ impl WorkspaceServer {
 
         let mut state = self.lock_state(now);
         let wait = crate::catalog_wait::current();
-        // The load that such a request waits for was started for it, so it reports its failure, as
-        // the request that loads does.
-        let report_backoff = report_backoff
-            || matches!(wait, CatalogWait::Until(deadline) if deadline > waiting_since);
-        if wait != CatalogWait::Load {
-            loop {
-                let mut status = state.catalog_without_waiting(&key, fingerprint);
-                // A user waits for the answer, and the database may be back.
-                if matches!(wait, CatalogWait::Until(_))
-                    && matches!(
-                        status,
-                        CatalogStatus::Unavailable(_) | CatalogStatus::Failed(_)
-                    )
-                    && state.retry_at(&key, now).is_none()
+        while wait == CatalogWait::Never
+            || wait == CatalogWait::UnlessOutdated && state.outdated_catalog(&key).is_some()
+        {
+            match state.catalog_without_waiting(&key, fingerprint) {
+                // The loop below returns it, after noting the use.
+                CatalogStatus::Loaded(_) => break,
+                // The loop below tries again once the backoff ended.
+                CatalogStatus::Unavailable(_) | CatalogStatus::Failed(_)
+                    if wait == CatalogWait::UnlessOutdated =>
                 {
-                    status = CatalogStatus::Loading;
+                    break;
                 }
-                match status {
-                    // The loop below returns it, after noting the use.
-                    CatalogStatus::Loaded(_) => break,
-                    CatalogStatus::Unavailable(error) => {
-                        return report_backoff
-                            .then_some(Err(WorkspaceError::DatabaseConnectionError(error)));
-                    }
-                    CatalogStatus::Failed(error) => {
-                        return Some(Err(WorkspaceError::DatabaseConnectionError(error)));
-                    }
-                    CatalogStatus::Loading => {
-                        let remaining =
-                            self.remaining_wait(&state, &key, wait, waiting_since.elapsed());
-                        if !remaining.is_zero() {
-                            self.catalog_loaded.wait_for(&mut state, remaining);
-                            continue;
-                        }
+                CatalogStatus::Unavailable(error) => {
+                    return report_backoff
+                        .then_some(Err(WorkspaceError::DatabaseConnectionError(error)));
+                }
+                CatalogStatus::Failed(error) => {
+                    return Some(Err(WorkspaceError::DatabaseConnectionError(error)));
+                }
+                CatalogStatus::Loading => {
+                    let remaining = self.reload_wait(&state, &key, waiting_since.elapsed());
+                    if remaining.is_zero() {
                         return Some(Err(WorkspaceError::DatabaseConnectionError(
                             DatabaseConnectionError::still_loading(),
                         )));
                     }
+                    self.catalog_loaded.wait_for(&mut state, remaining);
                 }
             }
         }
@@ -689,18 +678,14 @@ impl WorkspaceServer {
         }
     }
 
-    /// How long a request with `wait` goes on waiting for a catalog that isn't loaded, when it
-    /// `waited` already.
-    ///
-    /// After a schema change, there is one from before it to answer with, so the wait counts from
-    /// the change: only the requests right after it wait. Without one, a request that doesn't wait
-    /// doesn't.
+    /// How long a request that has the catalog from before a schema change goes on waiting for the new
+    /// one, when it `waited` already: until [`RELOAD_WAIT_MAX`] after the change. Zero without an
+    /// old one, as at the first load.
     #[cfg(feature = "db")]
-    fn remaining_wait(
+    fn reload_wait(
         &self,
         state: &WorkspaceState,
         key: &ConnectionKey,
-        wait: CatalogWait,
         waited: Duration,
     ) -> Duration {
         // The simulation loads catalogs between the requests, never during one.
@@ -708,16 +693,11 @@ impl WorkspaceServer {
         if self.database.simulated.is_some() {
             return Duration::ZERO;
         }
-        let since_change = state
-            .outdated_catalog(key)
-            .map(|outdated| self.now().saturating_sub(outdated.since).max(waited));
-        match (wait, since_change) {
-            (CatalogWait::Load, _) | (CatalogWait::Never, None) => Duration::ZERO,
-            (CatalogWait::Never, Some(passed)) => RELOAD_WAIT_MAX.saturating_sub(passed),
-            (CatalogWait::Until(deadline), passed) => deadline
-                .saturating_duration_since(Instant::now())
-                .min(BRIEF_WAIT_MAX.saturating_sub(passed.unwrap_or_default())),
-        }
+        let Some(outdated) = state.outdated_catalog(key) else {
+            return Duration::ZERO;
+        };
+        let passed = self.now().saturating_sub(outdated.since).max(waited);
+        RELOAD_WAIT_MAX.saturating_sub(passed)
     }
 
     /// Does the [`Effect::LoadCatalog`] `load` that a request for the database of `settings`

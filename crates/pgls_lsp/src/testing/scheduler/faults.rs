@@ -641,15 +641,12 @@ impl Workspaces {
                 generation: request.snapshot.as_ref().and_then(|doc| doc.generation),
             })
         };
-        let answered = catalog_wait::waiting_briefly(
-            // The simulated database loads at once.
-            Duration::ZERO,
-            ask,
-            |result| result.as_ref().is_ok_and(|result| result.provisional),
-            || {
-                let _ = Self::probe_with(live, fallback, uri);
-            },
-        );
+        let mut answered = catalog_wait::unless_outdated(ask);
+        // From before a schema change: the handler loads the new catalog, for the next request.
+        if answered.as_ref().is_ok_and(|result| result.provisional) {
+            let _ = Self::probe_with(live, fallback, uri);
+            answered = catalog_wait::unless_outdated(ask);
+        }
         let waited = ask();
         match (answered, waited) {
             (Ok(answered), Ok(waited)) => assert_eq!(

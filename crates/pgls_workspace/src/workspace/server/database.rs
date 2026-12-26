@@ -669,6 +669,16 @@ mod tests {
                 Some(Err(WorkspaceError::DatabaseConnectionError(error))) if error.connection_failure
             ));
         }
+        // A request that a user waits for tries again after the backoff, but not during it.
+        let start = Instant::now();
+        let failed = crate::catalog_wait::unless_outdated(|| {
+            workspace.try_catalog(&settings, workspace.now())
+        });
+        assert!(matches!(
+            failed,
+            Some(Err(WorkspaceError::DatabaseConnectionError(error))) if error.connection_failure
+        ));
+        assert!(start.elapsed() < timeout / 2, "it waited");
         // Other settings may connect.
         let corrected = DatabaseSettings {
             password: Some("corrected".to_string()),

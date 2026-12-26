@@ -1,8 +1,4 @@
-use pgls_workspace::{
-    WorkspaceError,
-    catalog_wait::{self, BRIEF_WAIT_MAX},
-    features::on_hover::OnHoverParams,
-};
+use pgls_workspace::{WorkspaceError, catalog_wait, features::on_hover::OnHoverParams};
 use tower_lsp_server::ls_types::{self, MarkedString, MarkupContent};
 
 use crate::{
@@ -23,30 +19,20 @@ pub(crate) fn on_hover(
     let path = session.file_path(&url)?;
     let project_key = session.project_key(&path);
 
-    let position = get_cursor_position(session, doc, position)?;
-    // The client asks once and shows what it gets.
-    let hovered = catalog_wait::waiting_briefly(
-        BRIEF_WAIT_MAX,
-        || {
-            session.workspace.on_hover(OnHoverParams {
-                project_key,
-                path: path.clone(),
-                position,
-                generation: doc.generation,
-            })
-        },
-        |result| match result {
-            Ok(result) => result.provisional,
-            Err(WorkspaceError::DatabaseConnectionError(error)) => error.is_loading(),
-            Err(_) => false,
-        },
-        || session.load_catalog(&url),
-    );
-    match hovered {
+    let params = OnHoverParams {
+        project_key,
+        path,
+        position: get_cursor_position(session, doc, position)?,
+        generation: doc.generation,
+    };
+    match catalog_wait::unless_outdated(|| session.workspace.on_hover(params)) {
         Ok(result) => {
             tracing::trace!("Found hover items: {:#?}", result);
 
             let provisional = result.provisional;
+            if provisional {
+                session.load_catalog(&url);
+            }
             let mut hover_items: Vec<MarkedString> = result
                 .into_iter()
                 .map(MarkedString::from_markdown)

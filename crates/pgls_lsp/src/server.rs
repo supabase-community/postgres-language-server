@@ -561,6 +561,14 @@ macro_rules! workspace_method {
     };
 }
 
+/// The most messages of a client that are handled at once; the others wait for their turn.
+///
+/// Completions, hovers and code actions wait for the first load of the schema, which takes seconds on
+/// a slow network. With tower-lsp's four, a few of them held back the edits that came after them, and
+/// so the diagnostics. A client that cancels frees the place at once; this leaves room for one that
+/// doesn't, and asks with every keystroke.
+const MESSAGES_CONCURRENT_MAX: usize = 32;
+
 /// Factory data structure responsible for creating [ServerConnection] handles
 /// for each incoming connection accepted by the server
 #[derive(Default)]
@@ -733,6 +741,7 @@ impl ServerConnection {
         O: AsyncWrite,
     {
         Server::new(stdin, stdout, self.socket)
+            .concurrency_level(MESSAGES_CONCURRENT_MAX)
             .serve(self.service)
             .await;
     }
