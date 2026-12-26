@@ -43,6 +43,15 @@ impl WorkspaceRuntime {
         }))
     }
 
+    /// Runs `future` on the runtime without waiting for it. Dropping the runtime drops it.
+    pub(crate) fn spawn(
+        &self,
+        future: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), WorkspaceError> {
+        self.get()?.spawn(future);
+        Ok(())
+    }
+
     /// Enters the runtime's context on this thread until the guard is dropped, so that what
     /// spawns on the current runtime, like sqlx's pool maintenance, spawns on this one.
     pub(crate) fn enter(&self) -> Result<EnterGuard<'_>, WorkspaceError> {
