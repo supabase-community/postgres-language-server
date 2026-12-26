@@ -62,84 +62,92 @@ impl LinterRule for BanDuplicateColumnAssignments {
     const IN_PLPGSQL_BODIES: bool = true;
 
     fn run(ctx: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic> {
-        let tokens = ctx.tokens();
-        let mut diagnostics = Vec::new();
-
-        for node in ctx.stmt().iter() {
-            match node {
-                NodeRef::UpdateStmt(stmt) => {
-                    report_assignments(&stmt.target_list, tokens, &mut diagnostics)
-                }
-                NodeRef::OnConflictClause(clause) => {
-                    report_assignments(&clause.target_list, tokens, &mut diagnostics)
-                }
-                NodeRef::MergeWhenClause(clause) => {
-                    report_assignments(&clause.target_list, tokens, &mut diagnostics)
-                }
-                NodeRef::InsertStmt(stmt) => {
-                    report_assignments(&stmt.cols, tokens, &mut diagnostics)
-                }
-                NodeRef::CopyStmt(stmt) => report_definitions(
-                    column_list(&stmt.attlist, stmt.relation.as_ref(), tokens),
-                    Definition::ColumnList,
-                    &mut diagnostics,
-                ),
-                NodeRef::CreateStmt(stmt) => report_definitions(
-                    column_definitions(&stmt.table_elts, tokens),
-                    Definition::Relation,
-                    &mut diagnostics,
-                ),
-                NodeRef::CompositeTypeStmt(stmt) => report_definitions(
-                    column_definitions(&stmt.coldeflist, tokens),
-                    Definition::Relation,
-                    &mut diagnostics,
-                ),
-                NodeRef::AlterTableStmt(stmt) => report_definitions(
-                    added_columns(stmt, tokens),
-                    Definition::AddedColumn,
-                    &mut diagnostics,
-                ),
-                // The columns of the relation that the statement creates come from the output of
-                // its query, so only the statement itself counts, not a view among the elements
-                // of `CREATE SCHEMA`.
-                NodeRef::ViewStmt(stmt) if is_statement(ctx, node) => report_definitions(
-                    output_columns(
-                        column_list(&stmt.aliases, stmt.view.as_ref(), tokens),
-                        ctx.output(),
-                    ),
-                    Definition::Relation,
-                    &mut diagnostics,
-                ),
-                // Postgres skips the statement without looking at its columns if the relation
-                // exists.
-                NodeRef::CreateTableAsStmt(stmt) if may_skip(stmt, ctx) => {}
-                NodeRef::CreateTableAsStmt(stmt) if is_statement(ctx, node) => {
-                    let names = stmt.into.as_ref().map_or(Vec::new(), |into| {
-                        column_list(&into.col_names, into.rel.as_ref(), tokens)
-                    });
-                    report_definitions(
-                        output_columns(names, ctx.output()),
-                        Definition::Relation,
-                        &mut diagnostics,
-                    );
-                }
-                // The `INTO` of a set operation is on its left-most select.
-                NodeRef::SelectStmt(stmt)
-                    if stmt.into_clause.is_some()
-                        && matches!(ctx.stmt(), NodeEnum::SelectStmt(_)) =>
-                {
-                    report_definitions(
-                        output_columns(Vec::new(), ctx.output()),
-                        Definition::Relation,
-                        &mut diagnostics,
-                    )
-                }
-                _ => {}
-            }
+        // The tokens only add where a duplicate is written and its fix. Almost no statement has one,
+        // and tokenizing each would be most of the work.
+        if find_duplicates(ctx, None).is_empty() {
+            return Vec::new();
         }
-
-        diagnostics
+        find_duplicates(ctx, ctx.tokens())
     }
+}
+
+fn find_duplicates(
+    ctx: &LinterRuleContext<BanDuplicateColumnAssignments>,
+    tokens: Option<StatementTokens>,
+) -> Vec<LinterDiagnostic> {
+    let mut diagnostics = Vec::new();
+
+    for node in ctx.stmt().iter() {
+        match node {
+            NodeRef::UpdateStmt(stmt) => {
+                report_assignments(&stmt.target_list, tokens, &mut diagnostics)
+            }
+            NodeRef::OnConflictClause(clause) => {
+                report_assignments(&clause.target_list, tokens, &mut diagnostics)
+            }
+            NodeRef::MergeWhenClause(clause) => {
+                report_assignments(&clause.target_list, tokens, &mut diagnostics)
+            }
+            NodeRef::InsertStmt(stmt) => report_assignments(&stmt.cols, tokens, &mut diagnostics),
+            NodeRef::CopyStmt(stmt) => report_definitions(
+                column_list(&stmt.attlist, stmt.relation.as_ref(), tokens),
+                Definition::ColumnList,
+                &mut diagnostics,
+            ),
+            NodeRef::CreateStmt(stmt) => report_definitions(
+                column_definitions(&stmt.table_elts, tokens),
+                Definition::Relation,
+                &mut diagnostics,
+            ),
+            NodeRef::CompositeTypeStmt(stmt) => report_definitions(
+                column_definitions(&stmt.coldeflist, tokens),
+                Definition::Relation,
+                &mut diagnostics,
+            ),
+            NodeRef::AlterTableStmt(stmt) => report_definitions(
+                added_columns(stmt, tokens),
+                Definition::AddedColumn,
+                &mut diagnostics,
+            ),
+            // The columns of the relation that the statement creates come from the output of
+            // its query, so only the statement itself counts, not a view among the elements
+            // of `CREATE SCHEMA`.
+            NodeRef::ViewStmt(stmt) if is_statement(ctx, node) => report_definitions(
+                output_columns(
+                    column_list(&stmt.aliases, stmt.view.as_ref(), tokens),
+                    ctx.output(),
+                ),
+                Definition::Relation,
+                &mut diagnostics,
+            ),
+            // Postgres skips the statement without looking at its columns if the relation
+            // exists.
+            NodeRef::CreateTableAsStmt(stmt) if may_skip(stmt, ctx) => {}
+            NodeRef::CreateTableAsStmt(stmt) if is_statement(ctx, node) => {
+                let names = stmt.into.as_ref().map_or(Vec::new(), |into| {
+                    column_list(&into.col_names, into.rel.as_ref(), tokens)
+                });
+                report_definitions(
+                    output_columns(names, ctx.output()),
+                    Definition::Relation,
+                    &mut diagnostics,
+                );
+            }
+            // The `INTO` of a set operation is on its left-most select.
+            NodeRef::SelectStmt(stmt)
+                if stmt.into_clause.is_some() && matches!(ctx.stmt(), NodeEnum::SelectStmt(_)) =>
+            {
+                report_definitions(
+                    output_columns(Vec::new(), ctx.output()),
+                    Definition::Relation,
+                    &mut diagnostics,
+                )
+            }
+            _ => {}
+        }
+    }
+
+    diagnostics
 }
 
 /// Whether `node` is the statement itself rather than a node inside it.
