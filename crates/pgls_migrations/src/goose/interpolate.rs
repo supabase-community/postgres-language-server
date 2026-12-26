@@ -29,13 +29,11 @@ pub(crate) struct Expansion<'a> {
 /// interpolate rejects the line. goose fails on such a line. See
 /// https://github.com/mfridman/interpolate/blob/v0.0.2/parser.go#L57
 pub(crate) fn expansions(line: &str) -> Option<Vec<Expansion<'_>>> {
-    let mut expansions = Vec::new();
     Parser {
         input: line,
         pos: 0,
     }
-    .expression(None, Some(&mut expansions))?;
-    Some(expansions)
+    .expressions()
 }
 
 struct Parser<'a> {
@@ -66,16 +64,25 @@ impl<'a> Parser<'a> {
         &self.input[start..self.pos]
     }
 
-    /// An expression up to `stop` or the end of the line. Pushes its expansions to `expansions`
-    /// if given.
-    fn expression(
-        &mut self,
-        stop: Option<char>,
-        mut expansions: Option<&mut Vec<Expansion<'a>>>,
-    ) -> Option<()> {
+    /// The expression up to the end of the line, with the ones in its braces. It counts the open
+    /// braces instead of recursing into them, since a line can nest them without a limit.
+    fn expressions(&mut self) -> Option<Vec<Expansion<'a>>> {
+        let mut expansions = Vec::new();
+        // The braces whose expression isn't closed yet, and the start and name of the outermost.
+        let mut open_braces = 0_usize;
+        let mut outermost = (0, "");
         while let Some(c) = self.peek() {
-            if Some(c) == stop {
-                break;
+            if open_braces > 0 && c == '}' {
+                self.next();
+                open_braces -= 1;
+                if open_braces == 0 {
+                    let (start, name) = outermost;
+                    expansions.push(Expansion {
+                        range: start..self.pos,
+                        name,
+                    });
+                }
+                continue;
             }
             // The escapes, and `$(`, which is left to the shell.
             if ["\\\\", "\\$", "$$", "$("]
@@ -88,8 +95,13 @@ impl<'a> Parser<'a> {
             // A `$` that isn't the last character starts an expansion.
             if c == '$' && self.pos < self.input.len() - 1 {
                 let start = self.pos;
-                let name = self.expansion()?;
-                if let Some(expansions) = &mut expansions {
+                let (name, opens_expression) = self.expansion()?;
+                if opens_expression {
+                    if open_braces == 0 {
+                        outermost = (start, name);
+                    }
+                    open_braces += 1;
+                } else if open_braces == 0 {
                     expansions.push(Expansion {
                         range: start..self.pos,
                         name,
@@ -98,32 +110,33 @@ impl<'a> Parser<'a> {
                 continue;
             }
             self.next();
-            self.scan_until(|c| c == '$' || c == '\\' || Some(c) == stop);
+            self.scan_until(|c| c == '$' || c == '\\' || (open_braces > 0 && c == '}'));
         }
-        Some(())
+        (open_braces == 0).then_some(expansions)
     }
 
-    /// An expansion, returning the name of its variable.
-    fn expansion(&mut self) -> Option<&'a str> {
+    /// An expansion, returning the name of its variable and whether it stopped at the start of
+    /// the expression in its brace.
+    fn expansion(&mut self) -> Option<(&'a str, bool)> {
         self.next();
         if self.peek() == Some('{') {
             self.brace()
         } else {
-            self.identifier()
+            Some((self.identifier()?, false))
         }
     }
 
     /// See https://github.com/mfridman/interpolate/blob/v0.0.2/parser.go#L128
-    fn brace(&mut self) -> Option<&'a str> {
+    fn brace(&mut self) -> Option<(&'a str, bool)> {
         self.next();
         let name = self.identifier()?;
         match self.next()? {
-            '}' => return Some(name),
+            '}' => return Some((name, false)),
             ':' if self.peek() == Some('-') => {
                 self.next();
-                self.expression(Some('}'), None)?;
+                return Some((name, true));
             }
-            '-' | '?' => self.expression(Some('}'), None)?,
+            '-' | '?' => return Some((name, true)),
             // A substring, `${NAME:offset}` or `${NAME:offset:length}`.
             ':' => {
                 number(self.scan_until(|c| c == ':' || c == '}'))?;
@@ -134,7 +147,7 @@ impl<'a> Parser<'a> {
             }
             _ => return None,
         }
-        (self.next()? == '}').then_some(name)
+        (self.next()? == '}').then_some((name, false))
     }
 
     fn identifier(&mut self) -> Option<&'a str> {
@@ -204,5 +217,14 @@ mod tests {
         ] {
             assert_eq!(names(line), None, "{line}");
         }
+    }
+
+    /// 100,000 nested braces overflowed the stack of a worker.
+    #[test]
+    fn deeply_nested_defaults() {
+        const DEPTH: usize = 200_000;
+        let closed = format!("{}{}", "${A:-".repeat(DEPTH), "}".repeat(DEPTH));
+        assert_eq!(names(&closed), Some(vec![(closed.as_str(), "A")]));
+        assert_eq!(names(&closed[..closed.len() - 1]), None);
     }
 }
