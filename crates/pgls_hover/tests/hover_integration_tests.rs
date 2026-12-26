@@ -1268,3 +1268,105 @@ async fn test_column_hover_cte_column_list(test_db: PgPool) {
 
     test_hover_at_cursor("column_cte_column_list", query, Some(setup), &test_db).await;
 }
+
+/// What hovering over the cursor in `query` shows, by name only, with the explicit `search_path`.
+fn hover_by_name(snapshot: &Snapshot, query: &str, search_path: &[&str]) -> Vec<String> {
+    let (position, sql) = QueryWithCursorPosition::from(query).get_text_and_position();
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
+        .unwrap();
+    let tree = parser.parse(&sql, None).unwrap();
+    let search_path: Vec<String> = search_path.iter().map(|s| (*s).to_owned()).collect();
+    on_hover(OnHoverParams {
+        position: TextSize::new(position as u32),
+        snapshot,
+        stmt_sql: &sql,
+        ts_tree: &tree,
+        references: &[],
+        function: None,
+        catalog: None,
+        search_path: &search_path,
+        sizes: &AskedSizes::default(),
+    })
+    .unwrap_or_default()
+}
+
+/// The schemas of `blocks` in their order, from headlines like `` **`tenant_1.orders` ``, each
+/// once if it repeats.
+fn schemas_of(blocks: &[String]) -> Vec<&str> {
+    let mut schemas: Vec<&str> = blocks
+        .iter()
+        .filter_map(|block| block.strip_prefix("**`")?.split('.').next())
+        .collect();
+    schemas.dedup();
+    schemas
+}
+
+/// A table, column or function that every tenant's schema has shows the most relevant matches and
+/// the number of the others.
+#[pgls_test_utils::db_test]
+async fn limits_the_matches_of_an_ambiguous_name(test_db: PgPool) {
+    let marker = QueryWithCursorPosition::cursor_marker();
+    let add_tenant = |schema: String| {
+        format!(
+            "create schema if not exists {schema};
+            create table {schema}.orders (id int, note text);
+            create function {schema}.tally(a int) returns int language sql as 'select 1';
+            create function {schema}.tally(a text) returns int language sql as 'select 1';"
+        )
+    };
+    let queries = [
+        format!("select * from or{marker}ders"),
+        format!("select no{marker}te from orders"),
+        format!("select ta{marker}lly(1)"),
+    ];
+
+    let tenants = (0..10).map(|n| add_tenant(format!("tenant_{n}")));
+    test_db
+        .execute(sqlx::AssertSqlSafe(tenants.collect::<String>()))
+        .await
+        .unwrap();
+    let snapshot = Snapshot::load(&test_db).await.unwrap();
+    for query in &queries {
+        let blocks = hover_by_name(&snapshot, query, &["tenant_7"]);
+        assert_eq!(schemas_of(&blocks).len(), 10, "{query}");
+        assert!(!blocks.iter().any(|block| block.starts_with("...")));
+        // Up to the limit, the search path doesn't change the order.
+        assert_eq!(blocks, hover_by_name(&snapshot, query, &[]), "{query}");
+    }
+
+    let tenants = (10..20).map(|n| add_tenant(format!("tenant_{n}")));
+    test_db
+        .execute(sqlx::AssertSqlSafe(tenants.collect::<String>()))
+        .await
+        .unwrap();
+    let snapshot = Snapshot::load(&test_db).await.unwrap();
+    for (query, hidden) in queries.iter().zip([10, 10, 20]) {
+        let blocks = hover_by_name(&snapshot, query, &["tenant_7", "tenant_1[89]"]);
+        let mut schemas = schemas_of(&blocks);
+        // The schemas that a pattern matches are in the order of the snapshot.
+        schemas[1..3].sort_unstable();
+        assert_eq!(
+            schemas,
+            [
+                "tenant_7",
+                "tenant_18",
+                "tenant_19",
+                "tenant_0",
+                "tenant_1",
+                "tenant_10",
+                "tenant_11",
+                "tenant_12",
+                "tenant_13",
+                "tenant_14",
+            ],
+            "{query}"
+        );
+        assert_eq!(
+            blocks.last().map(String::as_str),
+            Some(format!("... +{hidden} more with this name").as_str()),
+            "{query}"
+        );
+    }
+}

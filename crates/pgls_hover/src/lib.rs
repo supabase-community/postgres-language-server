@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use pgls_catalog::{Catalog, Schema, Snapshot, Table};
 use pgls_resolve::{FunctionContext, Reference};
 use pgls_text_size::TextSize;
@@ -20,6 +22,11 @@ mod to_markdown;
 /// The most sizes that one hover looks up in [`RelationSizes`]: an ambiguous name can show
 /// several tables, and each lookup can wait for the database.
 pub const HOVER_SIZE_LOOKUPS_MAX: usize = 4;
+
+/// The most objects of one name that one hover shows, and the number of the others after them.
+/// Nobody reads more, and in a database with a schema per tenant, a table that the search path
+/// doesn't find matches once per schema. The overloads of a function in one schema count once.
+const HOVER_MATCHES_MAX: usize = 10;
 
 /// The sizes of tables and schemas, which the [`Snapshot`] doesn't have: computing them for every
 /// relation made it several times slower to load. Hover asks only for the objects it shows, at
@@ -197,7 +204,12 @@ pub fn on_hover(params: OnHoverParams) -> Option<Vec<String>> {
             HoveredNode::Policy(_) => return None,
         };
 
-        let markdown_blocks: Vec<String> = prioritize_by_context(items, &ctx)
+        let (items, hidden) = limit_matches(
+            prioritize_by_context(items, &ctx),
+            params.snapshot,
+            params.search_path,
+        );
+        let mut markdown_blocks: Vec<String> = items
             .into_iter()
             .map(|item| {
                 let item = item.with_size(params.sizes, &mut lookups_left);
@@ -205,6 +217,9 @@ pub fn on_hover(params: OnHoverParams) -> Option<Vec<String>> {
             })
             .filter_map(Result::ok)
             .collect();
+        if hidden > 0 {
+            markdown_blocks.push(format!("... +{hidden} more with this name"));
+        }
 
         (!markdown_blocks.is_empty()).then_some(markdown_blocks)
     } else {
@@ -220,6 +235,54 @@ pub fn on_hover(params: OnHoverParams) -> Option<Vec<String>> {
             .ok()
             .map(|markdown| vec![markdown])
     }
+}
+
+/// The first [`HOVER_MATCHES_MAX`] of `items`, which are sorted by their score, and the number of
+/// the others. Up to the limit, the items stay as they are. Above it, those with the same score
+/// are sorted by their schema, in the order of the search path, then `public`, then by name.
+///
+/// Cost: O(n log n) comparisons of the n items, only above the limit.
+fn limit_matches<'a>(
+    mut items: Vec<(Hoverable<'a>, f32)>,
+    snapshot: &Snapshot,
+    search_path: &[String],
+) -> (Vec<Hoverable<'a>>, usize) {
+    let total = items.len();
+    if limit_position(&items).is_some() {
+        // Ends with `public`.
+        let search_path = snapshot.expand_search_path(search_path);
+        items.sort_by_cached_key(|(item, score)| {
+            let (schema, name) = item.schema_and_name();
+            let position = search_path.iter().position(|s| s == schema);
+            (
+                // The scores aren't negative, so their bits sort like them.
+                std::cmp::Reverse(score.to_bits()),
+                position.unwrap_or(search_path.len()),
+                schema.to_owned(),
+                name.to_owned(),
+            )
+        });
+        if let Some(end) = limit_position(&items) {
+            tracing::debug!("showing {end} of the {total} objects with the hovered name");
+            items.truncate(end);
+        }
+    }
+    let hidden = total - items.len();
+    (items.into_iter().map(|(item, _)| item).collect(), hidden)
+}
+
+/// The position of the first item after [`HOVER_MATCHES_MAX`] matches, if there are more.
+fn limit_position(items: &[(Hoverable, f32)]) -> Option<usize> {
+    let mut matches = 0;
+    let mut function_schemas = HashSet::new();
+    items.iter().position(|(item, _)| {
+        let is_match = match item {
+            Hoverable::Function(function) => function_schemas.insert(&function.schema),
+            _ => true,
+        };
+        matches += usize::from(is_match);
+        matches > HOVER_MATCHES_MAX
+    })
 }
 
 #[cfg(test)]
