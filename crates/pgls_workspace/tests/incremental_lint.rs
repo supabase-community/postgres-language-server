@@ -61,6 +61,11 @@ use sqlx::{Executor, PgPool};
 /// The number of sessions, without `PROPTEST_CASES`.
 const SESSIONS_DEFAULT: u32 = 192;
 
+/// The number of sessions of [`SCENARIOS`], without `PROPTEST_CASES`. With one of the seven rules
+/// of what an edit invalidates broken, this many find it in every one of six runs, without the
+/// self-checks of the workspace; half as many missed one now and then.
+const LOOKAHEAD_SESSIONS_DEFAULT: u32 = 384;
+
 /// Hover, inlay hints and tokens are requested at every line after every edit, which costs about 14
 /// times the diagnostics, so one session in this many checks them. The others check more
 /// sessions of diagnostics in the same time.
@@ -192,6 +197,9 @@ const LOOKAHEAD_STATEMENTS: &[&str] = &[
 /// start.
 struct Scenario {
     file: &'static [&'static str],
+    /// The index in `file` of the statement that looks ahead. Half of the edits are below it, near
+    /// it: one above it analyses it again whatever it looked at.
+    looks_ahead: usize,
     changes: &'static [&'static str],
 }
 
@@ -204,13 +212,11 @@ const SCENARIOS: &[Scenario] = &[
             "create table b (id int, a_id",
             "create trigger a_trg ",
         ],
+        looks_ahead: 0,
         changes: &[
-            "create trigger b_trg ",
-            "drop trigger a_trg ",
             "alter table a rename column",
             "alter table a add column",
             "drop table a;",
-            "create or replace trigger a_trg ",
         ],
     },
     // The triggers of a trigger function.
@@ -220,7 +226,13 @@ const SCENARIOS: &[Scenario] = &[
             "create table a (id int primary",
             "create table b (id int, name",
         ],
-        changes: &["create trigger a_trg ", "create trigger b_trg "],
+        looks_ahead: 0,
+        changes: &[
+            "create trigger a_trg ",
+            "create trigger b_trg ",
+            "drop trigger a_trg ",
+            "create or replace trigger a_trg ",
+        ],
     },
     // A trigger that was dropped before the function: a rename may have been of another one.
     Scenario {
@@ -230,28 +242,41 @@ const SCENARIOS: &[Scenario] = &[
             "drop trigger a_trg ",
             "create function trg() ",
         ],
-        changes: &[
-            "alter trigger a_trg ",
-            "alter table a rename to",
-            "alter table a set schema",
+        looks_ahead: 3,
+        changes: &["alter trigger a_trg "],
+    },
+    Scenario {
+        file: &[
+            "create table a (id int primary",
+            "create trigger a_trg ",
+            "drop trigger a_trg ",
+            "create function trg() ",
         ],
+        looks_ahead: 3,
+        changes: &["alter table a rename to", "alter table a set schema"],
     },
     // The options that a function gets later.
     Scenario {
         file: &["create function def() "],
+        looks_ahead: 0,
         changes: &["alter function def() set", "alter function def() rename"],
     },
     Scenario {
         file: &[
             "create function def() ",
             "create schema other;",
+            "create table items2 ",
+            "select * from a;",
+            "-- a comment",
             "alter function def() set",
         ],
+        looks_ahead: 0,
         changes: &["drop schema public "],
     },
     // Findings that a later statement takes back.
     Scenario {
         file: &["create function g() ", "create function k() "],
+        looks_ahead: 0,
         changes: &[
             "create table b (id int, a_id",
             "create view v ",
@@ -261,10 +286,12 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         file: &["create function trg2() ", "create trigger items_trg "],
+        looks_ahead: 0,
         changes: &["create trigger a_trg2 ", "create table a (id bigint"],
     },
     Scenario {
         file: &["begin;"],
+        looks_ahead: 0,
         changes: &["commit;"],
     },
 ];
@@ -742,23 +769,26 @@ fn lookahead_sessions(folder: &Path, tool: Option<MigrationTool>) {
     let markers = if tool.is_some() { 0 } else { 2 };
     let any_statement = 0..LOOKAHEAD_STATEMENTS.len() - markers;
     let strategy = (0..SCENARIOS.len()).prop_flat_map(move |scenario| {
-        let Scenario { file, changes } = &SCENARIOS[scenario];
+        let Scenario {
+            file,
+            looks_ahead,
+            changes,
+        } = &SCENARIOS[scenario];
         let file = indices(file);
         let statement = prop_oneof![
             3 => prop::sample::select(indices(changes)),
             1 => any_statement.clone(),
         ]
         .boxed();
-        // Half of the edits are among the statements of the scenario.
-        let at = prop_oneof![1..=file.len(), any::<usize>()].boxed();
-        let text = prop::collection::vec(any_statement.clone(), 0..8)
+        let at = prop_oneof![looks_ahead + 1..=file.len() + 1, any::<usize>()].boxed();
+        let text = prop::collection::vec(any_statement.clone(), 0..4)
             .prop_map(move |others| [file.clone(), others].concat());
         (text, prop::collection::vec(edit(at, statement, 1), 2..12))
     });
     run_sessions(
         &Session::new(folder, tool, LOOKAHEAD_STATEMENTS),
         strategy,
-        SESSIONS_DEFAULT,
+        LOOKAHEAD_SESSIONS_DEFAULT,
         // The files are shorter, and what a trigger function resolved is only seen in the editor
         // features.
         2,
