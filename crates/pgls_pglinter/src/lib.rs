@@ -8,6 +8,7 @@ pub mod rules;
 
 use pgls_analyse::{AnalysisFilter, RegistryVisitor, RuleMeta};
 use pgls_catalog::{Extension, Snapshot};
+use pgls_configuration::pglinter::Rules;
 use sqlx::PgPool;
 
 pub use diagnostics::{DatabaseObject, PglinterAdvices, PglinterDiagnostic};
@@ -28,6 +29,8 @@ mod pg_catalog {
 pub struct PglinterParams<'a> {
     pub conn: &'a PgPool,
     pub snapshot: &'a Snapshot,
+    /// The configured levels of the rules.
+    pub rules: Option<&'a Rules>,
 }
 
 /// Visitor that collects enabled pglinter rules based on filter
@@ -146,9 +149,17 @@ pub async fn run_pglinter(
         let rule_message = rule_messages.get(&violation.rule_code);
 
         // Create a diagnostic for this violation
-        if let Some(diag) =
+        if let Some(mut diag) =
             PglinterDiagnostic::from_violation(&violation.rule_code, db_object, rule_message)
         {
+            // A configured level, e.g. `"howManyTableWithoutPrimaryKey": "error"`, replaces the
+            // one of the extension.
+            if let Some(severity) = params
+                .rules
+                .and_then(|rules| rules.get_configured_severity(diag.category))
+            {
+                diag.severity = severity;
+            }
             results.push(diag);
         }
     }

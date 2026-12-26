@@ -1471,6 +1471,7 @@ impl Workspace for WorkspaceServer {
         }
 
         let splinter_config = settings.splinter.to_configuration();
+        let pglinter_levels = settings.pglinter.rules.clone();
         // Only pglinter needs the snapshot, to name the objects it reports. Loading it opens a
         // connection per query and reads the whole catalog, so splinter runs without it.
         let snapshot = if run_pglinter {
@@ -1509,6 +1510,7 @@ impl Workspace for WorkspaceServer {
                     let pglinter_params = pgls_pglinter::PglinterParams {
                         conn: &pool,
                         snapshot,
+                        rules: pglinter_levels.as_ref(),
                     };
                     // Each run reads the rules and the messages of the extension again, so
                     // that changes to them show on the next run.

@@ -2350,6 +2350,7 @@ dependencies = [
  "insta",
  "pgls_analyse",
  "pgls_catalog",
+ "pgls_configuration",
  "pgls_console",
  "pgls_diagnostics",
  "pgls_test_utils",

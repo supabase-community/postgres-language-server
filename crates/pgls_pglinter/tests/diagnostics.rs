@@ -15,8 +15,10 @@
 
 use pgls_analyse::{AnalysisFilter, RuleFilter};
 use pgls_catalog::Snapshot;
+use pgls_configuration::pglinter::{Base, Rules};
+use pgls_configuration::rules::{RuleConfiguration, RulePlainConfiguration};
 use pgls_console::fmt::{Formatter, HTML};
-use pgls_diagnostics::{Diagnostic, LogCategory, Visit};
+use pgls_diagnostics::{Diagnostic, LogCategory, Severity, Visit};
 use pgls_pglinter::{PglinterDiagnostic, PglinterParams, run_pglinter};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -119,6 +121,7 @@ impl TestSetup<'_> {
             PglinterParams {
                 conn: self.test_db,
                 snapshot: &snapshot,
+                rules: None,
             },
             &filter,
         )
@@ -260,6 +263,7 @@ async fn run_b001(
         PglinterParams {
             conn: pool,
             snapshot: &snapshot,
+            rules: None,
         },
         &AnalysisFilter::from_enabled_rules(&[RuleFilter::Rule(
             "base",
@@ -358,4 +362,42 @@ async fn a_failing_query_fails_the_run(test_db: PgPool) {
     assert_eq!(one, 1);
     drop(connection);
     pool.close().await;
+}
+
+/// A configured level replaces the one of the extension.
+#[pgls_test_utils::db_test]
+async fn configured_level_sets_the_severity(test_db: PgPool) {
+    sqlx::raw_sql(SETUP).execute(&test_db).await.unwrap();
+    configure_pglinter_for_tests(&test_db).await;
+    let snapshot = Snapshot::load(&test_db).await.unwrap();
+
+    for (level, expected) in [
+        (None, Severity::Warning),
+        (Some(RulePlainConfiguration::Error), Severity::Error),
+        (Some(RulePlainConfiguration::Info), Severity::Information),
+    ] {
+        let rules = Rules {
+            base: Some(Base {
+                how_many_table_without_primary_key: level.map(RuleConfiguration::Plain),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let diagnostics = run_pglinter(
+            PglinterParams {
+                conn: &test_db,
+                snapshot: &snapshot,
+                rules: Some(&rules),
+            },
+            &AnalysisFilter::default(),
+        )
+        .await
+        .unwrap();
+        let severities: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.category.name() == "pglinter/base/howManyTableWithoutPrimaryKey")
+            .map(|d| d.severity)
+            .collect();
+        assert_eq!(severities, [expected]);
+    }
 }
