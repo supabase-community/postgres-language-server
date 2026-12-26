@@ -104,6 +104,7 @@ mod tests {
             create schema auth;
             create table auth.users (id int, email text, tags text[]);
             create table nodes (id int, parent_id int);
+            create table notes (id int);
         "#;
         pool.execute(setup).await.unwrap();
 
@@ -156,7 +157,10 @@ mod tests {
                 for item in &items {
                     let qualifies = match item.kind {
                         CompletionItemKind::Schema => true,
-                        CompletionItemKind::Table => !sql.contains("from au|"),
+                        // Of the tables, only those of the statement.
+                        CompletionItemKind::Table => {
+                            item.label == label && !sql.contains("from au|")
+                        }
                         _ => false,
                     };
                     assert!(qualifies, "{item:?} at {sql}");
