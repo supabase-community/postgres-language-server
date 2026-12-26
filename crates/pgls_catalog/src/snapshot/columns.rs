@@ -289,6 +289,47 @@ mod tests {
     }
 
     #[pgls_test_utils::db_test]
+    async fn only_a_single_key_column_is_unique(test_db: PgPool) {
+        test_db
+            .execute(
+                "create table public.comp (a int, b int, c int, d int, e int unique, unique (a, b));
+                create unique index on public.comp (c) where d > 0;
+                create table public.inc (a int, b int, primary key (a) include (b));
+                create table public.pair (a int, b int, primary key (a, b));",
+            )
+            .await
+            .unwrap();
+        let snapshot = Snapshot::load(&test_db).await.unwrap();
+        let flags = |table: &str| {
+            snapshot
+                .columns
+                .iter()
+                .filter(|column| column.table_name == table)
+                .map(|column| {
+                    (
+                        column.name.as_str(),
+                        column.is_primary_key,
+                        column.is_unique,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            flags("comp"),
+            [
+                ("a", false, false),
+                ("b", false, false),
+                ("c", false, false),
+                ("d", false, false),
+                ("e", false, true),
+            ]
+        );
+        assert_eq!(flags("inc"), [("a", true, true), ("b", false, false)]);
+        assert_eq!(flags("pair"), [("a", true, false), ("b", true, false)]);
+    }
+
+    #[pgls_test_utils::db_test]
     async fn loads_the_expressions_of_all_kinds_of_columns(test_db: PgPool) {
         test_db
             .execute(
