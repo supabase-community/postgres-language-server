@@ -1192,6 +1192,112 @@ fn check_finds_the_sql_files_among_others() {
     assert_eq!(findings, 1, "{output}");
 }
 
+/// Links that lead back into the project check each file once, with the settings of its nearest
+/// configuration file. `linked_trees.rs` checks this on random trees.
+#[cfg(unix)]
+#[test]
+fn check_finds_a_file_once_however_links_lead_to_it() {
+    const DROP: &str = "alter table users drop column name;\n";
+    const ROOT: &str = r#"{ "db": { "disableConnection": true } }"#;
+    let guard = write_tree(&[
+        ("project/postgres-language-server.jsonc", ROOT),
+        (
+            "project/nested/postgres-language-server.jsonc",
+            r#"{ "linter": { "rules": { "banDropColumn": "error" } } }"#,
+        ),
+        ("project/a.sql", DROP),
+        ("project/nested/deep/b.sql", DROP),
+        ("project/sub/c.sql", DROP),
+    ]);
+    let project = guard.path().join("project");
+    let alias = guard.path().join("alias");
+    let link = |target: &Path, path: &str| {
+        std::os::unix::fs::symlink(target, project.join(path)).unwrap();
+    };
+    link(&project, "../alias");
+    link(&alias, "sub/alias");
+    link(Path::new(".."), "nested/up");
+
+    let findings = |args: &[&str]| {
+        let args = [&["--reporter", "github"], args].concat();
+        let (_, output) = check_in(&project, &args, &[]);
+        let mut findings: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("title=lint/banDropColumn"))
+            .map(|line| {
+                let file = line.split(['/', ',']).find(|part| part.ends_with(".sql"));
+                format!("{} {}", file.unwrap(), line.split(' ').next().unwrap())
+            })
+            .collect();
+        findings.sort();
+        findings
+    };
+    let expected = ["a.sql ::warning", "b.sql ::error", "c.sql ::warning"];
+    // `sub` leads to the other files, whose configuration file is outside of it.
+    for args in [".", "sub"] {
+        assert_eq!(findings(&[args]), expected, "{args}");
+    }
+    assert_eq!(findings(&["sub/alias/nested/deep"]), expected[1..2]);
+
+    // Following a link doesn't take long if thousands lead to the same folder.
+    std::fs::create_dir(project.join("links")).unwrap();
+    for index in 0..3_000 {
+        link(&alias, &format!("links/{index}"));
+    }
+    assert_eq!(findings(&["."]), expected);
+}
+
+/// A link that the user names is reported by the path that they wrote, which the annotations of the
+/// GitHub reporter need.
+#[cfg(unix)]
+#[test]
+fn check_reports_a_named_link_by_its_path() {
+    let root = write_tree(&[
+        (
+            "postgres-language-server.jsonc",
+            r#"{ "db": { "disableConnection": true } }"#,
+        ),
+        ("a/b.sql", "alter table users drop column name;\n"),
+    ]);
+    std::os::unix::fs::symlink("a/b.sql", root.path().join("link.sql")).unwrap();
+    std::os::unix::fs::symlink("a", root.path().join("folder")).unwrap();
+
+    for (args, file) in [
+        (&["link.sql"][..], "link.sql"),
+        (&["./link.sql"], "./link.sql"),
+        (&["folder"], "folder/b.sql"),
+        // A file is checked once, by its own path.
+        (&["folder", "link.sql", "a"], "a/b.sql"),
+    ] {
+        let args = [&["--reporter", "github", "--only=banDropColumn"], args].concat();
+        let (_, output) = check_in(root.path(), &args, &[]);
+        assert_eq!(output.matches("file=").count(), 1, "{output}");
+        assert!(output.contains(&format!("file={file},")), "{output}");
+    }
+}
+
+/// A file that the configuration ignores is checked if the user names a link to it that isn't
+/// ignored, instead of succeeding without a finding.
+#[cfg(unix)]
+#[test]
+fn check_reports_an_ignored_file_that_a_named_link_leads_to() {
+    let root = write_tree(&[
+        (
+            "postgres-language-server.jsonc",
+            r#"{ "db": { "disableConnection": true }, "files": { "ignore": ["ignored"] } }"#,
+        ),
+        ("ignored/a.sql", "selec 1;\n"),
+    ]);
+    std::os::unix::fs::symlink("ignored/a.sql", root.path().join("link.sql")).unwrap();
+    std::os::unix::fs::symlink("ignored", root.path().join("folder")).unwrap();
+
+    for args in [&["link.sql"][..], &["folder"], &[".", "link.sql"]] {
+        let (success, output) = check_in(root.path(), args, &[]);
+        assert!(!success, "{args:?}: {output}");
+        assert!(output.contains("Invalid statement"), "{args:?}: {output}");
+    }
+}
+
 /// A nested configuration file that can't be loaded is reported with its path, its folder uses
 /// the default settings, and the other files are still checked.
 #[test]
