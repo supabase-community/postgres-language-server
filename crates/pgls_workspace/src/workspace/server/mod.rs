@@ -524,6 +524,12 @@ impl WorkspaceServer {
             let load = self.step(&mut state, now, connect);
             match state.catalog(&key, now) {
                 CatalogStatus::Unavailable(error) => {
+                    // A catalog that is loaded takes no connection, so one that failed since,
+                    // e.g. for the size of a table that a hover shows, doesn't take it away. No
+                    // backoff lasts until then.
+                    if let CatalogStatus::Loaded(catalog) = state.catalog(&key, Duration::MAX) {
+                        return Some(Ok(catalog));
+                    }
                     return report_backoff
                         .then_some(Err(WorkspaceError::DatabaseConnectionError(error)));
                 }
