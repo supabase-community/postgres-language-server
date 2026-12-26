@@ -972,9 +972,12 @@ impl From<PartialDatabaseConfiguration> for DatabaseSettings {
                     host = opts.get_host().to_string();
                     port = opts.get_port();
                     username = opts.get_username().to_string();
-                    if let Some(db) = opts.get_database() {
-                        database = db.to_string();
-                    }
+                    // Postgres connects to the database named like the user by default, and
+                    // `db.database` has no effect on a connection string.
+                    database = opts
+                        .get_database()
+                        .unwrap_or(opts.get_username())
+                        .to_string();
                 }
                 Err(error) if !disable_connection => {
                     warn!("{error} The database connection is disabled.");
@@ -1611,6 +1614,33 @@ mod tests {
         let config = DatabaseSettings::from(partial_config);
 
         assert!(!config.allow_statement_executions)
+    }
+
+    /// Without a database, the connection goes to the one named like the user, whatever
+    /// `db.database` says.
+    #[cfg(feature = "db")]
+    #[test]
+    fn connection_string_without_a_database_is_matched_with_the_user() {
+        // sqlx takes the database from the environment first.
+        if std::env::var_os("PGDATABASE").is_some() {
+            eprintln!("skipped: PGDATABASE is set");
+            return;
+        }
+        let settings = |pattern: &str, database: Option<&str>| {
+            DatabaseSettings::from(PartialDatabaseConfiguration {
+                connection_string: Some("postgres://prod@localhost:5432/".to_string()),
+                database: database.map(str::to_string),
+                allow_statement_executions_against: Some(StringSet::from_iter(vec![
+                    pattern.to_string(),
+                ])),
+                ..Default::default()
+            })
+        };
+
+        assert_eq!(settings("*", None).database, "prod");
+        assert!(!settings("localhost/postgres", None).allow_statement_executions);
+        assert!(!settings("localhost/dev", Some("dev")).allow_statement_executions);
+        assert!(settings("localhost/prod", None).allow_statement_executions);
     }
 
     #[cfg(feature = "db")]
