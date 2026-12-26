@@ -8,8 +8,8 @@ use parking_lot::Mutex;
 use pgls_catalog::{Schema, Table};
 use rustc_hash::FxHashMap;
 
-use super::WorkspaceServer;
 use super::connection_key::ConnectionKey;
+use super::{DatabasePools, WorkspaceServer};
 use crate::WorkspaceError;
 use crate::diagnostics::is_connection_failure;
 use crate::settings::DatabaseSettings;
@@ -111,8 +111,8 @@ impl DatabaseSizes<'_> {
         if let Some(size) = cache.get(&key, self.now) {
             return size;
         }
-        let looked_up = self.workspace.with_pool(self.settings, self.now, |pool| {
-            let pool = pool.clone();
+        let looked_up = self.workspace.with_pools(self.settings, self.now, |pools| {
+            let DatabasePools { pool, address, .. } = pools.clone();
             let (table, schema) = (table.cloned(), schema.cloned());
             let lookup = async move {
                 if let Some(table) = table {
@@ -127,10 +127,9 @@ impl DatabaseSizes<'_> {
                     Ok(None)
                 }
             };
-            let waited =
-                self.workspace.database.runtime.run(async move {
-                    tokio::time::timeout(RELATION_SIZE_WAIT_MAX, lookup).await
-                })?;
+            let waited = self.workspace.database.runtime.run(async move {
+                tokio::time::timeout(RELATION_SIZE_WAIT_MAX, address.unless_refused(lookup)).await
+            })?;
             match waited {
                 Err(_elapsed) => {
                     tracing::debug!(

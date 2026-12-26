@@ -128,9 +128,9 @@ impl From<TriggerQueried> for Trigger {
 impl SnapshotItem for Trigger {
     type Item = Trigger;
 
-    async fn load(pool: &sqlx::PgPool) -> Result<Vec<Self::Item>, sqlx::Error> {
+    async fn load(connection: &mut sqlx::PgConnection) -> Result<Vec<Self::Item>, sqlx::Error> {
         let results = sqlx::query_file_as!(TriggerQueried, "src/snapshot/queries/triggers.sql")
-            .fetch_all(pool)
+            .fetch_all(connection)
             .await?;
 
         Ok(results.into_iter().map(|r| r.into()).collect())

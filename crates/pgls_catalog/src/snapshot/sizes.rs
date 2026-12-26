@@ -12,14 +12,25 @@ use super::{Schema, Table};
 /// reads only `pg_class`.
 pub const SCHEMA_SIZE_RELATIONS_MAX: i64 = 10_000;
 
+/// How long a size waits for the lock of a relation, e.g. of an open migration, as a value of
+/// `lock_timeout`. The query then fails with `55P03` and gives its connection back.
+///
+/// It must stay below `RELATION_SIZE_WAIT_MAX` of `pgls_workspace`, after which hover stops
+/// waiting: dropping the lookup doesn't cancel the query, so only this timeout ends it. The rest
+/// is for the connection and the round trip. It counts per lock: a [`schema_size`] fails at the
+/// first lock that isn't released in time, but several that are can add up.
+const LOCK_TIMEOUT: &str = "400ms";
+
 /// The size of `table` with its indexes and TOAST, in bytes, or `None` if the database has no
-/// relation with its id and name. One `pg_total_relation_size`: a few `stat` calls.
+/// relation with its id and name. Fails if the relation stays locked for [`LOCK_TIMEOUT`]. One
+/// `pg_total_relation_size`: a few `stat` calls.
 pub async fn table_bytes(pool: &PgPool, table: &Table) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_file_scalar!(
         "src/snapshot/queries/table_size.sql",
         table.id,
         table.schema,
-        table.name
+        table.name,
+        LOCK_TIMEOUT
     )
     .fetch_optional(pool)
     .await
@@ -42,7 +53,8 @@ async fn schema_size_of_at_most(
         "src/snapshot/queries/schema_size.sql",
         schema.id,
         schema.name,
-        relations_max
+        relations_max,
+        LOCK_TIMEOUT
     )
     .fetch_optional(pool)
     .await?;
@@ -51,6 +63,9 @@ async fn schema_size_of_at_most(
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
+    use sqlx::postgres::PgPoolOptions;
     use sqlx::{Executor, PgPool};
 
     use super::{schema_size, schema_size_of_at_most, table_bytes};
@@ -67,7 +82,9 @@ mod tests {
         "#;
         test_db.execute(setup).await.expect("setup");
 
-        let tables = Table::load(&test_db).await.expect("tables");
+        let tables = Table::load(&mut test_db.acquire().await.unwrap())
+            .await
+            .expect("tables");
         let table = tables
             .iter()
             .find(|t| t.schema == "sized" && t.name == "t")
@@ -90,7 +107,9 @@ mod tests {
         };
         assert_eq!(table_bytes(&test_db, &renamed).await.unwrap(), None);
 
-        let schemas = Schema::load(&test_db).await.expect("schemas");
+        let schemas = Schema::load(&mut test_db.acquire().await.unwrap())
+            .await
+            .expect("schemas");
         let empty = schemas
             .iter()
             .find(|s| s.name == "empty_schema")
@@ -116,5 +135,69 @@ mod tests {
             schema_size_of_at_most(&test_db, sized, 1).await.unwrap(),
             None
         );
+    }
+    /// The lookups give up on a relation that a migration has locked, and leave the
+    /// `lock_timeout` of the session as it was, with or without a lock.
+    #[pgls_test_utils::db_test]
+    async fn sizes_do_not_wait_for_a_locked_relation(test_db: PgPool) {
+        test_db
+            .execute(
+                "create schema sized; create table sized.a (id int); create table sized.b (id int);",
+            )
+            .await
+            .expect("setup");
+        let mut conn = test_db.acquire().await.unwrap();
+        let tables = Table::load(&mut conn).await.expect("tables");
+        let schemas = Schema::load(&mut conn).await.expect("schemas");
+        drop(conn);
+        let table = tables
+            .iter()
+            .find(|t| t.schema == "sized" && t.name == "b")
+            .expect("table sized.b");
+        let schema = schemas.iter().find(|s| s.name == "sized").expect("sized");
+
+        // One connection, so that each query runs in the same session.
+        let session = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                test_db
+                    .connect_options()
+                    .as_ref()
+                    .clone()
+                    .options([("lock_timeout", "7s")]),
+            )
+            .await
+            .expect("session");
+        let lock_timeout = async || {
+            sqlx::query_scalar::<_, String>("show lock_timeout")
+                .fetch_one(&session)
+                .await
+                .expect("lock_timeout")
+        };
+
+        assert!(table_bytes(&session, table).await.unwrap().is_some());
+        assert_eq!(lock_timeout().await, "7s");
+        assert!(schema_size(&session, schema).await.unwrap().is_some());
+        assert_eq!(lock_timeout().await, "7s");
+
+        let mut migration = test_db.begin().await.unwrap();
+        migration
+            .execute("alter table sized.b add column added int")
+            .await
+            .expect("lock");
+        let started = Instant::now();
+        let errors = [
+            table_bytes(&session, table).await.map(drop).unwrap_err(),
+            schema_size(&session, schema).await.map(drop).unwrap_err(),
+        ];
+        let elapsed = started.elapsed();
+        for error in errors {
+            let code = error.as_database_error().and_then(|error| error.code());
+            assert_eq!(code.as_deref(), Some("55P03"), "{error}");
+        }
+        // Less than the timeout of the session, which each would have waited for.
+        assert!(elapsed < Duration::from_secs(7), "{elapsed:?}");
+        assert_eq!(lock_timeout().await, "7s");
+        migration.rollback().await.unwrap();
     }
 }

@@ -112,6 +112,7 @@ impl<'app> CliSession<'app> {
                 &cli_options,
                 CheckArgs {
                     configuration,
+                    has_paths: !paths.is_empty(),
                     targets: Targets::new(paths, stdin_file_path, staged, changed, since)?,
                     fix,
                     unsafe_,
