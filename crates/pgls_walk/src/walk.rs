@@ -86,6 +86,37 @@ impl WalkState {
         self.at
     }
 
+    /// The whole state as text, which is the same for two walks over the same text before
+    /// [`Self::at`], for the self-checks of builds with debug assertions.
+    ///
+    /// Cost: see [`Catalog::debug_state`].
+    #[cfg(debug_assertions)]
+    pub fn debug_state(&self) -> String {
+        // No rest pattern, so that a new field has to be added here.
+        let Self {
+            at,
+            section_start,
+            catalog,
+            session,
+            up_catalog,
+            implicit_block,
+            catalog_functions: CatalogFunctions { names, body },
+        } = self;
+        let mut names: Vec<&String> = names.iter().collect();
+        names.sort_unstable();
+        format!(
+            "at {at:?}, section {section_start:?}, implicit block {implicit_block:?}\nfunctions {names:?} {body:?}\nsession {session:?}\n{}up {:?}",
+            catalog.debug_state(),
+            up_catalog.as_ref().map(Catalog::debug_state)
+        )
+    }
+
+    /// [`Catalog::debug_state`] of the catalog that the statement at [`Self::at`] sees.
+    #[cfg(debug_assertions)]
+    pub fn debug_catalog(&self) -> String {
+        self.catalog.debug_state()
+    }
+
     /// Whether `sections` put the statement at [`Self::at`] in the section it was in when the
     /// walk stopped. A marker inserted right before the statement changes that, even though the
     /// text before the statement's old start is the same.
@@ -468,7 +499,7 @@ struct CatalogFunctions {
 }
 
 /// The statements so far of the body of a SQL function.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct FunctionBody {
     name: String,
     /// Whether a statement may change the catalog, or calls a function that may.

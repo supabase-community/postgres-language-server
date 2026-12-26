@@ -19,6 +19,9 @@ use pgls_resolve::{FunctionContext, Reference};
 use pgls_text_size::{TextRange, TextSize};
 use pgls_walk::{AnalysableStatement, Direction, Unit, WalkState};
 
+#[cfg(debug_assertions)]
+use crate::workspace::server::self_check::ScratchWalk;
+
 /// The states a document keeps to resume walks from. Each holds a copy of the catalog's maps of
 /// the objects that the file changed before it (the objects themselves are shared), so they are
 /// few. A request records two: at its statement, and at the statement of the last edit, which
@@ -149,6 +152,14 @@ pub(crate) struct WalkCache {
     /// resolved depends on the text after them too, see [`Self::take_resolved`]. The
     /// checkpoints and the snapshots after them don't, see [`pgls_walk::WalkState`].
     looked_ahead: BTreeSet<TextSize>,
+    /// Whether an edit kept some of the entries.
+    #[cfg(debug_assertions)]
+    outlived_an_edit: bool,
+    /// The walk that the entries are checked against, see [`WorkspaceServer::check_walk_cache`].
+    ///
+    /// [`WorkspaceServer::check_walk_cache`]: crate::workspace::server::WorkspaceServer::check_walk_cache
+    #[cfg(debug_assertions)]
+    pub(crate) scratch: Option<ScratchWalk>,
 }
 
 struct SnapshotBefore {
@@ -217,6 +228,10 @@ impl WalkCache {
 
     pub(crate) fn record_resolved(&mut self, at: TextSize, statements: Arc<[ResolvedStatement]>) {
         self.resolved.insert(at, statements);
+        #[cfg(debug_assertions)]
+        if let Some(scratch) = &mut self.scratch {
+            scratch.uncheck_resolved(at);
+        }
     }
 
     /// The snapshot and the catalog as the statements of the top-level statement at `at` see
@@ -254,6 +269,7 @@ impl WalkCache {
             return WalkCache::default();
         };
         self.context = context.clone();
+        self.outlives_an_edit();
         let (checkpoints, invalid) = std::mem::take(&mut self.checkpoints)
             .into_iter()
             .partition(|checkpoint| checkpoint.at() < changed);
@@ -262,8 +278,7 @@ impl WalkCache {
             checkpoints: invalid,
             resolved: self.take_resolved(changed),
             snapshot: self.snapshot.take_if(|cached| cached.at >= changed),
-            context: MigrationContext::default(),
-            looked_ahead: BTreeSet::new(),
+            ..WalkCache::default()
         }
     }
 
@@ -276,6 +291,7 @@ impl WalkCache {
     pub(crate) fn content_changed(&mut self, change: ContentChange) -> WalkCache {
         let before_statement =
             |at: TextSize| at <= change.unchanged && at <= change.first_changed_statement;
+        self.outlives_an_edit();
         let (checkpoints, invalid) = std::mem::take(&mut self.checkpoints)
             .into_iter()
             .partition(|checkpoint| before_statement(checkpoint.at()));
@@ -291,8 +307,16 @@ impl WalkCache {
             checkpoints: invalid,
             resolved: self.take_resolved(change.first_changed_statement),
             snapshot,
-            context: MigrationContext::default(),
-            looked_ahead: BTreeSet::new(),
+            ..WalkCache::default()
+        }
+    }
+
+    /// The entries are checked again after the change that is made now.
+    fn outlives_an_edit(&mut self) {
+        #[cfg(debug_assertions)]
+        {
+            self.outlived_an_edit = true;
+            self.scratch = None;
         }
     }
 
@@ -309,5 +333,32 @@ impl WalkCache {
                 .sum(),
             self.checkpoints.len(),
         )
+    }
+}
+
+/// What the self-checks read, see [`super::super::self_check`].
+#[cfg(debug_assertions)]
+impl WalkCache {
+    pub(crate) fn outlived_an_edit(&self) -> bool {
+        self.outlived_an_edit
+    }
+
+    pub(crate) fn checkpoints(&self) -> &[WalkState] {
+        &self.checkpoints
+    }
+
+    pub(crate) fn all_resolved(
+        &self,
+    ) -> impl Iterator<Item = (TextSize, &Arc<[ResolvedStatement]>)> {
+        self.resolved.iter().map(|(at, resolved)| (*at, resolved))
+    }
+
+    /// The start of the top-level statement that the snapshot is of, and its catalog, unless it
+    /// is the snapshot of a function body.
+    pub(crate) fn statement_snapshot(&self) -> Option<(TextSize, Arc<Catalog>)> {
+        self.snapshot
+            .as_ref()
+            .filter(|cached| !cached.in_body)
+            .map(|cached| (cached.at, Arc::clone(&cached.catalog)))
     }
 }
