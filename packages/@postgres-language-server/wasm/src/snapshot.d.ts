@@ -102,10 +102,6 @@ export interface Function {
    */
   id: number;
   /**
-   * Comma-separated list of argument types, in the form required to identify a function in an ALTER FUNCTION statement. For example, `"text, smallint"`. `None` if the function doesn't take any arguments.
-   */
-  identity_argument_types?: string;
-  /**
    * Number of trailing input arguments with defaults.
    */
   input_defaults?: number;

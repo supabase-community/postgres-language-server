@@ -584,12 +584,19 @@ jobs:
       # With the workspace crates, which .github/actions/source-mtimes keeps fresh.
       - name: Cache Rust build
         if: runner.os != 'Linux'
+        id: rust-cache
         uses: Swatinem/rust-cache@v2.9.3
         with:
           shared-key: test-${{ runner.os }}
           cache-workspace-crates: true
           cache-directories: ~/.cache/pgls-source-blobs
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # When the key changes, rust-cache restores the last cache and saves its builds of the past week again next to the
+      # new ones, so the cache and the time every pull request takes to restore it grow with every change.
+      - name: Build main's new cache from empty
+        if: runner.os != 'Linux' && github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: rm -rf target
       - name: Restore the source mtimes
         if: runner.os != 'Linux'
         uses: ./.github/actions/source-mtimes
