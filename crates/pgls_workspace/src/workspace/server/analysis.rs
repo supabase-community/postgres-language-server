@@ -40,6 +40,9 @@ pub(crate) struct DocumentAnalysis {
     /// sections, see [`super::document_cache::LintCache::resumption`].
     statement_count: usize,
     has_sections: bool,
+    /// The statements of the document, shared with its walk input, to tell which ones the next
+    /// edit changes.
+    stmts: Arc<[AnalysableStatement]>,
 }
 
 impl DocumentAnalysis {
@@ -87,6 +90,11 @@ impl DocumentAnalysis {
 
     pub(crate) fn has_sections(&self) -> bool {
         self.has_sections
+    }
+
+    /// The statements of the document that parse, with those of function bodies.
+    pub(crate) fn stmts(&self) -> &[AnalysableStatement] {
+        &self.stmts
     }
 
     /// Whether `offset` is in a migration section that isn't linted.
@@ -175,9 +183,12 @@ impl WorkspaceServer {
         let key = self.cache_key(project_key, doc, snapshot.as_ref());
         let sections = doc.migration_sections();
         let ranges = doc.statement_ranges();
+        // The analysis takes it too.
+        let input = doc.document_walk_input(request.should_stop)?;
         let lint = LintContext {
             sections,
             statement_count: ranges.len(),
+            stmts: &input.stmts,
         };
         // The top-level statement where the last edit starts.
         let edited = doc.edited_at().and_then(|edited_at| {
@@ -331,7 +342,7 @@ impl WorkspaceServer {
                 .collect()
         };
         let syntax_diagnostics = input.syntax_errors.clone();
-        let unparsable = input
+        let unparsable: Vec<_> = input
             .unparsable
             .iter()
             .filter(|stmt| !is_skipped(stmt.range))
@@ -343,6 +354,29 @@ impl WorkspaceServer {
             None => (None, None),
         };
         let resumed_at = from.as_ref().map(AnalysisCheckpoint::at);
+        // The same analysis from the start of the file, for the self-check.
+        #[cfg(debug_assertions)]
+        let from_scratch = from
+            .clone()
+            .filter(|_| super::self_check::is_checked(&analysable_stmts))
+            .map(|from| {
+                let mut places = checkpoints.clone();
+                places.push(from.at());
+                places.sort_unstable();
+                places.dedup();
+                let params = AnalyserParams {
+                    stmts: Arc::clone(&analysable_stmts),
+                    unparsable: Vec::clone(&unparsable),
+                    catalog_base: catalog_base.clone(),
+                    search_path: search_path.clone(),
+                    file_kind: self.file_kind(settings, path.as_path()),
+                    sections: sections.to_vec(),
+                    typecheck,
+                    from: None,
+                    checkpoints: places,
+                };
+                (from, params)
+            });
         let mut result = analyser.analyse_until(
             AnalyserParams {
                 stmts: analysable_stmts,
@@ -363,6 +397,15 @@ impl WorkspaceServer {
         let checkpoints = std::mem::take(&mut result.checkpoints);
         if let Some((previous, at)) = previous.zip(resumed_at) {
             result = result.resumed(&previous.result, at);
+        }
+        #[cfg(debug_assertions)]
+        if let Some((from, params)) = from_scratch {
+            super::self_check::check_analysis(
+                &result,
+                std::iter::once(&from).chain(&checkpoints),
+                &analyser.analyse(params),
+                doc,
+            );
         }
         if !result.rule_timings.is_empty() {
             let mut timings: Vec<_> = result.rule_timings.iter().collect();
@@ -389,6 +432,7 @@ impl WorkspaceServer {
                 with_database,
                 statement_count: doc.statement_ranges().len(),
                 has_sections: !sections.is_empty(),
+                stmts: Arc::clone(&input.stmts),
             },
             checkpoints,
         ))

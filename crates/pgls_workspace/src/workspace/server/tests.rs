@@ -10246,6 +10246,32 @@ fn analyses_after_an_edit_resume_at_its_statement() {
             .any(|diagnostic| diagnostic.contains("banUncommittedTransaction")),
         "{diagnostics:?}"
     );
+
+    // A trigger function looks for its triggers and their tables in the statements after it. An
+    // edit of another statement resumes at the edit; one of a statement that it looked for
+    // resumes before the function.
+    let ahead = format!(
+        "create function ahead() returns trigger language plpgsql as $$ begin new.id := 1; return new; end $$;\n{typed}"
+    );
+    analysed(&ahead);
+    let ahead = ahead.replace("ab int", "abc int");
+    analysed(&ahead);
+    let ahead = ahead.replace("abc int", "abcd int");
+    assert_eq!(analysed(&ahead).0, 20);
+    let trigger =
+        "create trigger ahead before insert on t1 for each row execute function ahead();\n";
+    let ahead = format!("{ahead}{trigger}");
+    assert!(analysed(&ahead).0 > 200);
+    // The table of the trigger, whose name it looks for now.
+    let ahead = format!("{ahead}select 1;\n");
+    analysed(&ahead);
+    let ahead = format!("{ahead}select 2;\n");
+    assert!(analysed(&ahead).0 < 5);
+    let ahead = format!("{ahead}alter table t1 add column late int;\n");
+    assert!(analysed(&ahead).0 > 200);
+    // Without the trigger again.
+    let ahead = ahead.replace(trigger, "");
+    assert!(analysed(&ahead).0 > 200);
 }
 
 /// After edits anywhere in the file, hover and inlay hints that resume from checkpoints give

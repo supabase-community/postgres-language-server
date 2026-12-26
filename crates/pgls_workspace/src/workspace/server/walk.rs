@@ -211,17 +211,6 @@ impl WorkspaceServer {
             std::sync::atomic::Ordering::Relaxed,
         );
 
-        // The start of the top-level statement of `stmt`.
-        let top_start = |stmt: &AnalysableStatement| {
-            ranges
-                .get(ranges.partition_point(|range| range.end() <= stmt.range.start()))
-                .map_or(stmt.range.start(), |range| range.start())
-        };
-        // The top-level statements that looked at the statements after them, in file order.
-        let mut looked_ahead: Vec<TextSize> = Vec::new();
-        let mut previous_top = None;
-        let mut visit = visit;
-
         let walk = pgls_walk::walk_statements(
             WalkParams {
                 stmts,
@@ -243,19 +232,7 @@ impl WorkspaceServer {
                 },
                 should_stop: &should_stop,
             },
-            |stmt, file_context| {
-                let top = top_start(stmt);
-                // What the walk looked at after visiting the previous statement, and before
-                // this one, like the triggers of a trigger function: counted for both.
-                if file_context.take_lookahead().any() {
-                    looked_ahead.extend(previous_top.into_iter().chain([top]));
-                }
-                visit(stmt, file_context);
-                if file_context.take_lookahead().any() {
-                    looked_ahead.push(top);
-                }
-                previous_top = Some(top);
-            },
+            visit,
         );
         if walk.stopped {
             return None;
@@ -264,7 +241,7 @@ impl WorkspaceServer {
             for state in walk.checkpoints {
                 cache.record_checkpoint(state);
             }
-            cache.record_looked_ahead(looked_ahead);
+            cache.record_looked_ahead(walk.looked_ahead.into_iter().map(|(at, _)| at));
         });
         let visited = stmts.get(visited_stmts).unwrap_or_default().to_vec();
         Some((walk.catalog, visited))
