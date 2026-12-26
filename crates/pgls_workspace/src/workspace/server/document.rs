@@ -667,6 +667,10 @@ impl Document {
                 .map(|body| (self.parse(&stmt), body))
         };
         let Some((parsed, body)) = body else {
+            if let Some(stmt) = Self::close_quote(&stmt, position) {
+                let tree = self.cache.uncached_tree(&stmt.id);
+                return Some((stmt, tree, None));
+            }
             let tree = self.tree(&stmt);
             return Some((stmt, tree, None));
         };
@@ -701,6 +705,23 @@ impl Document {
         };
         let tree = self.cache.uncached_tree(&uncompiled.id);
         Some((uncompiled, tree, None))
+    }
+
+    /// The part of the top-level statement `stmt` that is the statement at `position` if the
+    /// quoted identifier there is closed. While its quote is open, the rest of the file is a part
+    /// of `stmt`, and its tree takes long, see [`pgls_completions::end_with_open_quote`]. `None`
+    /// if no quote is open or nothing is after the statement.
+    fn close_quote(stmt: &DocumentStatement, position: TextSize) -> Option<DocumentStatement> {
+        if stmt.is_embedded() {
+            return None;
+        }
+        let sql = stmt.id.content();
+        let end = pgls_completions::end_with_open_quote(sql, stmt.statement_offset(position))?;
+        let closed = sql.get(..end.into()).filter(|closed| *closed != sql)?;
+        Some(DocumentStatement::top_level(
+            StatementId::new(closed),
+            TextRange::at(stmt.range.start(), end),
+        ))
     }
 
     /// The first statement with the id `id`. Only the top-level statement that it is or that it
@@ -2005,6 +2026,35 @@ end $$;\n"
         )
         .calibrated_to(std::time::Duration::from_millis(30))
         .assert();
+    }
+
+    /// An open quote makes the rest of the file a part of the statement. It isn't completed.
+    #[test]
+    fn completes_a_statement_with_an_open_quote() {
+        let rest = "select a from t;\n".repeat(100);
+        let complete = |before: &str, after: &str| {
+            let d = Document::new(format!("{before}{after}"), 1, &mut Generations::default());
+            let position = TextSize::of(before);
+            let stmt = d.statements_near(position).last().expect("a statement");
+            let (stmt, tree, slot) = d
+                .completion_statement(stmt, position)
+                .expect("a statement to complete");
+            assert_eq!(slot, None);
+            assert_eq!(tree.root_node().end_byte(), d.sql(&stmt).len());
+            (stmt.range(), d.sql(&stmt).to_owned())
+        };
+        assert_eq!(
+            complete("select 1;\nselect \"", &format!(" from t;\n{rest}")),
+            (
+                TextRange::new(10.into(), 26.into()),
+                "select \" from t;".to_owned()
+            )
+        );
+        // With the quote closed, it is the statement as it is.
+        assert_eq!(
+            complete("select \"a", "\" from t;\nselect 2;").1,
+            "select \"a\" from t;"
+        );
     }
 
     #[test]

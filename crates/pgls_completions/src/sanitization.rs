@@ -341,6 +341,47 @@ fn cursor_in_unterminated_quote(sql: &str, position: TextSize) -> bool {
     quotes(before) % 2 == 1 && quotes(sql) % 2 == 1
 }
 
+/// How much of the text after the cursor [`end_with_open_quote`] splits first.
+const AFTER_QUOTE_BYTES_MIN: usize = 4_096;
+
+/// Where the statement `text` ends if the quoted identifier at the cursor is closed. `None` if
+/// the cursor isn't in an unterminated one.
+///
+/// An open quote makes the rest of the file a part of the statement. The completions close the
+/// quote at the cursor, and then the statement ends where it did before the quote was typed:
+/// `select "| from t` still has its `from`, and the statements after it aren't completed.
+///
+/// Cost: a split of the statement up to the cursor and of [`AFTER_QUOTE_BYTES_MIN`] after it. If
+/// the statement is longer, of twice as much, and so on.
+pub fn end_with_open_quote(text: &str, position: TextSize) -> Option<TextSize> {
+    if !cursor_in_unterminated_quote(text, position) {
+        return None;
+    }
+    let (before, after) = text.split_at_checked(position.into())?;
+    let mut len = AFTER_QUOTE_BYTES_MIN;
+    loop {
+        let split = after.get(..after.floor_char_boundary(len))?;
+        // A name can't be empty.
+        let closed = format!("{before}x\"{split}");
+        let cursor = before.len() + 2;
+        let end = pgls_statement_splitter::split(&closed)
+            .ranges
+            .iter()
+            .map(|range| usize::from(range.end()))
+            .find(|end| *end >= cursor)?
+            - cursor;
+        // The end of the part that was split isn't the end of the statement.
+        if end < split.len() || split.len() == after.len() {
+            // With a quote in the rest of the statement, its quotes would pair up differently.
+            let quotes = after.get(..end)?.bytes().filter(|b| *b == b'"').count();
+            return (quotes % 2 == 0)
+                .then(|| TextSize::try_from(before.len() + end).ok())
+                .flatten();
+        }
+        len *= 2;
+    }
+}
+
 fn cursor_after_opened_quote(sql: &str, position: TextSize) -> bool {
     let position: usize = position.into();
     let mut opened_quote = false;
@@ -372,7 +413,7 @@ mod tests {
         sanitization::{
             cursor_after_opened_quote, cursor_after_opening_parenthesis, cursor_before_semicolon,
             cursor_between_parentheses, cursor_inbetween_nodes, cursor_on_a_dot,
-            cursor_prepared_to_write_token_after_last_node,
+            cursor_prepared_to_write_token_after_last_node, end_with_open_quote,
         },
     };
 
@@ -396,6 +437,42 @@ mod tests {
             tree: leaked_tree,
             function: None,
             plpgsql_slot: None,
+        }
+    }
+
+    /// With an open quote, the statement ends where it does with the quote closed.
+    #[test]
+    fn finds_the_end_of_a_statement_with_an_open_quote() {
+        let rest = "create table t (id int);\n".repeat(500);
+        for (statement, after) in [
+            ("select \"|", "\n\n"),
+            ("select \"ab|", "\n"),
+            ("select \"| from t;", "\n"),
+            ("select \"|\nfrom t\nwhere \"a\" = 1;", "\n"),
+            ("select 'é', \"é| from é;", "\n"),
+        ] {
+            let sql = format!("{statement}{after}{rest}");
+            let cursor = sql.find('|').expect("a cursor");
+            let sql = sql.replacen('|', "", 1);
+            let end = end_with_open_quote(&sql, TextSize::try_from(cursor).expect("short"));
+            assert_eq!(
+                end.map(usize::from),
+                Some(statement.len() - 1),
+                "{statement}"
+            );
+        }
+
+        // A statement longer than what is split first.
+        let statement = format!("select \"| {} from t;", ", a".repeat(5_000));
+        let sql = format!("{statement}\n{rest}").replacen('|', "", 1);
+        assert_eq!(
+            end_with_open_quote(&sql, 8.into()).map(usize::from),
+            Some(statement.len() - 1)
+        );
+
+        // No open quote at the cursor.
+        for sql in ["select \"a\" from t", "select a from t where \"b = 1"] {
+            assert_eq!(end_with_open_quote(sql, 7.into()), None, "{sql}");
         }
     }
 
