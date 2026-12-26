@@ -1,6 +1,14 @@
-use std::time::Duration;
+use std::{
+    future::Future,
+    io,
+    time::{Duration, Instant},
+};
 
-use futures::{FutureExt, TryStreamExt, channel::oneshot, future};
+use futures::{
+    FutureExt, TryStreamExt,
+    channel::oneshot,
+    future::{self, BoxFuture},
+};
 use pgls_line_index::offset_of_char_position;
 use pgls_query::{NodeEnum, protobuf::AlterTableCmd};
 use sqlx::{
@@ -26,6 +34,18 @@ const CANCEL_RETRY_PERIOD: Duration = Duration::from_millis(100);
 /// The most cancels sent for one execution. Each takes a connection of the pool, and a
 /// statement that ignores this many doesn't react to cancels.
 const CANCEL_ATTEMPTS_MAX: usize = 50;
+
+/// How long an execution waits for an answer of the database that takes a round trip, and how much
+/// longer than its `statement_timeout` for one of the statement: when that ends, Postgres cancels
+/// the statement and says so. A cancelled statement has this long to end, whatever its timeout.
+///
+/// Without it, a connection that died without a word, e.g. because the computer slept or a VPN
+/// dropped, holds the statement, a thread and a place in the pool until the operating system gives
+/// up, after about two hours. A distant database takes a fraction of a second.
+const ANSWER_WAIT_MAX: Duration = Duration::from_secs(10);
+
+/// The SQLSTATE `transaction_resolution_unknown`, for a statement that may have been committed.
+pub(crate) const OUTCOME_UNKNOWN: &str = "08007";
 
 /// How to execute a statement.
 pub(crate) struct ExecuteOptions {
@@ -146,6 +166,9 @@ pub(crate) fn can_commit_partway(ast: &NodeEnum) -> bool {
 /// not carry over to the next statement on the connection.
 ///
 /// When `cancel` fires, Postgres cancels the statement.
+///
+/// If the database stops answering, the statement ends with [`OUTCOME_UNKNOWN`], see
+/// [`ANSWER_WAIT_MAX`]. Without a `timeout` it waits as long as the connection lasts.
 pub(crate) async fn execute_statement(
     pools: &DatabasePools,
     sql: &str,
@@ -181,43 +204,43 @@ async fn execute_on_own_connection(
         Ok(conn) => conn,
         Err(err) => return refused_by_pgbouncer(&err).ok_or(err),
     };
-    let conn: &mut PgConnection = &mut pool_conn;
-    let backend_pid = prepare_session(conn, options.timeout).await?;
+    // sqlx pings a connection that is dropped before it's reused, without a limit. A dead one would
+    // keep its place in the pool, so it's detached, which closes the socket.
+    let backend_pid = match answer(
+        Some(ANSWER_WAIT_MAX),
+        prepare_session(&mut pool_conn, options.timeout),
+    )
+    .await
+    {
+        Ok(backend_pid) => backend_pid,
+        Err(err) => {
+            drop(pool_conn.detach());
+            return Err(err);
+        }
+    };
+    let silence_max = options
+        .timeout
+        .map(|timeout| timeout.saturating_add(ANSWER_WAIT_MAX));
 
     // Boxing the future pins down the lifetime of the borrowed connection, which the `Send`
     // check of `WorkspaceRuntime::run` can't infer otherwise.
-    let result = match future::select(run(conn, sql, options.is_query).boxed(), cancel).await {
+    let run = run(&mut pool_conn, sql, options.is_query, silence_max).boxed();
+    let result = match future::select(run, cancel).await {
         future::Either::Left((result, _)) => result,
-        future::Either::Right((cancelled, mut run)) => 'cancelled: {
-            if cancelled.is_ok() {
-                // Postgres ignores a cancel that reaches the backend before it read the
-                // statement, e.g. when the statement was cancelled while it waited for a
-                // connection, so repeat the cancel until the statement ends.
-                for _ in 0..CANCEL_ATTEMPTS_MAX {
-                    // A connection can't cancel its own statement while it waits for the result.
-                    if let Err(err) = sqlx::query("select pg_cancel_backend($1)")
-                        .bind(backend_pid)
-                        .execute(&pools.pool)
-                        .await
-                    {
-                        tracing::warn!("Could not cancel the executed statement: {err}");
-                        break 'cancelled run.await;
-                    }
-                    let retry = Box::pin(tokio::time::sleep(CANCEL_RETRY_PERIOD));
-                    match future::select(run, retry).await {
-                        future::Either::Left((result, _)) => break 'cancelled result,
-                        future::Either::Right((_, pending)) => run = pending,
-                    }
-                }
-                tracing::warn!(
-                    "The executed statement still runs after {CANCEL_ATTEMPTS_MAX} cancels, waiting for it to end."
-                );
-            }
-            run.await
+        future::Either::Right((Ok(()), run)) => cancel_statement(pools, backend_pid, run).await,
+        // Nothing can cancel it any more.
+        future::Either::Right((Err(_), run)) => run.await,
+    };
+    let result = match result {
+        Err(sqlx::Error::Io(err)) if err.kind() == io::ErrorKind::TimedOut => {
+            tracing::warn!("Closing the connection of an executed statement: {err}");
+            drop(pool_conn.detach());
+            return Ok(outcome_unknown());
         }
+        result => result,
     };
 
-    match reset_session(conn).await {
+    match answer(Some(ANSWER_WAIT_MAX), reset_session(&mut pool_conn)).await {
         // The cursor of a query has a transaction of its own, which a failed query leaves open.
         Ok(rolled_back) if rolled_back && !options.is_query => result.map(|mut result| {
             if !result.message.ends_with('.') {
@@ -231,9 +254,101 @@ async fn execute_on_own_connection(
         Ok(_) => result,
         Err(err) => {
             tracing::warn!("Closing the connection, as its session could not be reset: {err}");
-            let _ = pool_conn.close().await;
+            drop(pool_conn.detach());
             result
         }
+    }
+}
+
+/// Waits for `answer` of the database for at most `limit`, and then fails with
+/// [`io::ErrorKind::TimedOut`], as the operating system does when it finds the connection dead.
+async fn answer<T>(
+    limit: Option<Duration>,
+    answer: impl Future<Output = Result<T, sqlx::Error>>,
+) -> Result<T, sqlx::Error> {
+    let Some(limit) = limit else {
+        return answer.await;
+    };
+    tokio::time::timeout(limit, answer)
+        .await
+        .unwrap_or_else(|_elapsed| {
+            Err(sqlx::Error::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("the database didn't answer for {limit:?}"),
+            )))
+        })
+}
+
+/// Cancels the statement that `run` executes in the backend `backend_pid`, and waits for it to end,
+/// for [`ANSWER_WAIT_MAX`] in all.
+async fn cancel_statement(
+    pools: &DatabasePools,
+    backend_pid: i32,
+    mut run: BoxFuture<'_, Result<ExecuteStatementResult, sqlx::Error>>,
+) -> Result<ExecuteStatementResult, sqlx::Error> {
+    let deadline = Instant::now() + ANSWER_WAIT_MAX;
+    // Postgres ignores a cancel that reaches the backend before it read the statement, e.g. when
+    // the statement was cancelled while it waited for a connection, so repeat the cancel until the
+    // statement ends.
+    for _ in 0..CANCEL_ATTEMPTS_MAX {
+        // A connection can't cancel its own statement while it waits for the result.
+        if let Err(err) = send_cancel(pools, backend_pid, deadline).await {
+            tracing::warn!("Could not cancel the executed statement: {err}");
+            break;
+        }
+        let retry = Box::pin(tokio::time::sleep(CANCEL_RETRY_PERIOD));
+        match future::select(run, retry).await {
+            future::Either::Left((result, _)) => return result,
+            future::Either::Right((_, pending)) => run = pending,
+        }
+    }
+    tracing::warn!("The cancelled statement still runs, waiting for it to end.");
+    answer(
+        Some(deadline.saturating_duration_since(Instant::now())),
+        run,
+    )
+    .await
+}
+
+/// Sends one cancel over a connection of the pool, until `deadline`.
+async fn send_cancel(
+    pools: &DatabasePools,
+    backend_pid: i32,
+    deadline: Instant,
+) -> Result<(), sqlx::Error> {
+    // Outlives the query, to close it if it's dead, like the one of the statement.
+    let mut acquired = None;
+    let query = async {
+        let conn = acquired.insert(pools.pool.acquire().await?);
+        sqlx::query("select pg_cancel_backend($1)")
+            .bind(backend_pid)
+            .execute(&mut **conn)
+            .await
+    };
+    let limit = deadline.saturating_duration_since(Instant::now());
+    let sent = answer(Some(limit), query).await;
+    if let Err(err) = &sent
+        && is_connection_failure(err)
+        && let Some(conn) = acquired
+    {
+        drop(conn.detach());
+    }
+    sent.map(drop)
+}
+
+/// The result of a statement whose connection stopped answering while it ran.
+fn outcome_unknown() -> ExecuteStatementResult {
+    let message = "The database stopped answering while the statement ran, so whether it took effect is unknown. It may still be running.";
+    ExecuteStatementResult {
+        message: message.into(),
+        error: Some(ExecuteStatementError {
+            message: message.into(),
+            code: OUTCOME_UNKNOWN.into(),
+            detail: None,
+            hint: None,
+            position: None,
+        }),
+        ..Default::default()
     }
 }
 
@@ -291,11 +406,13 @@ async fn reset_session(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
     }
 }
 
-/// Runs `sql`, a query in a cursor that fetches one row more than the result holds.
+/// Runs `sql`, a query in a cursor that fetches one row more than the result holds. Fails if the
+/// database sends nothing for `silence_max`: a large result may take longer than that to arrive.
 async fn run(
     conn: &mut PgConnection,
     sql: &str,
     is_query: bool,
+    silence_max: Option<Duration>,
 ) -> Result<ExecuteStatementResult, sqlx::Error> {
     let prefix = format!("begin; declare {CURSOR} no scroll cursor for\n");
     let query = if is_query {
@@ -310,7 +427,7 @@ async fn run(
         sql.to_string()
     };
 
-    match collect_result(conn, &query, sql).await {
+    match collect_result(conn, &query, sql, silence_max).await {
         Err(err) if !is_connection_failure(&err) => match err
             .as_database_error()
             .and_then(|err| err.try_downcast_ref::<PgDatabaseError>())
@@ -330,6 +447,7 @@ async fn collect_result(
     conn: &mut PgConnection,
     query: &str,
     sql: &str,
+    silence_max: Option<Duration>,
 ) -> Result<ExecuteStatementResult, sqlx::Error> {
     let mut columns = None;
     let mut rows = Vec::new();
@@ -341,7 +459,7 @@ async fn collect_result(
     // Read the whole result even when it is truncated, so that the statement runs to completion
     // before the session is reset. A query in a cursor stops early instead.
     let mut results = sqlx::raw_sql(sqlx::AssertSqlSafe(query)).fetch_many(&mut *conn);
-    while let Some(result) = results.try_next().await? {
+    while let Some(result) = answer(silence_max, results.try_next()).await? {
         match result {
             Either::Left(result) => rows_affected += result.rows_affected(),
             Either::Right(row) => {
@@ -367,8 +485,8 @@ async fn collect_result(
     // Postgres sends no columns along with zero rows, so a query without rows looks like a command.
     // Describing the statement tells them apart, unless it affected rows and is thus a command.
     if columns.is_none() && rows_affected == 0 {
-        columns = conn
-            .prepare(sqlx::AssertSqlSafe(sql).into_sql_str())
+        let statement = conn.prepare(sqlx::AssertSqlSafe(sql).into_sql_str());
+        columns = answer(Some(ANSWER_WAIT_MAX), statement)
             .await
             .ok()
             .map(|statement| column_names(statement.columns()))

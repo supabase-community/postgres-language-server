@@ -514,7 +514,7 @@ pub(super) mod tests {
                             return;
                         }
                         let login = logins.fetch_add(1, Ordering::SeqCst);
-                        let is_silent = || login < silent.load(Ordering::SeqCst);
+                        let is_silent = move || login < silent.load(Ordering::SeqCst);
                         open.fetch_add(1, Ordering::SeqCst);
                         let _ = Self::forward(&client, &first[..read], &server, slow, is_silent);
                         open.fetch_sub(1, Ordering::SeqCst);
@@ -530,7 +530,7 @@ pub(super) mod tests {
             first: &[u8],
             server: &(String, u16),
             slow: Slow,
-            is_silent: impl Fn() -> bool,
+            is_silent: impl Fn() -> bool + Clone + Send + 'static,
         ) -> std::io::Result<()> {
             if let Slow::Login(delay) = slow {
                 thread::sleep(delay);
@@ -541,9 +541,18 @@ pub(super) mod tests {
                 server.write_all(first)?;
             }
             let (mut answers, mut to_client) = (server.try_clone()?, client.try_clone()?);
+            let holds_answers = is_silent.clone();
             thread::spawn(move || {
-                let _ = std::io::copy(&mut answers, &mut to_client);
-                let _ = to_client.shutdown(Shutdown::Both);
+                let mut buffer = [0; 16 * 1024];
+                while let Ok(read @ 1..) = answers.read(&mut buffer) {
+                    if !holds_answers() && to_client.write_all(&buffer[..read]).is_err() {
+                        break;
+                    }
+                }
+                // Nor does the client hear that the server closed it.
+                if !holds_answers() {
+                    let _ = to_client.shutdown(Shutdown::Both);
+                }
             });
             let mut buffer = [0; 16 * 1024];
             loop {

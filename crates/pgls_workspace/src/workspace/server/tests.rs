@@ -49,8 +49,10 @@ use crate::{
         RegisterProjectFolderParams, StatementId, UnregisterProjectFolderParams,
         UpdateNestedSettingsParams, UpdateSettingsParams,
         server::{
-            BackoffDurations, Clock, WorkspaceServer, catalogs::CatalogStatus,
+            BackoffDurations, Clock, WorkspaceServer,
+            catalogs::CatalogStatus,
             connection_key::ConnectionKey,
+            relation_sizes::tests::{Proxy, Slow},
         },
     },
 };
@@ -4690,6 +4692,85 @@ async fn execute_statement_can_be_cancelled(test_db: PgPool) {
         start.elapsed()
     );
     assert!(workspace.running_statements.is_empty());
+}
+
+/// The connection of two statements dies without a word while they run: one has a timeout, the
+/// other is cancelled. Both end shortly after, say that their outcome is unknown, and give their
+/// place in the pool back. The one with the timeout did commit, so the schema is loaded again.
+#[pgls_test_utils::db_test]
+async fn execute_statement_ends_when_its_connection_dies(test_db: PgPool) {
+    const COMMITS: &str =
+        "do $$ begin perform pg_sleep(1.5); create table made_unheard (id int); end $$;";
+    let proxy = Proxy::new(&test_db, Slow::Nothing, Duration::from_secs(10));
+    let workspace_of = |statement_timeout_secs| {
+        let mut conf = PartialConfiguration::init();
+        conf.merge_with(PartialConfiguration {
+            db: Some(PartialDatabaseConfiguration {
+                connection_string: proxy.settings.connection_string.clone(),
+                allow_statement_executions_against: Some(StringSet::from_iter([
+                    "127.0.0.1/*".to_string()
+                ])),
+                statement_timeout_secs: Some(statement_timeout_secs),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let (workspace, project_key) =
+            get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+        (Arc::new(workspace), project_key)
+    };
+    let (timed, cancelled) = (workspace_of(2), workspace_of(0));
+    let running = async || {
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from pg_stat_activity where datname = current_database() \
+             and state = 'active' and pid <> pg_backend_pid() and query like '%pg_sleep%'",
+        )
+        .fetch_one(&test_db)
+        .await
+        .unwrap()
+    };
+
+    let execute = |(workspace, project_key): &(Arc<WorkspaceServer>, ProjectKey), sql| {
+        let (workspace, project_key) = (Arc::clone(workspace), *project_key);
+        std::thread::spawn(move || execute_sql(&workspace, project_key, sql).1)
+    };
+    let committed = execute(&timed, COMMITS);
+    let ended = execute(&cancelled, "select pg_sleep(60);");
+    let started = Instant::now();
+    while running().await < 2 {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    proxy.silence();
+    let silenced = Instant::now();
+    for params in cancelled.0.running_statements.params() {
+        cancelled.0.cancel_statement_execution(params).unwrap();
+    }
+    let (committed, ended) = (committed.join().unwrap(), ended.join().unwrap());
+    let waited = silenced.elapsed();
+    assert!(waited < Duration::from_secs(30), "{waited:?}");
+
+    for result in [committed, ended] {
+        assert_eq!(
+            result.error.map(|error| error.code).as_deref(),
+            Some("08007")
+        );
+    }
+    for (workspace, project_key) in [&timed, &cancelled] {
+        for pools in workspace.database.cached_pools() {
+            assert_eq!(pools.statement_pool.size(), 0);
+        }
+        let (_, next) = execute_sql(workspace, *project_key, "select 1;");
+        assert_eq!(next.message, "1 row");
+    }
+    let settings = timed.0.settings().get_settings(timed.1).unwrap().db.clone();
+    let catalog = timed.0.catalog(&settings, timed.0.now()).unwrap().unwrap();
+    assert!(
+        catalog
+            .tables
+            .iter()
+            .any(|table| table.name == "made_unheard")
+    );
 }
 
 #[pgls_test_utils::db_test]
