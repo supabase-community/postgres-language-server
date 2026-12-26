@@ -78,30 +78,34 @@ impl Rules {
     #[doc = r" which is configured at the rule definition."]
     #[doc = r" The function can return `None` if the rule is not properly configured."]
     pub fn get_severity_from_code(&self, category: &Category) -> Option<Severity> {
+        self.get_configured_severity(category).or_else(|| {
+            let (group, rule_name) = Self::rule_of(category)?;
+            Some(match group {
+                RuleGroup::Performance => Performance::severity(rule_name),
+                RuleGroup::Security => Security::severity(rule_name),
+            })
+        })
+    }
+    #[doc = r" The severity that the configuration sets for the rule of `category`, or `None` if it"]
+    #[doc = r" sets none or turns the rule off."]
+    pub fn get_configured_severity(&self, category: &Category) -> Option<Severity> {
+        let (group, rule_name) = Self::rule_of(category)?;
+        let (level, _) = match group {
+            RuleGroup::Performance => self
+                .performance
+                .as_ref()?
+                .get_rule_configuration(rule_name)?,
+            RuleGroup::Security => self.security.as_ref()?.get_rule_configuration(rule_name)?,
+        };
+        (!matches!(level, RulePlainConfiguration::Off)).then(|| level.into())
+    }
+    fn rule_of(category: &Category) -> Option<(RuleGroup, &'static str)> {
         let mut split_code = category.name().split('/');
         let _category_prefix = split_code.next();
         debug_assert_eq!(_category_prefix, Some("splinter"));
         let group = <RuleGroup as std::str::FromStr>::from_str(split_code.next()?).ok()?;
-        let rule_name = split_code.next()?;
-        let rule_name = Self::has_rule(group, rule_name)?;
-        let severity = match group {
-            RuleGroup::Performance => self
-                .performance
-                .as_ref()
-                .and_then(|group| group.get_rule_configuration(rule_name))
-                .filter(|(level, _)| !matches!(level, RulePlainConfiguration::Off))
-                .map_or_else(
-                    || Performance::severity(rule_name),
-                    |(level, _)| level.into(),
-                ),
-            RuleGroup::Security => self
-                .security
-                .as_ref()
-                .and_then(|group| group.get_rule_configuration(rule_name))
-                .filter(|(level, _)| !matches!(level, RulePlainConfiguration::Off))
-                .map_or_else(|| Security::severity(rule_name), |(level, _)| level.into()),
-        };
-        Some(severity)
+        let rule_name = Self::has_rule(group, split_code.next()?)?;
+        Some((group, rule_name))
     }
     #[doc = r" Ensure that `recommended` is set to `true` or implied."]
     pub fn set_recommended(&mut self) {
