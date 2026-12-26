@@ -195,9 +195,43 @@ mod tests {
     fn completes_in_random_text() {
         const TEXTS: usize = 150;
         const PIECES: &[&str] = &[
-            "é", "数", "😀", "größe", "日本", "a1", "au", "us", " ", " ", " ", "\n", ".", ".", ".", "[1]",
-            "\"é\"", "\"a 😀\"", "'€'", "+", "->", "::", "*", ",", "(", ")", ";", "-- 😀\n", "auth",
-            "users", "select ", "from ", "where ", "join ", "and ", "update ", "set ",
+            "é.", "数.", "😀.", "au.", "us.a", "é",
+            "数",
+            "😀",
+            "größe",
+            "日本",
+            "a1",
+            "au",
+            "us",
+            " ",
+            " ",
+            " ",
+            "\n",
+            ".",
+            ".",
+            ".",
+            "[1]",
+            "\"é\"",
+            "\"a 😀\"",
+            "'€'",
+            "+",
+            "->",
+            "::",
+            "*",
+            ",",
+            "(",
+            ")",
+            ";",
+            "-- 😀\n",
+            "auth",
+            "users",
+            "select ",
+            "from ",
+            "where ",
+            "join ",
+            "and ",
+            "update ",
+            "set ",
         ];
         let mut snapshot: pgls_catalog::Snapshot = serde_json::from_str(
             &pgls_postgres_regress::version(18)
@@ -207,7 +241,11 @@ mod tests {
         .expect("a catalog");
         // Names that match what is typed, with characters of several bytes.
         snapshot.functions.truncate(50);
-        for (table, name) in snapshot.tables.iter_mut().zip(["é1", "数2", "😀3", "auth4", "users5"]) {
+        for (table, name) in snapshot
+            .tables
+            .iter_mut()
+            .zip(["é1", "数2", "😀3", "auth4", "users5"])
+        {
             table.name = name.to_owned();
         }
 
@@ -272,6 +310,9 @@ mod tests {
                 }
             }
         }
-        assert!(edits > 1_000 && words > 100, "{edits} edits, {words} of words");
+        assert!(
+            edits > 1_000 && words > 100,
+            "{edits} edits, {words} of words"
+        );
     }
 }
