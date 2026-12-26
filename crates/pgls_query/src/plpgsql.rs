@@ -6,7 +6,8 @@ use regex::Regex;
 
 use crate::bindings::*;
 use crate::error::*;
-use crate::protobuf::{self, PLpgSqlFunction};
+use crate::protobuf::{self, FunctionParameterMode, PLpgSqlFunction};
+use crate::{NodeEnum, parse};
 
 /// Parses the PL/pgSQL functions of the `CREATE FUNCTION`, `CREATE PROCEDURE` and `DO` statements
 /// in `stmt`, one per statement, and returns libpg_query's parse trees of them. Their SQL
@@ -16,6 +17,8 @@ use crate::protobuf::{self, PLpgSqlFunction};
 /// [`Error::needs_catalog`] and [`Error::record_variable`]. `pgls_query_ext`'s `PlpgsqlCompiled`
 /// compiles such functions again with variables of unknown type, and tells which of its errors
 /// are false.
+///
+/// A function with more than [`FUNCTION_ARGUMENTS_MAX`] arguments is an error, like in Postgres.
 ///
 /// # Example
 ///
@@ -35,6 +38,7 @@ use crate::protobuf::{self, PLpgSqlFunction};
 /// assert_eq!(result.unwrap().functions().len(), 1);
 /// ```
 pub fn parse_plpgsql(stmt: &str) -> Result<PlpgsqlParseResult> {
+    reject_too_many_arguments(stmt)?;
     let input = CString::new(stmt)?;
     let result = unsafe { pg_query_parse_plpgsql_protobuf(input.as_ptr()) };
     let parse_result = if !result.error.is_null() {
@@ -56,6 +60,59 @@ pub fn parse_plpgsql(stmt: &str) -> Result<PlpgsqlParseResult> {
     };
     unsafe { pg_query_free_plpgsql_protobuf_parse_result(result) };
     parse_result
+}
+
+/// The most input arguments of a function, Postgres' [`FUNC_MAX_ARGS`]. libpg_query is compiled
+/// with it: PL/pgSQL's compiler copies the arguments into an array of this size.
+///
+/// [`FUNC_MAX_ARGS`]: https://github.com/postgres/postgres/blob/REL_18_6/src/include/pg_config_manual.h#L45
+const FUNCTION_ARGUMENTS_MAX: usize = 100;
+
+/// Fails like Postgres' [`ProcedureCreate`] if `stmt` has a function with more than
+/// [`FUNCTION_ARGUMENTS_MAX`] input arguments: `IN`, `INOUT` and `VARIADIC` ones, but not `OUT`
+/// ones and the columns of `RETURNS TABLE`. PL/pgSQL's compiler relies on that check, which
+/// libpg_query leaves out: it writes the variables of the arguments past the end of
+/// [`fn_argvarnos`], which corrupts the memory of the process or crashes it.
+///
+/// Cost: O(bytes) to count commas, and a parse of `stmt`, without the bodies of its functions, if
+/// it has enough of them for that many arguments.
+///
+/// [`ProcedureCreate`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_proc.c#L148-L154
+/// [`fn_argvarnos`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_comp.c#L711-L713
+fn reject_too_many_arguments(stmt: &str) -> Result<()> {
+    let commas = stmt.bytes().filter(|&byte| byte == b',').count();
+    if commas < FUNCTION_ARGUMENTS_MAX {
+        return Ok(());
+    }
+    let parsed = match parse(stmt) {
+        Ok(parsed) => parsed,
+        // The PL/pgSQL parser reports it.
+        Err(Error::Parse(_)) => return Ok(()),
+        // The arguments can't be counted, so it isn't safe to compile the function.
+        Err(error) => return Err(error),
+    };
+    // libpg_query compiles only top-level statements: `raw_expression_tree_walker` doesn't reach
+    // a function inside another statement.
+    let too_many = parsed.stmts().into_iter().any(|stmt| {
+        let NodeEnum::CreateFunctionStmt(create_fn) = stmt else {
+            return false;
+        };
+        let arguments = create_fn.parameters.iter().filter(|parameter| {
+            matches!(&parameter.node, Some(NodeEnum::FunctionParameter(parameter))
+            if !matches!(
+                parameter.mode(),
+                FunctionParameterMode::FuncParamOut | FunctionParameterMode::FuncParamTable
+            ))
+        });
+        arguments.count() > FUNCTION_ARGUMENTS_MAX
+    });
+    if too_many {
+        return Err(Error::Plpgsql {
+            message: format!("functions cannot have more than {FUNCTION_ARGUMENTS_MAX} arguments"),
+            lineno: None,
+        });
+    }
+    Ok(())
 }
 
 /// The result of parsing PL/pgSQL functions, see [`parse_plpgsql`].
@@ -227,6 +284,92 @@ mod tests {
     fn body(sql: &str) -> PLpgSqlStmtBlock {
         let function = parse_plpgsql(sql).unwrap().into_functions().remove(0);
         function.action.unwrap()
+    }
+
+    /// `count` parameters of type `int`, each after `mode`.
+    fn parameters(mode: &str, count: usize) -> String {
+        vec![format!("{mode} int"); count].join(", ")
+    }
+
+    /// PL/pgSQL's compiler writes past the end of an array of 100 arguments, which crashed the
+    /// process at 120.
+    #[test]
+    fn rejects_functions_with_more_arguments_than_postgres_allows() {
+        let body = "language plpgsql as $$begin null; end$$";
+        for count in [101, 120, 400, 40_000] {
+            for sql in [
+                format!(
+                    "create function f({}) returns void {body}",
+                    parameters("", count)
+                ),
+                format!("create function f({}) {body}", parameters("inout", count)),
+                format!("create procedure f({}) {body}", parameters("in", count)),
+                format!(
+                    "create function f({}, variadic int[]) returns void {body}",
+                    parameters("", count - 1)
+                ),
+                format!(
+                    "create function f({}) returns trigger {body}",
+                    parameters("", count)
+                ),
+                format!(
+                    "do $$begin null; end$$; create function f({}) returns void {body}",
+                    parameters("", count)
+                ),
+            ] {
+                let error = parse_plpgsql(&sql).unwrap_err();
+                assert_eq!(
+                    error,
+                    Error::Plpgsql {
+                        message: "functions cannot have more than 100 arguments".to_owned(),
+                        lineno: None,
+                    },
+                    "{count}"
+                );
+                assert!(!error.needs_catalog());
+            }
+        }
+    }
+
+    /// Only input arguments count, and commas elsewhere don't.
+    #[test]
+    fn parses_functions_with_as_many_arguments_as_postgres_allows() {
+        let body = "language plpgsql as $$begin null; end$$";
+        let columns = (0..400)
+            .map(|column| format!("c{column} int"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for sql in [
+            format!(
+                "create function f({}) returns void {body}",
+                parameters("", 100)
+            ),
+            format!("create function f({}) {body}", parameters("inout", 100)),
+            format!(
+                "create function f({}, variadic anyarray) returns void {body}",
+                parameters("", 99)
+            ),
+            format!(
+                "create function f({}, {}) {body}",
+                parameters("in", 100),
+                parameters("out", 400)
+            ),
+            format!(
+                "create function f({}) returns table ({columns}) {body}",
+                parameters("", 100)
+            ),
+            format!(
+                "create function f(a int) returns void language plpgsql as $$begin perform g(1{}); end$$",
+                ", 1".repeat(400)
+            ),
+        ] {
+            let result = parse_plpgsql(&sql).unwrap_or_else(|error| panic!("{error}: {sql}"));
+            assert!(
+                result
+                    .function()
+                    .is_some_and(|function| function.action.is_some())
+            );
+        }
     }
 
     #[test]
