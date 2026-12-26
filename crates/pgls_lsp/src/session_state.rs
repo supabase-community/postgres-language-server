@@ -618,6 +618,10 @@ impl SessionState {
                     self.probing = Some(uri);
                 }
                 let Some(slot) = probed.and_then(|uri| self.open_slot(&uri)) else {
+                    // The document was closed since, but the others may have its database.
+                    if reachable {
+                        self.probe_flagged(None, effects);
+                    }
                     return;
                 };
                 let Some(s) = self.slots.get_mut(slot as usize) else {
@@ -654,22 +658,7 @@ impl SessionState {
                 if checked || answered {
                     effects.push(Effect::RefreshEditorFeatures);
                 }
-                // The session doesn't know which database a document has. The other documents
-                // checked without theirs are probed: those of this database find it and are
-                // checked again, those of a database that is still down are not. As any other
-                // probe, it starts the count of the probes after a backoff again: one during the
-                // backoff of a database that is back would leave a document past its probes stale.
-                for other in 0..self.slots.len() {
-                    let flagged = self
-                        .slots
-                        .get_mut(other)
-                        .filter(|s| other != slot as usize && s.open && s.lacks_database());
-                    if let Some(s) = flagged {
-                        s.retries = 0;
-                        let uri = s.uri.clone();
-                        self.probe(uri, effects);
-                    }
-                }
+                self.probe_flagged(Some(slot), effects);
             }
             Event::AnsweredWithoutDatabase { uri } => {
                 // The database may be back already, which a probe before this didn't know.
@@ -760,6 +749,26 @@ impl SessionState {
         };
         self.by_uri.insert(uri.clone(), slot);
         slot
+    }
+
+    /// Probes the open documents checked without their database, except the one in `probed`, after
+    /// a probe found a database. The session doesn't know which database a document has: those of
+    /// this one find it and are checked again, those of a database that is still down are not. As
+    /// any other probe, it starts the count of the probes after a backoff again: one during the
+    /// backoff of a database that is back would leave a document past its probes stale.
+    /// O(documents).
+    fn probe_flagged(&mut self, probed: Option<u32>, effects: &mut Vec<Effect>) {
+        for slot in 0..self.slots.len() {
+            let flagged = self
+                .slots
+                .get_mut(slot)
+                .filter(|s| probed != Some(slot as u32) && s.open && s.lacks_database());
+            if let Some(s) = flagged {
+                s.retries = 0;
+                let uri = s.uri.clone();
+                self.probe(uri, effects);
+            }
+        }
     }
 
     /// Checks whether the database of `uri` is reachable, after the probe in flight if there is
@@ -1949,6 +1958,86 @@ mod tests {
             1,
             "a document checked without its database isn't checked again"
         );
+    }
+
+    /// Two documents of a database that is down: `stale` was checked without it, and its probe
+    /// found it down, without a time to probe again. The other is open, and nothing is in flight.
+    fn stale_document() -> (SessionState, Uri, Uri) {
+        let document =
+            |name: &str| Uri::from_str(&format!("file:///workspace/{name}.sql")).unwrap();
+        let (stale, other) = (document("stale"), document("other"));
+        let mut state = state();
+        for uri in [&stale, &other] {
+            let opened = Event::DidOpen {
+                uri: uri.clone(),
+                version: 0,
+                text: "select 1;".into(),
+            };
+            let run = run_of(&step(&mut state, opened));
+            found(&mut state, run, uri == &stale, false);
+            step(&mut state, Event::Sent);
+            let probed = Event::Probed {
+                reachable: uri != &stale,
+                retry_after: None,
+            };
+            step(&mut state, probed);
+        }
+        // The probe of `other` found its database, and asked for one of `stale`.
+        let down = Event::Probed {
+            reachable: false,
+            retry_after: None,
+        };
+        assert!(step(&mut state, down).is_empty());
+        (state, stale, other)
+    }
+
+    /// Asserts that a probe that finds the database probes `stale`, and that `stale` is checked
+    /// again once that finds it too.
+    fn assert_checked_again(state: &mut SessionState, stale: &Uri) {
+        let back = || Event::Probed {
+            reachable: true,
+            retry_after: None,
+        };
+        let probed = step(state, back());
+        assert!(
+            matches!(probed.as_slice(), [Effect::Probe { uri }] if uri == stale),
+            "a document checked without its database isn't probed"
+        );
+        let checked = step(state, back());
+        assert!(matches!(
+            checked.as_slice(),
+            [Effect::Analyse(analyse), Effect::RefreshEditorFeatures] if analyse.uri == *stale
+        ));
+    }
+
+    /// Seeds 2776 and 11858 of the random sessions: a document was closed while the probe of its
+    /// database was in flight. The probe found the database, but was ignored with its document, so
+    /// the other documents checked without the database kept their diagnostics.
+    #[test]
+    fn a_probe_whose_document_closed_probes_the_others() {
+        let (mut state, stale, other) = stale_document();
+        let answered = Event::AnsweredWithoutDatabase { uri: other.clone() };
+        assert!(matches!(
+            step(&mut state, answered).as_slice(),
+            [Effect::Probe { .. }]
+        ));
+        step(&mut state, Event::DidClose { uri: other });
+        assert_checked_again(&mut state, &stale);
+    }
+
+    /// Seeds 5159 and 10941 of the random sessions: like
+    /// [`a_probe_whose_document_closed_probes_the_others`], but the document was closed before the
+    /// answer of its request asked for the probe.
+    #[test]
+    fn a_probe_for_a_request_of_a_closed_document_probes_the_others() {
+        let (mut state, stale, other) = stale_document();
+        step(&mut state, Event::DidClose { uri: other.clone() });
+        let answered = Event::AnsweredWithoutDatabase { uri: other };
+        assert!(matches!(
+            step(&mut state, answered).as_slice(),
+            [Effect::Probe { .. }]
+        ));
+        assert_checked_again(&mut state, &stale);
     }
 
     /// Round 93 of the `lsp_steps` fuzz target: a document's database stays down past its probes
