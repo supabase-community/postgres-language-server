@@ -4877,6 +4877,81 @@ async fn the_catalog_refreshes_an_open_document_once(test_db: PgPool) -> Result<
     Ok(())
 }
 
+/// Two folders have databases of their own, and the one of the document opened first never answers:
+/// the other document gets the findings of its database long before that one times out.
+#[pgls_test_utils::db_test]
+async fn a_database_that_does_not_answer_holds_back_no_other(test_db: PgPool) -> Result<()> {
+    const TIMEOUT_SECS: u16 = 20;
+    let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let root = tempfile::tempdir()?;
+    let write_config = |directory: &str, db: PartialDatabaseConfiguration| -> Result<()> {
+        let configuration = PartialConfiguration {
+            db: Some(db),
+            ..Default::default()
+        };
+        let directory = root.path().join(directory);
+        std::fs::create_dir_all(&directory)?;
+        let content = serde_json::to_string(&configuration)?;
+        std::fs::write(directory.join(ConfigName::pgls_jsonc()), content)?;
+        Ok(())
+    };
+    std::fs::write(root.path().join(ConfigName::pgls_jsonc()), "{}")?;
+    write_config(
+        "hangs",
+        PartialDatabaseConfiguration {
+            host: Some("127.0.0.1".to_string()),
+            port: Some(silent.local_addr()?.port()),
+            conn_timeout_secs: Some(TIMEOUT_SECS),
+            ..Default::default()
+        },
+    )?;
+    write_config(
+        "answers",
+        PartialDatabaseConfiguration {
+            host: Some("127.0.0.1".to_string()),
+            database: test_db.connect_options().get_database().map(String::from),
+            ..Default::default()
+        },
+    )?;
+    let (service, client) = ServerFactory::default()
+        .create_with_fs(
+            None,
+            DynRef::Owned(Box::new(OsFileSystem::new(root.path().to_path_buf()))),
+        )
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    server
+        .initialize_with_root(Uri::from_file_path(root.path()).unwrap())
+        .await?;
+    server.initialized().await?;
+
+    let start = std::time::Instant::now();
+    let document = |path: &str| Uri::from_file_path(root.path().join(path)).unwrap();
+    let sql = "select not_a_column from pg_class;\n";
+    for path in ["hangs/a.sql", "hangs/b.sql", "answers/a.sql"] {
+        server
+            .open_named_document(sql, document(path), "sql")
+            .await?;
+    }
+    loop {
+        let found = wait_for_diagnostics_of(&mut receiver, &document("answers/a.sql")).await?;
+        if found.iter().any(is_database_backed) {
+            break;
+        }
+    }
+    let waited = start.elapsed();
+    assert!(
+        waited < std::time::Duration::from_secs(u64::from(TIMEOUT_SECS) / 2),
+        "the document waited {waited:?} for another database"
+    );
+
+    reader.abort();
+    Ok(())
+}
+
 /// Requests that wait for a database that doesn't answer hold back neither an edit nor its
 /// diagnostics, and one that the client cancels is answered at once.
 #[tokio::test]

@@ -38,6 +38,10 @@ pub struct PullDiagnosticsResult {
     /// it's loaded has these and more.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub provisional: bool,
+    /// Which database the settings of the path use: the same number for the same database, for as
+    /// long as the process lives. `None` without one. Only for callers in the same process.
+    #[serde(skip)]
+    pub database: Option<u64>,
 }
 
 impl PullDiagnosticsResult {
@@ -69,6 +73,7 @@ impl PullDiagnosticsResult {
             stopped: false,
             without_database: false,
             provisional: false,
+            database: None,
         }
     }
 }
