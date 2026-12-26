@@ -1925,6 +1925,11 @@ pnpm<span class="w"> </span>add<span class="w"> </span>-D<span class="w"> </span
 <td>No</td>
 </tr>
 <tr>
+<td><code>body</code> of a function, in the schema JSON and the WASM type <code>Function</code></td>
+<td><code>definition</code>, the whole <code>CREATE FUNCTION</code> statement, which contains the same code. <code>body</code> was already empty for a function with a <code>BEGIN ATOMIC</code> body. An older schema JSON with it still loads.</td>
+<td>No</td>
+</tr>
+<tr>
 <td><code>PullFileDiagnosticsParams.databaseChecks</code> and <code>DatabaseChecks</code></td>
 <td>Nothing: the database checks are gone, see below</td>
 <td>No</td>
