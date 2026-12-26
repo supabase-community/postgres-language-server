@@ -69,6 +69,7 @@ jobs:
       workflows: ${{ github.event_name != 'pull_request' || steps.filter.outputs.workflows == 'true' }}
       docs: ${{ github.event_name != 'pull_request' || steps.filter.outputs.docs == 'true' }}
       formatter: ${{ github.event_name != 'pull_request' || steps.filter.outputs.formatter == 'true' }}
+      musl: ${{ github.event_name == 'pull_request' && steps.filter.outputs.musl == 'true' }}
       scaling: ${{ steps.scaling.outputs.args }}
     steps:
       - uses: actions/checkout@v4
@@ -127,6 +128,14 @@ jobs:
               - "crates/pgls_query/**"
               - "crates/pgls_postgres_regress/**"
               - "Cargo.lock"
+              - ".github/workflows/pull_request.yml"
+            musl:
+              - "crates/pgls_cli/Cargo.toml"
+              - "crates/pgls_cli/src/main.rs"
+              - "Cargo.toml"
+              - "Cargo.lock"
+              - "rust-toolchain.toml"
+              - ".github/workflows/release.yml"
               - ".github/workflows/pull_request.yml"
             rust:
               - "crates/**/*.rs"
@@ -406,6 +415,53 @@ jobs:
         run: |
           read -ra args <<<"$ARGS"
           cargo test --release "${args[@]}" --no-fail-fast -- linear_time --nocapture --test-threads 1
+
+  # The musl binary has an allocator of its own (`pgls_cli`'s `main.rs`) that also replaces `malloc` for the C code, and
+  # no other job builds it. Builds it like release.yml and runs it in Alpine. Only for changes to what defines it: the
+  # allocator, the dependencies, the toolchain and the release.
+  musl:
+    name: Musl Binary
+    needs: changes
+    if: needs.changes.outputs.musl == 'true'
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 15
+    env:
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install toolchain
+        uses: moonrepo/setup-rust@v1
+        with:
+          cache: false
+          targets: x86_64-unknown-linux-musl
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - name: Setup tree-sitter
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
+      - name: Build
+        run: cargo build -p pgls_cli --release --target "$TARGET"
+        env:
+          RUSTFLAGS: "-C strip=symbols -C codegen-units=1"
+      # jemalloc prints its options at exit: the last check fails if it isn't the allocator, or lost its setting.
+      - name: Run in Alpine
+        run: |
+          mkdir smoke
+          cp "target/$TARGET/release/postgres-language-server" smoke/pgls
+          echo 'alter table users drop column name;' > smoke/test.sql
+          docker run --rm --network none -v "$PWD/smoke:/smoke" -w /smoke alpine:3.22 sh -euxc '
+            ./pgls check test.sql 2>&1 | tee check.log
+            grep -q banDropColumn check.log
+            ./pgls format --write test.sql
+            MALLOC_CONF=stats_print:true ./pgls check test.sql 2>&1 | grep "opt.narenas: 1$"
+          '
 
   # The fuzz targets are a workspace of their own (fuzz/), so the other jobs don't build them. Nightly
   # runs them (nightly.yml); here they only have to build and pass clippy.
