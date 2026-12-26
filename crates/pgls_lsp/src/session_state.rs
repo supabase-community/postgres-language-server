@@ -96,12 +96,23 @@ pub(crate) struct SessionState {
     /// of publishes can belong to projects with other databases: one that replaced another's
     /// could find its own database and leave the other's document stale.
     waiting: VecDeque<Uri>,
-    /// The databases whose schema a look in flight checks, see [`Effect::CheckSchema`] and
-    /// [`Slot::database`]: one look for each at a time, so that a database that hangs doesn't delay
-    /// the looks at the others, and at most [`SCHEMA_CHECKS_MAX`].
-    checking: Vec<u64>,
+    /// The looks at a schema in flight, see [`Effect::CheckSchema`]: one for each database at a time,
+    /// so that one that hangs doesn't delay the looks at the others, and at most
+    /// [`SCHEMA_CHECKS_MAX`].
+    checking: Vec<Check>,
+    /// The number of the next look at a schema.
+    next_check: u64,
     debounce: DebounceDurations,
     encoding: PositionEncoding,
+}
+
+/// A look at a schema in flight, see [`Effect::CheckSchema`].
+#[derive(Clone, Hash)]
+struct Check {
+    id: u64,
+    /// The [`Slot::database`] that it looks at, `None` after a refresh, as for a [`Probe`]: it may be
+    /// of another database that the settings gave the document since.
+    database: Option<u64>,
 }
 
 /// A probe in flight, see [`Effect::Probe`].
@@ -252,11 +263,11 @@ pub(crate) enum Event {
         reachable: bool,
         retry_after: Option<Duration>,
     },
-    /// The [`Effect::CheckSchema`] found the loaded catalog of `database` to be `catalog`, after
-    /// loading it again if the schema changed. `None` if none is loaded any more. If the look didn't
-    /// happen yet, the time until it can.
+    /// The [`Effect::CheckSchema`] `check` found the loaded catalog of its database to be `catalog`,
+    /// after loading it again if the schema changed. `None` if none is loaded any more. If the look
+    /// didn't happen yet, the time until it can.
     SchemaChecked {
-        database: u64,
+        check: u64,
         catalog: Option<u64>,
         retry_after: Option<Duration>,
     },
@@ -273,9 +284,9 @@ pub(crate) enum Event {
 
 impl Event {
     /// The [`Event::SchemaChecked`] of what the workspace answered.
-    pub(crate) fn schema_checked(database: u64, checked: CheckSchemaResult) -> Self {
+    pub(crate) fn schema_checked(check: u64, checked: CheckSchemaResult) -> Self {
         Event::SchemaChecked {
-            database,
+            check,
             catalog: checked.catalog,
             retry_after: checked.retry_after_ms.map(Duration::from_millis),
         }
@@ -334,9 +345,9 @@ pub(crate) enum Effect {
     /// Checks whether the database of `uri` is reachable, and sends [`Event::Probed`] with `probe`,
     /// which no other probe in flight has. One is in flight at a time for each database.
     Probe { probe: usize, uri: Uri },
-    /// Looks whether the schema of `database`, which is that of `uri`, changed outside of the
-    /// language server, loads it again if so, and sends [`Event::SchemaChecked`].
-    CheckSchema { uri: Uri, database: u64 },
+    /// Looks whether the schema of the database of `uri` changed outside of the language server,
+    /// loads it again if so, and sends [`Event::SchemaChecked`] with `check`.
+    CheckSchema { check: u64, uri: Uri },
     /// Asks the client to request inlay hints and semantic tokens again.
     RefreshEditorFeatures,
 }
@@ -466,6 +477,7 @@ impl SessionState {
             probes: Vec::new(),
             waiting: VecDeque::new(),
             checking: Vec::new(),
+            next_check: 0,
             debounce,
             encoding,
         }
@@ -620,6 +632,9 @@ impl SessionState {
                 for probe in &mut self.probes {
                     probe.database = None;
                 }
+                for check in &mut self.checking {
+                    check.database = None;
+                }
                 self.refresh(now, effects);
             }
             Event::Analysed {
@@ -771,10 +786,10 @@ impl SessionState {
                 }
             }
             Event::SchemaChecked {
-                database,
+                check,
                 catalog,
                 retry_after,
-            } => self.schema_checked(now, database, catalog, retry_after, effects),
+            } => self.schema_checked(now, check, catalog, retry_after, effects),
             Event::AnsweredWithoutDatabase { uri } => {
                 // The database may be back already, which a probe before this didn't know.
                 if let Some(s) = self
@@ -808,18 +823,26 @@ impl SessionState {
             .min()
     }
 
-    /// The look at the schema of `database` is done, see [`Event::SchemaChecked`]. The answer is for
-    /// every document with this database, whichever catalog it shows, and also if the document that
-    /// asked was closed since. O(documents).
+    /// The look `check` is done, see [`Event::SchemaChecked`]. The answer is for every document with
+    /// its database, whichever catalog it shows, and also if the document that asked was closed
+    /// since. O(documents).
     fn schema_checked(
         &mut self,
         now: Duration,
-        database: u64,
+        check: u64,
         catalog: Option<u64>,
         retry_after: Option<Duration>,
         effects: &mut Vec<Effect>,
     ) {
-        self.checking.retain(|checking| *checking != database);
+        let index = self.checking.iter().position(|c| c.id == check);
+        let Some(database) = index.and_then(|index| self.checking.remove(index).database) else {
+            // From before a refresh. It may have replaced the catalog of any database after the runs
+            // of the refresh took it, so each is looked at again.
+            for s in self.slots.iter_mut().filter(|s| s.open) {
+                s.check = Some(now);
+            }
+            return;
+        };
         let mut retried = false;
         let mut changed = false;
         for slot in 0..self.slots.len() {
@@ -887,8 +910,13 @@ impl SessionState {
                     s.check = None;
                 }
             }
-            effects.push(Effect::CheckSchema { uri, database });
-            self.checking.push(database);
+            let id = self.next_check;
+            self.next_check += 1;
+            effects.push(Effect::CheckSchema { check: id, uri });
+            self.checking.push(Check {
+                id,
+                database: Some(database),
+            });
             if self.checking.len() == SCHEMA_CHECKS_MAX {
                 debug!("{SCHEMA_CHECKS_MAX} looks at schemas are in flight, others wait for them");
             }
@@ -899,7 +927,8 @@ impl SessionState {
     /// catalog, and unless a look in flight has to end first.
     fn check_at(&self, s: &Slot) -> Option<Duration> {
         let database = s.database.filter(|_| s.open && s.catalog.is_some())?;
-        let waits = self.checking.len() >= SCHEMA_CHECKS_MAX || self.checking.contains(&database);
+        let waits = self.checking.len() >= SCHEMA_CHECKS_MAX
+            || self.checking.iter().any(|c| c.database == Some(database));
         s.check.filter(|_| !waits)
     }
 
@@ -2195,7 +2224,7 @@ mod tests {
             steps += 1;
             assert!(steps <= 1_000, "the session never settles");
             let event = match effect {
-                Effect::CheckSchema { .. } => checked(None, None),
+                Effect::CheckSchema { .. } => checked(&state, None, None),
                 Effect::Analyse(analyse) => {
                     runs += 1;
                     Event::Analysed {
@@ -2280,7 +2309,7 @@ mod tests {
                 state.step(now, event, |w| generation_of(&w), &mut effects);
                 for effect in effects {
                     events.push_back(match effect {
-                        Effect::CheckSchema { .. } => checked(None, None),
+                        Effect::CheckSchema { .. } => checked(state, None, None),
                         Effect::Analyse(analyse) => {
                             runs += usize::from(analyse.uri == down);
                             Event::Analysed {
@@ -2483,13 +2512,23 @@ mod tests {
         next
     }
 
-    /// The answer of the look at the schema of the database of [`finish`].
-    fn checked(catalog: Option<u64>, retry_after: Option<Duration>) -> Event {
+    /// The answer of the oldest look in flight.
+    fn checked(state: &SessionState, catalog: Option<u64>, retry_after: Option<Duration>) -> Event {
         Event::SchemaChecked {
-            database: DATABASE,
+            check: state.checking[0].id,
             catalog,
             retry_after,
         }
+    }
+
+    fn answer_check(
+        state: &mut SessionState,
+        now: Duration,
+        catalog: Option<u64>,
+        retry_after: Option<Duration>,
+    ) -> Vec<Effect> {
+        let checked = checked(state, catalog, retry_after);
+        step_at(state, now, checked)
     }
 
     fn open_at(state: &mut SessionState, now: Duration, uri: Uri) -> Vec<Effect> {
@@ -2523,7 +2562,7 @@ mod tests {
             assert_eq!(checks(&effects), 0);
             let effects = finish(&mut state, Duration::ZERO, effects, Some(1));
             assert_eq!(checks(&effects), 1);
-            step(&mut state, checked(Some(1), None));
+            answer_check(&mut state, Duration::ZERO, Some(1), None);
         }
         step(&mut state, Event::Sent);
         step(&mut state, Event::Sent);
@@ -2531,7 +2570,7 @@ mod tests {
 
         let effects = step_at(&mut state, now, Event::DidSave { uri: uri() });
         assert_eq!((checks(&effects), runs(&effects)), (1, 0));
-        let effects = step_at(&mut state, now, checked(Some(2), None));
+        let effects = answer_check(&mut state, now, Some(2), None);
         assert_eq!(runs(&effects), 2);
         assert!(matches!(
             effects.last(),
@@ -2541,7 +2580,7 @@ mod tests {
 
         let effects = step_at(&mut state, now, Event::DidSave { uri: other });
         assert_eq!(checks(&effects), 1);
-        assert!(step_at(&mut state, now, checked(Some(2), None)).is_empty());
+        assert!(answer_check(&mut state, now, Some(2), None).is_empty());
         assert_eq!(state.next_deadline(), None);
     }
 
@@ -2553,7 +2592,7 @@ mod tests {
         let interval = DebounceDurations::default().schema_check;
         let effects = open_at(&mut state, Duration::ZERO, uri());
         finish(&mut state, Duration::ZERO, effects, Some(1));
-        step(&mut state, checked(Some(1), None));
+        answer_check(&mut state, Duration::ZERO, Some(1), None);
 
         let mut looks = 0;
         let mut now = Duration::from_millis(10);
@@ -2564,7 +2603,7 @@ mod tests {
             }
             for _ in 0..checks(&effects) {
                 looks += 1;
-                step_at(&mut state, now, checked(Some(1), None));
+                answer_check(&mut state, now, Some(1), None);
             }
             finish(&mut state, now, effects, Some(1));
             now += Duration::from_millis(100);
@@ -2577,7 +2616,7 @@ mod tests {
             let effects = step_at(&mut state, at, Event::Timer);
             for _ in 0..checks(&effects) {
                 looks += 1;
-                step_at(&mut state, at, checked(Some(1), None));
+                answer_check(&mut state, at, Some(1), None);
             }
             finish(&mut state, at, effects, Some(1));
         }
@@ -2591,15 +2630,15 @@ mod tests {
         let mut state = state();
         let effects = open_at(&mut state, Duration::ZERO, uri());
         finish(&mut state, Duration::ZERO, effects, Some(1));
-        step(&mut state, checked(Some(1), None));
+        answer_check(&mut state, Duration::ZERO, Some(1), None);
         step(&mut state, Event::DidSave { uri: uri() });
         let retry = Duration::from_secs(1);
-        let effects = step(&mut state, checked(Some(1), Some(retry)));
+        let effects = answer_check(&mut state, Duration::ZERO, Some(1), Some(retry));
         assert_eq!((checks(&effects), runs(&effects)), (0, 0));
         assert_eq!(state.next_deadline(), Some(retry));
         assert_eq!(checks(&step_at(&mut state, retry, Event::Timer)), 1);
         // Another editor's look loaded the new schema.
-        let effects = step_at(&mut state, retry, checked(Some(2), None));
+        let effects = answer_check(&mut state, retry, Some(2), None);
         assert_eq!(runs(&effects), 1);
     }
 
@@ -2612,7 +2651,10 @@ mod tests {
         let effects = finish(&mut state, Duration::ZERO, effects, Some(1));
         assert_eq!(checks(&effects), 1);
         assert_eq!(checks(&step(&mut state, Event::DidSave { uri: uri() })), 0);
-        assert_eq!(checks(&step(&mut state, checked(Some(1), None))), 1);
+        assert_eq!(
+            checks(&answer_check(&mut state, Duration::ZERO, Some(1), None)),
+            1
+        );
     }
 
     /// Without a loaded catalog of a database, there is nothing to look at.
@@ -2632,7 +2674,7 @@ mod tests {
         for uri in [uri(), other.clone()] {
             let effects = open_at(state, Duration::ZERO, uri);
             finish(state, Duration::ZERO, effects, Some(1));
-            step(state, checked(Some(1), None));
+            answer_check(state, Duration::ZERO, Some(1), None);
         }
         for _ in 0..2 {
             step(state, Event::Sent);
@@ -2658,10 +2700,10 @@ mod tests {
         looking(&mut state, now);
         step_at(&mut state, now, Event::DidClose { uri: uri() });
         let retry = Duration::from_secs(1);
-        step_at(&mut state, now, checked(Some(1), Some(retry)));
+        answer_check(&mut state, now, Some(1), Some(retry));
         assert_eq!(state.next_deadline(), Some(now + retry));
         assert_eq!(checks(&step_at(&mut state, now + retry, Event::Timer)), 1);
-        let effects = step_at(&mut state, now + retry, checked(Some(2), None));
+        let effects = answer_check(&mut state, now + retry, Some(2), None);
         assert_eq!((runs(&effects), state.next_deadline()), (1, None));
     }
 
@@ -2674,7 +2716,7 @@ mod tests {
         looking(&mut state, now);
         step_at(&mut state, now, Event::DidSave { uri: uri() });
         step_at(&mut state, now, Event::DidClose { uri: uri() });
-        assert_eq!(checks(&step_at(&mut state, now, checked(Some(1), None))), 1);
+        assert_eq!(checks(&answer_check(&mut state, now, Some(1), None)), 1);
     }
 
     /// The schema changes again while a document is still checked with the catalog of the first
@@ -2684,7 +2726,7 @@ mod tests {
         let now = Duration::from_secs(60);
         let mut state = state();
         let other = looking(&mut state, now);
-        let effects = step_at(&mut state, now, checked(Some(2), None));
+        let effects = answer_check(&mut state, now, Some(2), None);
         let (slow, fast): (Vec<_>, Vec<_>) = effects
             .into_iter()
             .partition(|effect| matches!(effect, Effect::Analyse(run) if run.uri == other));
@@ -2692,12 +2734,12 @@ mod tests {
         finish(&mut state, now, fast, Some(2));
         let effects = step_at(&mut state, now, Event::DidSave { uri: uri() });
         assert_eq!(checks(&effects), 1);
-        let effects = step_at(&mut state, now, checked(Some(3), None));
+        let effects = answer_check(&mut state, now, Some(3), None);
         finish(&mut state, now, effects, Some(3));
 
         let effects = finish(&mut state, now, slow, Some(2));
         assert_eq!(checks(&effects), 1);
-        let effects = step_at(&mut state, now, checked(Some(3), None));
+        let effects = answer_check(&mut state, now, Some(3), None);
         assert_eq!(runs(&effects), 1);
     }
 
@@ -2711,7 +2753,7 @@ mod tests {
         let newer = Uri::from_str("file:///workspace/newer.sql").unwrap();
         let effects = open_at(&mut state, now, newer);
         finish(&mut state, now, effects, Some(2));
-        let effects = step_at(&mut state, now, checked(Some(3), None));
+        let effects = answer_check(&mut state, now, Some(3), None);
         assert_eq!(runs(&effects), 3);
     }
 
@@ -2722,7 +2764,7 @@ mod tests {
         let now = Duration::from_secs(3600);
         let mut state = state();
         looking(&mut state, now);
-        let effects = step_at(&mut state, now, checked(None, None));
+        let effects = answer_check(&mut state, now, None, None);
         assert!(matches!(effects.as_slice(), [Effect::Probe { .. }]));
         let probed = Event::Probed {
             probe: 0,
@@ -2737,6 +2779,26 @@ mod tests {
                 .any(|effect| matches!(effect, Effect::Probe { .. })),
             "the other document is checked again too"
         );
+    }
+
+    /// The settings give a document another database while the look for it is on its way, and that
+    /// one hangs: the look holds back no document of the old one. The late answer isn't for them, but
+    /// makes them look again.
+    #[test]
+    fn a_look_from_before_a_refresh_holds_back_nothing() {
+        let now = Duration::from_secs(60);
+        let mut state = state();
+        looking(&mut state, now);
+        let effects = step_at(&mut state, now, Event::Refresh);
+        let late = checked(&state, Some(7), None);
+        let effects = finish(&mut state, now, effects, Some(1));
+        assert_eq!(checks(&effects), 0);
+        let effects = step_at(&mut state, now, Event::DidSave { uri: uri() });
+        assert_eq!(checks(&effects), 1);
+        let effects = step_at(&mut state, now, late);
+        assert_eq!((runs(&effects), checks(&effects)), (0, 0));
+        let effects = answer_check(&mut state, now, Some(1), None);
+        assert_eq!(checks(&effects), 1);
     }
 
     /// A database that hangs doesn't hold back the looks at the others.
@@ -2757,7 +2819,7 @@ mod tests {
             ));
         }
         assert_eq!((looks, state.next_deadline()), (SCHEMA_CHECKS_MAX, None));
-        let effects = step_at(&mut state, now, checked(Some(DATABASE), None));
+        let effects = answer_check(&mut state, now, Some(DATABASE), None);
         assert_eq!(checks(&effects), 1);
     }
 }

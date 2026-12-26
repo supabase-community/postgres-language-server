@@ -627,18 +627,18 @@ impl Workspaces {
         live: &WorkspaceServer,
         fallback: ProjectKey,
         uri: &Uri,
-        database: u64,
+        check: u64,
     ) -> Event {
         let params = CheckSchemaParams {
             project_key: Self::project_key(live, fallback, uri),
             path: PgLSPath::new(document_path(uri)),
         };
-        Event::schema_checked(database, live.check_schema(params).unwrap())
+        Event::schema_checked(check, live.check_schema(params).unwrap())
     }
 
-    pub(super) fn check_schema(&self, uri: &Uri, database: u64) -> Event {
+    pub(super) fn check_schema(&self, uri: &Uri, check: u64) -> Event {
         let (live, key) = self.live.as_ref().unwrap();
-        Self::check_schema_with(live, *key, uri, database)
+        Self::check_schema_with(live, *key, uri, check)
     }
 
     /// Reads the inlay hints of the whole document of `request`, pinned to its snapshot's
@@ -1082,8 +1082,8 @@ impl Walk {
                 world.probed_with(&uri, probed, &mut self.workspaces.lock());
             }
             Choice::SchemaChecked(index) => {
-                let (database, uri, _) = self.world.lock().checking.remove(index);
-                let checked = Workspaces::check_schema_with(&workspace, fallback, &uri, database);
+                let (check, uri, _) = self.world.lock().checking.remove(index);
+                let checked = Workspaces::check_schema_with(&workspace, fallback, &uri, check);
                 let mut world = self.world.lock();
                 world.schema_checked(checked, &mut self.workspaces.lock());
             }

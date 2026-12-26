@@ -703,7 +703,7 @@ impl Session {
 
     /// Looks on the blocking thread pool whether the schema of the database of `uri` changed, see
     /// [`Effect::CheckSchema`].
-    async fn check_schema(self: Arc<Self>, uri: Uri, database: u64) {
+    async fn check_schema(self: Arc<Self>, check: u64, uri: Uri) {
         let workspace = Arc::clone(&self.workspace);
         let path = PgLSPath::new(document_path(&uri));
         let params = features::diagnostics::CheckSchemaParams {
@@ -718,7 +718,7 @@ impl Session {
                 error!("Couldn't check the schema: {err}");
                 Default::default()
             });
-        self.send(Event::schema_checked(database, checked).into());
+        self.send(Event::schema_checked(check, checked).into());
     }
 
     /// Checks the connection to the database of `uri` on the blocking thread pool, and loads its
@@ -1450,8 +1450,8 @@ impl CoreTask {
             Effect::Probe { probe, uri } => {
                 session.spawn(Arc::clone(session).probe(probe, uri));
             }
-            Effect::CheckSchema { uri, database } => {
-                session.spawn(Arc::clone(session).check_schema(uri, database));
+            Effect::CheckSchema { check, uri } => {
+                session.spawn(Arc::clone(session).check_schema(check, uri));
             }
             Effect::RefreshEditorFeatures => session.refresh_editor_features(),
         }

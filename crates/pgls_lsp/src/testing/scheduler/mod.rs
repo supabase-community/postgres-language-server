@@ -431,7 +431,7 @@ struct World {
     /// The probes in flight, the documents whose databases they check, and with [`faults`] which
     /// database that is.
     probes: Vec<(usize, Uri, Option<usize>)>,
-    /// The looks at the schema in flight: like `probes`, with the session's number of the database.
+    /// The looks at the schema in flight, like `probes`.
     checking: Vec<(u64, Uri, Option<usize>)>,
     /// Whether a probe finds the database as soon as it starts: when the database can't go
     /// down, the order of the probes only multiplies the states.
@@ -597,10 +597,10 @@ impl World {
                 retry_after,
             } => format!("probe {probe} found reachable {reachable} retry {retry_after:?}"),
             Event::SchemaChecked {
-                database,
+                check,
                 catalog,
                 retry_after,
-            } => format!("schema of {database:x} checked {catalog:?} retry {retry_after:?}"),
+            } => format!("look {check} found {catalog:?} retry {retry_after:?}"),
             Event::AnsweredWithoutDatabase { uri } => {
                 format!("answered without the database {}", doc(uri))
             }
@@ -813,8 +813,8 @@ impl World {
                 self.probed_with(&uri, probed, workspaces);
             }
             Choice::SchemaChecked(index) => {
-                let (database, uri, _) = self.checking.remove(index);
-                let checked = workspaces.check_schema(&uri, database);
+                let (check, uri, _) = self.checking.remove(index);
+                let checked = workspaces.check_schema(&uri, check);
                 self.schema_checked(checked, workspaces);
             }
             Choice::Read(index) if workspaces.faults.is_some() => {
@@ -973,8 +973,8 @@ impl World {
                     Effect::Send { uri, version, .. } => {
                         format!("send {version:?} of {}", workspaces.doc(uri))
                     }
-                    Effect::CheckSchema { uri, .. } => {
-                        format!("check the schema of {}", workspaces.doc(uri))
+                    Effect::CheckSchema { check, uri } => {
+                        format!("look {check} at the schema of {}", workspaces.doc(uri))
                     }
                     Effect::Probe { probe, uri } => {
                         format!("probe {probe} of {}", workspaces.doc(uri))
@@ -1026,15 +1026,11 @@ impl World {
                     self.probes.push((probe, uri, database));
                     assert!(self.probes.len() <= PROBES_IN_FLIGHT_MAX);
                 }
-                Effect::CheckSchema { uri, database } => {
-                    assert!(
-                        self.checking.iter().all(|(other, ..)| *other != database),
-                        "two looks at the schema of a database are in flight"
-                    );
+                Effect::CheckSchema { check, uri } => {
                     let doc = workspaces.doc(&uri);
                     let faults = workspaces.faults.as_ref();
                     let index = faults.and_then(|faults| faults.database_of(doc));
-                    self.checking.push((database, uri, index));
+                    self.checking.push((check, uri, index));
                 }
                 Effect::RefreshEditorFeatures => self.answered_without.fill(false),
             }
