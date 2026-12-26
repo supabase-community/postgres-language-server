@@ -48,10 +48,11 @@ use crate::utils;
 /// settings reload or request, as without the retries.
 const PROBE_RETRIES_MAX: u32 = 8;
 
-/// The most probes in flight, each of another database, see [`SessionState::probes`]. A probe holds
-/// two threads while it waits for its database, so that's up to 32. If this many databases don't
-/// answer, the documents of the next one are checked again only once one of them timed out.
-const PROBES_IN_FLIGHT_MAX: usize = 16;
+/// The most probes in flight, each of another database or from before a refresh, see
+/// [`SessionState::probes`]. A probe holds two threads while it waits for its database, so that's
+/// up to 32. If this many don't answer, the documents of another database are checked again only
+/// once one of them timed out.
+pub(crate) const PROBES_IN_FLIGHT_MAX: usize = 16;
 
 /// The most documents whose probe waits for one in flight, see [`SessionState::waiting`]. A
 /// probe answers at once unless its connection times out, so the queue holds about the documents
@@ -99,8 +100,10 @@ pub(crate) struct SessionState {
 struct Probe {
     id: usize,
     uri: Uri,
-    /// The [`Slot::database`] of the document when the probe started. The answer is only for a
-    /// document that still has it.
+    /// The [`Slot::database`] of the document when the probe started, `None` after a refresh: the
+    /// probe may be of a database that the settings gave the document before, or one they gave it
+    /// since. It then holds back no document whose run found out its database, and its answer isn't
+    /// for them.
     database: Option<u64>,
 }
 
@@ -540,6 +543,9 @@ impl SessionState {
                 for s in &mut self.slots {
                     s.retry = None;
                     s.forget_database();
+                }
+                for probe in &mut self.probes {
+                    probe.database = None;
                 }
                 self.refresh(now, effects);
             }

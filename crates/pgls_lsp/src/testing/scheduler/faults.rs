@@ -90,7 +90,7 @@ const DATABASE_STATEMENTS: &[&str] = &[
 ];
 
 /// The names of the simulated databases.
-const DATABASES: [&str; super::DATABASES_MAX] = ["a", "b"];
+const DATABASES: [&str; 2] = ["a", "b"];
 
 /// The folders of the two projects, and the nested folder of the first, whose configuration
 /// file can point at another database.
@@ -396,7 +396,7 @@ impl Faults {
     }
 
     /// The database of document `doc`, an index of [`DATABASES`].
-    fn database_of(&self, doc: usize) -> Option<usize> {
+    pub(super) fn database_of(&self, doc: usize) -> Option<usize> {
         match DOCUMENT_FOLDERS[doc % DOCUMENT_FOLDERS.len()] {
             "a" => self.settings[0].database,
             NESTED => self.nested.unwrap_or(self.settings[0]).database,
@@ -1019,7 +1019,7 @@ impl Walk {
                 self.world.lock().runs.push((analyse, Some(result)));
             }
             Choice::Probed(index) => {
-                let (probe, uri) = self.world.lock().probes.remove(index);
+                let (probe, uri, _) = self.world.lock().probes.remove(index);
                 let probed = Workspaces::probe_with(&workspace, fallback, probe, &uri);
                 let mut world = self.world.lock();
                 world.probed_with(&uri, probed, &mut self.workspaces.lock());
@@ -1149,12 +1149,15 @@ impl Walk {
                 let mut workspaces = self.workspaces.lock();
                 let mut choices = world.server_choices();
                 choices.retain(|choice| {
-                    let doc = match choice {
-                        Choice::Probed(index) => workspaces.doc(&world.probes[*index].1),
-                        Choice::Read(index) => world.requests[*index].as_ref().unwrap().doc,
+                    let database = match choice {
+                        Choice::Probed(index) => world.probes[*index].2,
+                        Choice::Read(index) => {
+                            let doc = world.requests[*index].as_ref().unwrap().doc;
+                            workspaces.faults().database_of(doc)
+                        }
                         _ => return true,
                     };
-                    hangs.is_none() || workspaces.faults().database_of(doc) != hangs
+                    hangs.is_none() || database != hangs
                 });
                 if choices.is_empty() {
                     return;

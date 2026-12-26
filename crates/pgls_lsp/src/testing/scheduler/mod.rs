@@ -74,7 +74,9 @@ use super::simulation::{
 };
 use crate::documents::Document;
 use crate::session::{DebounceDurations, document_path};
-use crate::session_state::{Analyse, Effect, Event, Found, SessionState, Write};
+use crate::session_state::{
+    Analyse, Effect, Event, Found, PROBES_IN_FLIGHT_MAX, SessionState, Write,
+};
 
 /// The version of every open, so that a reopen repeats a version (#1008).
 const OPEN_VERSION: i32 = 1;
@@ -137,9 +139,6 @@ enum Message {
         loading: bool,
     },
 }
-
-/// The most databases of a simulated session.
-const DATABASES_MAX: usize = 2;
 
 /// One thing that can happen next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -425,8 +424,9 @@ struct World {
     /// Whether a run didn't find the database since the last probe, which then doesn't find it
     /// either.
     backoff: bool,
-    /// The probes in flight, and the documents whose databases they check.
-    probes: Vec<(usize, Uri)>,
+    /// The probes in flight, the documents whose databases they check, and with [`faults`] which
+    /// database that is.
+    probes: Vec<(usize, Uri, Option<usize>)>,
     /// Whether a probe finds the database as soon as it starts: when the database can't go
     /// down, the order of the probes only multiplies the states.
     probes_at_once: bool,
@@ -792,7 +792,7 @@ impl World {
             }
             Choice::DatabaseUp => self.database = true,
             Choice::Probed(index) if workspaces.faults.is_some() => {
-                let (probe, uri) = self.probes.remove(index);
+                let (probe, uri, _) = self.probes.remove(index);
                 let probed = workspaces.probe(probe, &uri);
                 self.probed_with(&uri, probed, workspaces);
             }
@@ -805,7 +805,7 @@ impl World {
             }
             Choice::Act(act) => self.act_with_faults(act, workspaces),
             Choice::Probed(index) => {
-                let (probe, uri) = self.probes.remove(index);
+                let (probe, uri, _) = self.probes.remove(index);
                 let reachable = self.database && !std::mem::take(&mut self.backoff);
                 let probed = Event::Probed {
                     probe,
@@ -993,21 +993,20 @@ impl World {
                 }
                 Effect::Probe { probe, uri } => {
                     assert!(
-                        self.probes.iter().all(|(id, _)| *id != probe),
+                        self.probes.iter().all(|(id, ..)| *id != probe),
                         "two probes in flight have the same number"
                     );
-                    self.probes.push((probe, uri));
-                    // One per database, and one of a document whose database isn't known yet.
-                    assert!(
-                        self.probes.len() <= DATABASES_MAX + 1,
-                        "a probe started while another of its database was in flight"
-                    );
+                    let doc = workspaces.doc(&uri);
+                    let faults = workspaces.faults.as_ref();
+                    let database = faults.and_then(|faults| faults.database_of(doc));
+                    self.probes.push((probe, uri, database));
+                    assert!(self.probes.len() <= PROBES_IN_FLIGHT_MAX);
                 }
                 Effect::RefreshEditorFeatures => self.answered_without.fill(false),
             }
         }
         if self.probes_at_once
-            && let Some((probe, uri)) = self.probes.pop()
+            && let Some((probe, uri, _)) = self.probes.pop()
         {
             let probed = Event::Probed {
                 probe,
