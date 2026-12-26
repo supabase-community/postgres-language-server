@@ -28,16 +28,19 @@ upgrade-tools:
 	cargo binstall cargo-insta taplo-cli sqlx-cli --force
 	cargo binstall --git "https://github.com/astral-sh/uv" uv --force
 
-# Generates code generated files for the linter
+# `--bin` instead of `-p`: with `-p`, Cargo enables only the features each tool asks for, and compiles the crates they
+# share again for the next tool. `--bin` takes the features of the whole workspace for all of them.
+# Generates code generated files for the linter. The configuration, the bindings and the docs read the rules
+# compiled into the binary, so the generators that write the rules run first.
 gen-lint:
-  cargo run -p xtask_codegen -- analyser
-  cargo run -p xtask_codegen -- configuration
-  cargo run -p xtask_codegen -- bindings
-  cargo run -p xtask_codegen -- schema-types
-  cargo run -p xtask_codegen -- splinter
-  cargo run -p xtask_codegen -- pglinter
-  cargo run -p rules_check
-  cargo run -p docs_codegen
+  cargo run --bin xtask_codegen -- analyser
+  cargo run --bin xtask_codegen -- splinter
+  cargo run --bin xtask_codegen -- pglinter
+  cargo run --bin xtask_codegen -- configuration
+  cargo run --bin xtask_codegen -- bindings
+  cargo run --bin xtask_codegen -- schema-types
+  cargo run --bin rules_check
+  cargo run --bin docs_codegen
   just format
 
 # Creates a new lint rule in the given path, with the given name. Name has to be camel case. Group should be lowercase.
@@ -89,9 +92,14 @@ clean:
 test:
 	cargo test --workspace --no-fail-fast
 
-# Run tests for the crate passed as argument e.g. just test-crate pgls_cli
-test-crate name:
-	cargo test -p {{name}} --no-fail-fast
+# How long `just test-crate` lets the tests of a crate run before it stops them. They took up to
+# four minutes in past sessions, on a machine that several worktrees kept busy.
+test_limit := env("PGLS_TEST_LIMIT", "15m")
+
+# Runs the tests of a crate, e.g. just test-crate pgls_cli or just test-crate pgls_lsp --test server, and stops them after 15 minutes (PGLS_TEST_LIMIT), so that a deadlocked test can't hang forever. The build doesn't count.
+test-crate name *args:
+	cargo test -p {{name}} --no-fail-fast --no-run {{args}}
+	timeout --verbose --kill-after=10s {{test_limit}} cargo test -p {{name}} --no-fail-fast {{args}}
 
 # Run doc tests
 test-doc:

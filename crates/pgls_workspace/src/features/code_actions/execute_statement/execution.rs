@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use futures::{FutureExt, TryStreamExt, channel::oneshot, future};
 use pgls_line_index::offset_of_char_position;
-use pgls_query::NodeEnum;
+use pgls_query::{NodeEnum, protobuf::AlterTableCmd};
 use sqlx::{
     Column, Either, Executor, PgConnection, Row, SqlSafeStr, Statement, ValueRef,
     postgres::{PgColumn, PgDatabaseError, PgErrorPosition, PgRow},
@@ -109,6 +109,30 @@ pub(crate) fn may_change_schema(ast: &NodeEnum) -> bool {
         // A setting only lasts until the session is reset after the statement.
         | NodeEnum::VariableSetStmt(_) => false,
         _ => true,
+    }
+}
+
+/// Whether executing `ast` can commit a part of its schema changes and then fail, also because it
+/// timed out or was cancelled. Any other statement that fails changed nothing: it runs as a
+/// transaction of its own.
+///
+/// A plain `reindex` or `cluster` commits per table or partition too, but only replaces files,
+/// which the snapshot doesn't hold.
+pub(crate) fn can_commit_partway(ast: &NodeEnum) -> bool {
+    match ast {
+        // The body can `commit`.
+        NodeEnum::CallStmt(_) | NodeEnum::DoStmt(_) => true,
+        // Commits per table, and the snapshot holds the row estimates.
+        NodeEnum::VacuumStmt(_) => true,
+        // Leaves an invalid index.
+        NodeEnum::IndexStmt(index) => index.concurrent,
+        NodeEnum::ReindexStmt(reindex) => reindex.is_concurrent(),
+        // Marks the index as invalid, or the partition as being detached, before it waits.
+        NodeEnum::DropStmt(drop) => drop.concurrent,
+        NodeEnum::AlterTableStmt(alter) => {
+            alter.commands().any(AlterTableCmd::detaches_concurrently)
+        }
+        _ => false,
     }
 }
 
@@ -439,7 +463,7 @@ fn row_values(row: &PgRow, truncated_values: &mut bool) -> Vec<Option<String>> {
 mod tests {
     use pgls_query::NodeEnum;
 
-    use super::{is_query, may_change_schema};
+    use super::{can_commit_partway, is_query, may_change_schema};
 
     #[test]
     fn select_into_of_a_set_operation_creates_a_table() {
@@ -508,6 +532,34 @@ mod tests {
         for (sql, expected) in cases {
             let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
             assert_eq!(may_change_schema(&ast), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn statements_that_can_commit_partway() {
+        let cases = [
+            ("call p()", true),
+            ("do $$ begin end $$", true),
+            ("vacuum", true),
+            ("analyze t, u", true),
+            ("create index concurrently i on t (id)", true),
+            ("create index i on t (id)", false),
+            ("reindex table concurrently t", true),
+            ("reindex (verbose, concurrently) table t", true),
+            ("reindex (verbose) table t", false),
+            ("drop index concurrently i", true),
+            ("drop index i", false),
+            ("alter table t detach partition p concurrently", true),
+            ("alter table t detach partition p finalize", false),
+            ("alter table t detach partition p", false),
+            ("alter table t add column c int", false),
+            ("create table t (id int)", false),
+            ("select 1", false),
+        ];
+        for (sql, expected) in cases {
+            let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+            assert_eq!(can_commit_partway(&ast), expected, "{sql}");
+            assert!(!expected || may_change_schema(&ast), "{sql}");
         }
     }
 

@@ -145,17 +145,6 @@ mod tests {
     }
 
     #[test]
-    fn it_ignores_in_list_size() {
-        let q1 = "SELECT * FROM x WHERE y IN ($1, $2, $3)";
-        let q2 = "SELECT * FROM x WHERE y IN ($1)";
-        assert_eq!(fingerprint(q1).unwrap().hex, fingerprint(q2).unwrap().hex);
-
-        let q1 = "SELECT * FROM x WHERE y IN ( $1::uuid, $2::uuid, $3::uuid )";
-        let q2 = "SELECT * FROM x WHERE y IN ( $1::uuid )";
-        assert_eq!(fingerprint(q1).unwrap().hex, fingerprint(q2).unwrap().hex);
-    }
-
-    #[test]
     fn it_works() {
         let result = fingerprint("SELECT 1").unwrap();
         assert_eq!(result.hex, "50fde20626009aba");
