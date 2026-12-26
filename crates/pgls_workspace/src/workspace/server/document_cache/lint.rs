@@ -83,11 +83,11 @@ fn changed_statements<'s>(
 /// What the statements that differ between `previous` and `current` are found with, by the
 /// statements before them. `None` if there are more than [`CHANGED_STATEMENTS_MAX`].
 ///
-/// Cost: [`changed_statements`] and [`LookedFor::of_statement`] of each.
-fn changes_lookahead(
-    previous: &[AnalysableStatement],
-    current: &[AnalysableStatement],
-) -> Option<FxHashSet<LookedFor>> {
+/// Cost: [`changed_statements`] and [`LookedFor::each_of`] each.
+fn changes_lookahead<'s>(
+    previous: &'s [AnalysableStatement],
+    current: &'s [AnalysableStatement],
+) -> Option<FxHashSet<LookedFor<&'s str>>> {
     let (removed, added) = changed_statements(previous, current);
     let changed = removed.len() + added.len();
     if changed > CHANGED_STATEMENTS_MAX {
@@ -96,13 +96,13 @@ fn changes_lookahead(
         );
         return None;
     }
-    Some(
-        removed
-            .iter()
-            .chain(added)
-            .flat_map(|stmt| LookedFor::of_statement(&stmt.root))
-            .collect(),
-    )
+    let mut found = FxHashSet::default();
+    for stmt in removed.iter().chain(added) {
+        LookedFor::each_of(&stmt.root, |looked_for| {
+            found.insert(looked_for);
+        });
+    }
+    Some(found)
 }
 
 #[derive(Default)]
@@ -174,7 +174,7 @@ impl LintCache {
                 || lookahead.looked_for.iter().any(|looked_for| {
                     changed
                         .as_ref()
-                        .is_none_or(|changed| changed.contains(looked_for))
+                        .is_none_or(|changed| changed.contains(&looked_for.as_ref()))
                 })
         }) {
             limit = limit.min(*start);

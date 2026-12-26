@@ -342,7 +342,7 @@ impl WorkspaceServer {
                 .collect()
         };
         let syntax_diagnostics = input.syntax_errors.clone();
-        let unparsable = input
+        let unparsable: Vec<_> = input
             .unparsable
             .iter()
             .filter(|stmt| !is_skipped(stmt.range))
@@ -354,6 +354,29 @@ impl WorkspaceServer {
             None => (None, None),
         };
         let resumed_at = from.as_ref().map(AnalysisCheckpoint::at);
+        // The same analysis from the start of the file, for the self-check.
+        #[cfg(debug_assertions)]
+        let from_scratch = from
+            .clone()
+            .filter(|_| super::self_check::is_checked(&analysable_stmts))
+            .map(|from| {
+                let mut places = checkpoints.clone();
+                places.push(from.at());
+                places.sort_unstable();
+                places.dedup();
+                let params = AnalyserParams {
+                    stmts: Arc::clone(&analysable_stmts),
+                    unparsable: Vec::clone(&unparsable),
+                    catalog_base: catalog_base.clone(),
+                    search_path: search_path.clone(),
+                    file_kind: self.file_kind(settings, path.as_path()),
+                    sections: sections.to_vec(),
+                    typecheck,
+                    from: None,
+                    checkpoints: places,
+                };
+                (from, params)
+            });
         let mut result = analyser.analyse_until(
             AnalyserParams {
                 stmts: analysable_stmts,
@@ -374,6 +397,15 @@ impl WorkspaceServer {
         let checkpoints = std::mem::take(&mut result.checkpoints);
         if let Some((previous, at)) = previous.zip(resumed_at) {
             result = result.resumed(&previous.result, at);
+        }
+        #[cfg(debug_assertions)]
+        if let Some((from, params)) = from_scratch {
+            super::self_check::check_analysis(
+                &result,
+                std::iter::once(&from).chain(&checkpoints),
+                &analyser.analyse(params),
+                doc,
+            );
         }
         if !result.rule_timings.is_empty() {
             let mut timings: Vec<_> = result.rule_timings.iter().collect();

@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use pgls_analyser::{AnalysisCheckpoint, AnalysisResult};
 use pgls_catalog::renumber_file_types;
 use pgls_text_size::TextSize;
 use pgls_walk::{AnalysableStatement, WalkState};
@@ -73,6 +74,65 @@ fn assert_same(what: &str, at: TextSize, doc: &Document, kept: &str, scratch: &s
         "the document cache kept a stale {what} at {at:?}.\nfirst difference: {first:#?}\nkept:\n{kept}\nfrom scratch:\n{scratch}\ndocument:\n{}",
         doc.text()
     );
+}
+
+/// Checks `result`, of an analysis that resumed at a checkpoint and kept what the one before found
+/// up to there, and `checkpoints`, the one it resumed at and those it recorded, against
+/// `scratch`, the analysis of the same text from its start.
+///
+/// Cost: that of the analysis from the start, which the caller made, and formatting the results.
+pub(super) fn check_analysis<'c>(
+    result: &AnalysisResult,
+    checkpoints: impl Iterator<Item = &'c AnalysisCheckpoint>,
+    scratch: &AnalysisResult,
+    doc: &Document,
+) {
+    let state = |result: &AnalysisResult| {
+        // No rest pattern, so that a new field has to be added here or left out on purpose.
+        let AnalysisResult {
+            diagnostics,
+            stopped,
+            // Of the statements that were analysed, not of the file.
+            rule_timings: _,
+            plpgsql_check_scopes,
+            diagnostic_statements,
+            lookahead,
+            // Compared by the state they are at.
+            checkpoints: _,
+        } = result;
+        let diagnostics: Vec<String> = diagnostic_statements
+            .iter()
+            .zip(diagnostics)
+            .map(|(at, diagnostic)| format!("{at:?}: {diagnostic:?}\n"))
+            .collect();
+        let lookahead: Vec<String> = lookahead
+            .iter()
+            .map(|(at, lookahead)| format!("{at:?} looked at {lookahead:?}\n"))
+            .collect();
+        renumber_file_types(&format!(
+            "stopped {stopped}, {} diagnostics\n{}{}scopes {plpgsql_check_scopes:?}",
+            diagnostics.len(),
+            diagnostics.concat(),
+            lookahead.concat(),
+        ))
+    };
+    let start = TextSize::from(0);
+    assert_same("analysis", start, doc, &state(result), &state(scratch));
+    for checkpoint in checkpoints {
+        let from_scratch = scratch
+            .checkpoints
+            .iter()
+            .find(|scratch| scratch.at() == checkpoint.at())
+            .map(AnalysisCheckpoint::debug_state)
+            .unwrap_or_default();
+        assert_same(
+            "analysis checkpoint",
+            checkpoint.at(),
+            doc,
+            &checkpoint.debug_state(),
+            &from_scratch,
+        );
+    }
 }
 
 impl WorkspaceServer {

@@ -82,6 +82,7 @@ testing = ["pgls_pretty_print/testing", "pgls_templating/testing"]
 dir-test          = { workspace = true }
 insta             = { workspace = true }
 pgls_migrations   = { workspace = true, features = ["testing"] }
+pgls_postgres_regress = { workspace = true }
 pgls_pretty_print = { workspace = true, features = ["testing"] }
 pgls_templating   = { workspace = true, features = ["testing"] }
 pgls_test_utils   = { workspace = true }
