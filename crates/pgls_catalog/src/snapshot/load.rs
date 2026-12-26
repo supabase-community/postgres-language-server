@@ -162,6 +162,7 @@ mod tests {
     use sqlx::{AssertSqlSafe, Executor, PgPool, Postgres, Transaction};
 
     use super::{LOAD_CONNECTIONS_MAX, Snapshot};
+    use crate::{Catalog, Lookup};
 
     /// How long a load may take that has to end, on a loaded machine.
     const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -289,6 +290,36 @@ mod tests {
         wait_for_connections(&test_db, &name, 1).await;
         assert_eq!(pool.size(), 1);
         pool.close().await;
+    }
+
+    /// The queries of schemas and tables leave out what the role has no privileges on.
+    #[pgls_test_utils::db_test]
+    async fn schemas_without_privileges_are_unknown_and_not_missing(test_db: PgPool) {
+        test_db
+            .execute(
+                "create schema with_table; create table with_table.t (id int);
+                create schema with_function;
+                create function with_function.f() returns int language sql as 'select 1';
+                create schema with_sequence; create sequence with_sequence.s;",
+            )
+            .await
+            .unwrap();
+        let (role, options) = limited_role(&test_db, LOAD_CONNECTIONS_MAX).await;
+        let pool = client(options, &role);
+        let snapshot = Snapshot::load(&pool).await.unwrap();
+        pool.close().await;
+        wait_for_connections(&test_db, &role, 0).await;
+        drop_role(&test_db, &role).await;
+
+        let catalog = Catalog::from_snapshot(snapshot);
+        let snapshot = catalog.snapshot().unwrap();
+        for schema in ["with_table", "with_function", "with_sequence"] {
+            assert_eq!(catalog.schema(schema), Lookup::Unknown, "{schema}");
+            // Completions and hover read the list of the snapshot.
+            assert!(snapshot.find_schema(schema).is_none(), "{schema}");
+        }
+        assert_eq!(catalog.schema("public"), Lookup::Found(()));
+        assert_eq!(catalog.schema("missing"), Lookup::Missing);
     }
 
     /// Two loads of one client and one of another share the connections that their role may open.

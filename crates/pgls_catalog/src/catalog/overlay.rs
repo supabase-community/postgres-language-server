@@ -30,13 +30,20 @@ impl Catalog {
     // ----- names of new objects -----
 
     /// The schema an unqualified object is created in: the first existing schema of the search
-    /// path.
+    /// path. Like Postgres' [`preprocessNamespacePath`], this skips the schemas that the user has
+    /// no privileges on, unless the file creates them.
+    ///
+    /// [`preprocessNamespacePath`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/namespace.c#L4110
     pub(super) fn creation_schema(&self, schema: Option<&str>, search_path: &[String]) -> String {
         if let Some(schema) = schema {
             return schema.to_owned();
         }
         explicit_schemas(search_path)
-            .find(|schema| !self.schema(schema).is_missing())
+            .find(|schema| match self.schema(schema) {
+                Lookup::Found(()) => true,
+                Lookup::Unknown => !self.is_hidden_schema(schema),
+                Lookup::Missing => false,
+            })
             .unwrap_or_else(|| "public".into())
     }
 
