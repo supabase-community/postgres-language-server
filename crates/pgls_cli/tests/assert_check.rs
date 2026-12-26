@@ -9,9 +9,7 @@ use assert_cmd::cargo_bin_cmd;
 use insta::assert_snapshot;
 #[cfg(target_os = "linux")]
 use sqlx::PgPool;
-use std::path::Path;
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 const CONFIG_PATH: &str = "tests/fixtures/postgres-language-server.jsonc";
 
@@ -1242,7 +1240,10 @@ fn check_finds_a_file_once_however_links_lead_to_it() {
         (linked.clone(), project.join("links/linked")),
         (up.clone(), project.join("links/relative")),
         (linked.join("nested"), project.join("links/nested")),
-        (linked.join("nested/b.sql"), project.join("links/b.sql")),
+        (
+            linked.join("nested").join("b.sql"),
+            project.join("links/b.sql"),
+        ),
         (directory.join("outside"), project.join("links/outside")),
         (project.join("a.sql"), directory.join("outside/a.sql")),
         // Links out of the folder that is checked.
@@ -1291,7 +1292,33 @@ fn check_finds_a_file_once_however_links_lead_to_it() {
     assert_eq!(findings(&[&linked_file]), expected[1..2]);
     // The configuration file is above the target of the link, and not in the folder to check.
     assert_eq!(findings(&["sub"]), expected[2..]);
-    assert_eq!(findings(&["sub/deep"]), expected[2..3]);
+}
+
+/// A link given as an argument is checked with the settings of the folder that it leads to.
+#[test]
+fn check_uses_the_settings_of_the_target_of_a_link_argument() {
+    let config = |level: &str| {
+        format!(
+            r#"{{ "db": {{ "disableConnection": true }}, "linter": {{ "rules": {{ "banDropColumn": "{level}" }} }} }}"#
+        )
+    };
+    let guard = write_tree(&[
+        ("postgres-language-server.jsonc", &config("warn")),
+        ("nested/postgres-language-server.jsonc", &config("error")),
+        ("nested/deep/a.sql", "alter table users drop column name;\n"),
+    ]);
+    link(
+        &Path::new("nested").join("deep"),
+        &guard.path().join("link"),
+    );
+
+    let (_, output) = check_in(guard.path(), &["--reporter", "github", "link"], &[]);
+    let findings: Vec<_> = output
+        .lines()
+        .filter(|line| line.contains("title=lint/banDropColumn"))
+        .collect();
+    assert_eq!(findings.len(), 1, "{output}");
+    assert!(findings[0].starts_with("::error"), "{output}");
 }
 
 /// A nested configuration file that can't be loaded is reported with its path, its folder uses

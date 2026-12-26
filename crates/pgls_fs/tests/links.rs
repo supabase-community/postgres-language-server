@@ -117,7 +117,10 @@ fn files_behind_links_are_found_once() {
         (up.join("a.sql"), root.join("a/links/a.sql")),
         (outside.clone(), root.join("a/links/outside")),
         (directory.join("linked"), outside.join("back")),
-        (directory.join("linked/b.sql"), outside.join("b.sql")),
+        (
+            directory.join("linked").join("b.sql"),
+            outside.join("b.sql"),
+        ),
         (outside.join("c.sql"), outside.join("c.ts")),
     ] {
         link(target, path);

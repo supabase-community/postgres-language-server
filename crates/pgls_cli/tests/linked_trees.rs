@@ -71,6 +71,23 @@ fn link(target: &Path, link: &Path, is_dir: bool) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
+fn make_unreadable(folder: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+    vec![folder.to_path_buf()]
+}
+
+#[cfg(windows)]
+fn make_unreadable(_: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// `path` without links, on Windows without the `\\?\` prefix, which would keep `..` from working.
+fn canonical(path: &Path) -> io::Result<PathBuf> {
+    OsFileSystem::default().canonicalize(path)
+}
+
 /// Whether this user may create links. Windows only allows it with a privilege or in developer
 /// mode. CI has to run the test.
 fn can_link() -> bool {
@@ -265,7 +282,7 @@ impl Tree {
                 }
             }
             config.write(folder);
-            configs.insert(folder.canonicalize().unwrap(), config);
+            configs.insert(canonical(folder).unwrap(), config);
         }
 
         let mut arguments = Vec::new();
@@ -285,17 +302,17 @@ impl Tree {
             arguments.push(argument);
         }
 
-        let mut unreadable = Vec::new();
-        #[cfg(unix)]
-        if random.percent(8) && folders.len() > 2 {
-            use std::os::unix::fs::PermissionsExt;
-            let folder = folders[2 + random.below(folders.len() - 2)].clone();
-            // The configuration file in it can't be read either.
-            if !configs.contains_key(&folder.canonicalize().unwrap()) {
-                fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
-                unreadable.push(folder);
-            }
-        }
+        let candidates: Vec<_> = folders
+            .iter()
+            .skip(2)
+            // The configuration file in it couldn't be read either.
+            .filter(|folder| !configs.contains_key(&canonical(folder).unwrap()))
+            .collect();
+        let unreadable = if random.percent(8) && !candidates.is_empty() {
+            make_unreadable(random.pick(&candidates))
+        } else {
+            Vec::new()
+        };
         Self {
             directory,
             folder,
@@ -359,13 +376,13 @@ impl<'a> Reference<'a> {
         });
         let mut reference = Self {
             tree,
-            real_folder: tree.folder.canonicalize().unwrap(),
+            real_folder: canonical(&tree.folder).unwrap(),
             arguments: arguments.collect(),
             named_configs: BTreeMap::new(),
         };
         for argument in reference.arguments.clone() {
             for named in argument.ancestors() {
-                let Ok(real) = named.canonicalize() else {
+                let Ok(real) = canonical(named) else {
                     continue;
                 };
                 if !named.starts_with(&tree.folder) || real.starts_with(&reference.real_folder) {
@@ -444,7 +461,7 @@ impl<'a> Reference<'a> {
             }
         };
         for argument in &self.arguments {
-            let Ok(real) = argument.canonicalize() else {
+            let Ok(real) = canonical(argument) else {
                 continue;
             };
             let mut path = self.reported(&real);
@@ -468,7 +485,7 @@ impl<'a> Reference<'a> {
                 }
             } else if !is_sql(&real) && argument.is_symlink() {
                 // The user named the file by a link, so it's checked by the name of the link.
-                let parent = argument.parent().unwrap().canonicalize().unwrap();
+                let parent = canonical(argument.parent().unwrap()).unwrap();
                 let path = if parent.starts_with(&self.real_folder) {
                     self.reported(&parent).join(argument.file_name().unwrap())
                 } else {
@@ -528,7 +545,7 @@ fn target_of(link: &Path) -> Option<PathBuf> {
     for _ in 0..3 {
         at = at.parent().unwrap().join(fs::read_link(&at).ok()?);
         if !at.symlink_metadata().ok()?.is_symlink() {
-            return at.canonicalize().ok();
+            return canonical(&at).ok();
         }
     }
     None
@@ -657,7 +674,7 @@ fn check(tree: &Tree) -> Vec<(PathBuf, Severity)> {
             let [diagnostic] = pulled.diagnostics.as_slice() else {
                 panic!("{file:?} was found, but is ignored: {pulled:?}");
             };
-            (file.canonicalize().unwrap(), diagnostic.severity())
+            (canonical(&file).unwrap(), diagnostic.severity())
         })
         .collect()
 }
@@ -700,7 +717,7 @@ fn random_trees_with_links_are_checked_like_the_reference() {
                         tree.describe()
                     );
                     files.fetch_add(found.len(), Ordering::Relaxed);
-                    let real_folder = tree.folder.canonicalize().unwrap();
+                    let real_folder = canonical(&tree.folder).unwrap();
                     let files_outside = found.keys().filter(|file| !file.starts_with(&real_folder));
                     outside.fetch_add(files_outside.count(), Ordering::Relaxed);
                     unreadable.fetch_add(tree.unreadable.len(), Ordering::Relaxed);
