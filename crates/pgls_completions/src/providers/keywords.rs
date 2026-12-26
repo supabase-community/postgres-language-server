@@ -392,6 +392,20 @@ pub(crate) static ALL_KEYWORDS: &[SqlKeyword] = &[
     SqlKeyword::new("zone"),
 ];
 
+/// The keywords the filter looks at: without a syntax error, those the grammar can read in the
+/// state at the cursor.
+pub(crate) fn keywords_to_try(
+    ctx: &TreesitterContext,
+) -> impl Iterator<Item = &'static SqlKeyword> {
+    ALL_KEYWORDS.iter().filter(|kw| {
+        ctx.tree.root_node().has_error()
+            || ctx
+                .possible_keywords_at_position
+                .iter()
+                .any(|possible| possible == kw.name)
+    })
+}
+
 pub(crate) fn complete_keywords<'a>(
     ctx: &TreesitterContext<'a>,
     builder: &mut CompletionBuilder<'a>,
@@ -405,15 +419,7 @@ pub(crate) fn complete_keywords<'a>(
         return;
     }
 
-    let keywords_to_try = ALL_KEYWORDS.iter().filter(|kw| {
-        ctx.tree.root_node().has_error()
-            || ctx
-                .possible_keywords_at_position
-                .iter()
-                .any(|possible| possible == kw.name)
-    });
-
-    for kw in keywords_to_try {
+    for kw in keywords_to_try(ctx) {
         let relevance = CompletionRelevanceData::Keyword(kw);
 
         let label = if use_upper_case {

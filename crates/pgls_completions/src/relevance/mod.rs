@@ -1,4 +1,5 @@
 pub(crate) mod filtering;
+pub(crate) mod keyword_parser;
 pub(crate) mod scoring;
 
 use crate::providers::SqlKeyword;
