@@ -772,17 +772,6 @@ impl Document {
         self.cache.tree(&stmt.id, self.generation)
     }
 
-    /// The body of the PL/pgSQL function that `stmt` creates, or of the PL/pgSQL `DO` block it
-    /// is, split and compiled, see [`PlpgsqlBody::of`]: the one the walk and the analyser read,
-    /// cached per text of the statement. `None` for other statements and where the body isn't
-    /// found.
-    ///
-    /// Cost: a lookup for a body that was read; else a scan of the statement, a split of the
-    /// body and one compilation (two for a type that libpg_query doesn't know).
-    pub(crate) fn plpgsql_body(&self, stmt: &DocumentStatement) -> Option<Arc<PlpgsqlBody>> {
-        self.cache.plpgsql(&stmt.id, self.generation)
-    }
-
     /// Where the datums of the PL/pgSQL function that the top-level statement `stmt` creates,
     /// or of the `DO` block it is, are declared in the document, by `dno`: the parameters by
     /// their name in the signature, the variables that the body declares by their name in the
@@ -1587,7 +1576,7 @@ $$;";
         assert_eq!(results.len(), 1);
         let walked = results[0].analysable.as_ref().unwrap().plpgsql.clone();
         let stmt = d.statements().next().unwrap();
-        let formatted = d.plpgsql_body(&stmt);
+        let formatted = d.cache().plpgsql(stmt.id(), d.generation());
         assert!(
             walked
                 .zip(formatted)
