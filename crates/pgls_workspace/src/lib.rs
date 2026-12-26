@@ -19,9 +19,9 @@ pub use crate::configuration::PartialConfigurationExt;
 pub use crate::diagnostics::{TransportError, WorkspaceError};
 pub use crate::workspace::Workspace;
 
-/// The stack size of the threads that run the workspace: the tokio workers and blocking threads
-/// of the language server, the rayon workers of `check`, and the runtime of the workspace's
-/// database queries.
+/// The stack size of the threads that run the workspace: the main thread of the CLI, the tokio
+/// workers and blocking threads of the language server, the rayon workers of `check`, and the
+/// runtime of the workspace's database queries.
 ///
 /// libpg_query serializes the parse tree recursively, so a long expression needs stack
 /// proportional to its length. In a release build, `select 1 + abs(1) + ...` overflows the 2 MiB

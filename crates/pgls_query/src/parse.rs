@@ -26,7 +26,7 @@ pub fn parse(statement: &str) -> Result<ParseResult> {
         let message = unsafe { CStr::from_ptr((*result.error).message) }
             .to_string_lossy()
             .to_string();
-        Err(Error::from_parser(message))
+        Err(Error::too_deep(&message).unwrap_or(Error::Parse(message)))
     } else {
         let data = unsafe {
             std::slice::from_raw_parts(result.parse_tree.data as *const u8, result.parse_tree.len)
@@ -198,12 +198,35 @@ mod tests {
         );
     }
 
-    /// libpg_query runs out of its stack before prost sees such a tree.
+    /// libpg_query runs out of its stack, or of the depth of its encoder, before prost sees such
+    /// a tree. On a thread with tokio's and rayon's default stack, which is smaller than those of
+    /// the workspace.
     #[test]
     fn statements_nested_deeper_than_the_stack_are_too_deep() {
-        for terms in [5_000, 100_000] {
-            let sql = format!("select 1{};", " + 1".repeat(terms));
-            assert_eq!(parse(&sql).unwrap_err(), crate::Error::TooDeep, "{terms}");
-        }
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                for depth in [60, 1_000, 2_000, 3_000, 5_000, 100_000] {
+                    let operators = format!("select 1{}", " + 1".repeat(depth));
+                    assert_eq!(
+                        parse(&operators).unwrap_err(),
+                        crate::Error::TooDeep,
+                        "{depth}"
+                    );
+                    // Postgres' grammar rejects these at a depth of its stack of 10,000 symbols.
+                    if depth <= 2_000 {
+                        let queries =
+                            format!("select {}1{}", "(select ".repeat(depth), ")".repeat(depth));
+                        assert_eq!(
+                            parse(&queries).unwrap_err(),
+                            crate::Error::TooDeep,
+                            "{depth}"
+                        );
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

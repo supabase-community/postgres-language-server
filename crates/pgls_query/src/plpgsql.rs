@@ -45,7 +45,7 @@ pub fn parse_plpgsql(stmt: &str) -> Result<PlpgsqlParseResult> {
         let lineno = (!context.is_null())
             .then(|| Error::plpgsql_lineno(&unsafe { CStr::from_ptr(context) }.to_string_lossy()))
             .flatten();
-        Err(Error::Plpgsql { message, lineno })
+        Err(Error::too_deep(&message).unwrap_or(Error::Plpgsql { message, lineno }))
     } else {
         let data = unsafe {
             std::slice::from_raw_parts(result.parse_tree.data as *const u8, result.parse_tree.len)

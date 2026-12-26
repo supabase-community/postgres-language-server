@@ -46,20 +46,22 @@ impl From<prost::DecodeError> for Error {
     }
 }
 
-/// What libpg_query reports when its stack doesn't suffice for the depth of a statement
-/// ([`check_stack_depth`]), e.g. when it writes the parse tree of thousands of operators.
+/// What libpg_query reports when it can't write the parse tree of a statement because of its
+/// depth, e.g. of thousands of operators: its stack doesn't suffice ([`check_stack_depth`]), or
+/// the tree is deeper than the protobuf encoder allows, which also has a check of its stack
+/// ([`finish_protobuf`]). How deep a statement can be depends on the stack of the thread.
 ///
 /// [`check_stack_depth`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/misc/stack_depth.c#L95
-const STACK_DEPTH_ERROR: &str = "stack depth limit exceeded";
+/// [`finish_protobuf`]: https://github.com/pganalyze/libpg_query/blob/c55d8c6b46520f360c8af3d134585428fb0a5434/src/pg_query_outfuncs_protobuf.c#L356-L379
+const TOO_DEEP_ERRORS: [&str; 2] = [
+    "stack depth limit exceeded",
+    "parse tree is nested too deeply to serialize to protobuf",
+];
 
 impl Error {
-    /// The error of a statement that libpg_query fails to parse with `message`.
-    pub(crate) fn from_parser(message: String) -> Self {
-        if message == STACK_DEPTH_ERROR {
-            Error::TooDeep
-        } else {
-            Error::Parse(message)
-        }
+    /// [`Self::TooDeep`] if that is what `message` of libpg_query says, see [`TOO_DEEP_ERRORS`].
+    pub(crate) fn too_deep(message: &str) -> Option<Self> {
+        TOO_DEEP_ERRORS.contains(&message).then_some(Error::TooDeep)
     }
 
     /// Whether the statement parses, but its tree is too deep for us to read: nothing is wrong
