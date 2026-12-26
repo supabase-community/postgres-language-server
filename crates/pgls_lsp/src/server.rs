@@ -569,9 +569,10 @@ macro_rules! workspace_method {
 /// The most messages of a client that are handled at once; the others wait for their turn.
 ///
 /// Completions, hovers and code actions wait for the first load of the schema, which takes seconds on
-/// a slow network. With tower-lsp's four, a few of them held back the edits that came after them, and
-/// so the diagnostics. A client that cancels frees the place at once; this leaves room for one that
-/// doesn't, and asks with every keystroke.
+/// a slow network. With tower-lsp's four, a few of them hold back every other request, and one that
+/// waits for its turn fails if the client edits the document meanwhile ([`InOrder`]). A client that
+/// cancels frees the place at once; this leaves room for one that doesn't, and asks with every
+/// keystroke.
 pub(crate) const MESSAGES_CONCURRENT_MAX: usize = 32;
 
 /// Factory data structure responsible for creating [ServerConnection] handles
@@ -810,6 +811,7 @@ mod tests {
     use serde_json::json;
     use std::future::ready;
     use std::path::Path;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower_lsp_server::ls_types::Uri;
 
     /// A session backed by a real working directory, whose project every configuration reload
@@ -934,6 +936,90 @@ mod tests {
                 .expect("the text");
             assert_eq!(text, expected, "{messages} changes");
         }
+    }
+
+    /// A client that sends edits faster than the session's task applies them, here as the task is held,
+    /// is held back: the queue stays below [`crate::session::EVENTS_QUEUED_MAX`], which the task
+    /// checks, and no edit is lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_flood_of_edits_is_held_back() {
+        const EDITS: i32 = 2_000;
+        let directory = tempfile::tempdir().expect("a directory");
+        let (service, session, socket) = session_in(directory.path());
+        let connection = ServerConnection {
+            socket,
+            service,
+            messages_concurrent_max: MESSAGES_CONCURRENT_MAX,
+        };
+        let (mut client, input) = tokio::io::duplex(1 << 20);
+        let (output, mut responses) = tokio::io::duplex(1 << 20);
+        tokio::spawn(connection.accept(input, output));
+        let frame = |mut message: serde_json::Value| {
+            message["jsonrpc"] = json!("2.0");
+            let body = message.to_string();
+            format!("Content-Length: {}\r\n\r\n{body}", body.len())
+        };
+        let initialize =
+            json!({ "id": 1, "method": "initialize", "params": { "capabilities": {} } });
+        client
+            .write_all(frame(initialize).as_bytes())
+            .await
+            .expect("a server");
+        responses.read_u8().await.expect("the response");
+
+        let path = directory.path().join("test.sql");
+        let url = Uri::from_file_path(&path).expect("a URI");
+        let document = json!({ "uri": url, "languageId": "sql", "version": 0, "text": "" });
+        let opened =
+            json!({ "method": "textDocument/didOpen", "params": { "textDocument": document } });
+        client
+            .write_all(frame(opened).as_bytes())
+            .await
+            .expect("a server");
+        while session.snapshot(&url).await.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let holding = tokio::spawn({
+            let (session, other) = (Arc::clone(&session), directory.path().join("other.sql"));
+            async move {
+                let hold = move |_: &dyn Workspace| Ok(held.recv().is_ok());
+                session.write_file(PgLSPath::new(other), hold).await
+            }
+        });
+        let start = json!({ "line": 0, "character": 0 });
+        let edits: String = (1..=EDITS)
+            .map(|version| {
+                let change = json!({ "range": { "start": start, "end": start }, "text": "1" });
+                let document = json!({ "uri": url, "version": version });
+                let params = json!({ "textDocument": document, "contentChanges": [change] });
+                frame(json!({ "method": "textDocument/didChange", "params": params }))
+            })
+            .collect();
+        client.write_all(edits.as_bytes()).await.expect("a server");
+        // The transport reads what it takes meanwhile.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        release.send(()).expect("the task is held");
+        holding.await.expect("no panic").expect("the write");
+
+        let last = async {
+            loop {
+                let doc = session.snapshot(&url).await.expect("the task runs");
+                if doc.version == EDITS {
+                    return doc;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let limit = std::time::Duration::from_secs(60);
+        let doc = tokio::time::timeout(limit, last).await.expect("every edit");
+        let text = session.workspace.get_file_content(GetFileContentParams {
+            project_key: session.project_key(&path),
+            path: PgLSPath::new(path),
+            generation: doc.generation,
+        });
+        assert_eq!(text.expect("the text"), "1".repeat(EDITS as usize));
     }
 
     /// The transport handles several messages at once, so the client can close a document while a

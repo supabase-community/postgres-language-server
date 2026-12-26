@@ -763,7 +763,7 @@ impl Session {
 
     /// How many messages the transport handles at once: tower-lsp's default, the server's, and far
     /// more, which makes a wrong order likely.
-    const SLOTS: [usize; 3] = [4, MESSAGES_CONCURRENT_MAX, 256];
+    const SLOTS: [usize; 3] = [4, MESSAGES_CONCURRENT_MAX, 128];
 
     /// Reads a session from `u`, with the database faults if `database`: the client's pauses
     /// from [`HEADER_BYTES`], then an action from each [`ACTION_BYTES`] until the data ends, at
