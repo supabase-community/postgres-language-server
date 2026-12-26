@@ -1998,6 +1998,7 @@ dependencies = [
  "globset",
  "indexmap 2.13.0",
  "insta",
+ "pgls_postgres_regress",
  "pgls_query",
  "pgls_test_utils",
  "rustc-hash",
