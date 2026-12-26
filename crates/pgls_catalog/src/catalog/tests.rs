@@ -144,6 +144,43 @@ fn database_objects_are_found() {
     assert_eq!(catalog.schema("nope"), Lookup::Missing);
 }
 
+/// The snapshot doesn't list a schema that the user has no privileges on, but the types in it.
+#[test]
+fn schemas_without_privileges_are_unknown() {
+    let mut snapshot = Snapshot::clone(base().snapshot());
+    snapshot.types.push(crate::PostgresType {
+        id: 9000,
+        schema: "hidden".into(),
+        name: "secret".into(),
+        ..Default::default()
+    });
+    let base = Arc::new(CatalogBase::new(Arc::new(snapshot)));
+    let search_path = path(&["hidden", "app"]);
+    let after = |sql: &str| {
+        let mut catalog = Catalog::from_base(Arc::clone(&base));
+        for stmt in pgls_query::parse(sql).expect("valid sql").stmts() {
+            catalog.apply(stmt, &search_path, None);
+        }
+        catalog
+    };
+
+    let catalog = after("create table created (id int)");
+    assert_eq!(catalog.schema("hidden"), Lookup::Unknown);
+    assert_eq!(catalog.schema("nope"), Lookup::Missing);
+    // Postgres skips the schema in the search path.
+    let created = catalog.relation(None, "created", &search_path).found();
+    assert_eq!(created.map(|relation| relation.schema), Some("app".into()));
+
+    assert_eq!(
+        after("drop schema hidden").schema("hidden"),
+        Lookup::Missing
+    );
+    let renamed = after("alter schema hidden rename to shown");
+    assert_eq!(renamed.schema("shown"), Lookup::Unknown);
+    let created = after("create schema if not exists hidden; create table created (id int)");
+    assert_eq!(created.schema("hidden"), Lookup::Found(()));
+}
+
 #[test]
 fn without_database_everything_is_unknown() {
     let catalog = Catalog::without_database();

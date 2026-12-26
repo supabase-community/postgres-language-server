@@ -810,7 +810,8 @@ impl Catalog {
         }
     }
 
-    /// Looks up a schema. `pg_temp` and `pg_catalog` always exist.
+    /// Looks up a schema. `pg_temp` and `pg_catalog` always exist. A schema that the user has no
+    /// privileges on is unknown.
     pub fn schema(&self, name: &str) -> Lookup<()> {
         if name == "pg_catalog" || name == "pg_temp" {
             return Lookup::Found(());
@@ -824,8 +825,15 @@ impl Catalog {
             {
                 Lookup::Found(())
             }
+            None if self.is_hidden_schema(name) => Lookup::Unknown,
             None => self.not_found(),
         }
+    }
+
+    /// Whether the schema is one of the database that the user has no privileges on.
+    fn is_hidden_schema(&self, name: &str) -> bool {
+        self.base_for(name)
+            .is_some_and(|(base, database_schema)| base.is_hidden_schema(database_schema))
     }
 
     /// Returns all overloads with this name that are visible. With `schema: None`, all schemas
