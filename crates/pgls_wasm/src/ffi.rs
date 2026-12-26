@@ -434,6 +434,18 @@ pub extern "C" fn pgls_version() -> *mut c_char {
     str_to_c_string(pgls_env::VERSION)
 }
 
+/// Does one step of the work that the first completion would otherwise do: it compiles a query
+/// that completions, hover and other features need. Call it with 0, 1, 2 and so on until it returns
+/// 0. The steps are separate so that the caller can handle messages in between; a call takes tens of
+/// milliseconds, or nothing if that query was used already.
+///
+/// The queries are shared by the Workspace API and the Language Server API.
+#[unsafe(no_mangle)]
+pub extern "C" fn pgls_warm_up(step: u32) -> i32 {
+    let compiled = usize::try_from(step).is_ok_and(pgls_treesitter::compile_query);
+    i32::from(compiled)
+}
+
 // =============================================================================
 // Language Server API - LSP JSON-RPC message handling
 // =============================================================================
@@ -503,6 +515,13 @@ mod tests {
             assert_eq!(version_str, pgls_env::VERSION);
             pgls_free_string(version);
         }
+    }
+
+    #[test]
+    fn test_ffi_warm_up_ends() {
+        let steps = (0..100).take_while(|step| pgls_warm_up(*step) == 1).count();
+        assert!((1..100).contains(&steps), "{steps}");
+        assert_eq!(pgls_warm_up(u32::MAX), 0);
     }
 
     #[test]

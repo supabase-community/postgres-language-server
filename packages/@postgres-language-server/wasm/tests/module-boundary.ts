@@ -35,6 +35,8 @@ export class ModuleBoundary {
   readonly instances: { loaded: boolean; inits: number }[] = [];
   /** Every LSP message a module handled, in order. */
   readonly handled: Handled[] = [];
+  /** How many steps of the warm-up ran. */
+  warmUpSteps = 0;
   private releases = new Map<number, () => void>();
 
   create(options: object): Promise<PGLSModule> {
@@ -73,6 +75,11 @@ export class ModuleBoundary {
     module._pgls_init = () => {
       this.instances[n].inits += 1;
       return init();
+    };
+    // Only counted: compiling the queries in every trial would take most of the test's time.
+    module._pgls_warm_up = (step: number) => {
+      this.warmUpSteps += 1;
+      return step < 3 ? 1 : 0;
     };
     const handle = module._pgls_lsp_handle_message.bind(module);
     module._pgls_lsp_handle_message = (ptr: number) => {

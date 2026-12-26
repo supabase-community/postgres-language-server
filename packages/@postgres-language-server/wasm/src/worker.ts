@@ -80,4 +80,6 @@ self.onmessage = async (event: MessageEvent) => {
 // Initialize immediately and signal readiness
 initialize().then(() => {
   self.postMessage({ type: "ready" });
+  // Not before `ready`, which would come later. Messages are handled between its steps.
+  return languageServer?.warmUp();
 });

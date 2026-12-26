@@ -145,6 +145,20 @@ for (const msg of responses) {
 }
 ```
 
+### Warm-up
+
+The first completion or hover compiles queries, which takes about 200 ms, and later ones a few
+milliseconds. `warmUp()` does that work ahead of time. It is optional, and there is no use for it if
+you only lint, parse or format:
+
+```typescript
+const lsp = await createLanguageServer(); // or createWorkspace()
+void lsp.warmUp();
+```
+
+It works in steps of up to 50 ms and lets the event loop run in between, so messages that arrive
+meanwhile are handled. On the main thread of a page, call it when the page is idle.
+
 ### Web Worker Integration
 
 For Monaco editor, run the language server in a web worker:
@@ -159,6 +173,7 @@ self.onmessage = async (event) => {
   if (!lsp) {
     lsp = await createLanguageServer();
     self.postMessage({ type: "ready" });
+    void lsp.warmUp();
   }
 
   const responses = lsp.handleMessage(event.data);
@@ -216,6 +231,7 @@ lsp.handleMessage({
 | `setSchema(json)`                              | Set database schema                         |
 | `clearSchema()`                                | Clear the current schema                    |
 | `version()`                                    | Get library version                         |
+| `warmUp()`                                     | Prepare the first completion ahead of time  |
 
 The top-level `format(sql, options?)` function returns a `Promise<string>` with the formatted SQL.
 
@@ -224,6 +240,7 @@ The top-level `format(sql, options?)` function returns a `Promise<string>` with 
 | Method               | Description                                              |
 | -------------------- | -------------------------------------------------------- |
 | `handleMessage(msg)` | Process LSP JSON-RPC message, returns array of responses |
+| `warmUp()`           | Prepare the first completion ahead of time               |
 
 ### Supported LSP Methods
 

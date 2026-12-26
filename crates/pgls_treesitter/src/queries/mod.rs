@@ -10,25 +10,40 @@ mod where_columns;
 
 use std::slice::Iter;
 
+/// Compiles one query each, for [`compile_queries`] and [`compile_query`].
+const COMPILERS: [fn() -> bool; 10] = [
+    derived_relations::compile,
+    insert_columns::compile,
+    object_references::compile,
+    parameters::compile,
+    relations::compile,
+    returning_aliases::compile,
+    select_columns::compile,
+    table_aliases::compile,
+    where_columns::compile,
+    where_columns::compile_binary_expressions,
+];
+
 /// Compiles all the queries, which otherwise compile on their first use: the first completion
 /// would pay for it, about 170 ms in all. The LSP calls it on a blocking thread at startup. A
 /// use of a query while it compiles waits for it, as on a first use. Returns whether all of them
 /// compiled: a query that doesn't finds nothing.
 pub fn compile_queries() -> bool {
     // Not short-circuiting: each is compiled.
-    [
-        derived_relations::compile(),
-        insert_columns::compile(),
-        object_references::compile(),
-        parameters::compile(),
-        relations::compile(),
-        returning_aliases::compile(),
-        select_columns::compile(),
-        table_aliases::compile(),
-        where_columns::compile(),
-    ]
-    .iter()
-    .all(|compiled| *compiled)
+    COMPILERS
+        .map(|compiler| compiler())
+        .iter()
+        .all(|compiled| *compiled)
+}
+
+/// Compiles the query at `index`, for a host with a single thread that does other work in between,
+/// like the browser. Returns whether there is one, so a caller counts up until it returns `false`.
+pub fn compile_query(index: usize) -> bool {
+    let Some(compiler) = COMPILERS.get(index) else {
+        return false;
+    };
+    compiler();
+    true
 }
 
 pub use derived_relations::*;
@@ -198,6 +213,14 @@ mod tests {
     #[test]
     fn all_queries_compile() {
         assert!(super::compile_queries());
+    }
+
+    #[test]
+    fn queries_compile_one_by_one() {
+        let compiled = (0..)
+            .take_while(|index| super::compile_query(*index))
+            .count();
+        assert_eq!(compiled, super::COMPILERS.len());
     }
 
     #[test]

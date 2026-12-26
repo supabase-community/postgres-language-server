@@ -43,6 +43,8 @@ const script = [
 type Act = { op: "send" } | { op: "load"; instance: number };
 
 interface Posted {
+  /** How many steps of the warm-up ran before the message. */
+  warmUpSteps: number;
   type?: string;
   id?: number;
   error?: { code: number };
@@ -64,7 +66,7 @@ class App {
 
   async open() {
     globalThis.postMessage = (message: Posted) => {
-      this.posted.push(message);
+      this.posted.push({ ...message, warmUpSteps: this.boundary.warmUpSteps });
     };
     await importFresh("worker.ts", this.boundary);
     this.onmessage = globalThis.onmessage as never;
@@ -94,7 +96,12 @@ const workerHost = host<App, Act, unknown, Snap>({
     pending: app.boundary.pending(),
     sent: app.sent,
     handled: [...app.boundary.handled],
-    posted: app.posted.map(({ type, id, error }) => ({ type, id, error })),
+    posted: app.posted.map(({ warmUpSteps, type, id, error }) => ({
+      warmUpSteps,
+      type,
+      id,
+      error,
+    })),
   }),
 });
 
@@ -125,6 +132,10 @@ export default test<Act, undefined, { worker: typeof workerHost }>({
       expect(handled.length, "every-message-handled").toEqual(sent);
       expect(posted.filter((m) => m.type === "ready").length, "ready-once").toEqual(1);
     }
+    expect(
+      posted.filter((m) => m.type === "ready" && m.warmUpSteps > 0),
+      "ready-before-the-warm-up",
+    ).toEqual([]);
     // ServerNotInitialized: a request reached a module that never got `initialize`.
     expect(
       posted.filter((m) => m.error?.code === -32002),

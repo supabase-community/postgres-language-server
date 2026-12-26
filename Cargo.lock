@@ -2656,6 +2656,7 @@ dependencies = [
  "pgls_line_index",
  "pgls_query",
  "pgls_text_size",
+ "pgls_treesitter",
  "pgls_workspace",
  "serde",
  "serde_json",

@@ -180,6 +180,7 @@ export interface PGLSModule {
   _pgls_clear_schema(): void;
   _pgls_configure(jsonPtr: number): number;
   _pgls_insert_file(pathPtr: number, contentPtr: number): number;
+  _pgls_warm_up(step: number): number;
   _pgls_remove_file(pathPtr: number): void;
   _pgls_lint(pathPtr: number): number;
   _pgls_format(pathPtr: number, optionsPtr: number): number;

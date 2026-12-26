@@ -4,6 +4,7 @@
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 
+import { loadWasm } from "../src/common";
 import { type LanguageServer, createLanguageServer } from "../src/lsp";
 import {
   type Configuration,
@@ -290,6 +291,46 @@ alter table deal_type add column key text not null;
 // =============================================================================
 // Format Tests
 // =============================================================================
+
+describe("warmUp", () => {
+  test("does one step per task and changes no result", async () => {
+    const workspace = await createWorkspace();
+    workspace.setSchema(JSON.stringify(TEST_SCHEMA));
+    workspace.insertFile("/warm.sql", "select  from users");
+    const module = await loadWasm();
+    const step = module._pgls_warm_up;
+    let steps = 0;
+    let tasks = 0;
+    let tasksAtLastStep = -1;
+    const timer = () => {
+      tasks += 1;
+      if (steps < 5) setTimeout(timer, 0);
+    };
+    module._pgls_warm_up = (n: number) => {
+      steps += 1;
+      // Another task ran since the last step.
+      expect(tasks).toBeGreaterThan(tasksAtLastStep);
+      if (steps < 5) tasksAtLastStep = tasks;
+      return step(n);
+    };
+    try {
+      timer();
+      await workspace.warmUp();
+      expect(steps).toBeGreaterThan(5);
+      const first = workspace.complete("/warm.sql", 7);
+      expect(first.length).toBeGreaterThan(0);
+
+      // Again, by the other API of the same module.
+      const lsp = await createLanguageServer();
+      await lsp.warmUp();
+      expect(workspace.complete("/warm.sql", 7)).toEqual(first);
+    } finally {
+      module._pgls_warm_up = step;
+      workspace.clearSchema();
+      workspace.removeFile("/warm.sql");
+    }
+  });
+});
 
 describe("Format", () => {
   const sql = 'CREATE TABLE "public"."t" ("id" "uuid" NOT NULL)';
