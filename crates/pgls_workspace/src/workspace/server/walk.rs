@@ -67,7 +67,7 @@ pub(super) struct HoverReferences {
 impl EditorRequest<'_> {
     /// Runs `f` on what the walks over `doc` left for this request, see
     /// [`super::document_cache::DocumentCache::with_walk`].
-    fn with_walk<R>(&self, doc: &Document, f: impl FnOnce(&mut WalkCache) -> R) -> R {
+    pub(super) fn with_walk<R>(&self, doc: &Document, f: impl FnOnce(&mut WalkCache) -> R) -> R {
         doc.cache()
             .with_walk(&self.key, doc.generation(), &self.context, f)
     }
@@ -270,6 +270,63 @@ impl WorkspaceServer {
         Some((walk.catalog, visited))
     }
 
+    /// Walks the statements of `doc` that start before `end` from the start of the file, without
+    /// the cache, with the parameters of [`Self::walk`].
+    #[cfg(debug_assertions)]
+    #[expect(clippy::too_many_arguments, reason = "the parameters of the walk")]
+    pub(super) fn walk_from_scratch(
+        &self,
+        request: &EditorRequest,
+        doc: &Document,
+        stmts: &[AnalysableStatement],
+        unparsable: &[pgls_walk::UnparsableStatement],
+        end: TextSize,
+        checkpoints: &[TextSize],
+        visit: impl FnMut(&AnalysableStatement, &AnalysedFileContext),
+    ) -> pgls_walk::Walk {
+        let search_path = request
+            .settings
+            .map(|settings| settings.db.search_path.clone())
+            .unwrap_or_default();
+        pgls_walk::walk_statements(
+            WalkParams {
+                stmts,
+                unparsable,
+                statement_ranges: doc.statement_ranges(),
+                catalog_base: Some(self.catalog_base(&request.snapshot)),
+                search_path: &request.snapshot.expand_search_path(&search_path),
+                sections: &request.sections,
+                end,
+                best_effort: true,
+                from: None,
+                checkpoints,
+                resolve: ResolveOptions {
+                    collect_references: CollectReferences::All,
+                    collect_lookups: false,
+                },
+                should_stop: &|| false,
+            },
+            visit,
+        )
+    }
+
+    /// Checks the cache, and `catalog`, which [`Self::catalog_before`] returns for `stmt` of the
+    /// top-level statement at `top`.
+    #[cfg(debug_assertions)]
+    fn check_catalog(
+        &self,
+        request: &EditorRequest,
+        doc: &Document,
+        top: TextSize,
+        stmt: &DocumentStatement,
+        catalog: &Catalog,
+    ) {
+        self.check_walk_cache(request, doc);
+        if stmt.is_embedded() {
+            self.check_body_catalog(request, doc, top, stmt.range().start(), catalog);
+        }
+    }
+
     /// The statements of the top-level statements that intersect `range` and start before its
     /// end (or at it, for an empty range), with their references, top-level statement first. Statements that don't parse and statements with
     /// identifier parameters, whose names are placeholders, have none.
@@ -299,6 +356,8 @@ impl WorkspaceServer {
             .zip(&cached)
             .find_map(|(top, cached)| cached.is_none().then(|| top.start()))
         else {
+            #[cfg(debug_assertions)]
+            self.check_walk_cache(request, doc);
             return cached.into_iter().flatten().collect();
         };
         let end = tops.last().map_or(range.end(), |top| top.end());
@@ -361,6 +420,8 @@ impl WorkspaceServer {
                 }
             }
         });
+        #[cfg(debug_assertions)]
+        self.check_walk_cache(request, doc);
         cached.into_iter().flatten().collect()
     }
 
@@ -398,6 +459,8 @@ impl WorkspaceServer {
         if let Some((snapshot, catalog)) =
             request.with_walk(doc, |walk| walk.snapshot(top, in_body))
         {
+            #[cfg(debug_assertions)]
+            self.check_catalog(request, doc, top, stmt, &catalog);
             return (snapshot, Some(catalog));
         }
         let Some((catalog, _)) = self.walk(request, doc, top, stmt.range().start(), |_, _| {})
@@ -411,6 +474,8 @@ impl WorkspaceServer {
         request.with_walk(doc, |walk| {
             walk.record_snapshot(top, in_body, Arc::clone(&snapshot), Arc::clone(&catalog))
         });
+        #[cfg(debug_assertions)]
+        self.check_catalog(request, doc, top, stmt, &catalog);
         (snapshot, Some(catalog))
     }
 
