@@ -3,6 +3,7 @@ mod adapters;
 mod capabilities;
 mod diagnostics;
 mod documents;
+mod file_stamps;
 mod handlers;
 mod server;
 mod session;
