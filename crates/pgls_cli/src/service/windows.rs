@@ -3,7 +3,7 @@ use std::{
     env,
     io::{self, ErrorKind},
     mem::swap,
-    os::windows::process::CommandExt,
+    os::windows::{io::AsRawHandle, process::CommandExt},
     path::PathBuf,
     pin::Pin,
     process::{Child, Command, Stdio},
@@ -20,7 +20,8 @@ use tokio::{
     net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions},
     time,
 };
-use tracing::{Instrument, warn};
+use tracing::{Instrument, debug, warn};
+use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
 
 /// Returns the name of the global named pipe used to communicate with the
 /// server daemon
@@ -60,6 +61,26 @@ async fn try_connect(pipe_name: &str) -> io::Result<NamedPipeClient> {
 /// in its own group and will not be killed when the parent process exits
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
 
+/// Keeps the daemon from inheriting the input and output of this process. A new process inherits
+/// every inheritable handle, not only those it is given as its own input and output, and those that
+/// this process got from its parent are inheritable.
+fn keep_standard_handles() {
+    for handle in [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ] {
+        // SAFETY: takes no pointer. A process without the handle has a null one, for which this
+        // fails.
+        if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            debug!(
+                "The daemon may inherit a standard handle: {}",
+                io::Error::last_os_error()
+            );
+        }
+    }
+}
+
 /// Spawn the daemon server process in the background
 fn spawn_daemon(
     stop_on_disconnect: bool,
@@ -87,6 +108,7 @@ fn spawn_daemon(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    keep_standard_handles();
 
     cmd.spawn()
 }

@@ -494,8 +494,8 @@ fn start_replaces_the_socket_of_a_crashed_daemon() {
 #[test]
 fn a_slow_start_waits_for_its_one_daemon() {
     let sandbox = Sandbox::new();
-    // A quarter of a percent, 2% of a core on a machine with eight.
-    sandbox.job.limit_cpu(25);
+    // A tenth of a percent, 0.8% of a core on a machine with eight.
+    sandbox.job.limit_cpu(10);
 
     let duration = sandbox.open_editor().wait_for_reply();
 
