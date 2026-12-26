@@ -18,7 +18,8 @@
 //! request's read) and the invariants of the
 //! workspace's core that hold whatever the shell does (W1, W3, see
 //! [`WorkspaceServer::check_core`]), and that at most one catalog load of a database is in flight
-//! (W2, by the simulated database). At every settle, which repairs
+//! (W2, by the simulated database). A completion is the one of a server that waits for the catalog.
+//! At every settle, which repairs
 //! the databases, saves every open document, lets the backoffs pass and waits until nothing is
 //! left to do: what the client shows of every open document is what a fresh session and
 //! workspace with healthy databases publish (I5, so no document is left stale while its
@@ -47,6 +48,7 @@ use pgls_workspace::Workspace;
 use pgls_workspace::WorkspaceError;
 use pgls_workspace::catalog_wait;
 use pgls_workspace::features::code_actions::ExecuteStatementParams;
+use pgls_workspace::features::completions::GetCompletionsParams;
 use pgls_workspace::features::diagnostics::CheckDatabaseConnectionParams;
 use pgls_workspace::features::inlay_hints::PullInlayHintsParams;
 use pgls_workspace::workspace::server::simulated::{
@@ -621,6 +623,46 @@ impl Workspaces {
         }
     }
 
+    /// The completions at the end of the document of `request`, as the handler asks for them: they are
+    /// those that a request gets that waits for the catalog, also if nothing loaded it before,
+    /// like after the workspace idled or while the backoff of a database that is back lasted.
+    fn complete_with(live: &WorkspaceServer, fallback: ProjectKey, uri: &Uri, request: &Request) {
+        let project_key = Self::project_key(live, fallback, uri);
+        let path = PgLSPath::new(document_path(uri));
+        let ask = || {
+            live.get_completions(GetCompletionsParams {
+                project_key,
+                path: path.clone(),
+                position: TextSize::of(&*request.text),
+                generation: request.snapshot.as_ref().and_then(|doc| doc.generation),
+            })
+        };
+        let answered = catalog_wait::waiting_briefly(
+            // The simulated database loads at once.
+            Duration::ZERO,
+            ask,
+            |result| result.as_ref().is_ok_and(|result| result.provisional),
+            || {
+                let _ = Self::probe_with(live, fallback, uri);
+            },
+        );
+        let waited = ask();
+        match (answered, waited) {
+            (Ok(answered), Ok(waited)) => assert_eq!(
+                serde_json::to_value(&answered).unwrap(),
+                serde_json::to_value(&waited).unwrap(),
+                "a completion is worse than one that waits for the catalog"
+            ),
+            (Ok(answered), Err(_)) => {
+                assert!(
+                    !answered.provisional,
+                    "a completion hides that the load failed"
+                );
+            }
+            (Err(_), _) => {}
+        }
+    }
+
     /// Executes the statement `sql` of `uri`.
     fn execute_with(live: &WorkspaceServer, fallback: ProjectKey, uri: &Uri, sql: &str) {
         let _ = live.execute_statement(ExecuteStatementParams {
@@ -965,6 +1007,13 @@ impl Walk {
                 };
                 if let Some(request) = request {
                     let uri = self.workspaces.lock().uris[request.doc].clone();
+                    // Before the read, which loads nothing. Nothing else happens meanwhile, so
+                    // that the two completions see the same.
+                    let interleaving = self.interleaving.swap(false, Ordering::Relaxed);
+                    if self.picker.lock().pick(2) == 0 {
+                        Workspaces::complete_with(&workspace, fallback, &uri, &request);
+                    }
+                    self.interleaving.store(interleaving, Ordering::Relaxed);
                     let without = Workspaces::read_with(&workspace, fallback, &uri, &request);
                     self.world.lock().read_with(&request, without);
                 }

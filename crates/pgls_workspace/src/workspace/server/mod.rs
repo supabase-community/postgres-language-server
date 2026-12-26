@@ -8,6 +8,8 @@ use std::{
 use std::{path::PathBuf, time::Instant};
 
 #[cfg(feature = "db")]
+use crate::catalog_wait::{BRIEF_WAIT_MAX, CatalogWait};
+#[cfg(feature = "db")]
 use crate::diagnostics::DatabaseConnectionError;
 #[cfg(feature = "db")]
 use crate::features::code_actions::execute_statement::{
@@ -118,10 +120,10 @@ use state::{Effect, Event, FileSnapshot, WorkspaceState};
 #[cfg(feature = "db")]
 const CATALOG_WAIT_CONNECTION_TIMEOUTS_MAX: u32 = 2;
 
-/// How long after a schema change a request waits for the new catalog before it answers with the one
-/// from before the change. A local database is loaded again by then, with 5,000 tables too, so that
-/// most people never see an old answer. With a slow one, only the requests right after the change
-/// wait, and not every one until it's loaded.
+/// How long after a schema change a request that doesn't wait still waits for the new catalog before
+/// it answers with the one from before the change. A local database is mostly loaded again by then,
+/// with 5,000 tables too, so that its findings change once. The requests that a user waits for wait
+/// up to [`BRIEF_WAIT_MAX`].
 #[cfg(feature = "db")]
 const RELOAD_WAIT_MAX: Duration = Duration::from_millis(500);
 
@@ -428,7 +430,7 @@ impl WorkspaceServer {
     /// Whether `error` is that of a request that doesn't wait for the catalog that is loading.
     #[cfg(feature = "db")]
     fn is_catalog_loading(error: &WorkspaceError) -> bool {
-        !crate::catalog_wait::waits()
+        crate::catalog_wait::current() != CatalogWait::Load
             && matches!(error, WorkspaceError::DatabaseConnectionError(error) if error.is_loading())
     }
 
@@ -600,8 +602,24 @@ impl WorkspaceServer {
 
         let mut state = self.lock_state(now);
         // A loop for the wait after a schema change only.
-        while !crate::catalog_wait::waits() {
-            match state.catalog_without_waiting(&key, fingerprint) {
+        let wait = crate::catalog_wait::current();
+        // The load that such a request waits for was started for it, so it reports its failure, as
+        // the request that loads does.
+        let report_backoff = report_backoff
+            || matches!(wait, CatalogWait::Until(deadline) if deadline > waiting_since);
+        while wait != CatalogWait::Load {
+            let mut status = state.catalog_without_waiting(&key, fingerprint);
+            // A user waits for the answer, and the database may be back.
+            if matches!(wait, CatalogWait::Until(_))
+                && matches!(
+                    status,
+                    CatalogStatus::Unavailable(_) | CatalogStatus::Failed(_)
+                )
+                && state.retry_at(&key, now).is_none()
+            {
+                status = CatalogStatus::Loading;
+            }
+            match status {
                 // The loop returns it, after noting the use.
                 CatalogStatus::Loaded(_) => break,
                 CatalogStatus::Unavailable(error) => {
@@ -612,7 +630,8 @@ impl WorkspaceServer {
                     return Some(Err(WorkspaceError::DatabaseConnectionError(error)));
                 }
                 CatalogStatus::Loading => {
-                    let remaining = self.reload_wait(&state, &key, waiting_since.elapsed());
+                    let remaining =
+                        self.remaining_wait(&state, &key, wait, waiting_since.elapsed());
                     if !remaining.is_zero() {
                         self.catalog_loaded.wait_for(&mut state, remaining);
                         continue;
@@ -667,14 +686,18 @@ impl WorkspaceServer {
         }
     }
 
-    /// How long a request that doesn't wait for a catalog still waits for the one after a schema
-    /// change, when it `waited` already: until [`RELOAD_WAIT_MAX`] after the change. Zero if there
-    /// is none from before it, as at the first load.
+    /// How long a request with `wait` goes on waiting for a catalog that isn't loaded, when it
+    /// `waited` already.
+    ///
+    /// After a schema change, there is one from before it to answer with, so the wait counts from
+    /// the change: only the requests right after it wait. Without one, a request that doesn't wait
+    /// doesn't.
     #[cfg(feature = "db")]
-    fn reload_wait(
+    fn remaining_wait(
         &self,
         state: &WorkspaceState,
         key: &ConnectionKey,
+        wait: CatalogWait,
         waited: Duration,
     ) -> Duration {
         // The simulation loads catalogs between the requests, never during one.
@@ -682,11 +705,16 @@ impl WorkspaceServer {
         if self.database.simulated.is_some() {
             return Duration::ZERO;
         }
-        let Some(outdated) = state.outdated_catalog(key) else {
-            return Duration::ZERO;
-        };
-        let passed = self.now().saturating_sub(outdated.since).max(waited);
-        RELOAD_WAIT_MAX.saturating_sub(passed)
+        let since_change = state
+            .outdated_catalog(key)
+            .map(|outdated| self.now().saturating_sub(outdated.since).max(waited));
+        match (wait, since_change) {
+            (CatalogWait::Load, _) | (CatalogWait::Never, None) => Duration::ZERO,
+            (CatalogWait::Never, Some(passed)) => RELOAD_WAIT_MAX.saturating_sub(passed),
+            (CatalogWait::Until(deadline), passed) => deadline
+                .saturating_duration_since(Instant::now())
+                .min(BRIEF_WAIT_MAX.saturating_sub(passed.unwrap_or_default())),
+        }
     }
 
     /// Does the [`Effect::LoadCatalog`] `load` that a request for the database of `settings`
@@ -913,7 +941,8 @@ impl WorkspaceServer {
     }
 
     /// The refactors offered at `position`: expanding a `*` into its columns. `settings` are the
-    /// ones of the file.
+    /// ones of the file. The second value is whether there may be more once the catalog that is
+    /// loading is there.
     fn refactor_code_actions(
         &self,
         project_key: ProjectKey,
@@ -922,22 +951,25 @@ impl WorkspaceServer {
         doc: &Document,
         position: TextSize,
         now: Duration,
-    ) -> Vec<CodeAction> {
+    ) -> (Vec<CodeAction>, bool) {
         // Code actions are requested whenever the cursor moves, so don't resolve the file unless
         // the cursor is on a `*` of a select list.
         let content = doc.get_document_content();
         if !code_actions::expand_star::is_at_star(content, position) {
-            return Vec::new();
+            return (Vec::new(), false);
         }
 
         // Not with the catalog from before a schema change: the edit would miss a new column.
-        let Some(snapshot) = self.request_catalog(settings, now, false).ok().flatten() else {
-            return Vec::new();
+        let snapshot = match self.request_catalog(settings, now, false) {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => return (Vec::new(), false),
+            Err(error) => return (Vec::new(), Self::is_catalog_loading(&error)),
         };
         let request = self.editor_request(project_key, path, settings, snapshot, doc);
-        self.references_at(&request, doc, position, |stmt, reference| {
+        let actions = self.references_at(&request, doc, position, |stmt, reference| {
             code_actions::expand_star::expand_star_action(reference, stmt, content)
-        })
+        });
+        (actions, false)
     }
 
     /// Check whether a file is a configuration file
@@ -1172,14 +1204,16 @@ impl Workspace for WorkspaceServer {
                 ));
             }
         }
-        actions.extend(self.refactor_code_actions(
+        let (refactors, without_catalog) = self.refactor_code_actions(
             params.project_key,
             &params.path,
             settings.as_deref(),
             doc,
             params.cursor_position,
             now,
-        ));
+        );
+        provisional |= without_catalog;
+        actions.extend(refactors);
         actions.extend(code_actions::execute_statement::execute_statement_actions(
             doc,
             params.cursor_position,

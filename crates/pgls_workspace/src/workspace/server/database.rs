@@ -610,22 +610,22 @@ mod tests {
         assert!(none.is_none() && waited < RELOAD_WAIT_MAX, "{waited:?}");
         workspace.catalog(&settings, START).unwrap().unwrap();
 
-        // The new catalog arrives in time.
+        // The new catalog arrives in time, unless the machine is so busy that the load takes longer.
         test_db
             .execute("create table added (id int)")
             .await
             .unwrap();
-        change();
-        let (answer, _) = std::thread::scope(|scope| {
-            let asked = scope.spawn(ask);
-            workspace
-                .catalog(&settings, workspace.now())
-                .unwrap()
-                .unwrap();
-            asked.join().unwrap()
-        });
-        let catalog = answer.expect("the new catalog");
-        assert!(catalog.tables.iter().any(|table| table.name == "added"));
+        let arrives = || {
+            change();
+            let (answer, _) = std::thread::scope(|scope| {
+                let asked = scope.spawn(ask);
+                let loaded = workspace.catalog(&settings, workspace.now());
+                loaded.unwrap().unwrap();
+                asked.join().unwrap()
+            });
+            answer.is_some_and(|catalog| catalog.tables.iter().any(|table| table.name == "added"))
+        };
+        assert!((0..10).any(|_| arrives()), "no request got the new catalog");
 
         // Nobody loads it.
         change();

@@ -26,7 +26,7 @@ use pgls_lsp::ServerFactory;
 use pgls_lsp::testing::{Client, Server, ServerNotification};
 use pgls_workspace::DynRef;
 use pgls_workspace::workspace::ServerInfo;
-use pgls_workspace::workspace::server::{BackoffDurations, WorkspaceServer};
+use pgls_workspace::workspace::server::{BackoffDurations, Clock, WorkspaceServer};
 use pgls_workspace::{Workspace, WorkspaceError};
 use serde_json::Value;
 use serde_json::json;
@@ -4399,7 +4399,8 @@ async fn a_stopped_diagnostics_pull_publishes_nothing() -> Result<()> {
 /// a suppression is unused. Once the connection timed out, one more publish adds it.
 #[tokio::test]
 async fn the_first_answers_do_not_wait_for_the_database() -> Result<()> {
-    const TIMEOUT_SECS: u16 = 5;
+    // Completions and hover wait a moment each.
+    const TIMEOUT_SECS: u16 = 8;
     // Accepts connections, but never answers.
     let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
     let mut conf = PartialConfiguration::init();
@@ -4658,9 +4659,199 @@ async fn answers_from_an_old_schema_say_so(test_db: PgPool) -> Result<()> {
     Ok(())
 }
 
+/// A request that a user waits for, whose answer depends on the catalog.
+#[derive(Clone, Copy, Debug)]
+enum UserRequest {
+    Completion,
+    Hover,
+    CodeAction,
+}
+
+impl UserRequest {
+    const ALL: [Self; 3] = [Self::Completion, Self::Hover, Self::CodeAction];
+    const TEXT: &str = "select  from public.users;\nselect * from public.users;\n";
+
+    /// What the client shows for it in a document with [`Self::TEXT`], to compare two answers.
+    async fn answer(self, server: &mut Server) -> Result<String> {
+        let document = TextDocumentIdentifier {
+            uri: Server::uri("document.sql"),
+        };
+        let position = |line, character| TextDocumentPositionParams {
+            text_document: document.clone(),
+            position: Position::new(line, character),
+        };
+        let answer = match self {
+            Self::Completion => {
+                let params = CompletionParams {
+                    text_document_position: position(0, 7),
+                    context: None,
+                    partial_result_params: PartialResultParams::default(),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                };
+                serde_json::to_value(server.get_completion(params).await?)?
+            }
+            Self::Hover => {
+                let params = lsp::HoverParams {
+                    text_document_position_params: position(1, 23),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                };
+                let method = "textDocument/hover";
+                server
+                    .request(method, "hover", params)
+                    .await?
+                    .unwrap_or_default()
+            }
+            // To expand the `*` into the columns.
+            Self::CodeAction => {
+                let params = CodeActionParams {
+                    text_document: document.clone(),
+                    range: Range::new(Position::new(1, 7), Position::new(1, 7)),
+                    context: CodeActionContext::default(),
+                    partial_result_params: PartialResultParams::default(),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                };
+                let method = "textDocument/codeAction";
+                server
+                    .request(method, "action", params)
+                    .await?
+                    .unwrap_or_default()
+            }
+        };
+        Ok(serde_json::to_string_pretty::<serde_json::Value>(&answer)?)
+    }
+}
+
+/// When a user sends a request whose catalog isn't loaded.
+#[derive(Clone, Copy, Debug)]
+enum Cold {
+    /// So long after opening the first document.
+    Opened(Duration),
+    /// After the server idled so long that it dropped the catalog.
+    Idle,
+    /// Once the database is back that was down when the document was opened, and the backoff
+    /// ended, before the server tried it again.
+    Restarted,
+    /// Right after a statement changed the schema.
+    SchemaChanged,
+}
+
+/// Whether the first answer to `request` is the one that a server gives that waits for the catalog:
+/// the answer once this server has nothing left to do.
+async fn is_answered_like_by_a_waiting_server(
+    test_db: &PgPool,
+    request: UserRequest,
+    cold: Cold,
+) -> Result<bool> {
+    const BACKOFF: Duration = Duration::from_secs(2);
+    let proxy = DatabaseProxy::start(test_db)?;
+    if !matches!(cold, Cold::Restarted) {
+        proxy.forward();
+    }
+    let clock = Clock::default();
+    let backoff = BackoffDurations {
+        initial: BACKOFF,
+        max: BACKOFF,
+    };
+    let workspace = Arc::new(WorkspaceServer::with_clock(backoff, clock.clone()));
+    let factory = ServerFactory::default().with_workspace(workspace);
+    let (mut server, _receiver, reader) =
+        server_of_database_at(factory, test_db, Some(proxy.port)).await?;
+    server.open_document(UserRequest::TEXT).await?;
+    match cold {
+        Cold::Opened(delay) => tokio::time::sleep(delay).await,
+        Cold::Idle => {
+            server.wait_until_idle(IDLE_TIMEOUT).await?;
+            clock.advance(Duration::from_secs(31 * 60));
+        }
+        Cold::Restarted => {
+            // The first load fails at once. The session tries it again after the real backoff.
+            tokio::time::sleep(BACKOFF / 4).await;
+            proxy.forward();
+            clock.advance(backoff.max);
+        }
+        Cold::SchemaChanged => {
+            server.wait_until_idle(IDLE_TIMEOUT).await?;
+            test_db
+                .execute("alter table public.users add column if not exists added int;")
+                .await?;
+            server
+                .request::<_, ()>(
+                    "pgls/invalidate_snapshot",
+                    "_invalidate",
+                    serde_json::json!({ "scope": "connections" }),
+                )
+                .await?;
+        }
+    }
+    let first = request.answer(&mut server).await?;
+    server.wait_until_idle(IDLE_TIMEOUT).await?;
+    let settled = request.answer(&mut server).await?;
+    let expected = match cold {
+        Cold::SchemaChanged => "added",
+        _ => "name",
+    };
+    assert!(
+        settled.contains(expected),
+        "{request:?} {cold:?}: {settled}"
+    );
+
+    test_db
+        .execute("alter table public.users drop column if exists added;")
+        .await?;
+    server.shutdown().await?;
+    reader.abort();
+    Ok(first == settled)
+}
+
+/// The requests that a user waits for, and that nothing asks the client to send again, get the
+/// answer of a server that waits for the catalog, if it loads fast: not an empty or an old one.
+#[pgls_test_utils::db_test]
+async fn the_first_answers_are_those_of_a_server_that_waits(test_db: PgPool) -> Result<()> {
+    /// On a busy machine, a load can take longer than a request waits.
+    const ATTEMPTS_MAX: usize = 3;
+    test_db
+        .execute("create table public.users (id int, name text);")
+        .await?;
+    let opened = [0, 100, 200].map(|millis| Cold::Opened(Duration::from_millis(millis)));
+    let others = [Cold::Idle, Cold::Restarted, Cold::SchemaChanged];
+    let mut worse = Vec::new();
+    for cold in opened.into_iter().chain(others) {
+        for request in UserRequest::ALL {
+            let mut is_equal = false;
+            for _ in 0..ATTEMPTS_MAX {
+                is_equal = is_answered_like_by_a_waiting_server(&test_db, request, cold).await?;
+                if is_equal {
+                    break;
+                }
+            }
+            if !is_equal {
+                worse.push((request, cold));
+            }
+        }
+    }
+    assert!(
+        worse.is_empty(),
+        "worse than with a server that waits: {worse:?}"
+    );
+    Ok(())
+}
+
 /// A server of `test_db` with its notifications, initialized and configured.
 async fn server_of_database(
     test_db: &PgPool,
+) -> Result<(
+    Server,
+    Receiver<ServerNotification>,
+    tokio::task::JoinHandle<Result<()>>,
+)> {
+    server_of_database_at(ServerFactory::default(), test_db, None).await
+}
+
+/// Like [`server_of_database`], with a server of `factory` that connects to `port` if it's given.
+async fn server_of_database_at(
+    factory: ServerFactory,
+    test_db: &PgPool,
+    port: Option<u16>,
 ) -> Result<(
     Server,
     Receiver<ServerNotification>,
@@ -4671,6 +4862,7 @@ async fn server_of_database(
     conf.merge_with(PartialConfiguration {
         db: Some(PartialDatabaseConfiguration {
             database,
+            port,
             ..Default::default()
         }),
         ..Default::default()
@@ -4683,7 +4875,7 @@ async fn server_of_database(
             .into_owned(),
         serde_json::to_string_pretty(&conf).unwrap(),
     );
-    let (service, client) = ServerFactory::default()
+    let (service, client) = factory
         .create_with_fs(None, DynRef::Owned(Box::new(fs)))
         .into_inner();
     let (stream, sink) = client.split();

@@ -15,7 +15,7 @@ use tower_lsp_server::ls_types::{
     MessageType, WorkspaceEdit,
 };
 
-use pgls_workspace::catalog_wait;
+use pgls_workspace::catalog_wait::{self, BRIEF_WAIT_MAX};
 use pgls_workspace::features::code_actions::{
     CodeActionKind, CodeActionsParams, CodeActionsResult, CommandActionCategory,
     ExecuteStatementParams, FixFileMode, FixFileParams, SUPPRESSION_ACTION_CATEGORY,
@@ -58,28 +58,29 @@ pub(crate) fn pull_actions(
         .then(|| fixed_file(session, doc, path.clone()))
         .transpose()?
         .flatten();
-    let actions = if requested
-        .is_some_and(|kinds| kinds.iter().all(|kind| covers(kind, FIX_ALL_KIND)))
-    {
-        None
-    } else {
-        let cursor_position = get_cursor_position(session, doc, params.range.start)?;
-        let pull = CodeActionsParams {
-            project_key,
-            path,
-            cursor_position,
-            only: vec![],
-            skip: vec![],
-            generation: doc.generation,
+    let actions =
+        if requested.is_some_and(|kinds| kinds.iter().all(|kind| covers(kind, FIX_ALL_KIND))) {
+            None
+        } else {
+            let cursor_position = get_cursor_position(session, doc, params.range.start)?;
+            // Nothing asks the client to request them again once the catalog is there.
+            let pulled = catalog_wait::waiting_briefly(
+                BRIEF_WAIT_MAX,
+                || {
+                    session.workspace.pull_code_actions(CodeActionsParams {
+                        project_key,
+                        path: path.clone(),
+                        cursor_position,
+                        only: vec![],
+                        skip: vec![],
+                        generation: doc.generation,
+                    })
+                },
+                |result| result.as_ref().is_ok_and(|pulled| pulled.provisional),
+                || session.load_catalog(&params.text_document.uri),
+            );
+            Some(pulled?)
         };
-        // Editors request them whenever the cursor moves.
-        let pulled = catalog_wait::without_waiting(|| session.workspace.pull_code_actions(pull));
-        let pulled = pulled?;
-        if pulled.provisional {
-            session.load_catalog(&params.text_document.uri);
-        }
-        Some(pulled)
-    };
     Ok(PulledActions {
         params,
         fixed,
