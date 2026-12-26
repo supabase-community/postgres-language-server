@@ -23,7 +23,7 @@ pub(crate) fn on_hover(
         generation: doc.generation,
     }) {
         Ok(result) => {
-            tracing::debug!("Found hover items: {:#?}", result);
+            tracing::trace!("Found hover items: {:#?}", result);
 
             let hover_items: Vec<MarkedString> = result
                 .into_iter()

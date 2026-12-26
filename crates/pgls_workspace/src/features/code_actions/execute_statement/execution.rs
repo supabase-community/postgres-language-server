@@ -77,14 +77,37 @@ pub(crate) fn refusal(ast: &NodeEnum) -> Option<String> {
 }
 
 /// Whether executing `ast` may change the schema, i.e. it does more than reading or writing rows.
+///
+/// `vacuum` and `analyze` count as such, because the snapshot holds the row estimates they refresh.
+///
+/// An `explain` counts as the statement it explains, whether or not its options run it.
 pub(crate) fn may_change_schema(ast: &NodeEnum) -> bool {
-    match ast {
+    let statement = match ast {
+        // An `explain` can't explain another one, so there is only one to unwrap.
+        NodeEnum::ExplainStmt(explain) => {
+            match explain
+                .query
+                .as_deref()
+                .and_then(|query| query.node.as_ref())
+            {
+                Some(statement) => statement,
+                None => return true,
+            }
+        }
+        _ => ast,
+    };
+    match statement {
         NodeEnum::SelectStmt(select) => select.into_clause_of_query().is_some(),
         NodeEnum::InsertStmt(_)
         | NodeEnum::UpdateStmt(_)
         | NodeEnum::DeleteStmt(_)
         | NodeEnum::MergeStmt(_)
-        | NodeEnum::VariableShowStmt(_) => false,
+        | NodeEnum::TruncateStmt(_)
+        | NodeEnum::RefreshMatViewStmt(_)
+        | NodeEnum::CopyStmt(_)
+        | NodeEnum::VariableShowStmt(_)
+        // A setting only lasts until the session is reset after the statement.
+        | NodeEnum::VariableSetStmt(_) => false,
         _ => true,
     }
 }
@@ -126,7 +149,14 @@ async fn execute_on_own_connection(
     options: ExecuteOptions,
     cancel: oneshot::Receiver<()>,
 ) -> Result<ExecuteStatementResult, sqlx::Error> {
-    let mut pool_conn = pools.statement_pool.acquire().await?;
+    let acquired = pools
+        .address
+        .unless_refused(pools.statement_pool.acquire())
+        .await;
+    let mut pool_conn = match acquired {
+        Ok(conn) => conn,
+        Err(err) => return refused_by_pgbouncer(&err).ok_or(err),
+    };
     let conn: &mut PgConnection = &mut pool_conn;
     let backend_pid = prepare_session(conn, options.timeout).await?;
 
@@ -181,6 +211,24 @@ async fn execute_on_own_connection(
             result
         }
     }
+}
+
+/// The result if `err` is PgBouncer's refusal of the `extra_float_digits` that only the logins of
+/// the statement pool send. It isn't a failed connection: the language server's own queries work
+/// through the same PgBouncer, so it must not start their backoff.
+///
+/// <https://github.com/pgbouncer/pgbouncer/blob/pgbouncer_1_26_1/src/client.c#L1059>
+fn refused_by_pgbouncer(err: &sqlx::Error) -> Option<ExecuteStatementResult> {
+    let err = err
+        .as_database_error()?
+        .try_downcast_ref::<PgDatabaseError>()?;
+    if err.code() != "08P01" || err.message() != "unsupported startup parameter: extra_float_digits"
+    {
+        return None;
+    }
+    let mut result = rejected(err, "", 0);
+    result.message = "Executing a statement needs a direct connection to Postgres, but `db` connects through a connection pooler such as PgBouncer.".into();
+    Some(result)
 }
 
 /// Applies the statement timeout and returns the process ID of the connection's backend, which
@@ -389,6 +437,8 @@ fn row_values(row: &PgRow, truncated_values: &mut bool) -> Vec<Option<String>> {
 
 #[cfg(test)]
 mod tests {
+    use pgls_query::NodeEnum;
+
     use super::{is_query, may_change_schema};
 
     #[test]
@@ -400,5 +450,75 @@ mod tests {
             .unwrap();
         assert!(!is_query(&ast));
         assert!(may_change_schema(&ast));
+    }
+
+    #[test]
+    fn statements_that_may_change_the_schema() {
+        let cases = [
+            ("select 1", false),
+            ("insert into t values (1)", false),
+            ("truncate t", false),
+            ("truncate t, u restart identity cascade", false),
+            ("refresh materialized view m", false),
+            ("refresh materialized view concurrently m", false),
+            ("refresh materialized view m with no data", false),
+            ("copy t to '/tmp/t'", false),
+            ("copy t from '/tmp/t'", false),
+            ("copy t from program 'echo 1'", false),
+            ("copy (select 1) to '/tmp/t'", false),
+            ("show search_path", false),
+            ("set work_mem = '1MB'", false),
+            ("set local work_mem = '1MB'", false),
+            ("set role postgres", false),
+            ("set search_path = app", false),
+            ("set session authorization postgres", false),
+            ("reset search_path", false),
+            ("reset all", false),
+            ("explain select 1", false),
+            ("explain analyze select 1", false),
+            ("explain (analyze off, analyze) select 1", false),
+            ("explain (format json) select 1 union select 2", false),
+            ("explain analyze insert into t values (1)", false),
+            ("select 1 as a into t", true),
+            ("create table t (id int)", true),
+            ("explain create table t as select 1", true),
+            ("explain analyze create table t as select 1", true),
+            ("explain (analyze off) create table t as select 1", true),
+            ("explain analyze select 1 as a into t", true),
+            ("explain analyze select 1 as a into t union select 2", true),
+            (
+                "explain analyze create materialized view m as select 1",
+                true,
+            ),
+            ("explain analyze refresh materialized view m", false),
+            ("explain analyze execute p", true),
+            ("explain analyze declare c cursor for select 1", true),
+            ("vacuum t", true),
+            ("vacuum (analyze) t", true),
+            ("analyze t", true),
+            ("commit prepared 'x'", true),
+            ("alter system set work_mem = '1MB'", true),
+            ("alter role postgres set work_mem = '1MB'", true),
+            ("alter database postgres set work_mem = '1MB'", true),
+            ("do $$ begin end $$", true),
+            ("call p()", true),
+            ("prepare p as select 1", true),
+            ("execute p", true),
+        ];
+        for (sql, expected) in cases {
+            let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
+            assert_eq!(may_change_schema(&ast), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_explain_without_a_statement_may_change_the_schema() {
+        let explain = pgls_query::protobuf::ExplainStmt::default();
+        assert!(may_change_schema(&NodeEnum::ExplainStmt(explain.into())));
+    }
+
+    #[test]
+    fn explain_does_not_nest() {
+        assert!(pgls_query::parse("explain explain select 1").is_err());
     }
 }

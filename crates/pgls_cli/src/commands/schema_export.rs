@@ -5,11 +5,17 @@
 
 use pgls_catalog::Snapshot;
 use pgls_console::{ConsoleExt, EnvConsole, markup};
-use sqlx::postgres::PgPoolOptions;
+use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::io::Write;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::CliDiagnostic;
+
+/// How long to try to connect, sqlx's default. sqlx retries a refused connection for as long, so
+/// that a database that is starting up is reached.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Export the database schema to JSON.
 ///
@@ -33,15 +39,7 @@ pub(crate) async fn run_schema_export(
     }
 
     // Connect to the database
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(connection_string)
-        .await
-        .map_err(|e| {
-            CliDiagnostic::io_error(std::io::Error::other(format!(
-                "Failed to connect to database: {e}"
-            )))
-        })?;
+    let pool = connect(connection_string, CONNECT_TIMEOUT).await?;
 
     if !write_to_stdout {
         console.log(markup! {
@@ -112,4 +110,80 @@ pub(crate) async fn run_schema_export(
     }
 
     Ok(())
+}
+
+/// Opens the pool of the export. It has a single connection, so that a role with a low connection
+/// limit can export.
+async fn connect(
+    connection_string: &str,
+    connect_timeout: Duration,
+) -> Result<PgPool, CliDiagnostic> {
+    let connecting = async {
+        // PgBouncer refuses a login with this parameter of sqlx by default.
+        let options = connection_string
+            .parse::<PgConnectOptions>()?
+            .extra_float_digits(None);
+        PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(connect_timeout)
+            // The load follows directly, so testing the connection before it only adds a round
+            // trip.
+            .test_before_acquire(false)
+            .connect_with(options)
+            .await
+    };
+    connecting.await.map_err(|e: sqlx::Error| {
+        let reason = match e {
+            sqlx::Error::PoolTimedOut => {
+                format!("no connection within {} seconds", connect_timeout.as_secs())
+            }
+            e => e.to_string(),
+        };
+        CliDiagnostic::io_error(std::io::Error::other(format!(
+            "Failed to connect to database: {reason}"
+        )))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use sqlx::PgPool;
+
+    use super::{CONNECT_TIMEOUT, connect};
+
+    /// A PgBouncer with default settings refuses startup parameters that it doesn't know.
+    #[pgls_test_utils::db_test]
+    async fn connects_through_pgbouncer(test_db: PgPool) {
+        let options = test_db.connect_options();
+        let port =
+            pgls_test_utils::pgbouncer::spawn(options.get_host(), options.get_port()).unwrap();
+        let url = format!(
+            "postgres://postgres:postgres@127.0.0.1:{port}/{}",
+            options.get_database().unwrap()
+        );
+        let pool = connect(&url, CONNECT_TIMEOUT).await.unwrap();
+        pgls_catalog::Snapshot::load(&pool).await.unwrap();
+    }
+
+    /// A host that doesn't answer fails the export with an error that says so.
+    #[tokio::test]
+    async fn an_unanswered_connect_fails_at_its_own_timeout() {
+        // The system accepts the connection, but nothing answers on it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let error = connect(
+            &format!("postgres://postgres@127.0.0.1:{port}/postgres"),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            format!("{error:?}").contains("no connection within 1 seconds"),
+            "{error:?}"
+        );
+    }
 }

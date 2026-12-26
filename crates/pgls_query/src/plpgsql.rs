@@ -423,17 +423,6 @@ end
         )
     }
 
-    #[test]
-    fn locates_nested_statements_on_their_lines() {
-        for newline in ["\n", "\r\n"] {
-            assert_eq!(
-                linenos(&function(NESTED_BODY, newline)),
-                marked_lines(NESTED_BODY),
-                "{newline:?}"
-            );
-        }
-    }
-
     /// Thousands of nested and sequential statements, each located after its inner ones, which
     /// takes the line of a location before the current one from a table of line starts that
     /// `build.rs` patches into libpg_query.

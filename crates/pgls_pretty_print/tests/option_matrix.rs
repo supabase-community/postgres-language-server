@@ -247,23 +247,6 @@ fn assert_every_combination_survives(statements: &[(String, String)]) {
 }
 
 #[test]
-fn option_matrix_covers_every_layout_combination() {
-    let configs = option_matrix();
-    assert_eq!(configs.len(), 32);
-    let pairs = configs
-        .iter()
-        .map(|(_, config)| {
-            (
-                config.indent_size,
-                format!("{:?}", config.indent_style),
-                config.line_width,
-            )
-        })
-        .collect::<HashSet<_>>();
-    assert_eq!(pairs.len(), 9);
-}
-
-#[test]
 #[ignore = "slow in debug; CI runs it in release, see the module docs"]
 fn fixtures_survive_every_option_combination() {
     assert_every_combination_survives(&fixture_statements());

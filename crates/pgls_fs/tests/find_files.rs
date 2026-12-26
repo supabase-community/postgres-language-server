@@ -1,8 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
 
-use pgls_fs::{ConfigName, FileSystem, FindFiles, OsFileSystem, SkipDirectory};
+use pgls_fs::{FileSystem, FindFiles, OsFileSystem, SkipDirectory};
 
 /// Creates `files` below a new temporary directory.
 fn tree(files: &[&str]) -> std::io::Result<tempfile::TempDir> {
@@ -145,43 +144,4 @@ fn stops_at_the_limits() {
     );
     assert!(files.len() < 3, "{files:?}");
     assert!(truncated);
-}
-
-/// Measures the search that nested configuration discovery runs on every configuration load. Run
-/// it with
-/// `PGLS_FIND_FILES_ROOT=/path/to/repo cargo test -p pgls_fs --release --test find_files -- --ignored --nocapture`.
-/// With `PGLS_FIND_FILES_SKIP=<name>`, it skips the directories with that name, like a root
-/// configuration that ignores them.
-#[test]
-#[ignore]
-fn measure_find_files() {
-    let root = PathBuf::from(std::env::var("PGLS_FIND_FILES_ROOT").expect("PGLS_FIND_FILES_ROOT"));
-    let fs = OsFileSystem::new(root.clone());
-    let names = ConfigName::file_names();
-    let runs: u32 = std::env::var("PGLS_FIND_FILES_RUNS")
-        .ok()
-        .and_then(|runs| runs.parse().ok())
-        .unwrap_or(5);
-    let skip_directory = std::env::var("PGLS_FIND_FILES_SKIP")
-        .ok()
-        .map(|name| Arc::new(move |directory: &Path| directory.ends_with(&name)) as SkipDirectory);
-    let search = FindFiles {
-        skip_directory,
-        ..FindFiles::new(&names)
-    };
-    // Warm the page cache once, then measure.
-    let _ = fs.find_files(&root, &search);
-    let mut found = Default::default();
-    let start = Instant::now();
-    for _ in 0..runs {
-        found = fs.find_files(&root, &search);
-    }
-    let found: pgls_fs::FoundFiles = found;
-    println!(
-        "find_files({}) = {:?} per run, found {} files, truncated: {}",
-        root.display(),
-        start.elapsed() / runs,
-        found.files.len(),
-        found.truncated,
-    );
 }

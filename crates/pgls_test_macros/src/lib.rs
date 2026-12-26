@@ -60,8 +60,9 @@ pub fn db_test(attr: TokenStream, item: TokenStream) -> TokenStream {
 
             ::pgls_test_utils::db::require_test_db();
 
-            // The same test path as `#[sqlx::test]`, so the test keeps its database name.
-            let mut args = ::sqlx::testing::TestArgs::new(concat!(module_path!(), "::", stringify!(#name)));
+            let mut args = ::sqlx::testing::TestArgs::new(::pgls_test_utils::db::test_path(
+                concat!(module_path!(), "::", stringify!(#name)),
+            ));
             args.migrator(&::pgls_test_utils::MIGRATIONS);
 
             let test: fn(_, _) -> _ = with_test_pool;

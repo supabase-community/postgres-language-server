@@ -687,7 +687,11 @@ mod tests {
             })
             .unwrap();
         client
-            .check_database_connection(CheckDatabaseConnectionParams { project_key })
+            .check_database_connection(CheckDatabaseConnectionParams {
+                project_key,
+                path: Some(path.clone()),
+                paths: None,
+            })
             .unwrap();
         client
             .pull_code_actions(CodeActionsParams {

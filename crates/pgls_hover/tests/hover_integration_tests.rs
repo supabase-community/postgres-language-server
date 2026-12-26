@@ -45,8 +45,9 @@ struct KnownSizes {
 impl KnownSizes {
     async fn of(asked: AskedSizes, test_db: &PgPool) -> Self {
         let mut known = Self::default();
+        let mut conn = test_db.acquire().await.unwrap();
         for table in asked.tables.into_inner() {
-            if let Some(bytes) = pgls_catalog::sizes::table_bytes(test_db, &table)
+            if let Some(bytes) = pgls_catalog::sizes::table_bytes(&mut conn, &table)
                 .await
                 .unwrap()
             {
@@ -54,7 +55,7 @@ impl KnownSizes {
             }
         }
         for schema in asked.schemas.into_inner() {
-            if let Some(size) = pgls_catalog::sizes::schema_size(test_db, &schema)
+            if let Some(size) = pgls_catalog::sizes::schema_size(&mut conn, &schema)
                 .await
                 .unwrap()
             {

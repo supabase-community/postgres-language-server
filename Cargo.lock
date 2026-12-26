@@ -1987,7 +1987,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
- "termcolor",
  "tokio",
 ]
 
@@ -2007,6 +2006,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "strum",
+ "tokio",
  "tracing",
 ]
 
@@ -2346,6 +2346,7 @@ dependencies = [
 name = "pgls_pglinter"
 version = "0.0.0"
 dependencies = [
+ "futures-util",
  "insta",
  "pgls_analyse",
  "pgls_catalog",
@@ -2495,7 +2496,6 @@ version = "0.0.0"
 dependencies = [
  "insta",
  "pgls_analyse",
- "pgls_catalog",
  "pgls_configuration",
  "pgls_console",
  "pgls_diagnostics",

@@ -94,10 +94,6 @@ export interface Function {
    */
   behavior: Behavior;
   /**
-   * The body of the function – the `declare [..] begin [..] end [..]` block.` Not set for internal functions.
-   */
-  body?: string;
-  /**
    * The full definition of the function. Includes the full `CREATE OR REPLACE...` shenanigans. Not set for internal functions.
    */
   definition?: string;
@@ -186,9 +182,7 @@ export interface Policy {
   name: string;
   role_names: string[];
   schema_name: string;
-  security_qualification?: string;
   table_name: string;
-  with_check?: string;
 }
 export interface Role {
   can_bypass_rls: boolean;

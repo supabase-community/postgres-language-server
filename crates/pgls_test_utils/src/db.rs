@@ -1,12 +1,13 @@
 //! The test databases of [`crate::db_test`].
 //!
 //! `#[db_test]` lets sqlx create, migrate and drop a database per test, as `#[sqlx::test]` does,
-//! and changes two things:
+//! and changes three things:
 //!
 //! - It checks once per test binary that the test database answers. Without the check, every
 //!   test retried for 30 seconds and then failed with `PoolTimedOut`.
 //! - It makes the pool of each test smaller and lets it wait longer for a connection, see
 //!   [`TEST_POOL_CONNECTIONS_MAX`] and [`TEST_POOL_ACQUIRE_TIMEOUT`].
+//! - It gives every checkout databases of its own, see [`test_path`].
 
 use std::str::FromStr;
 use std::sync::OnceLock;
@@ -18,9 +19,10 @@ use sqlx::{Connection, PgPool, Postgres};
 
 /// The connections one test holds at most. sqlx allows 5, but the pools of all tests in a binary
 /// take their connections from one parent pool of 20, and the setup of the next test's database
-/// waits at most 30 seconds for one of them (not configurable). `Snapshot::load` runs 14 queries
-/// at once, so a few tests that load a snapshot took all 20 and the setup of other tests timed out
-/// on a loaded machine. With 2, a binary on 8 test threads needs at most 16.
+/// waits at most 30 seconds for one of them (not configurable). A few tests that
+/// load a snapshot, which uses as many connections as it gets up to a limit, took all 20 and the
+/// setup of other tests timed out on a loaded machine. With 2, a binary on 8 test threads needs at
+/// most 16.
 pub const TEST_POOL_CONNECTIONS_MAX: u32 = 2;
 
 /// How long a test waits for a connection. sqlx's default of 30 seconds is too short when several
@@ -35,6 +37,17 @@ const REACHABLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub fn database_url() -> Result<String, String> {
     dotenv::var("DATABASE_URL")
         .map_err(|error| format!("DATABASE_URL must be set, see .env ({error})"))
+}
+
+/// The path of a test, with the directory it runs in. sqlx names the database of a test after its
+/// path and drops an older one of that name first, so two worktrees that ran the same test at the
+/// same time against the one test database dropped each other's.
+///
+/// Leaks the path, which sqlx wants to be static: once per test.
+pub fn test_path(test: &str) -> &'static str {
+    let directory = std::env::current_dir().unwrap_or_default();
+
+    format!("{test} in {}", directory.display()).leak()
 }
 
 /// Panics with a clear message if the test database doesn't answer. Checks once per test binary.

@@ -1,6 +1,6 @@
-use std::{panic::RefUnwindSafe, path::Path, sync::Arc, time::Duration};
 #[cfg(feature = "db")]
-use std::{path::PathBuf, time::Instant};
+use std::{collections::HashSet, path::PathBuf, time::Instant};
+use std::{panic::RefUnwindSafe, path::Path, sync::Arc, time::Duration};
 
 #[cfg(feature = "db")]
 use crate::diagnostics::DatabaseConnectionError;
@@ -23,7 +23,7 @@ use parking_lot::Mutex;
 #[cfg(feature = "db")]
 use parking_lot::{Condvar, MutexGuard};
 #[cfg(feature = "db")]
-use pgls_analyse::AnalysisFilter;
+use pgls_analyse::{AnalysisFilter, RuleCategories, RuleFilter};
 use pgls_catalog::CatalogBase;
 #[cfg(feature = "db")]
 use sqlx::PgPool;
@@ -79,6 +79,8 @@ pub use backoff::BackoffDurations;
 #[cfg(feature = "db")]
 mod connection_key;
 #[cfg(feature = "db")]
+use crate::features::diagnostics::CONNECTION_CHECK_PATHS_MAX;
+#[cfg(feature = "db")]
 use crate::settings::DatabaseSettings;
 #[cfg(feature = "db")]
 use connection_key::ConnectionKey;
@@ -94,6 +96,8 @@ mod explore;
 mod formatting;
 #[cfg(feature = "db")]
 mod pgpass;
+#[cfg(feature = "db")]
+mod refusal;
 #[cfg(feature = "db")]
 mod relation_sizes;
 #[cfg(feature = "db")]
@@ -124,8 +128,9 @@ pub struct WorkspaceServer {
     #[cfg(feature = "db")]
     catalog_loaded: Condvar,
 
-    /// The indexed database snapshot the catalog starts from
-    catalog_base: Mutex<Option<Arc<CatalogBase>>>,
+    /// The indexed database snapshots that catalogs start from, the most recently used last, see
+    /// [`WorkspaceServer::catalog_base`].
+    catalog_bases: Mutex<Vec<Arc<CatalogBase>>>,
 
     /// What the caches of the open documents keep together, see
     /// [`DOCUMENT_CACHE_ENTRIES_MAX`].
@@ -219,7 +224,7 @@ impl WorkspaceServer {
         Self {
             state: Mutex::new(WorkspaceState::with_backoff(backoff)),
             catalog_loaded: Condvar::new(),
-            catalog_base: Mutex::default(),
+            catalog_bases: Mutex::default(),
             document_caches: CacheBudget::new(DOCUMENT_CACHE_ENTRIES_MAX),
             database: Database::default(),
             started: Instant::now(),
@@ -259,7 +264,7 @@ impl WorkspaceServer {
     pub fn new() -> Self {
         Self {
             state: Mutex::default(),
-            catalog_base: Mutex::default(),
+            catalog_bases: Mutex::default(),
             document_caches: CacheBudget::new(DOCUMENT_CACHE_ENTRIES_MAX),
             #[cfg(test)]
             walked_statements: Default::default(),
@@ -672,7 +677,7 @@ impl WorkspaceServer {
 
     /// Runs `operation` on the connection of the database in `settings` for a request that came
     /// in at `now`, and steps its result. `None` if connections are disabled, the connection
-    /// failed recently, or `operation` didn't run.
+    /// failed recently, or `operation` has no result yet or didn't run.
     #[cfg(feature = "db")]
     fn with_connection<T>(
         &self,
@@ -824,6 +829,19 @@ fn is_ignored_by_migration_settings(settings: &Settings, path: &Path) -> bool {
             Some(version <= after)
         })
         .unwrap_or(false)
+}
+
+/// The filter for the enabled and the disabled `rules` of splinter or pglinter.
+#[cfg(feature = "db")]
+fn database_lint_filter<'a>(
+    categories: RuleCategories,
+    (enabled_rules, disabled_rules): &'a (Vec<RuleFilter<'static>>, Vec<RuleFilter<'static>>),
+) -> AnalysisFilter<'a> {
+    AnalysisFilter {
+        categories,
+        enabled_rules: Some(enabled_rules),
+        disabled_rules,
+    }
 }
 
 impl Workspace for WorkspaceServer {
@@ -1429,42 +1447,50 @@ impl Workspace for WorkspaceServer {
         }
 
         // A filter per tool, each from its own registry and configuration.
-        let (splinter_enabled_rules, splinter_disabled_rules) =
-            AnalyserVisitorBuilder::new(settings)
-                .with_splinter_rules(&params.only, &params.skip)
-                .finish();
-        let (pglinter_enabled_rules, pglinter_disabled_rules) =
-            AnalyserVisitorBuilder::new(settings)
-                .with_pglinter_rules(&params.only, &params.skip)
-                .finish();
+        let splinter_rules = AnalyserVisitorBuilder::new(settings)
+            .with_splinter_rules(&params.only, &params.skip)
+            .finish();
+        let pglinter_rules = AnalyserVisitorBuilder::new(settings)
+            .with_pglinter_rules(&params.only, &params.skip)
+            .finish();
 
         let categories = params.categories;
+        let run_splinter = splinter_enabled
+            && pgls_splinter::has_enabled_rules(&database_lint_filter(categories, &splinter_rules));
+        let run_pglinter = pglinter_enabled
+            && pgls_pglinter::has_enabled_rules(&database_lint_filter(categories, &pglinter_rules));
+        if !run_splinter && !run_pglinter {
+            debug!("No database lint rule is enabled. Skipping database linting.");
+            return Ok(PullDiagnosticsResult::default());
+        }
+
         let splinter_config = settings.splinter.to_configuration();
-        let snapshot = match self.catalog(&settings.db, now) {
-            None => {
-                debug!("No database connection available. Skipping database linting.");
-                return Ok(PullDiagnosticsResult::default());
+        // Only pglinter needs the snapshot, to name the objects it reports. Loading it opens a
+        // connection per query and reads the whole catalog, so splinter runs without it.
+        let snapshot = if run_pglinter {
+            match self.catalog(&settings.db, now) {
+                None => {
+                    debug!("No database connection available. Skipping database linting.");
+                    return Ok(PullDiagnosticsResult::default());
+                }
+                Some(Ok(snapshot)) => Some(snapshot),
+                Some(Err(err @ WorkspaceError::DatabaseConnectionError(_))) => return Err(err),
+                Some(Err(err)) => {
+                    debug!("Unable to load the database snapshot. Skipping pglinter: {err}");
+                    None
+                }
             }
-            Some(Ok(snapshot)) => Some(snapshot),
-            Some(Err(err @ WorkspaceError::DatabaseConnectionError(_))) => return Err(err),
-            Some(Err(err)) => {
-                debug!("Unable to load the database snapshot for database linting: {err}");
-                None
-            }
+        } else {
+            None
         };
-        let Some(database_diagnostics) = self.with_pool(&settings.db, now, |pool| {
-            let pool = pool.clone();
-            let result = self.database.runtime.run(async move {
+        let Some(database_diagnostics) = self.with_pools(&settings.db, now, |pools| {
+            let DatabasePools { pool, address, .. } = pools.clone();
+            let lint = async move {
                 let mut splinter_diagnostics = Vec::new();
-                if splinter_enabled {
-                    let filter = AnalysisFilter {
-                        categories,
-                        enabled_rules: Some(splinter_enabled_rules.as_slice()),
-                        disabled_rules: &splinter_disabled_rules,
-                    };
+                if run_splinter {
+                    let filter = database_lint_filter(categories, &splinter_rules);
                     let splinter_params = pgls_splinter::SplinterParams {
                         conn: &pool,
-                        snapshot: snapshot.as_deref(),
                         config: Some(&splinter_config),
                     };
                     splinter_diagnostics =
@@ -1472,32 +1498,24 @@ impl Workspace for WorkspaceServer {
                 }
 
                 let mut pglinter_diagnostics = Vec::new();
-                match snapshot.as_deref() {
-                    Some(snapshot) if pglinter_enabled => {
-                        let filter = AnalysisFilter {
-                            categories,
-                            enabled_rules: Some(pglinter_enabled_rules.as_slice()),
-                            disabled_rules: &pglinter_disabled_rules,
-                        };
-                        let pglinter_params = pgls_pglinter::PglinterParams {
-                            conn: &pool,
-                            snapshot,
-                        };
-                        // Each run reads the rules and the messages of the extension again, so
-                        // that changes to them show on the next run.
-                        pglinter_diagnostics =
-                            pgls_pglinter::run_pglinter(pglinter_params, &filter).await?;
-                    }
-                    None if pglinter_enabled => {
-                        debug!("pglinter needs the database snapshot. Skipping pglinter checks.");
-                    }
-                    _ => {}
+                if let Some(snapshot) = snapshot.as_deref() {
+                    let filter = database_lint_filter(categories, &pglinter_rules);
+                    let pglinter_params = pgls_pglinter::PglinterParams {
+                        conn: &pool,
+                        snapshot,
+                    };
+                    // Each run reads the rules and the messages of the extension again, so
+                    // that changes to them show on the next run.
+                    pglinter_diagnostics =
+                        pgls_pglinter::run_pglinter(pglinter_params, &filter).await?;
                 }
 
                 Ok::<_, sqlx::Error>((splinter_diagnostics, pglinter_diagnostics))
-            })?;
-
-            result.map_err(WorkspaceError::from)
+            };
+            self.database
+                .runtime
+                .run(async move { address.unless_refused(lint).await })?
+                .map_err(WorkspaceError::from)
         }) else {
             debug!("No database connection available. Skipping database linting.");
             return Ok(PullDiagnosticsResult::default());
@@ -1554,11 +1572,42 @@ impl Workspace for WorkspaceServer {
         params: CheckDatabaseConnectionParams,
     ) -> Result<CheckDatabaseConnectionResult, WorkspaceError> {
         let now = self.now();
+        let all_settings = self.settings();
+        // The settings of the configuration files that the paths use, or `None` for all of them.
+        let paths_count = params.paths.as_ref().map_or(0, Vec::len);
+        let used_settings: Option<HashSet<*const Settings>> = if params.path.is_none()
+            && params.paths.is_none()
+        {
+            None
+        } else if paths_count > CONNECTION_CHECK_PATHS_MAX {
+            tracing::warn!(
+                "Checking every database of the project: the connection check got more than {CONNECTION_CHECK_PATHS_MAX} paths."
+            );
+            None
+        } else {
+            Some(
+                params
+                    .path
+                    .iter()
+                    .chain(params.paths.iter().flatten())
+                    .filter_map(|path| {
+                        all_settings.get_settings_for_path(params.project_key, path.as_path())
+                    })
+                    .map(|settings| std::ptr::from_ref(settings.settings()))
+                    .collect(),
+            )
+        };
         // Every configuration file of the project can have its own database, so check each of
         // them once, with the folders that use it.
         let mut connections: Vec<(DatabaseSettings, Vec<PathBuf>)> = Vec::new();
         let mut errors = Vec::new();
-        for (folder, settings) in self.settings().get_all_settings(params.project_key) {
+        for (folder, settings) in all_settings.get_all_settings(params.project_key) {
+            if used_settings
+                .as_ref()
+                .is_some_and(|used| !used.contains(&std::ptr::from_ref(settings)))
+            {
+                continue;
+            }
             // An invalid connection string disables the connection, so say why.
             if let Some(error) = &settings.db.connection_string_error {
                 if !errors.contains(error) {
@@ -1763,7 +1812,8 @@ impl Workspace for WorkspaceServer {
                     .map(|settings| settings.db.search_path.as_slice())
                     .unwrap_or_default();
                 // The sizes come from the database, if hover can reach it: one small query for
-                // each table or schema it shows that isn't cached, see `relation_sizes`.
+                // each table or schema it shows that isn't cached, which hover waits for only
+                // shortly, see `relation_sizes`.
                 #[cfg(feature = "db")]
                 let database_sizes = settings.map(|settings| relation_sizes::DatabaseSizes {
                     workspace: self,

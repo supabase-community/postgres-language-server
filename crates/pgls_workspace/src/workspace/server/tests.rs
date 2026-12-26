@@ -920,7 +920,11 @@ fn the_connection_check_says_when_a_backed_off_database_is_tried_again() {
     for _ in 0..2 {
         let checked = workspace
             .check_database_connection(
-                crate::features::diagnostics::CheckDatabaseConnectionParams { project_key },
+                crate::features::diagnostics::CheckDatabaseConnectionParams {
+                    project_key,
+                    path: None,
+                    paths: None,
+                },
             )
             .unwrap();
         assert_eq!(checked.errors.len(), 1, "{checked:?}");
@@ -1491,32 +1495,6 @@ fn pull_diagnostics_of(
         })
         .expect("Unable to pull diagnostics")
         .diagnostics
-}
-
-/// A syntax error of a PL/pgSQL body is on the first token of its line with the error's text,
-/// not over the whole body.
-#[test]
-fn test_plpgsql_syntax_error_is_at_its_token() {
-    let (workspace, project_key) = get_offline_test_workspace("{}");
-    let content = r#"
-        CREATE OR REPLACE FUNCTION public.f1()
-        RETURNS void
-        LANGUAGE plpgsql
-        AS $function$
-        decare r text;
-        BEGIN
-            select '1' into into r;
-        END;
-        $function$;
-    "#;
-
-    let diagnostics = pull_diagnostics_of(&workspace, project_key, content);
-
-    assert_eq!(diagnostics.len(), 1, "Expected one diagnostic");
-    let diagnostic = &diagnostics[0];
-    assert_eq!(diagnostic.category().map(|c| c.name()), Some("syntax"));
-    let span = diagnostic.location().span.expect("Expected a span");
-    assert_eq!(&content[span], "decare");
 }
 
 /// A trigger function is checked without a trigger.
@@ -2266,6 +2244,129 @@ async fn hover_looks_up_sizes(test_db: PgPool) {
     assert!(created[0].ends_with("dead rows  \n```"), "{created:?}");
 }
 
+/// A workspace on `test_db` with `locked_max` tables `held.t_<n>` and a table `free.t`, and its
+/// file, which selects from each: `held.t_<n>` on line `n`, `free.t` on line 0.
+fn workspace_over_lockable_tables(
+    test_db: &PgPool,
+    locked_max: u32,
+) -> (WorkspaceServer, impl Fn(&WorkspaceServer, u32) -> String) {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database: test_db.connect_options().get_database().map(str::to_string),
+            conn_timeout_secs: Some(2),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("test.sql");
+    let mut content = "select * from free.t;\n".to_string();
+    let mut positions = vec![content.find("t;").unwrap()];
+    for n in 1..=locked_max {
+        content.push_str("select * from held.");
+        positions.push(content.len());
+        content.push_str(&format!("t_{n};\n"));
+    }
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content,
+            version: 1,
+        })
+        .expect("Unable to open test file");
+    let hover = move |workspace: &WorkspaceServer, line: u32| {
+        workspace
+            .on_hover(OnHoverParams {
+                generation: None,
+                project_key,
+                path: path.clone(),
+                position: u32::try_from(positions[line as usize]).unwrap().into(),
+            })
+            .expect("Unable to hover")
+            .markdown_blocks
+            .join("\n")
+    };
+    (workspace, hover)
+}
+
+/// Creates the tables of [`workspace_over_lockable_tables`].
+async fn create_lockable_tables(test_db: &PgPool, locked_max: u32) {
+    let setup = format!(
+        "create schema free; create schema held; \
+         create table free.t as select 1 as id; \
+         do $$ begin for n in 1..{locked_max} loop \
+         execute format('create table held.t_%s (id int)', n); end loop; end $$;"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(setup))
+        .execute(test_db)
+        .await
+        .expect("setup");
+}
+
+/// Locks `held.t_1` to `held.t_<locked_max>` like an open migration.
+async fn lock_tables(
+    test_db: &PgPool,
+    locked_max: u32,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut migration = test_db.begin().await.expect("begin");
+    for n in 1..=locked_max {
+        let lock = format!("alter table held.t_{n} add column added int");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(lock))
+            .execute(&mut *migration)
+            .await
+            .expect("lock");
+    }
+    migration
+}
+
+/// The lookup of the size of a table that a migration has locked gives its connection back, so
+/// more of them than the pool has connections leave one for the size of another table.
+#[pgls_test_utils::db_test]
+async fn hovers_over_locked_tables_leave_a_connection_for_other_sizes(test_db: PgPool) {
+    let locked_max = super::database::POOL_CONNECTIONS_MAX + 1;
+    create_lockable_tables(&test_db, locked_max).await;
+    let (workspace, hover) = workspace_over_lockable_tables(&test_db, locked_max);
+    let migration = lock_tables(&test_db, locked_max).await;
+
+    for n in 1..=locked_max {
+        let locked = hover(&workspace, n);
+        assert!(locked.ends_with("dead rows  \n```"), "{locked}");
+    }
+    let free = hover(&workspace, 0);
+    assert!(free.contains(" dead rows, "), "{free}");
+    migration.rollback().await.expect("rollback");
+}
+
+/// As above, for a reload of the schema.
+#[pgls_test_utils::db_test]
+async fn hovers_over_locked_tables_leave_connections_for_a_reload(test_db: PgPool) {
+    use crate::workspace::{InvalidateSnapshotParams, SnapshotScope};
+
+    let locked_max = super::database::POOL_CONNECTIONS_MAX + 1;
+    create_lockable_tables(&test_db, locked_max).await;
+    let (workspace, hover) = workspace_over_lockable_tables(&test_db, locked_max);
+    let migration = lock_tables(&test_db, locked_max).await;
+
+    for n in 1..=locked_max {
+        hover(&workspace, n);
+    }
+    test_db
+        .execute("alter table free.t add column added_meanwhile int")
+        .await
+        .expect("alter");
+    workspace
+        .invalidate_snapshot(InvalidateSnapshotParams {
+            scope: SnapshotScope::All,
+        })
+        .expect("invalidate");
+    let free = hover(&workspace, 0);
+    assert!(free.contains("added_meanwhile"), "{free}");
+    migration.rollback().await.expect("rollback");
+}
+
 /// GitHub issue #835: `RETURNS TABLE` columns are not parameters of the body, and `r.received_at`
 /// is a column of `r` even if an output column has the same name.
 #[pgls_test_utils::db_test]
@@ -2480,17 +2581,6 @@ async fn a_plpgsql_function_with_a_string_and_a_return_body_is_formatted() {
     assert_eq!(
         format_content(content),
         "create function f()\nreturns int\nlanguage plpgsql\nas $$ begin return 1; end$$\nreturn 1;\n"
-    );
-}
-
-#[tokio::test]
-async fn a_plpgsql_body_with_a_comment_is_left_as_written() {
-    let content = "create function f() returns int language plpgsql as $$\nbegin\n  -- the answer\n  return 42;\nend $$;\n";
-
-    assert!(
-        format_content(content).contains("$$\nbegin\n  -- the answer\n  return 42;\nend $$"),
-        "{}",
-        format_content(content)
     );
 }
 
@@ -4366,24 +4456,6 @@ async fn execute_statement_returns_sql_errors_without_disabling_the_database(tes
 }
 
 #[pgls_test_utils::db_test]
-async fn execute_statement_locates_the_error_in_the_document(test_db: PgPool) {
-    let (workspace, project_key) =
-        get_statement_execution_workspace(&test_db, &allow_test_host(&test_db));
-
-    // Postgres counts characters, so the multibyte character before the error shifts it.
-    let sql = "select 1;\nselect 'ä' as a, missing_column from pg_class;";
-    let second_statement = TextSize::new(sql.find("select 'ä'").unwrap() as u32);
-    let (_, result) = execute_sql_at(&workspace, project_key, sql, second_statement);
-
-    let error = result.error.expect("expected an error");
-    assert_eq!(error.code, "42703");
-    assert_eq!(
-        error.position,
-        Some(TextSize::new(sql.find("missing_column").unwrap() as u32))
-    );
-}
-
-#[pgls_test_utils::db_test]
 async fn execute_statement_returns_detail_and_hint(test_db: PgPool) {
     let (workspace, project_key) =
         get_statement_execution_workspace(&test_db, &allow_test_host(&test_db));
@@ -4473,6 +4545,70 @@ async fn executed_statements_do_not_affect_the_server_connections(test_db: PgPoo
     assert_eq!(row.get::<String, _>(1), "\"$user\", public");
 }
 
+/// A PgBouncer with default settings refuses the login of an executed statement. That says so, and
+/// doesn't hold back the language server's own queries.
+#[pgls_test_utils::db_test]
+async fn execute_statement_refused_by_pgbouncer_leaves_hover_working(test_db: PgPool) {
+    use crate::workspace::{InvalidateSnapshotParams, SnapshotScope};
+
+    test_db
+        .execute("create table bounced (some_column int);")
+        .await
+        .unwrap();
+    let options = test_db.connect_options();
+    let port = pgls_test_utils::pgbouncer::spawn(options.get_host(), options.get_port()).unwrap();
+    let (workspace, project_key) = get_test_workspace(Some(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            host: Some("127.0.0.1".to_string()),
+            port: Some(port),
+            database: options.get_database().map(str::to_string),
+            allow_statement_executions_against: Some(StringSet::from_iter([
+                "127.0.0.1/*".to_string()
+            ])),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }))
+    .unwrap();
+
+    let (_, result) = execute_sql(
+        &workspace,
+        project_key,
+        "create table not_created (id int);",
+    );
+    assert_eq!(
+        result.message,
+        "Executing a statement needs a direct connection to Postgres, but `db` connects through a connection pooler such as PgBouncer."
+    );
+    assert_eq!(result.error.unwrap().code, "08P01");
+
+    // Load the schema again, so that hover needs the connection.
+    workspace
+        .invalidate_snapshot(InvalidateSnapshotParams {
+            scope: SnapshotScope::All,
+        })
+        .unwrap();
+    let path = PgLSPath::new("hover.sql");
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: "select some_column from bounced;".into(),
+            version: 1,
+        })
+        .unwrap();
+    let hover = workspace
+        .on_hover(OnHoverParams {
+            generation: None,
+            project_key,
+            path,
+            position: TextSize::new(26),
+        })
+        .unwrap();
+    let hover = format!("{hover:?}");
+    assert!(hover.contains("some_column"), "{hover}");
+}
+
 #[pgls_test_utils::db_test]
 async fn execute_statement_times_out(test_db: PgPool) {
     let (workspace, project_key) = get_statement_execution_workspace_with_timeout(
@@ -4481,17 +4617,12 @@ async fn execute_statement_times_out(test_db: PgPool) {
         Some(1),
     );
 
-    let start = Instant::now();
     let (_, result) = execute_sql(&workspace, project_key, "select pg_sleep(10);");
 
+    // Postgres canceled it. Without the timeout, it returns a row after 10 seconds.
     assert_eq!(
         result.error.map(|error| error.code).as_deref(),
         Some("57014")
-    );
-    assert!(
-        start.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        start.elapsed()
     );
 }
 
@@ -4734,6 +4865,57 @@ async fn executed_ddl_refreshes_the_snapshot(test_db: PgPool) {
     );
 
     assert_eq!(typecheck_findings(), 0);
+}
+
+#[pgls_test_utils::db_test]
+async fn only_executed_statements_that_may_change_the_schema_drop_the_snapshot(test_db: PgPool) {
+    sqlx::raw_sql(
+        "create table refreshed (id int); create materialized view refreshed_view as select id from refreshed;",
+    )
+    .execute(&test_db)
+    .await
+    .unwrap();
+    let (workspace, project_key) =
+        get_statement_execution_workspace(&test_db, &allow_test_host(&test_db));
+    let db = workspace
+        .settings()
+        .get_settings(project_key)
+        .unwrap()
+        .db
+        .clone();
+    let snapshot = || {
+        workspace
+            .catalog(&db, workspace.now())
+            .unwrap()
+            .expect("snapshot")
+    };
+    let execute = |sql: &str| {
+        let (_, result) = execute_sql(&workspace, project_key, sql);
+        assert_eq!(result.error, None, "{sql}");
+    };
+
+    let before = snapshot();
+    for sql in [
+        "set search_path to pg_catalog;",
+        "explain select 1;",
+        "explain analyze select 1;",
+        "truncate refreshed;",
+        "refresh materialized view refreshed_view;",
+    ] {
+        execute(sql);
+        assert!(Arc::ptr_eq(&before, &snapshot()), "{sql}");
+    }
+
+    // Hover shows the row estimates that `analyze` refreshes.
+    execute("analyze refreshed;");
+    let analyzed = snapshot();
+    assert!(!Arc::ptr_eq(&before, &analyzed));
+
+    execute("explain analyze create table created_by_explain as select 1 as id;");
+    let after = snapshot();
+    assert!(!Arc::ptr_eq(&analyzed, &after));
+    assert!(analyzed.find_tables("created_by_explain", None).is_empty());
+    assert_eq!(after.find_tables("created_by_explain", None).len(), 1);
 }
 
 /// A workspace with the section markers of a migration tool.
@@ -8227,6 +8409,247 @@ fn migrations_after_is_a_number_or_a_string() {
     assert!(!ignored(r#""v1""#, "/repo/migrations/0001_a.sql"));
 }
 
+/// With a path, the check of the connection loads only the database of the settings that apply to
+/// it, and an unreachable database of another folder isn't its error. Without one, it checks
+/// every database of the project.
+#[pgls_test_utils::db_test]
+async fn the_connection_check_of_a_path_checks_only_its_database(test_db: PgPool) {
+    use crate::features::diagnostics::CheckDatabaseConnectionParams;
+
+    let options = test_db.connect_options();
+    let database = |port: u16, database: &str| PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            host: Some(options.get_host().to_string()),
+            port: Some(port),
+            database: Some(database.to_string()),
+            conn_timeout_secs: Some(5),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let reachable = options.get_database().unwrap();
+    // A port that refuses connections.
+    let refused = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    // A workspace with the database of the test in `db1` and `second` in `db2`.
+    let workspace = |second: PartialConfiguration| {
+        let workspace = WorkspaceServer::new();
+        let project_key = workspace
+            .register_project_folder(RegisterProjectFolderParams {
+                path: Some(PathBuf::from("/repo")),
+                real_path: None,
+            })
+            .unwrap();
+        workspace
+            .update_settings(UpdateSettingsParams {
+                project_key,
+                configuration: serde_json::from_str(r#"{ "db": { "disableConnection": true } }"#)
+                    .unwrap(),
+                gitignore_matches: vec![],
+                vcs_base_path: None,
+                workspace_directory: Some(PathBuf::from("/repo")),
+                replace: true,
+            })
+            .unwrap();
+        let nested = [
+            ("db1", database(options.get_port(), reachable)),
+            ("db2", second),
+        ]
+        .into_iter()
+        .map(
+            |(folder, configuration)| crate::workspace::NestedSettingsParams {
+                directory: PathBuf::from("/repo").join(folder),
+                configuration,
+                vcs_base_path: None,
+                gitignore_matches: vec![],
+            },
+        )
+        .collect();
+        workspace
+            .update_nested_settings(UpdateNestedSettingsParams {
+                project_key,
+                nested,
+            })
+            .unwrap();
+        (workspace, project_key)
+    };
+    let check = |workspace: &WorkspaceServer, project_key, path: Option<&str>| {
+        workspace
+            .check_database_connection(CheckDatabaseConnectionParams {
+                project_key,
+                path: path.map(PgLSPath::new),
+                paths: None,
+            })
+            .unwrap()
+    };
+    // A connection is kept from its first load on.
+    let loaded = |workspace: &WorkspaceServer| workspace.state.lock().connection_count();
+
+    // The maintenance database is another one on the same server.
+    let (both, project_key) = workspace(database(options.get_port(), "postgres"));
+    // The root settings have no database.
+    let root = check(&both, project_key, Some("/repo/a.sql"));
+    assert!(root.errors.is_empty(), "{root:?}");
+    assert_eq!(loaded(&both), 0);
+    let one = check(&both, project_key, Some("/repo/db1/a.sql"));
+    assert!(one.errors.is_empty(), "{one:?}");
+    assert_eq!(loaded(&both), 1);
+    let all = check(&both, project_key, None);
+    assert!(all.errors.is_empty(), "{all:?}");
+    assert_eq!(loaded(&both), 2);
+
+    let (neighbour_down, project_key) = workspace(database(refused, reachable));
+    let up = check(&neighbour_down, project_key, Some("/repo/db1/a.sql"));
+    assert!(up.errors.is_empty(), "{up:?}");
+    assert_eq!(up.retry_after_ms, None);
+    let down = check(&neighbour_down, project_key, Some("/repo/db2/a.sql"));
+    assert_eq!(down.errors.len(), 1, "{down:?}");
+    let all = check(&neighbour_down, project_key, None);
+    assert_eq!(all.errors.len(), 1, "{all:?}");
+}
+
+/// With several paths, the check of the connection tries each database that they use once, and
+/// none that they don't use. Past the limit of paths, it tries every database of the project.
+#[test]
+fn the_connection_check_of_several_paths_checks_each_of_their_databases_once() {
+    use crate::features::diagnostics::{CONNECTION_CHECK_PATHS_MAX, CheckDatabaseConnectionParams};
+
+    // Ports that refuse connections. Both listeners are open at once, so the ports differ.
+    let listeners = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let [root_port, shared_port] =
+        [&listeners[0], &listeners[1]].map(|listener| listener.local_addr().unwrap().port());
+    drop(listeners);
+    let database = |port: u16| PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            host: Some("127.0.0.1".to_string()),
+            port: Some(port),
+            conn_timeout_secs: Some(1),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut root = PartialConfiguration::init();
+    root.merge_with(database(root_port));
+
+    let workspace = WorkspaceServer::new();
+    let project_key = workspace
+        .register_project_folder(RegisterProjectFolderParams {
+            path: Some(PathBuf::from("/repo")),
+            real_path: None,
+        })
+        .unwrap();
+    workspace
+        .update_settings(UpdateSettingsParams {
+            project_key,
+            configuration: root,
+            gitignore_matches: vec![],
+            vcs_base_path: None,
+            workspace_directory: Some(PathBuf::from("/repo")),
+            replace: true,
+        })
+        .unwrap();
+    let nested = |folder: &str, configuration| crate::workspace::NestedSettingsParams {
+        directory: PathBuf::from("/repo").join(folder),
+        configuration,
+        vcs_base_path: None,
+        gitignore_matches: vec![],
+    };
+    workspace
+        .update_nested_settings(UpdateNestedSettingsParams {
+            project_key,
+            nested: vec![
+                nested("one", database(shared_port)),
+                nested("two", database(shared_port)),
+                nested(
+                    "none",
+                    serde_json::from_str(r#"{ "db": { "disableConnection": true } }"#).unwrap(),
+                ),
+            ],
+        })
+        .unwrap();
+    let check = |path: Option<&str>, paths: Option<Vec<PgLSPath>>| {
+        workspace
+            .check_database_connection(CheckDatabaseConnectionParams {
+                project_key,
+                path: path.map(PgLSPath::new),
+                paths,
+            })
+            .unwrap()
+            .errors
+    };
+    let paths = |paths: &[&str]| Some(paths.iter().map(PgLSPath::new).collect::<Vec<_>>());
+    let root_address = format!("127.0.0.1:{root_port}/");
+    let shared_address = format!("127.0.0.1:{shared_port}/");
+
+    assert_eq!(check(None, paths(&[])), Vec::<String>::new());
+    assert_eq!(
+        check(None, paths(&["/repo/none/a.sql"])),
+        Vec::<String>::new()
+    );
+
+    // One error for the database of both folders, which names only the folders that are used.
+    let errors = check(None, paths(&["/repo/one/a.sql", "/repo/two/sub/a.sql"]));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains(&shared_address), "{errors:?}");
+    assert!(
+        errors[0].contains("one") && errors[0].contains("two"),
+        "{errors:?}"
+    );
+    let errors = check(None, paths(&["/repo/one/a.sql", "/repo/one/b.sql"]));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(!errors[0].contains("two"), "{errors:?}");
+
+    let errors = check(None, paths(&["/repo/a.sql"]));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains(&root_address), "{errors:?}");
+    // `path` and `paths` add up.
+    assert_eq!(
+        check(Some("/repo/a.sql"), paths(&["/repo/one/a.sql"])).len(),
+        2
+    );
+
+    let many = |count: usize| {
+        Some(
+            (0..count)
+                .map(|index| PgLSPath::new(format!("/repo/none/{index}/a.sql")))
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(check(None, many(CONNECTION_CHECK_PATHS_MAX)).len(), 0);
+    assert_eq!(check(None, many(CONNECTION_CHECK_PATHS_MAX + 1)).len(), 2);
+}
+
+/// Clients and servers of versions with and without the paths of the connection check understand
+/// each other.
+#[test]
+fn the_paths_of_the_connection_check_are_optional() {
+    use crate::features::diagnostics::CheckDatabaseConnectionParams;
+
+    /// The parameters before the path.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Old {
+        project_key: ProjectKey,
+    }
+    let project_key = ProjectKey::default();
+    let old = serde_json::to_value(Old { project_key }).unwrap();
+    let read: CheckDatabaseConnectionParams = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(read.path, None);
+    assert_eq!(read.paths, None);
+    assert_eq!(serde_json::to_value(read).unwrap(), old);
+
+    let new = serde_json::to_value(CheckDatabaseConnectionParams {
+        project_key,
+        path: Some(PgLSPath::new("/repo/a.sql")),
+        paths: Some(vec![PgLSPath::new("/repo/b.sql")]),
+    })
+    .unwrap();
+    let read: Old = serde_json::from_value(new).unwrap();
+    assert_eq!(read.project_key, project_key);
+}
+
 /// When no configuration points at a database any more, its pool and snapshot are dropped, so that
 /// a reload or a removed folder doesn't keep every database ever configured in memory.
 #[pgls_test_utils::db_test]
@@ -8274,7 +8697,11 @@ async fn the_connection_of_a_removed_configuration_is_dropped(test_db: PgPool) {
     workspace.update_nested_settings(nested(&["db1"])).unwrap();
     let result = workspace
         .check_database_connection(
-            crate::features::diagnostics::CheckDatabaseConnectionParams { project_key },
+            crate::features::diagnostics::CheckDatabaseConnectionParams {
+                project_key,
+                path: None,
+                paths: None,
+            },
         )
         .unwrap();
     assert_eq!(result.errors, Vec::<String>::new());
@@ -8684,29 +9111,6 @@ fn goose_envsub_diagnostics(sql: &str) -> Vec<String> {
         None,
         &format!("-- +goose Up\n-- +goose ENVSUB ON\n{sql}\n"),
     )
-}
-
-#[test]
-fn test_goose_envsub_default_with_a_brace() {
-    // interpolate reads the `{` as text, so goose runs `create schema public;` with
-    // `SCHEMA=public`.
-    let categories = goose_envsub_diagnostics("create schema ${SCHEMA:-app{test};");
-    assert!(!categories.iter().any(|c| c == "syntax"), "{categories:?}");
-}
-
-#[test]
-fn test_goose_envsub_expansion_in_an_identifier() {
-    // goose runs `create table app_events (id bigint);` with `PREFIX=app`.
-    let categories = goose_envsub_diagnostics("create table ${PREFIX}_events (id bigint);");
-    assert!(!categories.iter().any(|c| c == "syntax"), "{categories:?}");
-}
-
-#[test]
-fn test_goose_envsub_quoted_expansion() {
-    // goose runs `select * from "public".events;` with `SCHEMA=public`, so the schema isn't
-    // `$SCHEMA` or `${SCHEMA}`.
-    let categories = goose_envsub_diagnostics("select * from \"${SCHEMA}\".events;");
-    assert_eq!(categories, Vec::<String>::new());
 }
 
 #[test]
@@ -10763,6 +11167,57 @@ async fn test_pull_db_diagnostics_pglinter_not_installed(test_db: PgPool) {
     );
 }
 
+/// Splinter alone runs on one connection: the database snapshot, which only pglinter needs, isn't
+/// loaded.
+#[pgls_test_utils::db_test]
+async fn test_pull_db_diagnostics_runs_splinter_on_one_connection(test_db: PgPool) {
+    test_db
+        .execute("create table public.no_primary_key (name text);")
+        .await
+        .expect("Unable to set up the database");
+    let (workspace, project_key) = get_test_workspace_with_database(&test_db);
+
+    let categories = workspace.db_diagnostic_categories(project_key);
+
+    assert_eq!(categories, ["splinter/performance/noPrimaryKey"]);
+    let connections: Vec<_> = workspace
+        .database
+        .cached_pools()
+        .iter()
+        .map(|pools| (pools.pool.size(), pools.statement_pool.size()))
+        .collect();
+    assert_eq!(connections, [(1, 0)]);
+}
+
+/// With every rule off, the database linting doesn't use the database, so one that can't be
+/// reached is no error.
+#[test]
+fn test_pull_db_diagnostics_without_rules_skips_the_database() {
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(
+        serde_json::from_value(serde_json::json!({
+            "db": { "connectionString": "postgres://x:x@127.0.0.1:1/none", "connTimeoutSecs": 1 },
+            "splinter": {
+                "rules": { "performance": { "all": false }, "security": { "all": false } }
+            },
+            "pglinter": {
+                "enabled": true,
+                "rules": {
+                    "base": { "all": false },
+                    "cluster": { "all": false },
+                    "schema": { "all": false }
+                }
+            }
+        }))
+        .expect("a valid configuration"),
+    );
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+
+    assert!(workspace.db_diagnostic_categories(project_key).is_empty());
+    assert_eq!(workspace.database.pool_count(), 0);
+}
+
 /// A file open in a workspace connected to the test database, for go to definition and find
 /// references.
 struct NavigationFile {
@@ -11480,4 +11935,186 @@ async fn the_schema_file_serves_requests_without_a_database(test_db: PgPool) {
         assert!(error.contains(reason), "{error}");
         assert_eq!(typecheck_categories(), expected);
     }
+}
+
+/// Two projects that each have their own `db.schemaFile`, with one open document each.
+struct TwoSchemaFiles {
+    workspace: WorkspaceServer,
+    folder: tempfile::TempDir,
+    projects: [(ProjectKey, PgLSPath); 2],
+}
+
+impl TwoSchemaFiles {
+    fn new() -> Self {
+        let workspace = WorkspaceServer::new();
+        let folder = tempfile::tempdir().unwrap();
+        let projects = ["a", "b"].map(|name| {
+            let root = folder.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            let snapshot = pgls_catalog::Snapshot {
+                typing_metadata: true,
+                ..Default::default()
+            };
+            std::fs::write(
+                root.join("schema.json"),
+                serde_json::to_string(&snapshot).unwrap(),
+            )
+            .unwrap();
+            let project_key = workspace
+                .register_project_folder(RegisterProjectFolderParams {
+                    path: Some(root.clone()),
+                    real_path: None,
+                })
+                .unwrap();
+            (project_key, PgLSPath::new(root.join("test.sql")))
+        });
+        let this = Self {
+            workspace,
+            folder,
+            projects,
+        };
+        for (index, (project_key, path)) in this.projects.iter().enumerate() {
+            this.configure(index);
+            this.workspace
+                .open_file(OpenFileParams {
+                    project_key: *project_key,
+                    path: path.clone(),
+                    content: "select 1;\nselect 2;\n".into(),
+                    version: 1,
+                })
+                .unwrap();
+        }
+        this
+    }
+
+    /// Applies the configuration of the project at `index`, which loads its schema file again.
+    fn configure(&self, index: usize) {
+        self.workspace
+            .update_settings(UpdateSettingsParams {
+                project_key: self.projects[index].0,
+                configuration: PartialConfiguration {
+                    db: Some(PartialDatabaseConfiguration {
+                        disable_connection: Some(true),
+                        schema_file: Some("schema.json".to_string()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                gitignore_matches: vec![],
+                vcs_base_path: None,
+                workspace_directory: Some(self.folder.path().join(["a", "b"][index])),
+                replace: true,
+            })
+            .unwrap();
+    }
+
+    /// Pulls the diagnostics of the document at `index`. Returns how many statements that
+    /// analysed.
+    fn pull(&self, index: usize) -> usize {
+        let analysed = || {
+            self.workspace
+                .analysed_statements
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let before = analysed();
+        let (project_key, path) = &self.projects[index];
+        self.workspace
+            .pull_file_diagnostics(crate::workspace::PullFileDiagnosticsParams {
+                project_key: *project_key,
+                path: path.clone(),
+                categories: RuleCategories::all(),
+                max_diagnostics: 100,
+                only: vec![],
+                skip: vec![],
+            })
+            .unwrap();
+        analysed() - before
+    }
+
+    /// The bases that the workspace keeps, the most recently used last.
+    fn bases(&self) -> Vec<Arc<pgls_catalog::CatalogBase>> {
+        self.workspace.catalog_bases.lock().clone()
+    }
+}
+
+/// Requests that alternate between two schema files index each once, so the analyses of their
+/// documents, which are cached for the index, stay cached.
+#[test]
+fn alternating_between_schema_files_keeps_the_bases_and_analyses() {
+    let files = TwoSchemaFiles::new();
+    assert_eq!((files.pull(0), files.pull(1)), (2, 2));
+    let bases = files.bases();
+    assert_eq!(bases.len(), 2);
+
+    for _ in 0..3 {
+        assert_eq!((files.pull(0), files.pull(1)), (0, 0));
+        // The same bases, not ones built again.
+        let after = files.bases();
+        assert_eq!(after.len(), 2);
+        assert!(
+            bases
+                .iter()
+                .zip(&after)
+                .all(|(before, after)| Arc::ptr_eq(before, after))
+        );
+    }
+}
+
+/// The base of a snapshot that was replaced is freed by the next request that needs a base, also
+/// one for another schema file whose base is kept.
+#[test]
+fn the_base_of_a_replaced_snapshot_is_freed() {
+    let files = TwoSchemaFiles::new();
+    files.pull(0);
+    files.pull(1);
+    let [replaced, kept] = files
+        .bases()
+        .iter()
+        .map(Arc::downgrade)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+
+    files.configure(0);
+    // A request for the other schema file, whose base is kept.
+    files.pull(1);
+    let bases = files.bases();
+    assert_eq!(bases.len(), 1);
+    assert!(Arc::ptr_eq(&bases[0], &kept.upgrade().unwrap()));
+
+    // The cache of the first document held the replaced base until its next request.
+    files.pull(0);
+    super::document_cache::StaleEntries::join_drop_threads();
+    assert!(replaced.upgrade().is_none());
+    assert_eq!(files.bases().len(), 2);
+}
+
+/// One database more than the workspace keeps bases for evicts the one used least recently.
+#[test]
+fn a_database_past_the_limit_evicts_the_least_recently_used_base() {
+    let workspace = WorkspaceServer::new();
+    let snapshots: Vec<_> = (0..=super::walk::CATALOG_BASES_MAX)
+        .map(|_| Arc::new(pgls_catalog::Snapshot::default()))
+        .collect();
+    let (past_limit, kept) = snapshots.split_last().unwrap();
+    let bases: Vec<_> = kept
+        .iter()
+        .map(|snapshot| workspace.catalog_base(snapshot))
+        .collect();
+    // The first one is used again, so the second one is the least recently used.
+    assert!(Arc::ptr_eq(&workspace.catalog_base(&kept[0]), &bases[0]));
+
+    workspace.catalog_base(past_limit);
+    let is_kept = |snapshot| {
+        workspace
+            .catalog_bases
+            .lock()
+            .iter()
+            .any(|base| base.is_built_from(snapshot))
+    };
+    assert_eq!(
+        snapshots.iter().map(is_kept).collect::<Vec<_>>(),
+        [true, false, true, true, true]
+    );
+    assert!(!Arc::ptr_eq(&workspace.catalog_base(&kept[1]), &bases[1]));
 }

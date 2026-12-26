@@ -7,6 +7,8 @@ mod columns;
 mod extensions;
 mod functions;
 mod indexes;
+#[cfg(feature = "db")]
+mod load;
 mod operators;
 mod policies;
 mod roles;
@@ -26,6 +28,8 @@ pub use columns::*;
 pub use extensions::Extension;
 pub use functions::{ArgumentMode, Behavior, Function, FunctionArg, FunctionArgs, ProcKind};
 pub use indexes::Index;
+#[cfg(feature = "db")]
+pub use load::LOAD_CONNECTIONS_MAX;
 pub use operators::PostgresOperator;
 pub use policies::{Policy, PolicyCommand};
 pub use roles::*;
@@ -38,7 +42,7 @@ pub use versions::Version;
 
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "db")]
-use sqlx::postgres::PgPool;
+use sqlx::{PgConnection, PgPool};
 
 /// The objects of the connected database, loaded from the database or from JSON.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -68,66 +72,11 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// How many queries [`Snapshot::load`] runs at once.
-    #[cfg(feature = "db")]
-    pub const QUERIES: u32 = 14;
-
+    /// Loads the snapshot over at most [`LOAD_CONNECTIONS_MAX`] connections of `pool` and leaves
+    /// one of them open.
     #[cfg(feature = "db")]
     pub async fn load(pool: &PgPool) -> Result<Snapshot, sqlx::Error> {
-        let (
-            schemas,
-            tables,
-            functions,
-            types,
-            versions,
-            columns,
-            policies,
-            triggers,
-            roles,
-            extensions,
-            indexes,
-            sequences,
-            casts,
-            operators,
-        ) = futures_util::try_join!(
-            Schema::load(pool),
-            Table::load(pool),
-            Function::load(pool),
-            PostgresType::load(pool),
-            Version::load(pool),
-            Column::load(pool),
-            Policy::load(pool),
-            Trigger::load(pool),
-            Role::load(pool),
-            Extension::load(pool),
-            Index::load(pool),
-            Sequence::load(pool),
-            PostgresCast::load(pool),
-            PostgresOperator::load(pool),
-        )?;
-
-        let version = versions
-            .into_iter()
-            .next()
-            .ok_or(sqlx::Error::RowNotFound)?;
-
-        Ok(Snapshot {
-            schemas,
-            tables,
-            functions,
-            types,
-            version,
-            columns,
-            policies,
-            triggers,
-            roles,
-            extensions,
-            indexes,
-            sequences,
-            casts,
-            operators,
-            typing_metadata: true,
-        })
+        load::load(pool).await
     }
 
     /// Reads a snapshot that `postgres-language-server schema-export` wrote. A snapshot without
@@ -224,7 +173,7 @@ impl Snapshot {
 pub(crate) trait SnapshotItem {
     type Item;
 
-    async fn load(pool: &PgPool) -> Result<Vec<Self::Item>, sqlx::Error>;
+    async fn load(connection: &mut PgConnection) -> Result<Vec<Self::Item>, sqlx::Error>;
 }
 
 #[cfg(all(test, feature = "db"))]
@@ -239,13 +188,6 @@ mod tests {
     use crate::lookup::Lookup;
     use crate::typing::TypeId;
     use std::sync::Arc;
-
-    #[pgls_test_utils::db_test]
-    async fn it_loads(test_db: PgPool) {
-        Snapshot::load(&test_db)
-            .await
-            .expect("Failed to load snapshot");
-    }
 
     #[pgls_test_utils::db_test]
     async fn typing_snapshot_has_catalog_metadata(test_db: PgPool) {
@@ -331,6 +273,66 @@ mod tests {
             .collect();
 
         assert_eq!(set.len(), cache.columns.len());
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn it_loads_comments(test_db: PgPool) {
+        // OIDs are only unique within a catalog. The comments on `pg_proc` stand for functions that
+        // have the OID of a table or type: they must neither win over its comment nor become it.
+        let setup = r#"
+            create type public.commented_type as enum ('a');
+            create type public.plain_type as enum ('a');
+            create table public.commented_table (commented_column int, plain_column int);
+            create table public.plain_table (plain_column int);
+
+            comment on type public.commented_type is 'a type';
+            comment on table public.commented_table is 'a table';
+            comment on column public.commented_table.commented_column is 'a column';
+
+            insert into pg_catalog.pg_description (objoid, classoid, objsubid, description)
+            select oid, 'pg_catalog.pg_proc'::regclass, 0, 'a function'
+            from (values
+                ('public.commented_type'::regtype::oid),
+                ('public.plain_type'::regtype::oid),
+                ('public.commented_table'::regclass::oid),
+                ('public.plain_table'::regclass::oid)
+            ) as colliding (oid);
+        "#;
+
+        test_db.execute(setup).await.unwrap();
+
+        let snapshot = Snapshot::load(&test_db)
+            .await
+            .expect("Failed to load snapshot");
+
+        let table_comment = |name: &str| {
+            let table = snapshot.tables.iter().find(|t| t.name == name).unwrap();
+            table.comment.as_deref()
+        };
+        assert_eq!(table_comment("commented_table"), Some("a table"));
+        assert_eq!(table_comment("plain_table"), None);
+
+        let type_comment = |name: &str| {
+            let ty = snapshot.types.iter().find(|t| t.name == name).unwrap();
+            ty.comment.as_deref()
+        };
+        assert_eq!(type_comment("commented_type"), Some("a type"));
+        assert_eq!(type_comment("plain_type"), None);
+
+        let column_comment = |table: &str, name: &str| {
+            let column = snapshot
+                .columns
+                .iter()
+                .find(|c| c.table_name == table && c.name == name)
+                .unwrap();
+            column.comment.as_deref()
+        };
+        assert_eq!(
+            column_comment("commented_table", "commented_column"),
+            Some("a column")
+        );
+        assert_eq!(column_comment("commented_table", "plain_column"), None);
+        assert_eq!(column_comment("plain_table", "plain_column"), None);
     }
 
     #[pgls_test_utils::db_test]

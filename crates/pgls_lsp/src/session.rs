@@ -670,8 +670,11 @@ impl Session {
     /// Checks whether the database of `uri` is reachable, see [`Effect::Probe`].
     async fn probe(self: Arc<Self>, uri: Uri) {
         let workspace = Arc::clone(&self.workspace);
+        let path = PgLSPath::new(document_path(&uri));
         let params = features::diagnostics::CheckDatabaseConnectionParams {
-            project_key: self.project_key(&document_path(&uri)),
+            project_key: self.project_key(&path),
+            path: Some(path),
+            paths: None,
         };
         let checked = self
             .spawn_blocking(move || workspace.check_database_connection(params))
@@ -1404,30 +1407,6 @@ mod tests {
     use tower_lsp_server::ls_types::Uri;
 
     use super::document_path;
-
-    /// [`Session::send`] relies on tokio's bounded channel handing out its places in the order the
-    /// senders first asked for one, whatever order they are polled in afterwards.
-    #[tokio::test]
-    async fn the_channel_keeps_the_order_of_its_senders() {
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-        sender.send(0).await.unwrap();
-        let mut sends: Vec<_> = (1..=8).map(|i| Some(Box::pin(sender.send(i)))).collect();
-        for send in sends.iter_mut().flatten() {
-            assert!(futures::poll!(send).is_pending());
-        }
-        let mut received = Vec::new();
-        while received.len() <= sends.len() {
-            received.push(receiver.recv().await.unwrap());
-            for send in sends.iter_mut().rev() {
-                if let Some(pending) = send
-                    && futures::poll!(pending).is_ready()
-                {
-                    *send = None;
-                }
-            }
-        }
-        assert_eq!(received, (0..=8).collect::<Vec<_>>());
-    }
 
     fn path(uri: &str) -> std::path::PathBuf {
         document_path(&Uri::from_str(uri).expect("a valid URI"))

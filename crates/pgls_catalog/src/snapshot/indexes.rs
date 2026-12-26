@@ -1,5 +1,5 @@
 #[cfg(feature = "db")]
-use sqlx::PgPool;
+use sqlx::PgConnection;
 
 #[cfg(feature = "db")]
 use super::SnapshotItem;
@@ -25,9 +25,9 @@ pub struct Index {
 impl SnapshotItem for Index {
     type Item = Index;
 
-    async fn load(pool: &PgPool) -> Result<Vec<Index>, sqlx::Error> {
+    async fn load(connection: &mut PgConnection) -> Result<Vec<Index>, sqlx::Error> {
         sqlx::query_file_as!(Index, "src/snapshot/queries/indexes.sql")
-            .fetch_all(pool)
+            .fetch_all(connection)
             .await
     }
 }

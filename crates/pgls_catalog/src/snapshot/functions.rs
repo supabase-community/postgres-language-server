@@ -2,7 +2,7 @@ use pgls_query::protobuf::{CreateFunctionStmt, DefElem, Node};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 #[cfg(feature = "db")]
-use sqlx::PgPool;
+use sqlx::PgConnection;
 
 #[cfg(feature = "db")]
 use super::SnapshotItem;
@@ -158,18 +158,32 @@ pub struct FunctionArgs {
     pub args: Vec<FunctionArg>,
 }
 
+/// An argument as `functions.sql` sends it: mode, name, type ID and whether it has a default.
+/// The order must be that of `jsonb_build_array` in the query. Swapping mode and name would not
+/// fail: a mode we don't know is allowed.
+type ArgRow = (Code<ArgumentMode>, String, i64, Option<bool>);
+
 impl From<Option<JsonValue>> for FunctionArgs {
     // `functions.sql` builds the array, so it has this shape. Should it ever not, the function
     // has no arguments rather than the server panicking.
     fn from(s: Option<JsonValue>) -> Self {
-        let args = s
-            .map(serde_json::from_value::<Vec<FunctionArg>>)
+        let rows = s
+            .map(serde_json::from_value::<Vec<ArgRow>>)
             .transpose()
             .unwrap_or_else(|error| {
                 tracing::error!("Unexpected function arguments in the snapshot: {error}");
                 None
             })
             .unwrap_or_default();
+        let args = rows
+            .into_iter()
+            .map(|(mode, name, type_id, has_default)| FunctionArg {
+                mode,
+                name,
+                type_id,
+                has_default,
+            })
+            .collect();
         FunctionArgs { args }
     }
 }
@@ -198,9 +212,6 @@ pub struct Function {
     pub language: String,
 
     pub kind: ProcKind,
-
-    /// The body of the function – the `declare [..] begin [..] end [..]` block.` Not set for internal functions.
-    pub body: Option<String>,
 
     /// The full definition of the function. Includes the full `CREATE OR REPLACE...` shenanigans. Not set for internal functions.
     pub definition: Option<String>,
@@ -250,18 +261,20 @@ impl Function {
 impl SnapshotItem for Function {
     type Item = Function;
 
-    async fn load(pool: &PgPool) -> Result<Vec<Function>, sqlx::Error> {
+    async fn load(connection: &mut PgConnection) -> Result<Vec<Function>, sqlx::Error> {
         sqlx::query_file_as!(Function, "src/snapshot/queries/functions.sql")
-            .fetch_all(pool)
+            .fetch_all(connection)
             .await
     }
 }
 
 #[cfg(all(test, feature = "db"))]
 mod tests {
+    use sqlx::postgres::PgPoolOptions;
     use sqlx::{Executor, PgPool};
 
-    use crate::snapshot::{Behavior, Snapshot, functions::ProcKind};
+    use super::{ArgumentMode, Function, FunctionArgs};
+    use crate::snapshot::{Behavior, Snapshot, SnapshotItem, functions::ProcKind};
 
     #[pgls_test_utils::db_test]
     async fn loads(pool: PgPool) {
@@ -365,5 +378,264 @@ mod tests {
         assert_eq!(state_fn.args.args.len(), 3);
         let arg_names: Vec<_> = state_fn.args.args.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(arg_names, &["state", "value", "separator"]);
+    }
+
+    /// A cost over `jit_above_cost`, 100,000 by default, makes Postgres compile the query on
+    /// every load, which takes longer than running it.
+    #[pgls_test_utils::db_test]
+    async fn estimated_cost_stays_far_below_the_jit_threshold(pool: PgPool) {
+        const TOTAL_COST_MAX: f64 = 20_000.0;
+
+        let plan: serde_json::Value = sqlx::query_scalar(concat!(
+            "explain (format json) ",
+            include_str!("queries/functions.sql")
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let cost = plan
+            .pointer("/0/Plan/Total Cost")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap();
+        assert!(cost < TOTAL_COST_MAX, "estimated cost is {cost}");
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn arguments_keep_their_order_without_hash_aggregates(pool: PgPool) {
+        pool.execute(
+            "create function outbetween(
+               a int, out o int, b int default 1, inout p int default 2, c int default 3
+             ) language sql as 'select 1, 2';",
+        )
+        .await
+        .unwrap();
+
+        let options = pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .options([("enable_hashagg", "off")]);
+        let sorting_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let functions = Function::load(&mut sorting_pool.acquire().await.unwrap())
+            .await
+            .unwrap();
+        sorting_pool.close().await;
+
+        let function = functions.iter().find(|f| f.name == "outbetween").unwrap();
+        let names: Vec<_> = function.args.args.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["a", "o", "b", "p", "c"]);
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn arguments_have_all_fields(pool: PgPool) {
+        use ArgumentMode::{In, InOut, Out, Table, Variadic};
+        const INT4: i64 = 23;
+        const TEXT: i64 = 25;
+        const INT4_ARRAY: i64 = 1007;
+
+        pool.execute(
+            r#"
+            create function all_in(a int, b text default 'x') returns int
+              language sql as 'select 1';
+            create function unnamed(int, text default 'x') returns int
+              language sql as 'select 1';
+            create function partly_named(int, b text) returns int
+              language sql as 'select 1';
+            create function with_outputs(a int, inout b text, out c int)
+              language sql as $$ select 'x', 1 $$;
+            create function with_variadic(a text, variadic rest int[]) returns int
+              language sql as 'select 1';
+            create function with_table(a int default 1) returns table (b text, c int)
+              language sql as $$ select 'x', 1 $$;
+            create function odd_names("in" int, "a ""b"", 'c' [d] {e} \ ü" text) returns int
+              language sql as 'select 1';
+            create function without_arguments() returns int language sql as 'select 1';
+            "#,
+        )
+        .await
+        .unwrap();
+
+        let functions = Function::load(&mut pool.acquire().await.unwrap())
+            .await
+            .unwrap();
+        let arguments = |name: &str| -> Vec<_> {
+            let function = functions.iter().find(|f| f.name == name).unwrap();
+            function
+                .args
+                .args
+                .iter()
+                .map(|a| {
+                    (
+                        a.mode.get().unwrap(),
+                        a.name.as_str(),
+                        a.type_id,
+                        a.has_default,
+                    )
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            arguments("all_in"),
+            [(In, "a", INT4, Some(false)), (In, "b", TEXT, Some(true))]
+        );
+        assert_eq!(
+            arguments("unnamed"),
+            [(In, "", INT4, Some(false)), (In, "", TEXT, Some(true))]
+        );
+        assert_eq!(
+            arguments("partly_named"),
+            [(In, "", INT4, Some(false)), (In, "b", TEXT, Some(false))]
+        );
+        // `pg_proc` counts only the input arguments, so those after them have no `has_default`.
+        assert_eq!(
+            arguments("with_outputs"),
+            [
+                (In, "a", INT4, Some(false)),
+                (InOut, "b", TEXT, Some(false)),
+                (Out, "c", INT4, None)
+            ]
+        );
+        assert_eq!(
+            arguments("with_variadic"),
+            [
+                (In, "a", TEXT, Some(false)),
+                (Variadic, "rest", INT4_ARRAY, Some(false))
+            ]
+        );
+        assert_eq!(
+            arguments("with_table"),
+            [
+                (In, "a", INT4, Some(true)),
+                (Table, "b", TEXT, None),
+                (Table, "c", INT4, None)
+            ]
+        );
+        assert_eq!(
+            arguments("odd_names"),
+            [
+                (In, "in", INT4, Some(false)),
+                (In, r#"a "b", 'c' [d] {e} \ ü"#, TEXT, Some(false))
+            ]
+        );
+        assert_eq!(arguments("without_arguments"), []);
+
+        // No argument of a built-in function has a mode we don't know either.
+        assert!(
+            functions
+                .iter()
+                .flat_map(|f| &f.args.args)
+                .all(|a| a.mode.get().is_some())
+        );
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn exported_arguments_are_objects(pool: PgPool) {
+        pool.execute(
+            "create function exported(a int, out b text) language sql as $$ select 'x' $$;",
+        )
+        .await
+        .unwrap();
+
+        let snapshot = Snapshot::load(&pool).await.unwrap();
+        let function = snapshot
+            .functions
+            .iter()
+            .find(|f| f.name == "exported")
+            .unwrap();
+
+        assert_eq!(
+            serde_json::to_value(function).unwrap()["args"],
+            serde_json::json!({
+                "args": [
+                    { "mode": "in", "name": "a", "type_id": 23, "has_default": false },
+                    { "mode": "out", "name": "b", "type_id": 25, "has_default": null },
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn arguments_of_another_shape_are_dropped() {
+        for value in [
+            serde_json::json!([["in", "a", 23]]),
+            serde_json::json!([["in", "a", 23, false, 1]]),
+            serde_json::json!([{ "mode": "in", "name": "a", "type_id": 23, "has_default": false }]),
+        ] {
+            assert!(FunctionArgs::from(Some(value)).args.is_empty());
+        }
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn definition_contains_the_code(pool: PgPool) {
+        pool.execute(
+            r#"
+            create function in_plpgsql() returns int language plpgsql as $$
+            begin
+              return 41 + 1;
+            end;
+            $$;
+
+            create function in_begin_atomic(a int) returns int language sql
+            begin atomic
+              select a + 42;
+            end;
+
+            create function in_c(internal) returns internal language c
+            as '$libdir/plpgsql', 'plpgsql_call_handler';
+
+            create aggregate an_aggregate(int) (sfunc = int4pl, stype = int);
+            "#,
+        )
+        .await
+        .unwrap();
+
+        let functions = Function::load(&mut pool.acquire().await.unwrap())
+            .await
+            .unwrap();
+        let definition = |name: &str| {
+            let function = functions.iter().find(|f| f.name == name).unwrap();
+            function.definition.as_deref()
+        };
+
+        let plpgsql = definition("in_plpgsql").unwrap();
+        assert!(plpgsql.contains("return 41 + 1;"), "{plpgsql}");
+        let begin_atomic = definition("in_begin_atomic").unwrap();
+        assert!(begin_atomic.contains("BEGIN ATOMIC"), "{begin_atomic}");
+        assert!(begin_atomic.contains("(a + 42)"), "{begin_atomic}");
+        let c = definition("in_c").unwrap();
+        assert!(
+            c.contains("AS '$libdir/plpgsql', $function$plpgsql_call_handler$function$"),
+            "{c}"
+        );
+        assert_eq!(definition("an_aggregate"), None);
+    }
+
+    #[test]
+    fn loads_a_schema_json_with_the_body() {
+        let mut function = serde_json::to_value(Function {
+            name: "greet".into(),
+            definition: Some("create function greet() ...".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        function["body"] = "select 1".into();
+        let mut json = serde_json::to_value(Snapshot::default()).unwrap();
+        json["typing_metadata"] = true.into();
+        json["functions"] = serde_json::json!([function]);
+
+        let snapshot = Snapshot::from_json(&json.to_string()).expect("Failed to load the JSON");
+
+        assert_eq!(snapshot.functions.len(), 1);
+        assert_eq!(snapshot.functions[0].name, "greet");
+        assert_eq!(
+            snapshot.functions[0].definition.as_deref(),
+            Some("create function greet() ...")
+        );
     }
 }

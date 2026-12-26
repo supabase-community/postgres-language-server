@@ -22,6 +22,12 @@ use super::{
 };
 use crate::settings::Settings;
 
+/// How many indexed snapshots the workspace keeps, for as many databases and schema files that
+/// requests alternate between. Few workspaces should have more, and each base copies the names of
+/// its snapshot, so its memory grows with the schema. With more in rotation, each request builds
+/// its base again.
+pub(super) const CATALOG_BASES_MAX: usize = 4;
+
 /// What an editor request on a document walks with.
 pub(super) struct EditorRequest<'a> {
     /// The path of the document, to check whether it changed while the request runs.
@@ -91,7 +97,20 @@ impl WorkspaceServer {
         }
     }
 
-    /// The indexed database snapshot, built once per snapshot.
+    /// The indexed database snapshot, built once per snapshot while it is one of the
+    /// [`CATALOG_BASES_MAX`] used last. The caches of a document are only valid for the base they
+    /// were computed with, see [`CacheKey`], so building it again discards them too.
+    ///
+    /// Every call drops the bases whose snapshot nobody else holds: the settings and the
+    /// connections replaced it, so no request can ask for it again. Whoever could ask holds the
+    /// `Arc` itself, and a base holds it once, however many documents share the base. A document
+    /// that keeps the snapshot in its [`WalkCache`] keeps the base in its [`CacheKey`] as well, so
+    /// the base stays here no longer than it would there, plus the time until the next call.
+    ///
+    /// Cost: O([`CATALOG_BASES_MAX`]) if the base is kept. Otherwise building it, O(objects in the
+    /// snapshot): about 25 ms for 5,211 tables and 4 ms for 511 (release build). It is built under
+    /// the lock, so that concurrent requests for a snapshot wait for one build; requests for
+    /// another snapshot wait for it too. The size of the document doesn't matter.
     pub(super) fn catalog_base(&self, snapshot: &Arc<Snapshot>) -> Arc<CatalogBase> {
         #[cfg(all(feature = "db", feature = "testing"))]
         if let Some(base) = self
@@ -102,12 +121,23 @@ impl WorkspaceServer {
         {
             return base;
         }
-        let mut cached = self.catalog_base.lock();
-        if let Some(base) = cached.as_ref().filter(|base| base.is_built_from(snapshot)) {
-            return Arc::clone(base);
-        }
-        let base = Arc::new(CatalogBase::new(Arc::clone(snapshot)));
-        *cached = Some(Arc::clone(&base));
+        let mut bases = self.catalog_bases.lock();
+        bases.retain(|base| Arc::strong_count(base.snapshot()) > 1);
+        let base = match bases.iter().position(|base| base.is_built_from(snapshot)) {
+            Some(index) => bases.remove(index),
+            None => {
+                if bases.len() >= CATALOG_BASES_MAX {
+                    tracing::debug!(
+                        "Dropped the least recently used catalog: more than {CATALOG_BASES_MAX} are in use"
+                    );
+                    bases.remove(0);
+                }
+                Arc::new(CatalogBase::new(Arc::clone(snapshot)))
+            }
+        };
+        // Most recently used last.
+        bases.push(Arc::clone(&base));
+        debug_assert!(bases.len() <= CATALOG_BASES_MAX);
         base
     }
 

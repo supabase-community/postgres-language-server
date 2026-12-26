@@ -27,7 +27,8 @@ Configure database connection details in your `postgres-language-server.jsonc` f
     "password": "your_password",
     // Database name to connect to (default: "postgres")
     "database": "your_database_name",
-    // Connection timeout in seconds (default: 10)
+    // Connection timeout in seconds (default: 10). A refused connection, e.g. because the
+    // database isn't running, fails without waiting
     "connTimeoutSecs": 10,
     // Glob patterns matched against `host:port/database`; code actions may execute
     // statements only when one of them matches (default: [], never)
@@ -47,6 +48,17 @@ To pass more Postgres settings, such as `sslmode`, `options` or `application_nam
   }
 }
 ```
+
+## Connection poolers
+
+The language server and the CLI work through [PgBouncer](https://www.pgbouncer.org) with its default settings:
+
+- Session mode (`pool_mode = session`) works.
+- Transaction mode needs support for prepared statements: `max_prepared_statements` above 0, which is the default since PgBouncer 1.24. PgBouncer 1.21 to 1.23 support it, but it is off by default there.
+- Executing statements needs a direct connection to Postgres, in either mode. PgBouncer refuses the connection for it by default, and the editor shows a message that says so.
+- PgBouncer refuses most settings in the `options` of a connection string by default.
+
+Don't execute statements through a pooler in transaction mode that accepts or ignores the startup parameter `extra_float_digits`, e.g. a PgBouncer with `ignore_startup_parameters = extra_float_digits`. The language server can't tell that it is connected to one. The statement timeout, the statement and the session reset can then run on different server connections, so the queries of other clients can get the timeout or be cancelled.
 
 ## Supabase projects
 
@@ -69,7 +81,11 @@ If no entry matches, the connection uses the default password `postgres`, except
 
 ## Connection failures
 
-When a database is configured (`host` or `connectionString`, or `PGHOST` or `DATABASE_URL` in the environment), `postgres-language-server check` treats a failed connection or login as an error: it reports a `database/connection` diagnostic, still runs the checks that do not need the database, and exits with a non-zero code. This way a CI run cannot pass with the database-backed checks silently skipped.
+When a database is configured (`host` or `connectionString`, or `PGHOST` or `DATABASE_URL` in the environment), `postgres-language-server check` treats a failed connection or login as an error: it reports a `database/connection` diagnostic, still runs the checks that do not need the database, and exits with a non-zero code. This way a CI run cannot pass with the database-backed checks of a file silently skipped.
+
+`check` only connects to the databases that the checked files use. If every checked file is in a folder whose [nested configuration file](../configuration.md#nested-configurations-monorepos) sets another database, the database of the root configuration isn't tested, and `check` succeeds even if it is unreachable or its `connectionString` is invalid. With `--stdin-file-path`, the path decides which database is used. Folders with the same connection settings share one test.
+
+If there is no SQL file to check, `check` tests the databases of the root configuration and of every nested configuration file that applies to its paths. With `--staged` or `--changed` and no paths, it doesn't connect at all then.
 
 To check without a database, disable the connection with `--disable-db` or `"disableConnection": true` (see [Disabling Database Features](#disabling-database-features)).
 
