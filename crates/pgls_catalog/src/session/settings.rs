@@ -1,5 +1,5 @@
 //! The settings that affect name resolution and validation: `search_path`, `role`, and
-//! `check_function_bodies`.
+//! `check_function_bodies`, and whether the timeouts that the safety rules ask for are set.
 
 use pgls_query::{
     Node, NodeEnum,
@@ -28,8 +28,39 @@ pub(super) struct Settings {
     transaction_function_bodies_unchecked: Option<bool>,
     /// `function_bodies_unchecked` to restore when the transaction ends after `SET LOCAL`.
     local_function_bodies_unchecked: Option<bool>,
+    timeouts: Timeouts,
+    /// `timeouts` at the start of the outermost explicit transaction.
+    transaction_timeouts: Option<Timeouts>,
     /// The settings at each `SAVEPOINT` of the transaction, oldest first.
     savepoints: Vec<Savepoint>,
+}
+
+/// Which timeouts are set.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct TimeoutsSet {
+    pub(super) lock: bool,
+    pub(super) statement: bool,
+    pub(super) idle_in_transaction: bool,
+}
+
+impl TimeoutsSet {
+    /// Changes the timeout that `setting` names, if it is one.
+    fn set(&mut self, setting: &str, is_set: bool) {
+        if setting.eq_ignore_ascii_case("lock_timeout") {
+            self.lock = is_set;
+        } else if setting.eq_ignore_ascii_case("statement_timeout") {
+            self.statement = is_set;
+        } else if setting.eq_ignore_ascii_case("idle_in_transaction_session_timeout") {
+            self.idle_in_transaction = is_set;
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Timeouts {
+    current: TimeoutsSet,
+    /// Those that stay set when the transaction commits, so without `SET LOCAL`.
+    session: TimeoutsSet,
 }
 
 /// The settings at a `SAVEPOINT`, which `ROLLBACK TO` restores.
@@ -42,6 +73,7 @@ struct Savepoint {
     local_search_path: Option<Vec<String>>,
     local_role: Option<Option<String>>,
     local_function_bodies_unchecked: Option<bool>,
+    timeouts: Timeouts,
 }
 
 impl Settings {
@@ -65,11 +97,16 @@ impl Settings {
         !self.function_bodies_unchecked
     }
 
+    pub(super) fn timeouts_set(&self) -> TimeoutsSet {
+        self.timeouts.current
+    }
+
     /// Remembers the settings at the start of the outermost transaction.
     pub(super) fn begin(&mut self) {
         self.transaction_search_path = Some(self.search_path.clone());
         self.transaction_role = Some(self.role.clone());
         self.transaction_function_bodies_unchecked = Some(self.function_bodies_unchecked);
+        self.transaction_timeouts = Some(self.timeouts);
     }
 
     /// Keeps the settings of the transaction, except those set with `SET LOCAL`.
@@ -83,6 +120,8 @@ impl Settings {
         if let Some(unchecked) = self.local_function_bodies_unchecked.take() {
             self.function_bodies_unchecked = unchecked;
         }
+        self.timeouts.current = self.timeouts.session;
+        self.transaction_timeouts = None;
         self.transaction_search_path = None;
         self.transaction_role = None;
         self.transaction_function_bodies_unchecked = None;
@@ -99,6 +138,9 @@ impl Settings {
         }
         if let Some(unchecked) = self.transaction_function_bodies_unchecked.take() {
             self.function_bodies_unchecked = unchecked;
+        }
+        if let Some(timeouts) = self.transaction_timeouts.take() {
+            self.timeouts = timeouts;
         }
         self.local_search_path = None;
         self.local_role = None;
@@ -120,6 +162,7 @@ impl Settings {
             local_search_path: self.local_search_path.clone(),
             local_role: self.local_role.clone(),
             local_function_bodies_unchecked: self.local_function_bodies_unchecked,
+            timeouts: self.timeouts,
         });
     }
 
@@ -145,6 +188,7 @@ impl Settings {
         self.local_search_path = savepoint.local_search_path.clone();
         self.local_role = savepoint.local_role.clone();
         self.local_function_bodies_unchecked = savepoint.local_function_bodies_unchecked;
+        self.timeouts = savepoint.timeouts;
     }
 
     /// The latest savepoint with the name, which Postgres picks when names repeat.
@@ -160,6 +204,7 @@ impl Settings {
             self.search_path = self.initial_search_path.clone();
             self.role = None;
             self.function_bodies_unchecked = false;
+            self.timeouts = Timeouts::default();
             return;
         }
         let resets = matches!(
@@ -216,6 +261,12 @@ impl Settings {
                 .and_then(boolean_value)
             {
                 self.function_bodies_unchecked = !enabled;
+            }
+        } else {
+            let sets = !resets && kind != VariableSetKind::Undefined;
+            self.timeouts.current.set(&stmt.name, sets);
+            if !stmt.is_local {
+                self.timeouts.session.set(&stmt.name, sets);
             }
         }
     }
