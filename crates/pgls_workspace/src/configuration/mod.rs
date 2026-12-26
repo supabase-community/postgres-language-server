@@ -8,6 +8,7 @@ pub use project::{
 };
 
 use std::{
+    collections::VecDeque,
     ffi::OsStr,
     io::ErrorKind,
     ops::Deref,
@@ -25,7 +26,7 @@ use pgls_console::markup;
 use pgls_env::{PGLS_WEBSITE, VERSION};
 use pgls_fs::{
     AutoSearchResult, ConfigName, FileSystem, FindFiles, OpenOptions, SKIPPED_DIRECTORIES,
-    SkipDirectory, normalize_path,
+    SkipDirectory, normalize_path, path_through_folder,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -183,7 +184,14 @@ pub enum IncompleteSearch {
     NotAProjectFolder(PathBuf),
     /// The search stopped at the depth or entry limit of [FindFiles].
     LimitReached(PathBuf),
+    /// The search stopped at [LINKED_FOLDERS_MAX].
+    TooManyLinks(PathBuf),
 }
+
+/// The most paths that the search for configuration files looks at because symbolic links in the
+/// folders to check lead there. Each folder is searched once, so this is more than the projects
+/// that share folders through links have.
+const LINKED_FOLDERS_MAX: usize = 10_000;
 
 impl std::fmt::Display for IncompleteSearch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -202,6 +210,13 @@ impl std::fmt::Display for IncompleteSearch {
                 folder.display(),
                 FindFiles::DEFAULT_MAX_ENTRIES,
                 FindFiles::DEFAULT_MAX_DEPTH
+            ),
+            Self::TooManyLinks(folder) => write!(
+                f,
+                "Stopped looking for configuration files behind the symbolic links below {} after \
+                 {LINKED_FOLDERS_MAX} links, so some may not be used. Ignore the folders of links \
+                 that hold no SQL files in `files.ignore`.",
+                folder.display()
             ),
         }
     }
@@ -306,6 +321,17 @@ pub fn apply_nested_configurations(
     })
 }
 
+/// Where [find_nested_configurations] looks for the configuration files of a path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LookUp {
+    /// In the path to check, and above it.
+    Path,
+    /// In the target of a link, unless a folder above it was searched already, and above it.
+    Target,
+    /// Only above the path, which is a link.
+    Above,
+}
+
 /// The folders with a configuration file that [NestedConfigurationSearch] asks for, without
 /// loading them, and whether the search looked at every folder.
 pub fn find_nested_configurations(
@@ -323,15 +349,26 @@ pub fn find_nested_configurations(
         Arc::new(move |directory: &Path| root_files.is_ignored(directory)) as SkipDirectory
     });
     let mut incomplete = None;
-    let mut find = |folder: &Path| -> Vec<PathBuf> {
+    let mut links_left_out = false;
+    let has_configuration = |directory: &Path| {
+        file_names
+            .iter()
+            .any(|file_name| fs.path_is_file(&directory.join(file_name)))
+    };
+    let mut find = |folder: &Path| -> (Vec<PathBuf>, Vec<PathBuf>) {
         if is_not_a_project_folder(fs, folder) {
             incomplete.get_or_insert(IncompleteSearch::NotAProjectFolder(folder.to_path_buf()));
-            return Vec::new();
+            return Default::default();
         }
+        // The root settings don't apply below another configuration file.
+        let is_nested = folder
+            .ancestors()
+            .take_while(|directory| *directory != root && directory.starts_with(root))
+            .any(has_configuration);
         let found = fs.find_files(
             folder,
             &FindFiles {
-                skip_directory: skip_directory.clone(),
+                skip_directory: skip_directory.clone().filter(|_| !is_nested),
                 vcs_ignore_files,
                 ..FindFiles::new(&file_names)
             },
@@ -339,28 +376,84 @@ pub fn find_nested_configurations(
         if found.truncated {
             incomplete.get_or_insert(IncompleteSearch::LimitReached(folder.to_path_buf()));
         }
-        found
+        let directories = found
             .files
             .into_iter()
             .filter_map(|file_path| file_path.parent().map(PathBuf::from))
-            .collect()
+            .collect();
+        (directories, found.links)
     };
 
     let Some(paths) = paths else {
-        let directories = find(root);
+        let (directories, _) = find(root);
         return (directories, incomplete);
     };
 
+    // The traversal reports a file by its path below the root, also when it reaches it through a
+    // symbolic link, so its configuration files are looked up there.
+    let real_root = fs.canonicalize(root).ok();
+    let below_root = |real: &Path| Some(root.join(real.strip_prefix(real_root.as_deref()?).ok()?));
+    let mut queue: VecDeque<(PathBuf, LookUp)> = VecDeque::new();
+    for path in paths {
+        let path = root.join(path);
+        let path = real_root
+            .as_deref()
+            .and_then(|real_root| {
+                path_through_folder(&path, root, real_root, |path| fs.canonicalize(path).ok())
+            })
+            .unwrap_or(path);
+        let real_below_root = |path: &Path| below_root(&fs.canonicalize(path).ok()?);
+        let target = real_below_root(&path).unwrap_or_else(|| normalize_path(&path));
+        // The settings where a link is decide whether it's ignored.
+        if let Some((folder, name)) = path.parent().zip(path.file_name())
+            && let Some(folder) = real_below_root(folder)
+            && folder.join(name) != target
+        {
+            queue.push_back((folder.join(name), LookUp::Above));
+        }
+        queue.push_back((target, LookUp::Path));
+    }
+    let mut links_left = LINKED_FOLDERS_MAX;
+
     let mut directories = Vec::new();
+    // The folders that were searched, by their real path.
+    let mut searched = FxHashSet::default();
     // The folders between the root and a path that were looked at, with their ancestors.
     let mut looked_at = FxHashSet::default();
-    for path in paths {
-        let path = normalize_path(&root.join(path));
-        if !path.starts_with(root) {
-            continue;
+    while let Some((path, look_up)) = queue.pop_front() {
+        let is_below_root = path.starts_with(root);
+        if look_up != LookUp::Above && fs.path_is_dir(&path) {
+            let real = fs.canonicalize(&path).unwrap_or_else(|_| path.clone());
+            // A search skips some folders below the one it starts at, but not that one itself.
+            let mut skipped = false;
+            let is_searched = real
+                .ancestors()
+                .zip(path.ancestors())
+                .any(|(folder, path)| {
+                    let is_searched = !skipped && searched.contains(folder);
+                    skipped |= folder.file_name().is_some_and(is_never_searched)
+                        || skip_directory.as_ref().is_some_and(|skip| skip(path));
+                    is_searched
+                });
+            if !(look_up == LookUp::Target && is_searched) {
+                searched.insert(real);
+                let (found, links) = find(&path);
+                directories.extend(found.into_iter().filter(|found| found.starts_with(root)));
+                // Also the links that the root settings ignore: a nested configuration file may not.
+                for link in &links {
+                    if links_left == 0 {
+                        links_left_out = true;
+                        break;
+                    }
+                    links_left -= 1;
+                    if let Ok(real) = fs.canonicalize(link) {
+                        queue.push_back((below_root(&real).unwrap_or(real), LookUp::Target));
+                    }
+                }
+            }
         }
-        if fs.path_is_dir(&path) {
-            directories.extend(find(&path));
+        if !is_below_root {
+            continue;
         }
         for directory in path
             .ancestors()
@@ -370,13 +463,13 @@ pub fn find_nested_configurations(
             if !looked_at.insert(directory.to_path_buf()) {
                 break;
             }
-            if file_names
-                .iter()
-                .any(|file_name| fs.path_is_file(&directory.join(file_name)))
-            {
+            if has_configuration(directory) {
                 directories.push(directory.to_path_buf());
             }
         }
+    }
+    if links_left_out {
+        incomplete.get_or_insert(IncompleteSearch::TooManyLinks(root.to_path_buf()));
     }
     (directories, incomplete)
 }
@@ -396,12 +489,8 @@ pub fn is_searched_for_configuration(
     if relative.as_os_str().is_empty() {
         return true;
     }
-    let is_skipped = |name: &OsStr| {
-        name.to_str()
-            .is_none_or(|name| name.starts_with('.') || SKIPPED_DIRECTORIES.contains(&name))
-    };
     if is_not_a_project_folder(fs, root)
-        || relative.iter().any(is_skipped)
+        || relative.iter().any(is_never_searched)
         || relative.iter().count() > FindFiles::DEFAULT_MAX_DEPTH
         || fs
             .user_config_directories()
@@ -429,6 +518,13 @@ pub fn is_searched_for_configuration(
         }
     }
     true
+}
+
+/// Whether [FileSystem::find_files] skips the folders called `name`: the hidden ones and
+/// [SKIPPED_DIRECTORIES].
+fn is_never_searched(name: &OsStr) -> bool {
+    name.to_str()
+        .is_none_or(|name| name.starts_with('.') || SKIPPED_DIRECTORIES.contains(&name))
 }
 
 /// The home directory and the filesystem roots hold unrelated projects, so looking for

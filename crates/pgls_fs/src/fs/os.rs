@@ -7,12 +7,15 @@ use crate::fs::OpenOptions;
 use crate::{
     FileSystem, PgLSPath, dir,
     fs::{TraversalContext, TraversalScope},
-    path::normalize_path,
+    path::{normalize_path, path_through_folder},
 };
 use oxc_resolver::{Resolution, ResolveError, ResolveOptions, Resolver};
 use parking_lot::Mutex;
 use pgls_diagnostics::{DiagnosticExt, Error, Severity, adapters::IoError};
 use rayon::{Scope, scope};
+use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::fs::{DirEntry, FileType};
 use std::panic::AssertUnwindSafe;
 use std::process::{Command, Output};
@@ -21,10 +24,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     env, fs,
     io::{self, ErrorKind as IoErrorKind, Read, Seek, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 const MAX_SYMLINK_DEPTH: u8 = 3;
+
+/// The most symbolic links that a traversal follows, and the most other links it tries for the
+/// entries that are ignored behind one. Following one takes about 20 µs, so this is a few seconds,
+/// and as many as the files that the search for configuration files looks at.
+const LINKS_MAX: usize = 100_000;
 
 /// Implementation of [FileSystem] that directly calls through to the underlying OS
 pub struct OsFileSystem {
@@ -70,7 +78,7 @@ impl FileSystem for OsFileSystem {
 
     fn traversal<'scope>(&'scope self, func: BoxedTraversal<'_, 'scope>) {
         let folder = self.working_directory.as_deref();
-        OsTraversalScope::with(ProjectFolder::new(folder), func);
+        OsTraversalScope::with(&ProjectFolder::new(folder), LINKS_MAX, func);
     }
 
     fn working_directory(&self) -> Option<PathBuf> {
@@ -184,6 +192,7 @@ impl FileSystem for OsFileSystem {
         };
 
         let mut files = Vec::new();
+        let mut links = Vec::new();
         let walk = ignore::WalkBuilder::new(root)
             .hidden(true)
             .require_git(false)
@@ -196,6 +205,10 @@ impl FileSystem for OsFileSystem {
             if index >= search.max_entries {
                 truncated.store(true, Ordering::Relaxed);
                 break;
+            }
+            if entry.path_is_symlink() && entry.depth() > 0 {
+                links.push(entry.into_path());
+                continue;
             }
             let is_match = entry
                 .file_type()
@@ -211,6 +224,7 @@ impl FileSystem for OsFileSystem {
 
         FoundFiles {
             files,
+            links,
             truncated: truncated.load(Ordering::Relaxed),
         }
     }
@@ -264,22 +278,73 @@ impl ProjectFolder {
         }
     }
 
-    /// The path to report the target of a symbolic link by, whose real path is `real`: `path`,
-    /// which is made of the link and its target, unless the target is below the folder and `path`
-    /// doesn't say so, e.g. because the link has the path of the folder through another link. The
-    /// settings of a file are found by its path, so it has to be the one below the folder.
+    /// `path` as an absolute path, without `.` and `..`.
+    fn lexical(&self, path: &Path) -> PathBuf {
+        match &self.paths {
+            Some((folder, _)) => normalize_path(&folder.join(path)),
+            None => normalize_path(path),
+        }
+    }
+
+    /// Whether `path` is below the folder as it is written.
+    fn contains(&self, path: &Path) -> bool {
+        self.paths
+            .as_ref()
+            .is_some_and(|(folder, _)| self.lexical(path).starts_with(folder))
+    }
+
+    /// The real path that identifies `path`. A drive that can't resolve paths, like some RAM disks
+    /// on Windows, identifies it by how it is written.
+    fn real_path(&self, path: &Path) -> PathBuf {
+        real_path(path).unwrap_or_else(|_| self.lexical(path))
+    }
+
+    /// The input `path`, below the folder if it is written with another path of the folder.
+    fn input_path(&self, path: PathBuf) -> PathBuf {
+        self.paths
+            .as_ref()
+            .and_then(|(folder, real_folder)| {
+                let absolute = folder.join(&path);
+                path_through_folder(&absolute, folder, real_folder, |path| real_path(path).ok())
+            })
+            .unwrap_or(path)
+    }
+
+    /// The path below the folder of the file whose real path is `real`, if it is there.
+    fn path_in_folder(&self, real: &Path) -> Option<PathBuf> {
+        let (folder, real_folder) = self.paths.as_ref()?;
+        Some(folder.join(real.strip_prefix(real_folder).ok()?))
+    }
+
+    /// The path to report the input `path` by, if it is a link to a file that the context only
+    /// accepts by the name of the link, e.g. in a store that names files by their content.
+    fn path_of_named_link(
+        &self,
+        ctx: &dyn TraversalContext,
+        path: &Path,
+        file_type: FileType,
+        real: &Path,
+    ) -> Option<PathBuf> {
+        if !file_type.is_file() || ctx.can_handle_file_name(real) || !path.is_symlink() {
+            return None;
+        }
+        let real_parent = real_path(path.parent()?).ok();
+        let in_folder = real_parent.and_then(|parent| self.path_in_folder(&parent));
+        Some(in_folder.map_or_else(
+            || path.to_path_buf(),
+            |parent| parent.join(path.file_name().unwrap_or_default()),
+        ))
+    }
+
+    /// The path to report a file by whose real path is `real` and that was reached by `path`:
+    /// `path`, unless it is written as if the file were elsewhere. The settings of a file are found
+    /// by its path as it is written, so for a file in the folder it has to be the one below the
+    /// folder, and for another one it must not look like one below the folder.
     fn path_of_target(&self, path: PathBuf, real: &Path) -> PathBuf {
-        let Some((folder, real_folder)) = &self.paths else {
-            return path;
-        };
-        let Ok(relative) = real.strip_prefix(real_folder) else {
-            return path;
-        };
-        let in_folder = folder.join(relative);
-        if normalize_path(&folder.join(&path)) == in_folder {
-            path
-        } else {
-            in_folder
+        match self.path_in_folder(real) {
+            Some(in_folder) if self.lexical(&path) != in_folder => in_folder,
+            None if self.contains(&path) => real.to_path_buf(),
+            _ => path,
         }
     }
 }
@@ -299,7 +364,9 @@ fn real_path(path: &Path) -> io::Result<PathBuf> {
 }
 
 /// A file, folder or symbolic link that the traversal found.
-struct Entry {
+struct Entry<'scope> {
+    ctx: &'scope dyn TraversalContext,
+    file_type: FileType,
     /// The path that it is reported by.
     path: PathBuf,
     /// The path with the symbolic links to its folder resolved, which identifies it however the
@@ -311,40 +378,55 @@ struct Entry {
     origin_path: Option<PathBuf>,
 }
 
-/// The symbolic links that the traversal found and didn't follow yet.
-type Links<'scope> = Mutex<Vec<(&'scope dyn TraversalContext, Entry)>>;
+/// What the threads that read the folders leave for [LinkWalk].
+#[derive(Default)]
+struct Found<'scope> {
+    /// The real path of the working directory.
+    real_folder: Option<PathBuf>,
+    /// The symbolic links, and the inputs that lead through one.
+    links: Mutex<Vec<Entry<'scope>>>,
+    /// The entries that are ignored by their path through a link, and those outside of the working
+    /// directory, whose path is the one of an input or a link. Another link may lead to them.
+    ignored: Mutex<Vec<Entry<'scope>>>,
+}
+
+impl<'scope> Found<'scope> {
+    /// Keeps `entry`, which is ignored by its own path, if it is outside of the working directory.
+    fn keep_ignored_outside(&self, entry: Entry<'scope>) {
+        let mut folder = self.real_folder.iter();
+        if !folder.any(|folder| entry.real_path.starts_with(folder)) {
+            self.ignored.lock().push(entry);
+        }
+    }
+}
 
 pub(super) struct OsTraversalScope<'a, 'scope> {
     scope: &'a Scope<'scope>,
-    links: Arc<Links<'scope>>,
+    project: &'a ProjectFolder,
+    found: Arc<Found<'scope>>,
 }
 
 impl<'scope> OsTraversalScope<'_, 'scope> {
-    /// Runs `func`, and then follows the symbolic links that it found, until no link leads to a
-    /// folder that wasn't traversed. The links wait, so that a file that is reached with and
-    /// without a link always has the path without it. Each round follows links that no round
-    /// followed before, so there are at most as many rounds as links.
-    fn with(project: ProjectFolder, func: BoxedTraversal<'_, 'scope>) {
-        let links = Arc::new(Links::default());
+    /// Runs `func`, and then follows the symbolic links that it found, at most `links_max`.
+    fn with(project: &ProjectFolder, links_max: usize, func: BoxedTraversal<'_, 'scope>) {
+        let found = Arc::new(Found {
+            real_folder: project.paths.as_ref().map(|(_, real)| real.clone()),
+            ..Found::default()
+        });
         scope(|scope| {
             func(&OsTraversalScope {
                 scope,
-                links: Arc::clone(&links),
+                project,
+                found: Arc::clone(&found),
             });
         });
-        loop {
-            let mut found = std::mem::take(&mut *links.lock());
-            if found.is_empty() {
-                return;
-            }
-            // The threads find them in any order.
-            found.sort_by(|(_, a), (_, b)| a.path.cmp(&b.path));
-            scope(|scope| {
-                for (ctx, link) in found {
-                    follow_link(scope, ctx, &links, &project, link);
-                }
-            });
+        LinkWalk {
+            project,
+            found,
+            folders: FxHashMap::default(),
+            links_max,
         }
+        .run();
     }
 }
 
@@ -359,12 +441,34 @@ impl<'scope> TraversalScope<'scope> for OsTraversalScope<'_, 'scope> {
                 return;
             }
         };
+        let path = self.project.input_path(path);
+        let real_path = self.project.real_path(&path);
+        let in_folder = self.project.path_in_folder(&real_path);
+        let lexical = self.project.lexical(&path);
+        let through_link =
+            self.project.contains(&path) && lexical != *in_folder.as_ref().unwrap_or(&real_path);
+        if file_type.is_dir() && path.file_name().is_some_and(is_skipped_directory) {
+            return;
+        }
+        let named_link = self
+            .project
+            .path_of_named_link(ctx, &path, file_type, &real_path);
         let entry = Entry {
-            real_path: real_path(&path).unwrap_or_else(|_| path.clone()),
-            path,
+            ctx,
+            file_type,
+            path: match (named_link, in_folder) {
+                (Some(path), _) if !through_link => path,
+                (None, Some(in_folder)) if !through_link && lexical != in_folder => in_folder,
+                _ => path,
+            },
+            real_path,
             origin_path: None,
         };
-        handle_any_file(self.scope, ctx, &self.links, entry, file_type);
+        if through_link {
+            self.found.links.lock().push(entry);
+        } else {
+            handle_any_file(self.scope, &self.found, entry);
+        }
     }
 
     fn handle(&self, context: &'scope dyn TraversalContext, path: PathBuf) {
@@ -374,21 +478,246 @@ impl<'scope> TraversalScope<'scope> for OsTraversalScope<'_, 'scope> {
     }
 }
 
-/// Traverse a single directory
-fn handle_dir<'scope>(
-    scope: &Scope<'scope>,
-    ctx: &'scope dyn TraversalContext,
-    links: &Arc<Links<'scope>>,
-    dir: &Entry,
-) {
-    let path = &dir.path;
-    if path
-        .file_name()
-        .and_then(|file_name| file_name.to_str())
-        .is_some_and(|file_name| SKIPPED_DIRECTORIES.contains(&file_name))
-    {
-        return;
+/// A link to a folder.
+struct FolderLink {
+    /// The path of the link.
+    link: PathBuf,
+    /// The path of the link with the links to its folder resolved. `None` for an input.
+    real_link: Option<PathBuf>,
+    /// The path that the folder is reported by.
+    folder: PathBuf,
+}
+
+/// Follows the symbolic links of a traversal, one after the other, once everything that is
+/// reachable without one was handled. So a file that is reached with and without a link has the
+/// path without it, and the result doesn't depend on the order of the threads. The folder behind a
+/// link is still read by all of them.
+///
+/// It ends: a folder is read once, by its real path, so each link is found once.
+struct LinkWalk<'a, 'scope> {
+    project: &'a ProjectFolder,
+    found: Arc<Found<'scope>>,
+    /// The folders that links lead to, by their real path, with the links to each.
+    folders: FxHashMap<PathBuf, Vec<FolderLink>>,
+    links_max: usize,
+}
+
+impl<'scope> LinkWalk<'_, 'scope> {
+    fn run(mut self) {
+        let mut links: VecDeque<Entry> = VecDeque::new();
+        let mut followed = 0;
+        loop {
+            let mut new = std::mem::take(&mut *self.found.links.lock());
+            // The threads find them in any order. The inputs come first.
+            new.sort_by(|a, b| {
+                (a.file_type.is_symlink(), &a.path).cmp(&(b.file_type.is_symlink(), &b.path))
+            });
+            links.extend(new);
+            let Some(link) = links.pop_front() else {
+                if self.retry_ignored() {
+                    continue;
+                }
+                return;
+            };
+            if followed == self.links_max {
+                self.report_limit(&link);
+                return;
+            }
+            followed += 1;
+            self.follow(link);
+        }
     }
+
+    fn report_limit(&self, first_left: &Entry) {
+        first_left
+            .ctx
+            .push_diagnostic(Error::from(FileSystemDiagnostic {
+                path: first_left.path.to_string_lossy().to_string(),
+                error_kind: ErrorKind::TooManySymlinks(self.links_max),
+                severity: Severity::Error,
+            }));
+    }
+
+    /// Traverses the target of `link`, unless it was traversed already.
+    fn follow(&mut self, link: Entry<'scope>) {
+        let ctx = link.ctx;
+        if !ctx.can_handle(&PgLSPath::new(link.path.clone())) {
+            // An input that is ignored stays so.
+            if link.file_type.is_symlink() {
+                self.found.keep_ignored_outside(link);
+            }
+            return;
+        }
+        if let Some(origin_path) = &link.origin_path
+            && !ctx.can_handle(&PgLSPath::new(origin_path))
+        {
+            self.found.ignored.lock().push(link);
+            return;
+        }
+        let is_input = !link.file_type.is_symlink();
+        let target = if is_input {
+            // `path` leads through a link, but may not be one itself.
+            Ok((link.path.clone(), link.file_type))
+        } else {
+            expand_symbolic_link(link.path.clone(), ctx)
+        };
+        let Ok((target_path, file_type)) = target else {
+            return;
+        };
+        let real_path = self.project.real_path(&target_path);
+        if !is_input
+            && file_type.is_dir()
+            && real_path.file_name().is_some_and(is_skipped_directory)
+        {
+            return;
+        }
+        let has_parent = target_path.components().any(|c| c == Component::ParentDir);
+        let named_link = is_input.then(|| {
+            self.project
+                .path_of_named_link(ctx, &target_path, file_type, &real_path)
+        });
+        let path = if let Some(Some(path)) = named_link {
+            path
+        } else if is_input && !has_parent && self.project.path_in_folder(&real_path).is_none() {
+            // The user named the folder like this, and configuration files are looked up there.
+            target_path
+        } else {
+            self.project.path_of_target(target_path, &real_path)
+        };
+        if file_type.is_dir() {
+            let links = self.folders.entry(real_path.clone()).or_default();
+            links.push(FolderLink {
+                link: link.path.clone(),
+                real_link: (!is_input).then(|| link.real_path.clone()),
+                folder: path.clone(),
+            });
+        }
+        let target = Entry {
+            ctx,
+            file_type,
+            path,
+            real_path,
+            // The link was checked above, so a file only has to be accepted by its own path.
+            origin_path: file_type.is_dir().then_some(link.path),
+        };
+        scope(|scope| {
+            if file_type.is_dir() {
+                // The target itself only has to be accepted by the path of the link.
+                handle_accepted(scope, &self.found, target);
+            } else {
+                handle_any_file(scope, &self.found, target);
+            }
+        });
+    }
+
+    /// Handles the entries that are ignored behind one link and not behind another one to the same
+    /// folder, or to a folder above. Returns whether there was one.
+    fn retry_ignored(&mut self) -> bool {
+        let mut ignored = std::mem::take(&mut *self.found.ignored.lock());
+        ignored.sort_by(|a, b| a.real_path.cmp(&b.real_path));
+        let mut handled = false;
+        let mut tried = 0;
+        for entry in ignored {
+            let Some((path, origin_path)) = self.accepting_link(&entry, &mut tried) else {
+                if tried == self.links_max {
+                    self.report_limit(&entry);
+                    return handled;
+                }
+                self.kept_ignored(entry);
+                continue;
+            };
+            handled = true;
+            let entry = Entry {
+                path,
+                origin_path: Some(origin_path),
+                ..entry
+            };
+            scope(|scope| handle_any_file(scope, &self.found, entry));
+        }
+        handled
+    }
+
+    /// Keeps `entry` for the links that are found later.
+    fn kept_ignored(&self, entry: Entry<'scope>) {
+        self.found.ignored.lock().push(entry);
+    }
+
+    /// The path of `entry` and its path through a link that isn't ignored, up to `links_max` tries.
+    fn accepting_link(&self, entry: &Entry, tried: &mut usize) -> Option<(PathBuf, PathBuf)> {
+        let accepts = |path: &Path| entry.ctx.can_handle(&PgLSPath::new(path));
+        for (link, relative) in self.links_above(&entry.real_path) {
+            // The first name of the link is the one that it was followed by. It has others if its
+            // own folder is outside of the working directory and several links lead there.
+            let others = link.real_link.iter().filter(|real| self.is_outside(real));
+            let others = others.flat_map(|real| {
+                self.links_above(real).filter_map(|(above, relative)| {
+                    let name = above.folder.join(relative);
+                    let is_other = name != link.link;
+                    (is_other && Self::accepts_below(accepts, above, &above.link, relative))
+                        .then_some(name)
+                })
+            });
+            for name in std::iter::once(link.link.clone()).chain(others) {
+                let origin_path = name.join(relative);
+                if entry.origin_path.as_ref() == Some(&origin_path) {
+                    continue;
+                }
+                if *tried == self.links_max {
+                    return None;
+                }
+                *tried += 1;
+                if Self::accepts_below(accepts, link, &name, relative) {
+                    return Some((link.folder.join(relative), origin_path));
+                }
+            }
+        }
+        None
+    }
+
+    fn is_outside(&self, real: &Path) -> bool {
+        self.project.path_in_folder(real).is_none()
+    }
+
+    /// The links to a folder above `real`, with the path from the folder to `real`.
+    fn links_above<'a>(
+        &'a self,
+        real: &'a Path,
+    ) -> impl Iterator<Item = (&'a FolderLink, &'a Path)> {
+        real.ancestors()
+            .filter_map(move |folder| {
+                Some((self.folders.get(folder)?, real.strip_prefix(folder).ok()?))
+            })
+            .filter(|(_, relative)| {
+                let mut between = relative.ancestors().skip(1);
+                !between.any(|path| path.file_name().is_some_and(is_skipped_directory))
+            })
+            .flat_map(|(links, relative)| links.iter().map(move |link| (link, relative)))
+    }
+
+    /// Whether `accepts` the path `relative` in the folder behind `link`, called `name`, and the
+    /// folders between them, each by its path through the link and by its own.
+    fn accepts_below(
+        accepts: impl Fn(&Path) -> bool,
+        link: &FolderLink,
+        name: &Path,
+        relative: &Path,
+    ) -> bool {
+        relative
+            .ancestors()
+            .filter(|path| !path.as_os_str().is_empty())
+            .all(|path| accepts(&name.join(path)) && accepts(&link.folder.join(path)))
+            && accepts(name)
+    }
+}
+
+fn is_skipped_directory(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| SKIPPED_DIRECTORIES.contains(&name))
+}
+
+/// Traverse a single directory
+fn handle_dir<'scope>(scope: &Scope<'scope>, found: &Arc<Found<'scope>>, dir: &Entry<'scope>) {
+    let (ctx, path) = (dir.ctx, &dir.path);
     let iter = match fs::read_dir(path) {
         Ok(iter) => iter,
         Err(err) => {
@@ -399,7 +728,7 @@ fn handle_dir<'scope>(
 
     for entry in iter {
         match entry {
-            Ok(entry) => handle_dir_entry(scope, ctx, links, &entry, dir),
+            Ok(entry) => handle_dir_entry(scope, found, &entry, dir),
             Err(err) => {
                 ctx.push_diagnostic(IoError::from(err).with_file_path(path.display().to_string()));
             }
@@ -411,11 +740,11 @@ fn handle_dir<'scope>(
 /// handler and sub-directories for subsequent traversal
 fn handle_dir_entry<'scope>(
     scope: &Scope<'scope>,
-    ctx: &'scope dyn TraversalContext,
-    links: &Arc<Links<'scope>>,
+    found: &Arc<Found<'scope>>,
     entry: &DirEntry,
-    dir: &Entry,
+    dir: &Entry<'scope>,
 ) {
+    let ctx = dir.ctx;
     let path = entry.path();
     let file_type = match entry.file_type() {
         Ok(file_type) => file_type,
@@ -426,38 +755,37 @@ fn handle_dir_entry<'scope>(
             return;
         }
     };
-    let file_name = entry.file_name();
-    let real_path = dir.real_path.join(&file_name);
     // `file_type` is that of the entry itself, so a symbolic link isn't a file here, whatever its
     // name. If the file system doesn't tell the type (`DT_UNKNOWN`), `file_type()` stats the entry.
     if file_type.is_file() && !ctx.can_handle_file_name(&path) {
-        // Still counts as seen, for the symbolic links to it.
-        ctx.interner().intern_path(real_path);
+        return;
+    }
+    let file_name = entry.file_name();
+    if file_type.is_dir() && is_skipped_directory(&file_name) {
         return;
     }
     let entry = Entry {
+        ctx,
+        file_type,
         path,
-        real_path,
+        real_path: dir.real_path.join(&file_name),
         // This is required to support ignore patterns to symbolic links.
         origin_path: dir
             .origin_path
             .as_ref()
             .map(|origin_path| origin_path.join(&file_name)),
     };
-    handle_any_file(scope, ctx, links, entry, file_type);
+    handle_any_file(scope, found, entry);
 }
 
 fn handle_any_file<'scope>(
     scope: &Scope<'scope>,
-    ctx: &'scope dyn TraversalContext,
-    links: &Arc<Links<'scope>>,
-    entry: Entry,
-    file_type: FileType,
+    found: &Arc<Found<'scope>>,
+    entry: Entry<'scope>,
 ) {
+    let (ctx, file_type) = (entry.ctx, entry.file_type);
     if file_type.is_symlink() {
-        if ctx.interner().intern_path(entry.real_path.clone()) {
-            links.lock().push((ctx, entry));
-        }
+        found.links.lock().push(entry);
         return;
     }
 
@@ -465,27 +793,35 @@ fn handle_any_file<'scope>(
     // files entirely, as well as silently ignore unsupported files when
     // doing a directory traversal, but printing an error message if the
     // user explicitly requests an unsupported file to be handled.
-    // This check also works for symbolic links.
     if let Some(origin_path) = &entry.origin_path
         && !ctx.can_handle(&PgLSPath::new(origin_path))
     {
+        found.ignored.lock().push(entry);
         return;
     }
-    // A folder behind a symbolic link only has to be accepted by the path of the link.
-    let is_dir_behind_link = entry.origin_path.is_some() && file_type.is_dir();
-    if !is_dir_behind_link && !ctx.can_handle(&PgLSPath::new(&entry.path)) {
+    if !ctx.can_handle(&PgLSPath::new(&entry.path)) {
+        found.keep_ignored_outside(entry);
         return;
     }
-
     // After the checks: a path that is ignored behind one link may not be ignored elsewhere.
+    handle_accepted(scope, found, entry);
+}
+
+/// Reads a folder or stores a file that the context accepted, unless that happened before.
+fn handle_accepted<'scope>(
+    scope: &Scope<'scope>,
+    found: &Arc<Found<'scope>>,
+    entry: Entry<'scope>,
+) {
+    let (ctx, file_type) = (entry.ctx, entry.file_type);
     if !ctx.interner().intern_path(entry.real_path.clone()) {
         return;
     }
 
     if file_type.is_dir() {
-        let links = Arc::clone(links);
+        let found = Arc::clone(found);
         scope.spawn(move |scope| {
-            handle_dir(scope, ctx, &links, &entry);
+            handle_dir(scope, &found, &entry);
         });
         return;
     }
@@ -502,48 +838,6 @@ fn handle_any_file<'scope>(
         error_kind: ErrorKind::from(file_type),
         severity: Severity::Warning,
     }));
-}
-
-/// Traverses the target of the symbolic link `link`, unless it was traversed already.
-fn follow_link<'scope>(
-    scope: &Scope<'scope>,
-    ctx: &'scope dyn TraversalContext,
-    links: &Arc<Links<'scope>>,
-    project: &ProjectFolder,
-    link: Entry,
-) {
-    let paths = std::iter::once(&link.path).chain(&link.origin_path);
-    if !paths.map(PgLSPath::new).all(|path| ctx.can_handle(&path)) {
-        return;
-    }
-    let Ok((target_path, file_type)) = expand_symbolic_link(link.path.clone(), ctx) else {
-        return;
-    };
-    let real_path = real_path(&target_path).unwrap_or_else(|_| target_path.clone());
-    let path = project.path_of_target(target_path, &real_path);
-    if !file_type.is_dir() {
-        let target = Entry {
-            path,
-            real_path,
-            // The checks above were of the link, the one of the file is of its own path.
-            origin_path: None,
-        };
-        handle_any_file(scope, ctx, links, target, file_type);
-        return;
-    }
-
-    if !ctx.interner().intern_path(real_path.clone()) {
-        return;
-    }
-    let target = Entry {
-        path,
-        real_path,
-        origin_path: Some(link.path),
-    };
-    let links = Arc::clone(links);
-    scope.spawn(move |scope| {
-        handle_dir(scope, ctx, &links, &target);
-    });
 }
 
 /// Indicates a symbolic link could not be expanded.
@@ -658,4 +952,77 @@ fn is_in_git_repository() -> bool {
         .args(["rev-parse", "--git-dir"])
         .output()
         .is_ok_and(|output| output.status.success())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::symlink;
+
+    use pgls_diagnostics::PrintDescription;
+
+    use super::*;
+    use crate::PathInterner;
+
+    #[derive(Default)]
+    struct Context {
+        interner: PathInterner,
+        found: Mutex<Vec<PathBuf>>,
+        diagnostics: Mutex<Vec<(String, Severity)>>,
+    }
+
+    impl TraversalContext for Context {
+        fn interner(&self) -> &PathInterner {
+            &self.interner
+        }
+
+        fn push_diagnostic(&self, error: Error) {
+            let text = PrintDescription(&error).to_string();
+            self.diagnostics.lock().push((text, error.severity()));
+        }
+
+        fn can_handle(&self, _: &PgLSPath) -> bool {
+            true
+        }
+
+        fn handle_path(&self, _: PgLSPath) {}
+
+        fn store_path(&self, path: PgLSPath) {
+            self.found.lock().push(path.to_path_buf());
+        }
+
+        fn evaluated_paths(&self) -> BTreeSet<PgLSPath> {
+            BTreeSet::new()
+        }
+    }
+
+    /// Stopping at the limit is an error, since files may be missing.
+    #[test]
+    fn the_limit_of_links_is_reported() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path().canonicalize().unwrap();
+        let root = directory.join("project");
+        fs::create_dir(&root).unwrap();
+        for index in 0..4 {
+            let file = directory.join(format!("{index}.sql"));
+            fs::write(&file, "select 1;").unwrap();
+            symlink(file, root.join(format!("link{index}"))).unwrap();
+        }
+
+        for (links_max, found, diagnostics) in [(4, 4, 0), (3, 3, 1), (0, 0, 1)] {
+            let context = Context::default();
+            OsTraversalScope::with(
+                &ProjectFolder::new(Some(&root)),
+                links_max,
+                Box::new(|scope| scope.evaluate(&context, root.clone())),
+            );
+            assert_eq!(context.found.lock().len(), found);
+            let reported = context.diagnostics.lock();
+            assert_eq!(reported.len(), diagnostics, "{reported:?}");
+            for (text, severity) in reported.iter() {
+                assert_eq!(text, "Too many symbolic links");
+                assert_eq!(*severity, Severity::Error);
+            }
+        }
+    }
 }

@@ -1192,43 +1192,66 @@ fn check_finds_the_sql_files_among_others() {
     assert_eq!(findings, 1, "{output}");
 }
 
+#[cfg(unix)]
+fn link(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// Fails without the privilege to create links, which the developer mode of Windows gives.
+#[cfg(windows)]
+fn link(target: &Path, link: &Path) {
+    if link.parent().unwrap().join(target).is_dir() {
+        std::os::windows::fs::symlink_dir(target, link).unwrap();
+    } else {
+        std::os::windows::fs::symlink_file(target, link).unwrap();
+    }
+}
+
 /// Symbolic links that lead back into the project, and arguments that name it by another path,
 /// check each file once, with the settings of its nearest configuration file.
-#[cfg(unix)]
 #[test]
 fn check_finds_a_file_once_however_links_lead_to_it() {
     const DROP: &str = "alter table users drop column name;\n";
-    let directory = write_tree(&[
-        (
-            "project/postgres-language-server.jsonc",
-            r#"{ "db": { "disableConnection": true } }"#,
-        ),
+    let nested = |level: &str| {
+        format!(
+            r#"{{ "db": {{ "disableConnection": true }}, "linter": {{ "rules": {{ "banDropColumn": "{level}" }} }} }}"#
+        )
+    };
+    let guard = write_tree(&[
+        ("project/postgres-language-server.jsonc", &nested("warn")),
         (
             "project/nested/postgres-language-server.jsonc",
-            r#"{ "db": { "disableConnection": true }, "linter": { "rules": { "banDropColumn": "error" } } }"#,
+            &nested("error"),
         ),
         ("project/a.sql", DROP),
         ("project/nested/b.sql", DROP),
+        ("project/nested/deep/c.sql", DROP),
         ("project/links/.gitkeep", ""),
+        ("project/sub/d.sql", DROP),
         ("outside/.gitkeep", ""),
     ]);
-    let directory = directory.path().canonicalize().unwrap();
+    // Behind a link on macOS, and with a short name on Windows.
+    let directory = guard.path();
     let project = directory.join("project");
     let linked = directory.join("linked");
-    for (target, link) in [
+    let up = PathBuf::from("..");
+    for (target, path) in [
         (project.clone(), linked.clone()),
-        // The root by its real path, by a path behind a link, and relative to the link.
-        (project.clone(), project.join("links/real")),
+        // The root by its path, by a path behind a link, and relative to the link.
+        (project.clone(), project.join("links/direct")),
         (linked.clone(), project.join("links/linked")),
-        ("..".into(), project.join("links/relative")),
+        (up.clone(), project.join("links/relative")),
         (linked.join("nested"), project.join("links/nested")),
         (linked.join("nested/b.sql"), project.join("links/b.sql")),
         (directory.join("outside"), project.join("links/outside")),
         (project.join("a.sql"), directory.join("outside/a.sql")),
+        // Links out of the folder that is checked.
+        (up.join("nested").join("deep"), project.join("sub/deep")),
     ] {
-        std::os::unix::fs::symlink(target, link).unwrap();
+        link(&target, &path);
     }
 
+    let real_project = project.canonicalize().unwrap();
     let findings = |args: &[&str]| {
         let args = [&["--reporter", "github"], args].concat();
         let (_, output) = check_in(&project, &args, &[]);
@@ -1237,15 +1260,24 @@ fn check_finds_a_file_once_however_links_lead_to_it() {
             .filter_map(|line| {
                 let (level, rest) = line.split_once(" title=lint/banDropColumn,file=")?;
                 let (file, _) = rest.split_once(',')?;
-                let file = project.join(file).canonicalize().unwrap();
-                let file = file.strip_prefix(&directory).unwrap().display().to_string();
-                Some(format!("{file} {level}"))
+                let file = project
+                    .join(file.replace("%3A", ":"))
+                    .canonicalize()
+                    .unwrap();
+                let file = file.strip_prefix(&real_project).unwrap();
+                let file: Vec<_> = file.iter().map(|name| name.to_str().unwrap()).collect();
+                Some(format!("{} {level}", file.join("/")))
             })
             .collect();
         findings.sort();
         findings
     };
-    let expected = ["project/a.sql ::warning", "project/nested/b.sql ::error"];
+    let expected = [
+        "a.sql ::warning",
+        "nested/b.sql ::error",
+        "nested/deep/c.sql ::error",
+        "sub/d.sql ::warning",
+    ];
     let linked = linked.to_str().unwrap();
     for args in [
         &[][..],
@@ -1255,8 +1287,11 @@ fn check_finds_a_file_once_however_links_lead_to_it() {
     ] {
         assert_eq!(findings(args), expected, "{args:?}");
     }
-    let nested = format!("{linked}/nested/b.sql");
-    assert_eq!(findings(&[&nested]), ["project/nested/b.sql ::error"]);
+    let linked_file = format!("{linked}/nested/b.sql");
+    assert_eq!(findings(&[&linked_file]), expected[1..2]);
+    // The configuration file is above the target of the link, and not in the folder to check.
+    assert_eq!(findings(&["sub"]), expected[2..]);
+    assert_eq!(findings(&["sub/deep"]), expected[2..3]);
 }
 
 /// A nested configuration file that can't be loaded is reported with its path, its folder uses

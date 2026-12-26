@@ -271,6 +271,8 @@ fn skips_directory(
 #[derive(Debug, Default)]
 pub struct FoundFiles {
     pub files: Vec<PathBuf>,
+    /// The symbolic links the search came across, which it doesn't follow.
+    pub links: Vec<PathBuf>,
     /// Whether the search stopped at [FindFiles::max_depth] or [FindFiles::max_entries], so that
     /// it may have missed files.
     pub truncated: bool,
@@ -549,6 +551,8 @@ pub enum ErrorKind {
     DereferencedSymlink(String),
     /// Too deeply nested symbolic link expansion
     DeeplyNestedSymlinkExpansion(String),
+    /// The traversal stopped following symbolic links after this many
+    TooManySymlinks(usize),
 }
 
 impl console::fmt::Display for ErrorKind {
@@ -560,6 +564,7 @@ impl console::fmt::Display for ErrorKind {
             ErrorKind::DeeplyNestedSymlinkExpansion(_) => {
                 fmt.write_str("Deeply nested symlink expansion")
             }
+            ErrorKind::TooManySymlinks(_) => fmt.write_str("Too many symbolic links"),
         }
     }
 }
@@ -573,6 +578,7 @@ impl std::fmt::Display for ErrorKind {
             ErrorKind::DeeplyNestedSymlinkExpansion(_) => {
                 write!(fmt, "Deeply nested symlink expansion")
             }
+            ErrorKind::TooManySymlinks(_) => write!(fmt, "Too many symbolic links"),
         }
     }
 }
@@ -596,6 +602,10 @@ impl Advices for ErrorKind {
             ErrorKind::DeeplyNestedSymlinkExpansion(path) => visitor.record_log(
                 LogCategory::Error,
                 &format!("Encountered a file system entry with too many nested symbolic links, possibly forming an infinite cycle: {path}"),
+            ),
+            ErrorKind::TooManySymlinks(max) => visitor.record_log(
+                LogCategory::Error,
+                &format!("Stopped after {max} symbolic links, so files that are only behind this one or later ones are missing. Ignore the folders of links that hold no SQL files in `files.ignore`."),
             ),
         }
     }

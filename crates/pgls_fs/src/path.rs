@@ -52,6 +52,32 @@ impl PgLSPath {
     }
 }
 
+/// `path` as a path below `folder`, if it leads through another path of `folder`, whose real path is
+/// `real_folder`: with the folder `/private/tmp/a`, `/tmp/a/b.sql` is `/private/tmp/a/b.sql`.
+/// Symbolic links below the folder stay. `real_path` resolves a path.
+pub fn path_through_folder(
+    path: &Path,
+    folder: &Path,
+    real_folder: &Path,
+    real_path: impl Fn(&Path) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if path.starts_with(folder) {
+        return None;
+    }
+    let alias = path
+        .ancestors()
+        .filter(|ancestor| real_path(ancestor).is_some_and(|real| real == real_folder))
+        // The one closest to the root: a link below the folder can lead back to it.
+        .last()?;
+    let below = path.strip_prefix(alias).ok()?;
+    // Joining an empty path would add a separator.
+    Some(if below.as_os_str().is_empty() {
+        folder.to_path_buf()
+    } else {
+        folder.join(below)
+    })
+}
+
 /// Normalizes a path, resolving `..` and `.` segments without requiring the path to exist or
 /// following symlinks.
 pub fn normalize_path(path: &Path) -> PathBuf {
