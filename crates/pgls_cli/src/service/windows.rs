@@ -1,6 +1,8 @@
 use std::{
     convert::Infallible,
     env,
+    ffi::OsString,
+    fs,
     io::{self, ErrorKind},
     mem::swap,
     os::windows::process::CommandExt,
@@ -12,6 +14,8 @@ use std::{
     time::Duration,
 };
 
+use super::key::DaemonKey;
+use super::{DAEMONS_MAX, socket_file_name, socket_file_prefix};
 use crate::commands::LogOptions;
 use pgls_lsp::{ServerConnection, ServerFactory};
 use tokio::{
@@ -19,21 +23,46 @@ use tokio::{
     net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions},
     time,
 };
-use tracing::Instrument;
+use tracing::{Instrument, warn};
 
-/// Returns the name of the global named pipe used to communicate with the
-/// server daemon
-fn get_pipe_name() -> String {
-    format!(r"\\.\pipe\pgls-service-{}", pgls_env::VERSION)
+/// The folder of all named pipes of the machine
+const PIPES: &str = r"\\.\pipe\";
+
+/// Returns the name of the named pipe used to communicate with the server
+/// daemon of `key`
+fn get_pipe_name(key: &DaemonKey) -> String {
+    format!("{PIPES}{}", socket_file_name(key))
+}
+
+/// The keys of the pipes of this version, also those of other users
+pub(crate) fn daemon_keys() -> io::Result<Vec<DaemonKey>> {
+    let mut keys = Vec::new();
+    for entry in fs::read_dir(PIPES)? {
+        let name = entry?.file_name();
+        let key = name.to_str().and_then(|name| {
+            let (prefix, key) = name.rsplit_once('-')?;
+            (prefix == socket_file_prefix(pgls_env::VERSION)).then(|| key.parse().ok())?
+        });
+        let Some(key) = key else { continue };
+        if keys.len() == DAEMONS_MAX {
+            warn!("More than {DAEMONS_MAX} pipes of daemons");
+            break;
+        }
+        // Each instance of a pipe can be an entry.
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    Ok(keys)
 }
 
 /// Error code from the Win32 API
 const ERROR_PIPE_BUSY: i32 = 231;
 
-/// Try to connect to the global pipe and wait for the connection to become ready
-async fn try_connect() -> io::Result<NamedPipeClient> {
+/// Try to connect to the pipe of `key` and wait for the connection to become ready
+async fn try_connect(key: &DaemonKey) -> io::Result<NamedPipeClient> {
     loop {
-        match ClientOptions::new().open(get_pipe_name()) {
+        match ClientOptions::new().open(get_pipe_name(key)) {
             Ok(client) => return Ok(client),
             // If the connection failed with ERROR_PIPE_BUSY, wait a few
             // milliseconds then retry the connection (we should be using
@@ -52,6 +81,7 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
 
 /// Spawn the daemon server process in the background
 fn spawn_daemon(
+    key: &DaemonKey,
     stop_on_disconnect: bool,
     config_path: Option<PathBuf>,
     log_options: Option<&LogOptions>,
@@ -59,14 +89,16 @@ fn spawn_daemon(
     let binary = env::current_exe()?;
 
     let mut cmd = Command::new(binary);
-    cmd.arg("__run_server");
+    cmd.arg("__run_server").arg(format!("--key={key}"));
 
     if stop_on_disconnect {
         cmd.arg("--stop-on-disconnect");
     }
 
     if let Some(config_path) = config_path {
-        cmd.arg(format!("--config-path={}", config_path.display()));
+        let mut arg = OsString::from("--config-path=");
+        arg.push(config_path);
+        cmd.arg(arg);
     }
     if let Some(log_options) = log_options {
         cmd.args(log_options.args());
@@ -85,8 +117,10 @@ fn spawn_daemon(
 
 /// Open a connection to the daemon server process, returning [None] if the
 /// server is not running
-pub(crate) async fn open_socket() -> io::Result<Option<(ClientReadHalf, ClientWriteHalf)>> {
-    match try_connect().await {
+pub(crate) async fn open_socket(
+    key: &DaemonKey,
+) -> io::Result<Option<(ClientReadHalf, ClientWriteHalf)>> {
+    match try_connect(key).await {
         Ok(socket) => {
             let inner = Arc::new(socket);
             Ok(Some((
@@ -168,6 +202,7 @@ impl AsyncWrite for ClientWriteHalf {
 /// Returns false if the daemon process was already running or true if it had
 /// to be started
 pub(crate) async fn ensure_daemon(
+    key: &DaemonKey,
     stop_on_disconnect: bool,
     config_path: Option<PathBuf>,
     log_options: Option<&LogOptions>,
@@ -175,10 +210,10 @@ pub(crate) async fn ensure_daemon(
     let mut did_spawn = false;
 
     loop {
-        match open_socket().await {
+        match open_socket(key).await {
             Ok(Some(_)) => break,
             Ok(None) => {
-                spawn_daemon(stop_on_disconnect, config_path.clone(), log_options)?;
+                spawn_daemon(key, stop_on_disconnect, config_path.clone(), log_options)?;
                 did_spawn = true;
                 time::sleep(Duration::from_millis(50)).await;
             }
@@ -190,26 +225,27 @@ pub(crate) async fn ensure_daemon(
 }
 
 /// Ensure the server daemon is running and ready to receive connections and
-/// print the global pipe name in the standard output
-pub(crate) async fn print_socket() -> io::Result<()> {
-    ensure_daemon(true, None, None).await?;
-    println!("{}", get_pipe_name());
+/// print the name of its pipe in the standard output
+pub(crate) async fn print_socket(key: &DaemonKey, config_path: Option<PathBuf>) -> io::Result<()> {
+    ensure_daemon(key, true, config_path, None).await?;
+    println!("{}", get_pipe_name(key));
     Ok(())
 }
 
-/// Start listening on the global pipe and accepting connections with the
+/// Start listening on the pipe of `key` and accepting connections with the
 /// provided [ServerFactory]
 pub(crate) async fn run_daemon(
+    key: &DaemonKey,
     factory: ServerFactory,
     config_path: Option<PathBuf>,
 ) -> io::Result<Infallible> {
     let mut prev_server = ServerOptions::new()
         .first_pipe_instance(true)
-        .create(get_pipe_name())?;
+        .create(get_pipe_name(key))?;
 
     loop {
         prev_server.connect().await?;
-        let mut next_server = ServerOptions::new().create(get_pipe_name())?;
+        let mut next_server = ServerOptions::new().create(get_pipe_name(key))?;
         swap(&mut prev_server, &mut next_server);
 
         let connection = factory.create(config_path.clone());

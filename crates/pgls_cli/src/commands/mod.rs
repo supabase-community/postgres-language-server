@@ -2,6 +2,7 @@ use crate::changed::{get_changed_files, get_staged_files};
 use crate::cli_options::{CliOptions, CliReporter, ColorsArg, cli_options};
 use crate::execute::StdinPayload;
 use crate::reporter::Report;
+use crate::service::DaemonKey;
 use crate::{CliDiagnostic, LoggingLevel, VERSION};
 use bpaf::Bpaf;
 use pgls_configuration::{
@@ -13,7 +14,7 @@ use pgls_diagnostics::{Category, Error, PrintDiagnostic};
 use pgls_fs::FileSystem;
 use pgls_workspace::DynRef;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 pub(crate) mod check;
 pub(crate) mod clean;
 pub(crate) mod daemon;
@@ -258,6 +259,10 @@ pub enum PgLSCommand {
         )]
         log_kind: String,
 
+        /// The key of the daemon in the name of its socket. By default, that of the environment.
+        #[bpaf(long("key"), argument("KEY"), optional)]
+        key: Option<DaemonKey>,
+
         #[bpaf(long("stop-on-disconnect"), hide_usage)]
         stop_on_disconnect: bool,
         /// Allows to set a custom file path to the configuration file,
@@ -321,6 +326,11 @@ impl PgLSCommand {
             | PgLSCommand::Parse { .. }
             | PgLSCommand::PrintSocket => None,
         }
+    }
+
+    /// The configuration path of a command that runs through the daemon.
+    pub fn config_path(&self) -> Option<&Path> {
+        self.cli_options()?.config_path.as_deref().map(Path::new)
     }
 
     pub const fn get_color(&self) -> Option<&ColorsArg> {

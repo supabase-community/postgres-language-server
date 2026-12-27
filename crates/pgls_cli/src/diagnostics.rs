@@ -171,9 +171,14 @@ pub struct IoDiagnostic {
 #[diagnostic(
     category = "internalError/io",
     severity = Error,
-    message = "No running instance of the daemon server was found."
+    message(
+        description = "No running instance of the daemon server was found.{hint}",
+        message("No running instance of the daemon server was found."{self.hint})
+    )
 )]
-pub struct ServerNotRunning;
+pub struct ServerNotRunning {
+    hint: &'static str,
+}
 
 #[derive(Debug, Diagnostic)]
 #[diagnostic(
@@ -330,9 +335,17 @@ impl CliDiagnostic {
         Self::Stdin(StdinDiagnostic::default())
     }
 
-    /// Emitted when the server is not running
-    pub fn server_not_running() -> Self {
-        Self::ServerNotRunning(ServerNotRunning)
+    /// Emitted when no server is running that the command can use. `is_other_running` if one is
+    /// that was started in another environment.
+    pub fn server_not_running(is_other_running: bool) -> Self {
+        let hint = if is_other_running {
+            " One is running, but it was started with other environment variables (`DATABASE_URL`, \
+             `PGHOST`, ...) or another configuration path, so it could use another database. Run \
+             `start` in this environment, or the command without `--use-server`."
+        } else {
+            ""
+        };
+        Self::ServerNotRunning(ServerNotRunning { hint })
     }
 
     /// Emitted when the environment variable `removed`, the name of `replacement` before 1.0,

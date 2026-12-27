@@ -10,6 +10,7 @@ use std::{
     io,
     ops::Deref,
     panic::RefUnwindSafe,
+    path::{Path, PathBuf},
     str::{FromStr, from_utf8},
     sync::Arc,
     time::Duration,
@@ -37,20 +38,78 @@ use tokio::{
     time::sleep,
 };
 
+mod key;
+pub(crate) use self::key::{DaemonKey, absolute};
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use self::windows::{ensure_daemon, open_socket, print_socket, run_daemon};
+pub(crate) use self::windows::{daemon_keys, ensure_daemon, open_socket, print_socket, run_daemon};
 
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub(crate) use self::unix::{ensure_daemon, open_socket, print_socket, run_daemon};
+pub(crate) use self::unix::{daemon_keys, ensure_daemon, open_socket, print_socket, run_daemon};
 
-/// Tries to open a connection to a running daemon instance, returning a
-/// [WorkspaceTransport] instance if the socket is currently active
-pub fn open_transport(runtime: Runtime) -> io::Result<Option<impl WorkspaceTransport>> {
-    match runtime.block_on(open_socket()) {
+/// How many daemons, running or ended, are looked at: far more than a user has projects open, and
+/// few enough to connect to each.
+const DAEMONS_MAX: usize = 1_000;
+
+/// The name of the socket or pipe of the daemon of this version that has `key`.
+fn socket_file_name(key: &DaemonKey) -> String {
+    format!("{}-{key}", socket_file_prefix(pgls_env::VERSION))
+}
+
+/// What the names of the daemons of `version` have in common. Short, because macOS limits the path
+/// of a socket to 103 bytes.
+fn socket_file_prefix(version: &str) -> String {
+    format!("pgls-{version}")
+}
+
+/// Tries to open a connection to the running daemon of the environment of this process, returning a
+/// [WorkspaceTransport] instance if there is one
+///
+/// The daemon may have been started with `config_path`, that of `PGLS_CONFIG_PATH` or none: the CLI
+/// sends it the configuration.
+pub fn open_transport(
+    runtime: Runtime,
+    config_path: Option<&Path>,
+) -> io::Result<Option<impl WorkspaceTransport + use<>>> {
+    let config_path = config_path.map(|path| absolute(path.to_owned()));
+    for config_path in [config_path, environment_config_path(), None] {
+        let key = DaemonKey::new(config_path.as_deref(), false)?;
+        if let Some((read, write)) = runtime.block_on(open_socket(&key))? {
+            return Ok(Some(SocketTransport::open_with_timeout(
+                runtime,
+                read,
+                write,
+                DEFAULT_REQUEST_TIMEOUT,
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// The absolute path in `PGLS_CONFIG_PATH`, which the daemon reads.
+pub(crate) fn environment_config_path() -> Option<PathBuf> {
+    std::env::var_os(pgls_env::PGLS_CONFIG_PATH.name()).map(|path| absolute(path.into()))
+}
+
+/// Whether a daemon runs, of any environment of the user.
+pub fn is_any_daemon_running(runtime: &Runtime) -> io::Result<bool> {
+    let keys = daemon_keys()?;
+    Ok(keys
+        .iter()
+        .any(|key| matches!(runtime.block_on(open_socket(key)), Ok(Some(_)))))
+}
+
+/// Tries to open a connection to the running daemon of `key`, returning a [WorkspaceTransport]
+/// instance if the socket is currently active
+pub(crate) fn open_transport_of(
+    runtime: Runtime,
+    key: &DaemonKey,
+) -> io::Result<Option<impl WorkspaceTransport + use<>>> {
+    match runtime.block_on(open_socket(key)) {
         Ok(Some((read, write))) => Ok(Some(SocketTransport::open_with_timeout(
             runtime,
             read,

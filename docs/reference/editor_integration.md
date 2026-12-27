@@ -6,6 +6,20 @@ What an editor extension needs beyond the Language Server Protocol: how to start
 
 Run `postgres-language-server lsp-proxy` as the language server for SQL files. It speaks the Language Server Protocol over stdin and stdout and starts two processes: a daemon that does the work, and a proxy that forwards the editor's requests to it.
 
+### One daemon per environment
+
+Editors share a daemon if they would get the same answers from it. An editor gets a daemon of its own if one of these differs:
+
+- the database variables: `DATABASE_URL`, `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGPASSFILE`, `PGHOSTADDR`, `PGOPTIONS`, `PGAPPNAME`, `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT` and `PGSSLKEY`
+- the home and configuration folders: `HOME`, `XDG_CONFIG_HOME`, and on Windows `USERPROFILE` and `APPDATA`
+- the configuration path, from `--config-path` or `PGLS_CONFIG_PATH`
+- the working directory, if the editor opens no folder or sets a configuration path
+- the version of the language server
+
+So two projects with their own `DATABASE_URL`, for example from [direnv](https://direnv.net), each use their own database. Each daemon takes some 40 to 75 MB of memory, more with a large schema, and stops when its last editor closes. A daemon keeps the environment it started with: after you change a variable, restart the language server from an environment that has the new value.
+
+The name of the daemon's socket contains a hash of these values, made with a random secret in the cache folder that only you can read. It doesn't reveal a password.
+
 ### Using the daemon from the CLI
 
 CLI commands can also run through a daemon. Start one with:
@@ -14,14 +28,14 @@ CLI commands can also run through a daemon. Start one with:
 postgres-language-server start
 ```
 
-Then pass `--use-server` to each command:
+Then pass `--use-server` to each command, with the same environment variables. A command never uses a daemon with another environment, but fails:
 
 ```shell
 postgres-language-server check --use-server --stdin-file-path=dummy.sql
 ```
 
 !!! warning
-    If you start the daemon, you're also responsible for stopping it with the `stop` command, so that no processes are left behind.
+    If you start the daemon, you're also responsible for stopping it with the `stop` command, so that no processes are left behind. `stop` ends all your daemons of the same version, whatever their environment, also those that editors use.
 
 Commands through the daemon are slower than the CLI on its own, so use it for single files.
 
@@ -35,13 +49,13 @@ The daemon saves logs in your file system. Logs are stored in a folder called `p
 
 For other operating systems, you can find the folder in the system’s temporary directory.
 
-You can change the location of the `pgls-logs` folder via the `PGLS_LOG_PATH` variable.
+All daemons log to the same folder. You can change its location via the `PGLS_LOG_PATH` variable. A daemon keeps the log settings of the editor or command that started it.
 
 ## Configuration overrides
 
 Clients can issue the LSP request `pgls/set_configuration_overrides` with parameters `{ "overrides": { ... } }` to apply runtime configuration, or `{ "overrides": null }` to clear it. The `overrides` value replaces the previous client override layer; it does not merge with the previous request. The layer is sticky across configuration file reloads. `workspace/didChangeConfiguration` also writes this same sticky layer.
 
-Configuration precedence, from lowest to highest, is: built-in defaults, the configuration file on disk, environment configuration (`DATABASE_URL`, `PGHOST`, and related variables) captured when the server starts, then the sticky client override. The client deliberately has higher precedence than the environment: it is an explicit live instruction from the editor for this session, while the environment describes the shell where the server started. Environment configuration continues to override the file. Clearing the overrides restores the file-plus-environment baseline.
+Configuration precedence, from lowest to highest, is: built-in defaults, the configuration file on disk, environment configuration (`DATABASE_URL`, `PGHOST`, and related variables) of the editor, then the sticky client override. The client deliberately has higher precedence than the environment: it is an explicit live instruction from the editor for this session, while the environment describes the shell where the editor started. Environment configuration continues to override the file. Clearing the overrides restores the file-plus-environment baseline.
 
 An editor extension can set the connection for a running language server session with the LSP request `pgls/set_configuration_overrides`, which takes any configuration and applies it on top of the configuration file:
 

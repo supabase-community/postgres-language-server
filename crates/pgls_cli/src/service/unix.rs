@@ -1,13 +1,17 @@
 use std::{
     convert::Infallible,
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     io::{self, ErrorKind},
-    os::fd::AsRawFd,
-    path::PathBuf,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
 
+use super::key::DaemonKey;
+use super::{DAEMONS_MAX, socket_file_name, socket_file_prefix};
 use crate::commands::LogOptions;
 use pgls_lsp::{ServerConnection, ServerFactory};
 use tokio::{
@@ -21,15 +25,15 @@ use tokio::{
 };
 use tracing::{Instrument, debug, info, warn};
 
-/// Returns the filesystem path of the global socket used to communicate with
-/// the server daemon
-fn get_socket_name() -> PathBuf {
-    pgls_fs::ensure_cache_dir().join(format!("pgls-socket-{}", pgls_env::VERSION))
+/// Returns the filesystem path of the socket used to communicate with the
+/// server daemon of `key`
+fn get_socket_name(key: &DaemonKey) -> PathBuf {
+    pgls_fs::ensure_cache_dir().join(socket_file_name(key))
 }
 
-/// Try to connect to the global socket and wait for the connection to become ready
-async fn try_connect() -> io::Result<UnixStream> {
-    let socket_name = get_socket_name();
+/// Try to connect to the socket of `key` and wait for the connection to become ready
+async fn try_connect(key: &DaemonKey) -> io::Result<UnixStream> {
+    let socket_name = get_socket_name(key);
     info!("Trying to connect to socket {}", socket_name.display());
     let stream = UnixStream::connect(socket_name).await?;
     stream
@@ -40,6 +44,7 @@ async fn try_connect() -> io::Result<UnixStream> {
 
 /// Spawn the daemon server process in the background
 fn spawn_daemon(
+    key: &DaemonKey,
     stop_on_disconnect: bool,
     config_path: Option<PathBuf>,
     log_options: Option<&LogOptions>,
@@ -48,13 +53,15 @@ fn spawn_daemon(
 
     let mut cmd = Command::new(binary);
     debug!("command {:?}", &cmd);
-    cmd.arg("__run_server");
+    cmd.arg("__run_server").arg(format!("--key={key}"));
 
     if stop_on_disconnect {
         cmd.arg("--stop-on-disconnect");
     }
     if let Some(config_path) = config_path {
-        cmd.arg(format!("--config-path={}", config_path.display()));
+        let mut arg = OsString::from("--config-path=");
+        arg.push(config_path);
+        cmd.arg(arg);
     }
     if let Some(log_options) = log_options {
         cmd.args(log_options.args());
@@ -89,8 +96,10 @@ fn spawn_daemon(
 
 /// Open a connection to the daemon server process, returning [None] if the
 /// server is not running
-pub(crate) async fn open_socket() -> io::Result<Option<(OwnedReadHalf, OwnedWriteHalf)>> {
-    match try_connect().await {
+pub(crate) async fn open_socket(
+    key: &DaemonKey,
+) -> io::Result<Option<(OwnedReadHalf, OwnedWriteHalf)>> {
+    match try_connect(key).await {
         Ok(socket) => Ok(Some(socket.into_split())),
         Err(err)
             // The OS will return `ConnectionRefused` if the socket file exists
@@ -115,28 +124,17 @@ const START_LOCK_ATTEMPTS_MAX: usize = 100;
 /// which then runs without clients forever.
 ///
 /// The lock is held until the returned file is dropped, or the process ends.
-async fn lock_daemon_start() -> io::Result<fs::File> {
-    let mut path = get_socket_name().into_os_string();
-    path.push(".lock");
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)?;
+async fn lock_daemon_start(key: &DaemonKey) -> io::Result<fs::File> {
+    let path = lock_path(key);
     for _ in 0..START_LOCK_ATTEMPTS_MAX {
-        // SAFETY: `flock` only takes the descriptor of `file`, which stays open.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        if let Some(file) = try_lock(&path)? {
             return Ok(file);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != ErrorKind::WouldBlock {
-            return Err(error);
         }
         time::sleep(Duration::from_millis(50)).await;
     }
     warn!(
         "Another process held {} for {START_LOCK_ATTEMPTS_MAX} attempts",
-        PathBuf::from(&path).display()
+        path.display()
     );
     Err(io::Error::new(
         ErrorKind::TimedOut,
@@ -144,23 +142,132 @@ async fn lock_daemon_start() -> io::Result<fs::File> {
     ))
 }
 
+/// The file of [lock_daemon_start].
+fn lock_path(key: &DaemonKey) -> PathBuf {
+    let mut path = get_socket_name(key).into_os_string();
+    path.push(LOCK_SUFFIX);
+    path.into()
+}
+
+const LOCK_SUFFIX: &str = ".lock";
+
+/// Takes the lock at `path`, unless another process holds it.
+fn try_lock(path: &Path) -> io::Result<Option<fs::File>> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    // SAFETY: `flock` only takes the descriptor of `file`, which stays open.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = io::Error::last_os_error();
+        return if error.kind() == ErrorKind::WouldBlock {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    // [remove_stale_sockets] may have removed the file since it was opened. Another process then
+    // locks a new one.
+    let locked = file.metadata()?;
+    let is_current = fs::metadata(path)
+        .is_ok_and(|current| (current.dev(), current.ino()) == (locked.dev(), locked.ino()));
+    Ok(is_current.then_some(file))
+}
+
+/// The sockets in the cache folder: those of `version`, or without one those of every version,
+/// including sockets of which only the lock is left. Their daemons may have ended.
+fn daemon_files(version: Option<&str>) -> io::Result<Vec<PathBuf>> {
+    let folder = pgls_fs::ensure_cache_dir();
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(&folder)? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let socket = match version {
+            Some(_) => name,
+            None => name.strip_suffix(LOCK_SUFFIX).unwrap_or(name),
+        };
+        let Some((prefix, key)) = socket.rsplit_once('-') else {
+            continue;
+        };
+        let is_daemon = match version {
+            Some(version) => prefix == socket_file_prefix(version),
+            None => prefix.starts_with(&socket_file_prefix("")),
+        };
+        if !is_daemon || key.parse::<DaemonKey>().is_err() {
+            continue;
+        }
+        if paths.len() == DAEMONS_MAX {
+            warn!("More than {DAEMONS_MAX} sockets in {}", folder.display());
+            break;
+        }
+        paths.push(folder.join(socket));
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+/// The keys of the sockets of this version, whose daemons may have ended.
+pub(crate) fn daemon_keys() -> io::Result<Vec<DaemonKey>> {
+    let paths = daemon_files(Some(pgls_env::VERSION))?;
+    Ok(paths
+        .iter()
+        .filter_map(|path| path.to_str()?.rsplit_once('-')?.1.parse().ok())
+        .collect())
+}
+
+/// How long a daemon waits before [remove_stale_sockets]: until its first client has started.
+const STALE_SOCKETS_DELAY: Duration = Duration::from_secs(5);
+
+/// Removes the sockets, and their locks, that daemons left when they ended. Each environment has a
+/// socket of its own, so with a password that changes every day they would add up.
+async fn remove_stale_sockets(own_socket: &Path) -> io::Result<()> {
+    for path in daemon_files(None)? {
+        if path == own_socket {
+            continue;
+        }
+        if let Err(error) = remove_if_stale(&path).await {
+            warn!("Failed to remove {}: {error}", path.display());
+        }
+    }
+    Ok(())
+}
+
+async fn remove_if_stale(socket: &Path) -> io::Result<()> {
+    let mut lock_path = socket.as_os_str().to_owned();
+    lock_path.push(LOCK_SUFFIX);
+    // Without the lock, a daemon that starts right now could lose its new socket.
+    let Some(_lock) = try_lock(Path::new(&lock_path))? else {
+        return Ok(());
+    };
+    match UnixStream::connect(socket).await {
+        Err(error) if error.kind() == ErrorKind::ConnectionRefused => fs::remove_file(socket)?,
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        // It runs, or belongs to another user.
+        _ => return Ok(()),
+    }
+    fs::remove_file(&lock_path)
+}
+
 /// Ensure the server daemon is running and ready to receive connections
 ///
 /// Returns false if the daemon process was already running or true if it had
 /// to be started
 pub(crate) async fn ensure_daemon(
+    key: &DaemonKey,
     stop_on_disconnect: bool,
     config_path: Option<PathBuf>,
     log_options: Option<&LogOptions>,
 ) -> io::Result<bool> {
-    let _lock = lock_daemon_start().await?;
+    let _lock = lock_daemon_start(key).await?;
     let mut current_child: Option<Child> = None;
     let mut last_error = None;
 
     // Try to initialize the connection a few times
     for _ in 0..10 {
         // Try to open a connection on the global socket
-        match try_connect().await {
+        match try_connect(key).await {
             // The connection is open and ready
             Ok(_) => {
                 return Ok(current_child.is_some());
@@ -194,6 +301,7 @@ pub(crate) async fn ensure_daemon(
                         // Spawn the daemon process and wait a few milliseconds for
                         // it to become ready then retry the connection
                         current_child = Some(spawn_daemon(
+                            key,
                             stop_on_disconnect,
                             config_path.clone(),
                             log_options,
@@ -213,20 +321,21 @@ pub(crate) async fn ensure_daemon(
 }
 
 /// Ensure the server daemon is running and ready to receive connections and
-/// print the global socket name in the standard output
-pub(crate) async fn print_socket() -> io::Result<()> {
-    ensure_daemon(true, None, None).await?;
-    println!("{}", get_socket_name().display());
+/// print the name of its socket in the standard output
+pub(crate) async fn print_socket(key: &DaemonKey, config_path: Option<PathBuf>) -> io::Result<()> {
+    ensure_daemon(key, true, config_path, None).await?;
+    println!("{}", get_socket_name(key).display());
     Ok(())
 }
 
-/// Start listening on the global socket and accepting connections with the
+/// Start listening on the socket of `key` and accepting connections with the
 /// provided [ServerFactory]
 pub(crate) async fn run_daemon(
+    key: &DaemonKey,
     factory: ServerFactory,
     config_path: Option<PathBuf>,
 ) -> io::Result<Infallible> {
-    let path = get_socket_name();
+    let path = get_socket_name(key);
 
     info!("Trying to connect to socket {}", path.display());
 
@@ -236,7 +345,14 @@ pub(crate) async fn run_daemon(
         fs::remove_file(&path)?;
     }
 
-    let listener = UnixListener::bind(path)?;
+    let listener = UnixListener::bind(&path)?;
+
+    tokio::spawn(async move {
+        time::sleep(STALE_SOCKETS_DELAY).await;
+        if let Err(error) = remove_stale_sockets(&path).await {
+            warn!("Failed to remove the sockets of daemons that ended: {error}");
+        }
+    });
 
     loop {
         let (stream, _) = listener.accept().await?;
