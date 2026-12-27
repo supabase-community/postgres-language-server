@@ -567,29 +567,29 @@ mod tests {
         }
     }
 
-    /// A pooler gives the connections of a load different servers, here two databases. The snapshot
-    /// may lack what the mark has, so the mark isn't kept. On one server it is.
+    /// A pooler gives a load connections to another server than the look before it, here another
+    /// database, or to several. The snapshot may lack what the mark has, so the mark isn't kept.
     #[pgls_test_utils::db_test]
-    async fn a_load_from_several_servers_has_no_mark(test_db: PgPool) {
+    async fn a_load_from_another_server_has_no_mark(test_db: PgPool) {
         let options = test_db.connect_options().as_ref().clone();
-        let pool = PgPoolOptions::new().connect_lazy_with(options.clone());
-        let mut connection = pool.acquire().await.unwrap();
+        let mut connection = test_db.acquire().await.unwrap();
         let mark = CatalogMark::take(&mut connection).await.unwrap();
-        connection.return_to_pool().await;
-        let (_, kept) = Snapshot::load_since(&pool, mark.clone()).await.unwrap();
+        let load = async |options, mark| {
+            let pool = PgPoolOptions::new().connect_lazy_with(options);
+            Snapshot::load_since(&pool, mark).await.unwrap()
+        };
+        let (_, kept) = load(options.clone(), mark.clone()).await;
         assert_eq!(kept, mark);
 
-        // One connection is left. The others go elsewhere.
-        pool.set_connect_options(options.database("postgres"));
-        let (snapshot, kept) = Snapshot::load_since(&pool, mark).await.unwrap();
+        let (snapshot, kept) = load(options.database("postgres"), mark.clone()).await;
         assert!(!snapshot.schemas.is_empty());
         assert!(!kept.is_known());
-        let mut connection = test_db.acquire().await.unwrap();
-        let now = CatalogMark::take(&mut connection).await.unwrap();
-        assert_eq!(
-            kept.compare_with(now.clone()),
-            CatalogComparison::Changed(now)
-        );
+        let changed = CatalogComparison::Changed(mark.clone());
+        assert_eq!(kept.compare_with(mark.clone()), changed);
+
+        let elsewhere = CatalogMark::simulated(1, 1, 1);
+        let mixed = mark.clone().if_on_one_server(&[mark, elsewhere]);
+        assert!(!mixed.is_known());
     }
 
     /// A mark that failed for a reason that passes is taken again at the next look.
