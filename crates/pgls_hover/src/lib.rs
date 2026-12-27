@@ -1,13 +1,16 @@
 use pgls_catalog::{Catalog, Schema, Snapshot, Table};
 use pgls_resolve::{FunctionContext, Reference};
 use pgls_text_size::TextSize;
-use pgls_treesitter::TreeSitterContextParams;
+use pgls_treesitter::{TreeSitterContextParams, context::TreesitterContext};
 
 use crate::{
     contextual_priority::prioritize_by_context,
     hoverables::Hoverable,
     hovered_node::HoveredNode,
-    resolved::{resolved_field, resolved_function, resolved_hoverable, resolved_variable},
+    resolved::{
+        is_sort_or_group_key, resolved_column, resolved_field, resolved_function,
+        resolved_hoverable, resolved_variable,
+    },
     to_markdown::format_hover_markdown,
 };
 
@@ -100,7 +103,7 @@ pub fn on_hover(params: OnHoverParams) -> Option<Vec<String>> {
             .map(|markdown| vec![markdown]);
     }
 
-    let ctx = pgls_treesitter::context::TreesitterContext::new(TreeSitterContextParams {
+    let ctx = TreesitterContext::new(TreeSitterContextParams {
         position: params.position,
         text: params.stmt_sql,
         tree: params.ts_tree,
@@ -214,7 +217,19 @@ pub fn on_hover(params: OnHoverParams) -> Option<Vec<String>> {
             params.snapshot,
             params.stmt_sql,
             params.position,
-        )?
+        )
+        .or_else(|| {
+            is_sort_or_group_key(&ctx)
+                .then(|| {
+                    resolved_column(
+                        params.references,
+                        params.snapshot,
+                        params.stmt_sql,
+                        params.position,
+                    )
+                })
+                .flatten()
+        })?
         .with_size(params.sizes, &mut lookups_left);
         format_hover_markdown(&item, params.snapshot)
             .ok()
