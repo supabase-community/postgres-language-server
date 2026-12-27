@@ -67,7 +67,13 @@ pub fn complete(params: CompletionParams) -> Vec<CompletionItem> {
         return builder.finish();
     }
 
-    let derived_columns = DerivedColumns::new(&ctx, catalog, search_path, function);
+    let derived_columns = DerivedColumns::new(
+        &ctx,
+        sanitized_params.schema,
+        catalog,
+        search_path,
+        function,
+    );
 
     complete_tables(sanitized_params.schema, &mut builder);
     complete_functions(sanitized_params.schema, &mut builder);

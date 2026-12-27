@@ -49,8 +49,30 @@ pub enum WrappingClause<'a> {
     AlterPolicy,
     DropPolicy,
     CheckOrUsingClause,
+    /// ORDER BY of a query. That of a window or of the arguments of an aggregate belongs to the
+    /// clause around it.
+    OrderBy,
+    /// GROUP BY, without HAVING.
+    GroupBy,
     /// `CALL p(...)`.
     Call,
+}
+
+/// Whether `node` is the ORDER BY of a query rather than of a window or an aggregate, or a GROUP BY
+/// whose HAVING isn't at `position`.
+fn is_query_clause(node: tree_sitter::Node, position: usize) -> bool {
+    match node.kind() {
+        "order_by" => node
+            .parent()
+            .is_none_or(|parent| !matches!(parent.kind(), "window_specification" | "invocation")),
+        "group_by" => {
+            let mut cursor = node.walk();
+            !node
+                .children(&mut cursor)
+                .any(|child| child.kind() == "group_by_having" && child.start_byte() <= position)
+        }
+        _ => false,
+    }
 }
 
 /// A column of the statement. Both are names, see [`Identifier::name`].
@@ -209,6 +231,11 @@ pub struct TreesitterContext<'a> {
     /// The relation of MERGE, target or source, whose columns the `WHEN` clause under the cursor
     /// can't reference.
     hidden_merge_relation: Option<ObjectName>,
+    /// The `order_by` or `group_by` node around the cursor, if that is the wrapping clause.
+    sort_clause: Option<tree_sitter::Node<'a>>,
+    /// The relations in the FROM clause of the query that `sort_clause` is in, by the names of
+    /// their schema, if they are written with one, and of the relation.
+    sorted_relations: HashSet<(Option<String>, String)>,
     /// See [`Self::named_argument`].
     named_argument: Option<NamedArgument>,
     mentioned_columns: HashMap<Option<WrappingClause<'a>>, HashSet<MentionedColumn>>,
@@ -241,6 +268,8 @@ impl<'a> TreesitterContext<'a> {
             mentioned_table_aliases: HashMap::new(),
             returning_row_aliases: HashMap::new(),
             hidden_merge_relation: None,
+            sort_clause: None,
+            sorted_relations: HashSet::new(),
             named_argument: None,
             mentioned_columns: HashMap::new(),
             scope_tracker: ScopeTracker::new(),
@@ -253,6 +282,7 @@ impl<'a> TreesitterContext<'a> {
         };
 
         ctx.gather_tree_context();
+        ctx.sort_clause = ctx.find_sort_clause();
         ctx.gather_info_from_ts_queries();
         ctx.hidden_merge_relation = ctx.find_hidden_merge_relation();
         ctx.named_argument = ctx.find_named_argument();
@@ -280,6 +310,9 @@ impl<'a> TreesitterContext<'a> {
         executor.add_query_results::<queries::SelectColumnMatch>();
         executor.add_query_results::<queries::InsertColumnMatch>();
         executor.add_query_results::<queries::WhereColumnMatch>();
+        if self.sort_clause.is_some() {
+            executor.add_query_results::<queries::DerivedRelationMatch>();
+        }
 
         let mut returning_aliases = HashMap::new();
 
@@ -292,12 +325,21 @@ impl<'a> TreesitterContext<'a> {
                         .map(|name| Identifier::new(name).name());
                     let table_name = Identifier::new(&r.get_table(sql)).name();
 
+                    if self.is_in_sorted_from(r.table) {
+                        self.sorted_relations
+                            .insert((schema_name.clone(), table_name.clone()));
+                    }
+
                     self.mentioned_relations
                         .entry(schema_name)
                         .and_modify(|s| {
                             s.insert(table_name.clone());
                         })
                         .or_insert(HashSet::from([table_name]));
+                }
+
+                QueryResult::DerivedRelation(derived) if self.is_in_sorted_from(derived.item) => {
+                    self.sorted_relations.insert((None, derived.get_name(sql)));
                 }
 
                 QueryResult::TableAliases(table_alias_match) => {
@@ -598,6 +640,8 @@ impl<'a> TreesitterContext<'a> {
             "check_or_using_clause" => Some(WrappingClause::CheckOrUsingClause),
             "insert" => Some(WrappingClause::Insert),
             "call_statement" => Some(WrappingClause::Call),
+            "order_by" if is_query_clause(node, self.position) => Some(WrappingClause::OrderBy),
+            "group_by" if is_query_clause(node, self.position) => Some(WrappingClause::GroupBy),
             "join" => {
                 // sadly, we need to manually iterate over the children –
                 // `node.child_by_field_id(..)` does not work as expected
@@ -612,6 +656,143 @@ impl<'a> TreesitterContext<'a> {
             }
             _ => None,
         }
+    }
+
+    fn find_sort_clause(&self) -> Option<tree_sitter::Node<'a>> {
+        if !matches!(
+            self.wrapping_clause_type,
+            Some(WrappingClause::OrderBy | WrappingClause::GroupBy)
+        ) {
+            return None;
+        }
+        let mut node = Some(self.node_under_cursor);
+        while let Some(current) = node.filter(|node| !is_query_clause(*node, self.position)) {
+            node = current.parent();
+        }
+        node
+    }
+
+    /// The SELECT that ORDER BY or GROUP BY around the cursor belongs to. ORDER BY of a set
+    /// operation takes the names of the first one, and GROUP BY is of the last one before it.
+    fn sorted_select(&self) -> Option<tree_sitter::Node<'a>> {
+        let clause = self.sort_clause?;
+        let query = clause.parent()?;
+        let mut cursor = query.walk();
+        let mut selects = query
+            .children(&mut cursor)
+            .filter(|child| child.kind() == "select" && child.start_byte() < clause.start_byte());
+        match clause.kind() {
+            "group_by" => selects.last(),
+            _ => selects.next(),
+        }
+    }
+
+    /// Whether `node` is in a FROM item of the query of `sort_clause`, and not of a query in it.
+    fn is_in_sorted_from(&self, node: tree_sitter::Node<'a>) -> bool {
+        let (Some(clause), Some(select)) = (self.sort_clause, self.sorted_select()) else {
+            return false;
+        };
+        if !(select.end_byte()..clause.start_byte()).contains(&node.start_byte()) {
+            return false;
+        }
+        let mut in_relation = false;
+        let mut parent = Some(node);
+        while let Some(current) = parent {
+            match current.kind() {
+                "relation" => in_relation = true,
+                "statement" | "subquery" | "insert" => {
+                    return in_relation && Some(current) == clause.parent();
+                }
+                _ => {}
+            }
+            parent = current.parent();
+        }
+        false
+    }
+
+    /// Whether the relation is in the FROM clause of the query that is sorted or grouped at the
+    /// cursor, see [`WrappingClause::OrderBy`]. Both are names, see [`Identifier::name`].
+    pub fn is_sorted_relation(&self, schema: &str, name: &str) -> bool {
+        self.sorted_relations
+            .iter()
+            .any(|(from_schema, from_name)| {
+                from_name == name && from_schema.as_deref().is_none_or(|from| from == schema)
+            })
+    }
+
+    /// Whether the cursor is in the ORDER BY of a set operation like UNION, which only takes the
+    /// output columns of its first query, by name.
+    pub fn sorts_set_operation(&self) -> bool {
+        let Some(query) = self
+            .sort_clause
+            .filter(|clause| clause.kind() == "order_by")
+            .and_then(|clause| clause.parent())
+        else {
+            return false;
+        };
+        let mut cursor = query.walk();
+        query.children(&mut cursor).any(|child| {
+            matches!(
+                child.kind(),
+                "keyword_union" | "keyword_intersect" | "keyword_except"
+            )
+        })
+    }
+
+    /// Whether the word under the cursor is a whole item of ORDER BY or GROUP BY, which can name
+    /// an output column. In an expression, a name is a column of FROM.
+    pub fn is_sort_item(&self) -> bool {
+        let Some(clause) = self.sort_clause else {
+            return false;
+        };
+        let item = match self.node_under_cursor.kind() {
+            "literal" => Some(self.node_under_cursor),
+            _ => self
+                .node_under_cursor
+                .parent()
+                .filter(|parent| parent.kind() == "object_reference"),
+        };
+        let parent = item.and_then(|item| item.parent());
+        !self.has_any_qualifier()
+            && match clause.kind() {
+                "group_by" => parent == Some(clause),
+                _ => parent.is_some_and(|target| {
+                    target.kind() == "order_target" && target.parent() == Some(clause)
+                }),
+            }
+    }
+
+    /// The text of the query that is sorted or grouped at the cursor, up to that clause.
+    pub fn sorted_query(&self) -> Option<&'a str> {
+        self.text
+            .get(self.sorted_select()?.start_byte()..self.sort_clause?.start_byte())
+    }
+
+    /// The WITH clause of the nearest query around the cursor that has one, up to the CTE that
+    /// the cursor is in, if any.
+    pub fn with_clause(&self) -> Option<&'a str> {
+        let mut node = Some(self.node_under_cursor);
+        while let Some(query) = node {
+            let mut cursor = query.walk();
+            if let Some(cte) = query
+                .children(&mut cursor)
+                .find(|child| child.kind() == "cte")
+            {
+                if cte.end_byte() <= self.position {
+                    return self.text.get(cte.byte_range());
+                }
+                let mut cursor = cte.walk();
+                return cte
+                    .children(&mut cursor)
+                    .filter(|child| {
+                        child.kind() == "with_query" && child.end_byte() <= self.position
+                    })
+                    .last()
+                    .and_then(|last| self.text.get(cte.start_byte()..last.end_byte()));
+            }
+            node = query.parent();
+        }
+        None
     }
 
     fn check_current_clause(&mut self) {

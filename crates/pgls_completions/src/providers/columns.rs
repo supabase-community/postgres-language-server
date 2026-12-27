@@ -1,8 +1,10 @@
-use pgls_catalog::{Catalog, Column, ColumnClassKind, Snapshot, typing::Type};
-use pgls_query::{Identifier, protobuf};
+use pgls_catalog::{Catalog, Column, ColumnClassKind, ProcKind, Snapshot, typing::Type};
+use pgls_query::{Identifier, NodeEnum, NodeRef, protobuf};
 use pgls_resolve::FunctionContext;
 use pgls_tokenizer::NamePosition;
-use pgls_treesitter::{DerivedRelationMatch, TreeSitterQueriesExecutor, TreesitterContext};
+use pgls_treesitter::{
+    DerivedRelationMatch, TreeSitterQueriesExecutor, TreesitterContext, WrappingClause,
+};
 
 use crate::{
     CompletionItemKind, CompletionText,
@@ -35,7 +37,9 @@ pub(crate) fn complete_columns<'a>(
             label: col.name.as_str().into(),
             score: CompletionScore::from(relevance.clone()),
             filter,
-            description: if col.schema_name.is_empty() {
+            description: if col.table_name.is_empty() {
+                Description::new("output column")
+            } else if col.schema_name.is_empty() {
                 Description::new(col.table_name.as_str())
             } else {
                 Description::joined(&col.schema_name, ".", &col.table_name)
@@ -53,7 +57,8 @@ pub(crate) fn complete_columns<'a>(
 /// snapshot, and the fields of the record of a PL/pgSQL function before the cursor. Each is a
 /// column of a relation without a schema, named like the CTE, the alias of the subquery or the
 /// record, so that it is filtered and ranked like the columns of the snapshot. The fields of
-/// `label.record` have the label as their schema.
+/// `label.record` have the label as their schema. In ORDER BY and GROUP BY, also the output columns
+/// of the query, which have no relation, see [`output_columns`].
 pub(crate) struct DerivedColumns {
     columns: Vec<Column>,
 }
@@ -69,11 +74,12 @@ impl DerivedColumns {
     /// function, the lookup of the record.
     pub(crate) fn new(
         ctx: &TreesitterContext,
+        snapshot: &Snapshot,
         catalog: Option<&Catalog>,
         search_path: &[String],
         function: Option<&FunctionContext>,
     ) -> Self {
-        let mut columns = Vec::new();
+        let mut columns = output_columns(ctx, snapshot, catalog, search_path, function);
         let Some(catalog) = catalog else {
             return Self { columns };
         };
@@ -167,6 +173,86 @@ impl DerivedColumns {
     }
 }
 
+/// The output columns that a whole item of ORDER BY or GROUP BY at the cursor can name, like `n` in
+/// `select count(*) as n from t order by n`, see [`findTargetlistEntrySQL92`]: those with an alias,
+/// since the others are columns of FROM. GROUP BY takes none that aggregates or uses a window. In
+/// ORDER BY of a set operation, all of its first query, which is all that it takes. Empty anywhere
+/// else, and if the query before the clause doesn't parse.
+///
+/// Cost: a parse of the query up to the clause, and for a set operation, its resolution.
+///
+/// [`findTargetlistEntrySQL92`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_clause.c#L2006
+fn output_columns(
+    ctx: &TreesitterContext,
+    snapshot: &Snapshot,
+    catalog: Option<&Catalog>,
+    search_path: &[String],
+    function: Option<&FunctionContext>,
+) -> Vec<Column> {
+    let Some(query) = ctx.is_sort_item().then(|| ctx.sorted_query()).flatten() else {
+        return Vec::new();
+    };
+    let output = |name: String, number, type_name| {
+        DerivedColumns::column(name, String::new(), None, number, type_name)
+    };
+    let parse = |sql: &str| pgls_query::parse(sql).ok()?.into_root();
+
+    if ctx.sorts_set_operation()
+        && let Some(catalog) = catalog
+    {
+        let query = match ctx.with_clause() {
+            Some(with) => parse(&format!("{with} {query}")),
+            None => parse(query),
+        };
+        let query = protobuf::Node { node: query };
+        return pgls_resolve::query_columns(&query, catalog, search_path, function)
+            .unwrap_or_default()
+            .into_iter()
+            .zip(1..)
+            .map(|(column, number)| output(column.name, number, None))
+            .collect();
+    }
+
+    let Some(NodeEnum::SelectStmt(select)) = parse(query) else {
+        return Vec::new();
+    };
+    let is_grouped = ctx.wrapping_clause_type == Some(WrappingClause::GroupBy);
+    select
+        .leftmost()
+        .into_iter()
+        .flat_map(|select| &select.target_list)
+        .zip(1..)
+        .filter_map(|(target, number)| {
+            let Some(NodeEnum::ResTarget(target)) = target.node.as_ref() else {
+                return None;
+            };
+            let value = target.val.as_deref()?.node.as_ref()?;
+            if target.name.is_empty() || (is_grouped && aggregates(value, snapshot)) {
+                return None;
+            }
+            Some(output(target.name.clone(), number, None))
+        })
+        .collect()
+}
+
+/// Whether `value` calls an aggregate or a window function. One in a subquery doesn't count.
+fn aggregates(value: &NodeEnum, snapshot: &Snapshot) -> bool {
+    let nodes = value.nodes();
+    let has_subquery = nodes.iter().any(|node| matches!(node, NodeRef::SubLink(_)));
+    !has_subquery
+        && nodes.iter().any(|node| {
+            let NodeRef::FuncCall(call) = node else {
+                return false;
+            };
+            let name = call.funcname.last().and_then(|name| name.string_value());
+            call.over.is_some()
+                || snapshot.functions.iter().any(|function| {
+                    Some(function.name.as_str()) == name
+                        && matches!(function.kind, ProcKind::Aggregate | ProcKind::Window)
+                })
+        })
+}
+
 pub(super) fn get_completion_text(ctx: &TreesitterContext, col: &Column) -> CompletionText {
     // A `column_identifier` is a column name that can't be qualified, like the target of
     // `SET col = ...` or a column of an INSERT column list. The alias is a name, which is quoted
@@ -205,6 +291,213 @@ mod tests {
             assert_complete_results, get_test_deps, get_test_params,
         },
     };
+
+    /// The items at the cursor of `query`, with the catalog of `snapshot`.
+    fn items_at(query: &str, snapshot: &pgls_catalog::Snapshot) -> Vec<crate::CompletionItem> {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
+            .unwrap();
+        let input = QueryWithCursorPosition::from(query);
+        let tree = parser.parse(input.to_string(), None).unwrap();
+        let catalog = pgls_catalog::Catalog::from_snapshot(snapshot.clone());
+        let mut params = get_test_params(&tree, snapshot, input);
+        let search_path = ["public".to_owned()];
+        params.catalog = Some(&catalog);
+        params.search_path = &search_path;
+        complete(params)
+    }
+
+    /// ORDER BY and GROUP BY offer the columns that Postgres takes there: each candidate is put
+    /// into the statement, and the database says whether it's valid.
+    #[pgls_test_utils::db_test]
+    async fn completes_the_columns_of_order_by_and_group_by(pool: PgPool) {
+        let setup = r#"
+            create table t (ca int, größe int);
+            create table u (cc int, cd int);
+        "#;
+        pool.execute(setup).await.unwrap();
+        let cursor = QueryWithCursorPosition::cursor_marker().to_string();
+        let snapshot = pgls_catalog::Snapshot::load(&pool).await.unwrap();
+        let mut wrong = Vec::new();
+
+        for sql in [
+            "select ca from t order by {}",
+            "select ca as xa from t order by {}",
+            "select '😀', ca as xa from t order by größe, {}",
+            "select ca as xa from t order by größe desc nulls last, {}",
+            "select ca as xa from t order by {} desc",
+            "select ca as xa from t order by {} limit 1",
+            "select ca as xa from t order by abs({})",
+            "select ca as xa from t join u on ca = cc order by {}",
+            "select distinct on (ca) ca as xa from t order by ca, {}",
+            "select count(*) as xn from t order by {}",
+            // The names of the first query, and nothing else.
+            "select ca as xa from t union select cc from u order by {}",
+            "select ca from t union all select cc from u order by {}",
+            "select * from t intersect select * from u order by {}",
+            "with r as (select ca as xr from t) select xr from r except select cc from u order by {}",
+            // Queries in queries.
+            "select * from (select ca as xa from t order by {}) s",
+            "select ca as xb from t where exists (select 1 as xa from t order by {})",
+            "with r as (select ca as xr, cc from t, u) select ca as xa from t order by {}",
+            "with r as (select ca as xr from t) select * from r order by {}",
+            "with r as (select ca as xa from t order by {}) select 1",
+            "select s.xs from (select ca as xs from t) s order by {}",
+            "insert into u (cc) select ca as xa from t order by {}",
+            // Inside an expression, no output columns.
+            "select ca as xa from t order by row_number() over (order by {})",
+            "select 1 as xa, count(*) as xn from t group by {}",
+            "select 1 as xa from t group by größe, {}",
+            "select 1 as xa from t group by {} having true",
+            "select 1 as xa from t group by abs({})",
+            "select 1 as xa, row_number() over () as xn from t group by {}",
+            "select 1 as xa, (select count(*) from u) as xc from t group by {}",
+            "select 1 as xb from u union select 1 as xa from t group by {}",
+            // These offered columns before.
+            "select ca as xa, row_number() over (partition by {}) from t",
+            "select ca as xa, row_number() over (order by {}) from t",
+            "select array_agg(ca order by {}) from t",
+        ] {
+            for name in [
+                "ca", "größe", "cc", "cd", "xa", "xb", "xc", "xn", "xr", "xs",
+            ] {
+                let valid = pool
+                    .execute(sqlx::AssertSqlSafe(format!(
+                        "explain {}",
+                        sql.replace("{}", name)
+                    )))
+                    .await
+                    .map_or_else(
+                        // The name is right, but the query has an aggregate and no GROUP BY yet.
+                        |e| e.to_string().contains("must appear in the GROUP BY clause"),
+                        |_| true,
+                    );
+                let typed: String = name.chars().take(1).collect();
+                for typed in ["", typed.as_str()] {
+                    let query = sql.replace("{}", &format!("{typed}{cursor}"));
+                    let items = items_at(&query, &snapshot);
+                    let offered = items
+                        .iter()
+                        .find(|item| item.label == name && item.kind == CompletionItemKind::Column);
+                    if offered.is_some() != valid {
+                        wrong.push(format!("{name} at `{typed}` in {sql}: valid is {valid}"));
+                    }
+                    if let Some(item) = offered {
+                        let edit = item.completion_text.as_ref().unwrap();
+                        let range = std::ops::Range::<usize>::from(edit.range);
+                        let start = sql.find("{}").unwrap();
+                        assert_eq!(range, start..start + typed.len(), "{name} in {sql}");
+                        let mut text = sql.replace("{}", typed);
+                        text.replace_range(range, &edit.text);
+                        assert_eq!(text, sql.replace("{}", name));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The columns of FROM come first, then the output columns, then functions. GROUP BY takes no
+    /// aggregates or window functions, and ORDER BY of a set operation no functions at all.
+    #[pgls_test_utils::db_test]
+    async fn ranks_the_items_of_order_by_and_group_by(pool: PgPool) {
+        let setup = "create table t (count_a int, b int); create table count_t (z int);";
+        pool.execute(setup).await.unwrap();
+        let cursor = QueryWithCursorPosition::cursor_marker();
+        let snapshot = pgls_catalog::Snapshot::load(&pool).await.unwrap();
+        let labels = |sql: String| -> Vec<(String, CompletionItemKind)> {
+            items_at(&sql, &snapshot)
+                .into_iter()
+                .map(|item| (item.label, item.kind))
+                .collect()
+        };
+
+        let items = labels(format!("select 1 as count_x from t order by {cursor}"));
+        let first: Vec<&str> = items
+            .iter()
+            .take(3)
+            .map(|(label, _)| label.as_str())
+            .collect();
+        assert_eq!(first, ["b", "count_a", "count_x"]);
+        assert!(
+            items
+                .iter()
+                .any(|(_, kind)| *kind == CompletionItemKind::Function)
+        );
+
+        let is_count = |(label, kind): &(String, CompletionItemKind)| {
+            label == "count" && *kind == CompletionItemKind::Function
+        };
+        let is_row_number = |(label, _): &(String, CompletionItemKind)| label == "row_number";
+        let order_by = labels(format!("select 1 from t order by coun{cursor}"));
+        assert!(order_by.iter().any(is_count), "{order_by:?}");
+        let order_by = labels(format!("select 1 from t order by row_n{cursor}"));
+        assert!(order_by.iter().any(is_row_number), "{order_by:?}");
+        let group_by = labels(format!("select 1 from t group by coun{cursor}"));
+        assert!(!group_by.iter().any(is_count), "{group_by:?}");
+        let group_by = labels(format!("select 1 from t group by row_n{cursor}"));
+        assert!(!group_by.iter().any(is_row_number), "{group_by:?}");
+
+        let union = labels(format!(
+            "select 1 as count_x from t union select 1 order by coun{cursor}"
+        ));
+        assert_eq!(union, [("count_x".to_owned(), CompletionItemKind::Column)]);
+
+        // After a qualifier, the columns of that relation.
+        for sql in [
+            format!("select 1 as count_x from t q order by q.{cursor}"),
+            format!("select 1 as count_x from t q group by b, q.{cursor}"),
+        ] {
+            let mut items = labels(sql);
+            items.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(
+                items,
+                [
+                    ("b".to_owned(), CompletionItemKind::Column),
+                    ("count_a".to_owned(), CompletionItemKind::Column)
+                ]
+            );
+        }
+
+        // Only the tables of FROM, and none as the type of a cast.
+        let tables = |sql: String| -> Vec<String> {
+            labels(sql)
+                .into_iter()
+                .filter(|(_, kind)| *kind == CompletionItemKind::Table)
+                .map(|(label, _)| label)
+                .collect()
+        };
+        assert_eq!(
+            tables(format!("select 1 from count_t order by count_{cursor}")),
+            ["count_t"]
+        );
+        for sql in [
+            format!("select 1 from t order by count_{cursor}"),
+            format!("select 1 from t group by count_{cursor}"),
+            format!("select 1 from count_t order by z::count_{cursor}"),
+            format!("select 1 from count_t group by z::count_{cursor}"),
+        ] {
+            assert_eq!(tables(sql.clone()), [""; 0], "{sql}");
+        }
+
+        // The columns of a query around the subquery are the same for each of its rows.
+        let items = labels(format!(
+            "select 1 from count_t where exists (select 1 from t order by {cursor})"
+        ));
+        assert!(!items.contains(&("z".to_owned(), CompletionItemKind::Column)));
+
+        // After an item, its keywords and no column.
+        let items = labels(format!("select 1 from t order by b a{cursor}"));
+        assert!(items.contains(&("asc".to_owned(), CompletionItemKind::Keyword)));
+        let items = labels(format!("select 1 from t order by b desc n{cursor}"));
+        assert!(items.contains(&("nulls".to_owned(), CompletionItemKind::Keyword)));
+        assert!(
+            items
+                .iter()
+                .all(|(_, kind)| *kind == CompletionItemKind::Keyword)
+        );
+    }
 
     #[pgls_test_utils::db_test]
     async fn handles_nested_queries(pool: PgPool) {
