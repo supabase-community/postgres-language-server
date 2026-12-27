@@ -10,7 +10,7 @@ use std::{
     io,
     ops::Deref,
     panic::RefUnwindSafe,
-    path::{Path, PathBuf},
+    path::PathBuf,
     str::{FromStr, from_utf8},
     sync::Arc,
     time::Duration,
@@ -60,24 +60,23 @@ fn socket_file_name(key: &DaemonKey) -> String {
     format!("{}-{key}", socket_file_prefix(pgls_env::VERSION))
 }
 
-/// What the names of the daemons of `version` have in common. Short, because macOS limits the path
-/// of a socket to 103 bytes.
+/// What the names of the daemons of `version` have in common. Short, because the length of the path
+/// of a socket is limited.
 fn socket_file_prefix(version: &str) -> String {
     format!("pgls-{version}")
 }
 
-/// Tries to open a connection to the running daemon of the environment of this process, returning a
+/// Tries to open a connection to a running daemon of the environment of this process, returning a
 /// [WorkspaceTransport] instance if there is one
 ///
-/// The daemon may have been started with `config_path`, that of `PGLS_CONFIG_PATH` or none: the CLI
-/// sends it the configuration.
-pub fn open_transport(
-    runtime: Runtime,
-    config_path: Option<&Path>,
-) -> io::Result<Option<impl WorkspaceTransport + use<>>> {
-    let config_path = config_path.map(|path| absolute(path.to_owned()));
-    for config_path in [config_path, environment_config_path(), None] {
-        let key = DaemonKey::new(config_path.as_deref(), false)?;
+/// The daemon may have another configuration path or working directory: the CLI sends it the
+/// configuration.
+pub fn open_transport(runtime: Runtime) -> io::Result<Option<impl WorkspaceTransport + use<>>> {
+    let own_key = DaemonKey::new(None, false)?;
+    for key in daemon_keys()? {
+        if !key.has_environment_of(&own_key) {
+            continue;
+        }
         if let Some((read, write)) = runtime.block_on(open_socket(&key))? {
             return Ok(Some(SocketTransport::open_with_timeout(
                 runtime,

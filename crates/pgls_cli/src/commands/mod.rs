@@ -14,7 +14,7 @@ use pgls_diagnostics::{Category, Error, PrintDiagnostic};
 use pgls_fs::FileSystem;
 use pgls_workspace::DynRef;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 pub(crate) mod check;
 pub(crate) mod clean;
 pub(crate) mod daemon;
@@ -326,11 +326,6 @@ impl PgLSCommand {
             | PgLSCommand::Parse { .. }
             | PgLSCommand::PrintSocket => None,
         }
-    }
-
-    /// The configuration path of a command that runs through the daemon.
-    pub fn config_path(&self) -> Option<&Path> {
-        self.cli_options()?.config_path.as_deref().map(Path::new)
     }
 
     pub const fn get_color(&self) -> Option<&ColorsArg> {

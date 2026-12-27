@@ -28,6 +28,9 @@ const CONFIG_FILE_NAME: &str = "postgres-language-server.jsonc";
 /// The folders of a test, whose daemons are stopped when it ends.
 struct Sandbox {
     folder: tempfile::TempDir,
+    /// The base of the cache folder: `XDG_CACHE_HOME` on Linux, `HOME` on macOS. Windows doesn't take
+    /// it from the environment.
+    cache: PathBuf,
     /// `stop` ends the daemons of every test on Windows, where all pipes are in one place.
     #[cfg(windows)]
     _turn: fs::File,
@@ -44,6 +47,7 @@ impl Sandbox {
             fs::create_dir(folder.path().join(name)).unwrap();
         }
         Self {
+            cache: folder.path().to_owned(),
             folder,
             #[cfg(windows)]
             _turn: {
@@ -72,7 +76,7 @@ impl Sandbox {
             }
         }
         for name in ["XDG_CACHE_HOME", "HOME", "USERPROFILE", "APPDATA"] {
-            command.env(name, self.folder.path());
+            command.env(name, &self.cache);
         }
         command
             .args(args)
@@ -465,6 +469,196 @@ fn stop_ends_the_daemons_of_every_environment() {
         assert!(start.elapsed() < WAIT_DURATION_MAX, "a daemon still runs");
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// The CLI sends the server its configuration, so only the environment has to match.
+#[test]
+fn commands_use_a_server_with_any_configuration_path() {
+    let sandbox = Sandbox::new();
+    let path = sandbox.project("a").join("custom.jsonc");
+    fs::write(&path, "{}").unwrap();
+    let variables = [("PGLS_CONFIG_PATH", path.to_str().unwrap())];
+    fs::write(sandbox.project("b").join("b.sql"), "select 1;").unwrap();
+    sandbox.start(&variables);
+
+    for variables in [&variables[..], &[]] {
+        let args = ["check", "--use-server", "--disable-db", "b.sql"];
+        let output = sandbox.run("b", &args, variables);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{error}");
+    }
+}
+
+/// Why the working directory is part of the key with a configuration path: the packages that the
+/// file extends are those of the project.
+#[test]
+fn a_shared_configuration_file_extends_the_package_of_each_project() {
+    let sandbox = Sandbox::new();
+    let databases = [Database::new(), Database::new()];
+    let shared = sandbox.folder.path().join("shared.jsonc");
+    fs::write(&shared, r#"{ "extends": ["database/config"] }"#).unwrap();
+    for (name, database) in ["a", "b"].iter().zip(&databases) {
+        let package = sandbox.project(name).join("node_modules").join("database");
+        fs::create_dir_all(&package).unwrap();
+        let configuration = json!({ "db": { "connectionString": database.url() } });
+        fs::write(package.join("config.jsonc"), configuration.to_string()).unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{ "name": "database", "exports": { "./config": "./config.jsonc" } }"#,
+        )
+        .unwrap();
+    }
+
+    let argument = format!("--config-path={}", shared.display());
+    let mut a = sandbox.open_editor("a", &[&argument], &[]);
+    let mut b = sandbox.open_editor("b", &[&argument], &[]);
+
+    a.open_file(&sandbox.project("a").join("a.sql"), "select 1;");
+    databases[0].wait_for_connection();
+    b.open_file(&sandbox.project("b").join("b.sql"), "select 1;");
+    databases[1].wait_for_connection();
+}
+
+/// How many times the reload tests replace the editor. More with `PGLS_RELOAD_ROUNDS`.
+fn reload_rounds() -> u64 {
+    std::env::var("PGLS_RELOAD_ROUNDS").map_or(20, |rounds| rounds.parse().unwrap())
+}
+
+/// Replaces an editor by a new one that starts shortly before the old one ends. The daemon may stop
+/// just then, as its last client leaves.
+fn reload_editor(sandbox: &Sandbox) {
+    let mut editor = sandbox.open_editor("a", &[], &[]);
+    for round in 0..reload_rounds() {
+        let gap = Duration::from_millis([0, 1, 2, 4, 8, 15, 30, 50][(round % 8) as usize]);
+        editor = thread::scope(|scope| {
+            // Fails if the server doesn't answer, or closes before the session is initialized.
+            let next = scope.spawn(|| sandbox.open_editor("a", &[], &[]));
+            thread::sleep(gap);
+            drop(editor);
+            next.join()
+                .unwrap_or_else(|_| panic!("round {round}, {gap:?}"))
+        });
+    }
+}
+
+#[test]
+fn an_editor_can_be_replaced_quickly() {
+    reload_editor(&Sandbox::new());
+}
+
+#[test]
+fn an_editor_can_be_replaced_quickly_next_to_another_project() {
+    let sandbox = Sandbox::new();
+    let mut other = sandbox.open_editor("b", &[], &[("PGHOST", "other")]);
+    reload_editor(&sandbox);
+    // It still has its server.
+    other.request("shutdown", json!(null));
+}
+
+/// So that the editor can start the server again.
+#[test]
+fn an_editor_ends_with_its_daemon() {
+    let sandbox = Sandbox::new();
+    let mut editor = sandbox.open_editor("a", &[], &[]);
+
+    assert!(sandbox.run("a", &["stop"], &[]).status.success());
+
+    let start = Instant::now();
+    while editor.process.try_wait().unwrap().is_none() {
+        assert!(start.elapsed() < WAIT_DURATION_MAX, "it still runs");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Such a daemon would never get a session, and so never stop.
+#[test]
+fn a_client_that_sends_nothing_starts_no_daemon() {
+    let sandbox = Sandbox::new();
+    for input in ["", "Content-Length: 100\r\n\r\n{"] {
+        let mut process = sandbox
+            .command("a", &["lsp-proxy"], &[])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = process.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        drop(stdin);
+        assert!(process.wait().unwrap().success());
+    }
+
+    let output = sandbox.run("a", &["stop"], &[]);
+    let output = String::from_utf8_lossy(&output.stdout);
+    assert!(output.contains("The server was not running"), "{output}");
+}
+
+/// The file with the secret of the user. The folder it is in exists.
+#[cfg(unix)]
+fn secret_path(sandbox: &Sandbox) -> PathBuf {
+    let folder = sandbox.cache.join(if cfg!(target_os = "macos") {
+        "Library/Caches/dev.supabase-community.pgls"
+    } else {
+        "pgls"
+    });
+    fs::create_dir_all(&folder).unwrap();
+    folder.join("pgls-daemon-secret")
+}
+
+/// Editors still work, but share no daemon: they can't tell whether their environments are equal.
+#[cfg(unix)]
+#[test]
+fn an_editor_without_a_usable_secret_has_its_own_daemon() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let with_mode = |path: &Path, mode| {
+        fs::write(path, [1; 32]).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    type Prepare<'a> = &'a dyn Fn(&Path);
+    let cases: [(&str, Prepare); 4] = [
+        ("a directory", &|path| fs::create_dir(path).unwrap()),
+        ("a dangling link", &|path| {
+            symlink("/missing/secret", path).unwrap()
+        }),
+        ("mode 000", &|path| with_mode(path, 0o000)),
+        ("mode 444", &|path| with_mode(path, 0o444)),
+    ];
+    // SAFETY: takes no arguments and can't fail.
+    let is_root = unsafe { libc::geteuid() } == 0;
+    for (name, prepare) in cases {
+        // Root can use such files.
+        if is_root && name.starts_with("mode") {
+            continue;
+        }
+        let sandbox = Sandbox::new();
+        prepare(&secret_path(&sandbox));
+
+        let editors = [("a", "x"), ("a", "x"), ("b", "y")]
+            .map(|(project, host)| sandbox.open_editor(project, &[], &[("PGHOST", host)]));
+
+        let pids = BTreeSet::from(editors.each_ref().map(|editor| editor.pid));
+        assert_eq!(pids.len(), 3, "{name}");
+    }
+}
+
+/// The path of a socket has a limited length.
+#[cfg(unix)]
+#[test]
+fn a_long_cache_folder_works() {
+    let mut sandbox = Sandbox::new();
+    sandbox.cache = sandbox.folder.path().join("long".repeat(30));
+    fs::create_dir(&sandbox.cache).unwrap();
+    let variables = [("PGHOST", "a")];
+    fs::write(sandbox.project("a").join("a.sql"), "select 1;").unwrap();
+
+    let editors = [(); 2].map(|()| sandbox.open_editor("a", &[], &variables));
+    assert_eq!(editors[0].pid, editors[1].pid);
+    let args = ["check", "--use-server", "--disable-db", "a.sql"];
+    assert!(sandbox.run("a", &args, &variables).status.success());
+
+    let output = sandbox.run("a", &["stop"], &[]);
+    let output = String::from_utf8_lossy(&output.stdout);
+    assert!(output.contains("successfully stopped"), "{output}");
 }
 
 /// Everybody can list the sockets in a shared folder, or the pipes.

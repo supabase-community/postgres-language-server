@@ -49,6 +49,7 @@ tracing-appender         = "0.2.3"
 tracing-bunyan-formatter = { workspace = true }
 tracing-subscriber       = { workspace = true, features = ["env-filter", "json"] }
 tracing-tree             = { version = "0.4.0", features = ["time"] }
+url                      = "2.5.8"
 
 [target.'cfg(unix)'.dependencies]
 libc  = "0.2.161"
@@ -75,7 +76,6 @@ pgls_workspace          = { workspace = true, features = ["testing"] }
 sqlx                    = { workspace = true }
 tempfile                = "3.15.0"
 toml                    = { workspace = true }
-url                     = "2.5.8"
 
 [lib]
 doctest = false

@@ -340,7 +340,7 @@ impl CliDiagnostic {
     pub fn server_not_running(is_other_running: bool) -> Self {
         let hint = if is_other_running {
             " One is running, but it was started with other environment variables (`DATABASE_URL`, \
-             `PGHOST`, ...) or another configuration path, so it could use another database. Run \
+             `PGHOST`, ...), so it could use another database. Run \
              `start` in this environment, or the command without `--use-server`."
         } else {
             ""

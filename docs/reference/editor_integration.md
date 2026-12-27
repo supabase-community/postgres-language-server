@@ -13,12 +13,14 @@ Editors share a daemon if they would get the same answers from it. An editor get
 - the database variables: `DATABASE_URL`, `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGPASSFILE`, `PGHOSTADDR`, `PGOPTIONS`, `PGAPPNAME`, `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT` and `PGSSLKEY`
 - the home and configuration folders: `HOME`, `XDG_CONFIG_HOME`, and on Windows `USERPROFILE` and `APPDATA`
 - the configuration path, from `--config-path` or `PGLS_CONFIG_PATH`
-- the working directory, if the editor opens no folder or sets a configuration path
+- the working directory, if the server reads it: the editor opens no folder, there is a configuration path (the packages that the file `extends` are looked up from there), or one of the variables has a relative path
 - the version of the language server
 
-So two projects with their own `DATABASE_URL`, for example from [direnv](https://direnv.net), each use their own database. Each daemon takes some 40 to 75 MB of memory, more with a large schema, and stops when its last editor closes. A daemon keeps the environment it started with: after you change a variable, restart the language server from an environment that has the new value.
+So two projects with their own `DATABASE_URL`, for example from [direnv](https://direnv.net), each use their own database. Each daemon takes some 40 to 75 MB of memory, more with a large schema, and stops when its last editor closes. The proxy then ends too, as it does if the daemon stops for another reason, so an editor can start the server again. A daemon keeps the environment it started with: after you change a variable, restart the language server from an environment that has the new value.
 
-The name of the daemon's socket contains a hash of these values, made with a random secret in the cache folder that only you can read. It doesn't reveal a password.
+The name of the daemon's socket contains a hash of these values, made with a random secret in the cache folder that only you can read. It doesn't reveal a password. If the file with the secret can't be used, `lsp-proxy` says why on stderr, and each editor gets a daemon of its own.
+
+On Linux and macOS, the sockets are in the cache folder, or in a private folder in `/tmp` if their paths would be too long there.
 
 ### Using the daemon from the CLI
 
@@ -28,7 +30,7 @@ CLI commands can also run through a daemon. Start one with:
 postgres-language-server start
 ```
 
-Then pass `--use-server` to each command, with the same environment variables. A command never uses a daemon with another environment, but fails:
+Then pass `--use-server` to each command, with the same database variables and home folder. The configuration path and the working directory can differ, because the command sends its own configuration. A command never uses a daemon with another environment, but fails:
 
 ```shell
 postgres-language-server check --use-server --stdin-file-path=dummy.sql

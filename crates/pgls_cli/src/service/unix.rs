@@ -3,14 +3,18 @@ use std::{
     env,
     ffi::OsString,
     fs,
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, ErrorKind},
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, MetadataExt},
+    },
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
 
-use super::key::DaemonKey;
+use super::key::{DaemonKey, KEY_LENGTH_CHARS};
 use super::{DAEMONS_MAX, socket_file_name, socket_file_prefix};
 use crate::commands::LogOptions;
 use pgls_lsp::{ServerConnection, ServerFactory};
@@ -25,15 +29,47 @@ use tokio::{
 };
 use tracing::{Instrument, debug, info, warn};
 
+/// The longest path of a socket: `sun_path` without its final NUL byte.
+const SOCKET_PATH_BYTES_MAX: usize = if cfg!(target_os = "linux") { 107 } else { 103 };
+
+/// The folder of the sockets: the cache folder, or if their paths would be too long there, a folder
+/// in `/tmp` for this cache folder, which only the user can access.
+fn socket_folder() -> io::Result<PathBuf> {
+    let cache = pgls_fs::ensure_cache_dir();
+    let name_length = socket_file_prefix(pgls_env::VERSION).len() + 1 + KEY_LENGTH_CHARS;
+    if cache.as_os_str().len() + 1 + name_length <= SOCKET_PATH_BYTES_MAX {
+        return Ok(cache);
+    }
+
+    // SAFETY: takes no arguments and can't fail.
+    let user = unsafe { libc::geteuid() };
+    let mut hasher = DefaultHasher::new();
+    cache.hash(&mut hasher);
+    let folder = PathBuf::from(format!("/tmp/pgls-{user}-{:x}", hasher.finish()));
+    match fs::DirBuilder::new().mode(0o700).create(&folder) {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+    // Another user could have created it, or a link in its place.
+    let metadata = fs::symlink_metadata(&folder)?;
+    if !metadata.is_dir() || metadata.uid() != user || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("other users can access {}", folder.display()),
+        ));
+    }
+    Ok(folder)
+}
+
 /// Returns the filesystem path of the socket used to communicate with the
 /// server daemon of `key`
-fn get_socket_name(key: &DaemonKey) -> PathBuf {
-    pgls_fs::ensure_cache_dir().join(socket_file_name(key))
+fn get_socket_name(key: &DaemonKey) -> io::Result<PathBuf> {
+    Ok(socket_folder()?.join(socket_file_name(key)))
 }
 
 /// Try to connect to the socket of `key` and wait for the connection to become ready
 async fn try_connect(key: &DaemonKey) -> io::Result<UnixStream> {
-    let socket_name = get_socket_name(key);
+    let socket_name = get_socket_name(key)?;
     info!("Trying to connect to socket {}", socket_name.display());
     let stream = UnixStream::connect(socket_name).await?;
     stream
@@ -94,6 +130,16 @@ fn spawn_daemon(
     Ok(child)
 }
 
+/// Whether `error` of [try_connect] says that no daemon is running. The OS returns
+/// `ConnectionRefused` if the socket file exists but no server process is listening on it, and
+/// `ConnectionReset` if the process stopped listening before it accepted the connection
+fn is_not_running(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+    )
+}
+
 /// Open a connection to the daemon server process, returning [None] if the
 /// server is not running
 pub(crate) async fn open_socket(
@@ -101,16 +147,7 @@ pub(crate) async fn open_socket(
 ) -> io::Result<Option<(OwnedReadHalf, OwnedWriteHalf)>> {
     match try_connect(key).await {
         Ok(socket) => Ok(Some(socket.into_split())),
-        Err(err)
-            // The OS will return `ConnectionRefused` if the socket file exists
-            // but no server process is listening on it
-            if matches!(
-                err.kind(),
-                ErrorKind::NotFound | ErrorKind::ConnectionRefused
-            ) =>
-        {
-            Ok(None)
-        }
+        Err(err) if is_not_running(&err) => Ok(None),
         Err(err) => Err(err),
     }
 }
@@ -125,7 +162,7 @@ const START_LOCK_ATTEMPTS_MAX: usize = 100;
 ///
 /// The lock is held until the returned file is dropped, or the process ends.
 async fn lock_daemon_start(key: &DaemonKey) -> io::Result<fs::File> {
-    let path = lock_path(key);
+    let path = lock_path(key)?;
     for _ in 0..START_LOCK_ATTEMPTS_MAX {
         if let Some(file) = try_lock(&path)? {
             return Ok(file);
@@ -143,10 +180,10 @@ async fn lock_daemon_start(key: &DaemonKey) -> io::Result<fs::File> {
 }
 
 /// The file of [lock_daemon_start].
-fn lock_path(key: &DaemonKey) -> PathBuf {
-    let mut path = get_socket_name(key).into_os_string();
+fn lock_path(key: &DaemonKey) -> io::Result<PathBuf> {
+    let mut path = get_socket_name(key)?.into_os_string();
     path.push(LOCK_SUFFIX);
-    path.into()
+    Ok(path.into())
 }
 
 const LOCK_SUFFIX: &str = ".lock";
@@ -175,10 +212,10 @@ fn try_lock(path: &Path) -> io::Result<Option<fs::File>> {
     Ok(is_current.then_some(file))
 }
 
-/// The sockets in the cache folder: those of `version`, or without one those of every version,
+/// The sockets in the [socket_folder]: those of `version`, or without one those of every version,
 /// including sockets of which only the lock is left. Their daemons may have ended.
 fn daemon_files(version: Option<&str>) -> io::Result<Vec<PathBuf>> {
-    let folder = pgls_fs::ensure_cache_dir();
+    let folder = socket_folder()?;
     let mut paths = Vec::new();
     for entry in fs::read_dir(&folder)? {
         let name = entry?.file_name();
@@ -251,8 +288,10 @@ async fn remove_if_stale(socket: &Path) -> io::Result<()> {
 }
 
 /// How often [ensure_daemon] tries to connect to a daemon that it started, and how long it waits in
-/// between: half a second in total. A daemon usually listens after some 20 ms.
-const CONNECT_ATTEMPTS_MAX: usize = 25;
+/// between: 4 seconds in total, less than another process waits in [lock_daemon_start]. A daemon
+/// usually listens after some 20 ms, but on a machine that is short of CPU it takes far longer, and
+/// one that fails exits, which ends the wait at once.
+const CONNECT_ATTEMPTS_MAX: usize = 200;
 const CONNECT_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Ensure the server daemon is running and ready to receive connections
@@ -279,12 +318,7 @@ pub(crate) async fn ensure_daemon(
             }
 
             // There's no process listening on the global socket
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
-                ) =>
-            {
+            Err(err) if is_not_running(&err) => {
                 last_error = Some(err);
 
                 match &mut current_child {
@@ -329,7 +363,7 @@ pub(crate) async fn ensure_daemon(
 /// print the name of its socket in the standard output
 pub(crate) async fn print_socket(key: &DaemonKey, config_path: Option<PathBuf>) -> io::Result<()> {
     ensure_daemon(key, true, config_path, None).await?;
-    println!("{}", get_socket_name(key).display());
+    println!("{}", get_socket_name(key)?.display());
     Ok(())
 }
 
@@ -340,7 +374,7 @@ pub(crate) async fn run_daemon(
     factory: ServerFactory,
     config_path: Option<PathBuf>,
 ) -> io::Result<Infallible> {
-    let path = get_socket_name(key);
+    let path = get_socket_name(key)?;
 
     info!("Trying to connect to socket {}", path.display());
 
@@ -362,6 +396,10 @@ pub(crate) async fn run_daemon(
     loop {
         let (stream, _) = listener.accept().await?;
         let connection = factory.create(config_path.clone());
+        if factory.is_closing() {
+            // The client connects again, to a new daemon.
+            continue;
+        }
         let span = tracing::trace_span!("run_server");
         info!("Accepted connection");
         tokio::spawn(run_server(connection, stream).instrument(span.or_current()));

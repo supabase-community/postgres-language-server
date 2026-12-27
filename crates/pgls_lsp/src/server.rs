@@ -15,6 +15,7 @@ use std::panic::RefUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
 use tower_lsp_server::jsonrpc::{self, Result as LspResult};
@@ -32,6 +33,8 @@ pub struct LSPServer {
     /// This shared flag is set to true once at least one session has been
     /// initialized on this server instance
     is_initialized: Arc<AtomicBool>,
+    /// See [ServerFactory::is_closing].
+    is_closing: Arc<AtomicBool>,
 }
 
 impl RefUnwindSafe for LSPServer {}
@@ -115,12 +118,14 @@ impl LSPServer {
         sessions: Sessions,
         stop_on_disconnect: bool,
         is_initialized: Arc<AtomicBool>,
+        is_closing: Arc<AtomicBool>,
     ) -> Self {
         Self {
             session,
             sessions,
             stop_on_disconnect,
             is_initialized,
+            is_closing,
         }
     }
 }
@@ -468,6 +473,8 @@ impl Drop for LSPServer {
             && sessions.is_empty()
             && self.is_initialized.load(Ordering::Relaxed)
         {
+            // Set while the sessions are locked, see [ServerFactory::is_closing].
+            self.is_closing.store(true, Ordering::Relaxed);
             self.session.cancellation.notify_one();
         }
     }
@@ -567,6 +574,8 @@ pub struct ServerFactory {
     /// This shared flag is set to true once at least one sessions has been
     /// initialized on this server instance
     is_initialized: Arc<AtomicBool>,
+    /// See [ServerFactory::is_closing].
+    is_closing: Arc<AtomicBool>,
     /// The database settings of the environment variables (DATABASE_URL, PGHOST, etc.).
     /// Computed once at factory creation and passed to each session.
     environment: Option<PartialDatabaseConfiguration>,
@@ -583,6 +592,7 @@ impl ServerFactory {
             next_session_key: AtomicU64::new(0),
             stop_on_disconnect,
             is_initialized: Arc::default(),
+            is_closing: Arc::default(),
             environment: PartialDatabaseConfiguration::from_env(),
             debounce: DebounceDurations::default(),
         }
@@ -642,12 +652,14 @@ impl ServerFactory {
                 self.sessions.clone(),
                 self.stop_on_disconnect,
                 self.is_initialized.clone(),
+                self.is_closing.clone(),
             )
         });
 
         // "shutdown" is not part of the Workspace API
         builder = builder.custom_method("pgls/shutdown", |server: &LSPServer, (): ()| {
             info!("Sending shutdown signal");
+            server.is_closing.store(true, Ordering::Relaxed);
             server.session.broadcast_shutdown();
             ready(Ok(Some(())))
         });
@@ -680,6 +692,40 @@ impl ServerFactory {
 
         let (service, socket) = builder.finish();
         ServerConnection { socket, service }
+    }
+
+    /// Whether the server decided to stop. A connection created since must not be served: it would
+    /// get its first answers, and then end with the process.
+    ///
+    /// The server decides that while the sessions are locked and there are none, and [Self::create]
+    /// adds one with the same lock. So a connection for which this is false right after its
+    /// creation keeps the server running.
+    pub fn is_closing(&self) -> bool {
+        self.is_closing.load(Ordering::Relaxed)
+    }
+
+    /// Stops a server that stops on disconnect if no client initializes a session within
+    /// `duration`: without a session, nothing disconnects.
+    pub fn stop_unless_used(&self, duration: Duration) -> impl Future<Output = ()> + use<> {
+        let stop_on_disconnect = self.stop_on_disconnect;
+        let sessions = self.sessions.clone();
+        let is_initialized = self.is_initialized.clone();
+        let is_closing = self.is_closing.clone();
+        let cancellation = self.cancellation.clone();
+        async move {
+            while stop_on_disconnect && !is_closing.load(Ordering::Relaxed) {
+                tokio::time::sleep(duration).await;
+                if is_initialized.load(Ordering::Relaxed) {
+                    return;
+                }
+                let sessions = sessions.lock();
+                if sessions.is_empty() {
+                    info!("No client used the server");
+                    is_closing.store(true, Ordering::Relaxed);
+                    cancellation.notify_one();
+                }
+            }
+        }
     }
 
     /// Return a handle to the cancellation token for this server process
@@ -976,5 +1022,50 @@ mod tests {
                 "round {round}: configuration transitions overlapped"
             );
         }
+    }
+
+    /// What the first `initialize` of a client does.
+    fn initialize(factory: &ServerFactory) {
+        factory.is_initialized.store(true, Ordering::Relaxed);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_stops_serves_no_new_client() {
+        let factory = ServerFactory::new(true);
+        let first = factory.create(None);
+        let second = factory.create(None);
+        initialize(&factory);
+
+        drop(first);
+        assert!(!factory.is_closing(), "a client is left");
+        drop(second);
+        assert!(factory.is_closing());
+        factory.cancellation().notified().await;
+        drop(factory.create(None));
+        assert!(factory.is_closing(), "it can't start again");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_no_client_uses_stops() {
+        const LIMIT: Duration = Duration::from_millis(20);
+
+        let factory = ServerFactory::new(true);
+        let connected = factory.create(None);
+        let stopped = tokio::spawn(factory.stop_unless_used(LIMIT));
+        tokio::time::sleep(LIMIT * 5).await;
+        assert!(!factory.is_closing(), "the client may still initialize");
+        drop(connected);
+        stopped.await.expect("no panic");
+        assert!(factory.is_closing());
+        factory.cancellation().notified().await;
+
+        let used = ServerFactory::new(true);
+        initialize(&used);
+        used.stop_unless_used(LIMIT).await;
+        assert!(!used.is_closing());
+
+        let started_by_hand = ServerFactory::new(false);
+        started_by_hand.stop_unless_used(LIMIT).await;
+        assert!(!started_by_hand.is_closing());
     }
 }

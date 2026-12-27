@@ -249,6 +249,10 @@ pub(crate) async fn run_daemon(
         swap(&mut prev_server, &mut next_server);
 
         let connection = factory.create(config_path.clone());
+        if factory.is_closing() {
+            // The client connects again, to a new daemon.
+            continue;
+        }
         let span = tracing::trace_span!("run_server");
         tokio::spawn(run_server(connection, next_server).instrument(span.or_current()));
     }

@@ -72,7 +72,7 @@ fn run_workspace(console: &mut EnvConsole, command: PgLSCommand) -> Result<(), C
     // existing server socket
     let workspace = if command.should_use_server() {
         let runtime = Runtime::new()?;
-        match open_transport(runtime, command.config_path())? {
+        match open_transport(runtime)? {
             Some(transport) => workspace::client(transport)?,
             None => {
                 let is_other_running = is_any_daemon_running(&Runtime::new()?)?;
