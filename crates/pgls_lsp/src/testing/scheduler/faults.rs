@@ -9,7 +9,7 @@
 //! settings of two projects and of a nested folder, removes and adds one project, points them at
 //! two databases, breaks and repairs those, executes statements that change their schema,
 //! changes their schema without the server, replaces a server by one with the same transaction
-//! numbers, invalidates the catalogs, sets and clears the catalog from JSON, and lets time pass across the
+//! numbers, spreads the connections over a server and a replica of it that lags, invalidates the catalogs, sets and clears the catalog from JSON, and lets time pass across the
 //! backoffs and idle deadlines. While the shell waits for a database, the walk does up to
 //! [`INTERLEAVED_MAX`] other choices (see [`SimulatedDatabase::set_hook`]): a run, a request or
 //! the session's steps in the middle of a catalog load or a statement.
@@ -263,6 +263,9 @@ pub(super) enum Act {
         database: usize,
         schema: usize,
     },
+    /// The connections to a database are spread over its server and a replica from now on, which has the
+    /// schema of this moment until a settle.
+    Lag(usize),
 }
 
 /// Where the choices of the walk come from: a seed, or the bytes of a fuzz input, after which
@@ -300,7 +303,7 @@ impl Picker {
     fn act(&mut self, documents: usize, statements: usize) -> Act {
         let doc = self.pick(documents);
         // Edits are the most frequent.
-        match self.pick(22) {
+        match self.pick(23) {
             0..=2 => Act::Open {
                 doc,
                 statements: std::array::from_fn(|_| self.pick(statements) as u8),
@@ -343,6 +346,7 @@ impl Picker {
                 database: self.pick(DATABASES.len()),
                 schema: self.pick(SCHEMAS.len()),
             },
+            21 => Act::Lag(self.pick(DATABASES.len())),
             _ => match self.pick(3) {
                 0 => Act::Invalidate(SnapshotScope::Connections),
                 1 => Act::Invalidate(SnapshotScope::All),
@@ -983,7 +987,18 @@ impl World {
                 let live = &workspaces.faults().live;
                 live.replace(database, schema % SCHEMAS.len());
             }
+            Act::Lag(database) => {
+                let database = DATABASES[database % DATABASES.len()];
+                workspaces.faults().live.lag(database);
+            }
             Act::Edit { .. } | Act::Save(_) | Act::Close(_) | Act::Request(_) => {}
+        }
+    }
+
+    /// The replicas of the `databases` that have one catch up.
+    fn catch_up(databases: impl Iterator<Item = &'static str>, workspaces: &mut Workspaces) {
+        for database in databases {
+            workspaces.faults().live.catch_up(database);
         }
     }
 
@@ -1156,6 +1171,7 @@ impl Walk {
             for database in DATABASES {
                 faults.live.set_fault(database, Fault::None);
             }
+            World::catch_up(DATABASES.into_iter(), &mut workspaces);
             world.save_all();
         }
         self.run_until_quiescent(None);
@@ -1179,12 +1195,20 @@ impl Walk {
     /// databases change again and one document of each is saved, or a project gets other settings:
     /// between any two steps, so also during a look or the pause after one, or while the documents are
     /// still checked with the schema before. One time in three, the databases refuse connections from
-    /// the first save on and come back later, without anyone doing anything then.
+    /// the first save on and come back later, without anyone doing anything then. One time in three,
+    /// replicas that share the connections lag behind the first change, and catch up later. One
+    /// document of each database is saved then: the server can't tell that a replica lagged.
     fn migrate_and_save_one(&self) {
         if self.picker.lock().pick(4) == 0 {
             let mut world = self.world.lock();
             let at = world.now + WAITS[WAITS.len() - 1];
             world.advance_to(at, &self.workspaces.lock());
+        }
+        let mut lags = self.picker.lock().pick(3) == 0;
+        if lags {
+            for database in 0..DATABASES.len() {
+                self.apply(Choice::Act(Act::Lag(database)));
+            }
         }
         self.migrate();
         let fault = |fault| {
@@ -1206,6 +1230,12 @@ impl Walk {
             if down && (choices.is_empty() || self.picker.lock().pick(8) == 0) {
                 down = false;
                 fault(Fault::None);
+                continue;
+            }
+            if lags && (choices.is_empty() || self.picker.lock().pick(32) == 0) {
+                lags = false;
+                World::catch_up(DATABASES.into_iter(), &mut self.workspaces.lock());
+                self.save_one_of_each();
                 continue;
             }
             if choices.is_empty() {
@@ -1253,7 +1283,6 @@ impl Walk {
     /// Changes both databases without the server, one time in three by replacing their servers, and
     /// saves an open document of each.
     fn migrate(&self) {
-        let mut world = self.world.lock();
         let mut workspaces = self.workspaces.lock();
         let live = &workspaces.faults().live;
         let replace = self.picker.lock().pick(3) == 0;
@@ -1265,6 +1294,14 @@ impl Walk {
                 live.migrate(database, schema);
             }
         }
+        drop(workspaces);
+        self.save_one_of_each();
+    }
+
+    /// Saves an open document of each database.
+    fn save_one_of_each(&self) {
+        let mut world = self.world.lock();
+        let mut workspaces = self.workspaces.lock();
         for database in 0..DATABASES.len() {
             let faults = workspaces.faults();
             let uses = |doc: &usize| faults.database_of(*doc) == Some(database);
@@ -1324,6 +1361,7 @@ impl Walk {
             for (index, database) in DATABASES.into_iter().enumerate() {
                 if index != hangs {
                     workspaces.faults().live.set_fault(database, Fault::None);
+                    World::catch_up([database].into_iter(), &mut workspaces);
                 }
             }
             world.save_all();
@@ -1576,6 +1614,37 @@ mod tests {
             assert_ne!(after, before);
             assert_eq!(retry_after, None);
         }
+    }
+
+    /// A migration while the connections are spread over the server and a replica that lags: whichever
+    /// of them a look and its load are on, the first look after the replica caught up and the pause
+    /// ended has the schema of the server.
+    #[test]
+    fn a_replica_that_lagged_leaves_no_old_schema() {
+        let mut workspaces = Workspaces::with_faults(1);
+        let (workspace, fallback) = workspaces.live.clone().unwrap();
+        let uri = workspaces.uris[0].clone();
+        let database = DATABASES[0];
+        let look = || match Workspaces::check_schema_with(&workspace, fallback, &uri, 0) {
+            Event::SchemaChecked { catalog, .. } => catalog,
+            _ => unreachable!("not the answer of a look"),
+        };
+        let faults = workspaces.faults();
+        let mut outdated = 0;
+        for round in 0..100 {
+            // Loads the schema, and keeps it in use.
+            Workspaces::probe_with(&workspace, fallback, 0, &uri);
+            faults.live.lag(database);
+            faults.live.migrate(database, (round + 1) % SCHEMAS.len());
+            let during = look();
+            faults.live.catch_up(database);
+            faults.clock.advance(BACKOFF.max);
+            let current = faults.live.catalog(database).map(|now| now.revision);
+            assert_eq!(look(), current, "in round {round}");
+            faults.clock.advance(BACKOFF.max);
+            outdated += usize::from(during != current);
+        }
+        assert!((10..90).contains(&outdated), "{outdated}");
     }
 
     /// Records what the simulated databases answer from the test database. Run it after changing

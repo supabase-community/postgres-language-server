@@ -21,6 +21,11 @@
 //! standby that took over, or a server recovered to an earlier point in time, whose transactions
 //! can have the numbers of others that were lost. Within a database, numbers only grow, so rows that
 //! replace as many others always have a larger sum of `xmin`.
+//!
+//! A pooler can spread the connections over a primary and its replicas, which have started at
+//! different times. A replica that lags still has the old schema, so every connection of a load says
+//! which server it is on, and a mark is only kept if all are on its server. Otherwise the state that
+//! the snapshot is from isn't known ([`CatalogMark::is_known`]), and the next look loads it again.
 
 use std::cmp::Ordering;
 
@@ -40,12 +45,14 @@ macro_rules! point {
     };
 }
 
+const POINT: &str = point!();
+
 const CHANGES: &str = include_str!("queries/changes.sql");
 
 /// The state of the catalogs at one point, see the [module](self).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CatalogMark {
-    /// When the server started, and the oid of the database.
+    /// When the server started, and the oid of the database. Empty if the mark isn't known.
     server: String,
     transactions: Option<String>,
     /// `None` if it isn't known for the point of `transactions`.
@@ -74,6 +81,35 @@ impl CatalogMark {
         }
     }
 
+    /// Whether it tells the state that a snapshot is from. The default doesn't: every
+    /// [`Self::compare`] with it finds a change.
+    pub fn is_known(&self) -> bool {
+        !self.server.is_empty()
+    }
+
+    /// The mark of a load whose connections were at `points`: not known unless all of them are on
+    /// the server of the mark.
+    pub fn if_on_one_server(self, points: &[Self]) -> Self {
+        if !self.is_known() || points.iter().all(|point| point.server == self.server) {
+            self
+        } else {
+            tracing::debug!(
+                "The snapshot is from several servers, so the next look loads it again"
+            );
+            Self::default()
+        }
+    }
+
+    /// The mark of a load whose own mark failed with `error`: `None`, so that nothing looks for
+    /// changes, if the role may not read it or the server doesn't have what it reads. Anything else,
+    /// e.g. a timeout, can be over at the next look.
+    pub(super) fn after_error(error: &sqlx::Error) -> Option<Self> {
+        let code = error.as_database_error().and_then(|error| error.code());
+        // "Syntax Error or Access Rule Violation" and "Feature Not Supported".
+        let is_permanent = code.is_some_and(|code| code.starts_with("42") || code == "0A000");
+        (!is_permanent).then(Self::default)
+    }
+
     /// Whether nothing was committed from the mark to `now`, whose fingerprint doesn't matter.
     fn is_same_point(&self, now: &Self) -> bool {
         self.server == now.server
@@ -89,6 +125,16 @@ impl CatalogMark {
         } else {
             CatalogComparison::Changed(now)
         }
+    }
+
+    /// Reads the server and which transactions have finished, without the fingerprint.
+    pub(super) async fn point(connection: &mut PgConnection) -> Result<Self, sqlx::Error> {
+        let row = sqlx::raw_sql(POINT).fetch_one(connection).await?;
+        Ok(Self {
+            server: row.try_get("server")?,
+            transactions: row.try_get("transactions")?,
+            fingerprint: None,
+        })
     }
 
     /// Reads the state of the catalogs now.
@@ -130,12 +176,7 @@ impl CatalogMark {
         connection: &mut PgConnection,
     ) -> Result<CatalogComparison, sqlx::Error> {
         if self.transactions.is_some() {
-            let row = sqlx::raw_sql(point!()).fetch_one(&mut *connection).await?;
-            let now = Self {
-                server: row.try_get("server")?,
-                transactions: row.try_get("transactions")?,
-                fingerprint: None,
-            };
+            let now = Self::point(&mut *connection).await?;
             if self.is_same_point(&now) {
                 return Ok(CatalogComparison::Same(self.clone()));
             }
@@ -524,6 +565,45 @@ mod tests {
             attempts += 1;
             assert!(attempts < 50, "no load has a fingerprint");
         }
+    }
+
+    /// A pooler gives the connections of a load different servers, here two databases. The snapshot
+    /// may lack what the mark has, so the mark isn't kept. On one server it is.
+    #[pgls_test_utils::db_test]
+    async fn a_load_from_several_servers_has_no_mark(test_db: PgPool) {
+        let options = test_db.connect_options().as_ref().clone();
+        let pool = PgPoolOptions::new().connect_lazy_with(options.clone());
+        let mut connection = pool.acquire().await.unwrap();
+        let mark = CatalogMark::take(&mut connection).await.unwrap();
+        connection.return_to_pool().await;
+        let (_, kept) = Snapshot::load_since(&pool, mark.clone()).await.unwrap();
+        assert_eq!(kept, mark);
+
+        // One connection is left. The others go elsewhere.
+        pool.set_connect_options(options.database("postgres"));
+        let (snapshot, kept) = Snapshot::load_since(&pool, mark).await.unwrap();
+        assert!(!snapshot.schemas.is_empty());
+        assert!(!kept.is_known());
+        let mut connection = test_db.acquire().await.unwrap();
+        let now = CatalogMark::take(&mut connection).await.unwrap();
+        assert_eq!(
+            kept.compare_with(now.clone()),
+            CatalogComparison::Changed(now)
+        );
+    }
+
+    /// A mark that failed for a reason that passes is taken again at the next look.
+    #[pgls_test_utils::db_test]
+    async fn a_mark_that_timed_out_is_taken_again(test_db: PgPool) {
+        let mut connection = test_db.acquire().await.unwrap();
+        execute(&mut *connection, "set statement_timeout = 1").await;
+        let mut failed = async |sql: &str| {
+            let failed = connection.execute(AssertSqlSafe(sql.to_string())).await;
+            CatalogMark::after_error(&failed.unwrap_err())
+        };
+        let timed_out = failed("select pg_sleep(1)").await;
+        assert_eq!(timed_out, Some(CatalogMark::default()));
+        assert_eq!(failed("select no_such_function()").await, None);
     }
 
     /// A server that doesn't tell the mark still loads the snapshot.

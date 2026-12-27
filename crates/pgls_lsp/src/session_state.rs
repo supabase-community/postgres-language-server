@@ -188,6 +188,9 @@ struct Slot {
     /// and the document that was to look for all of its database can have got another one. It waits
     /// until a run had the catalog. While the client does nothing, only a look that failed is repeated.
     check: Option<Duration>,
+    /// Whether `check` waits for the run in flight: a look found that its catalog may be outdated, and
+    /// would find the same until the run is done. A save looks at once.
+    check_after_run: bool,
     /// When the schema of its database was checked last.
     checked_at: Option<Duration>,
     /// How long the last finished run of the document took, from its start until its result
@@ -571,6 +574,7 @@ impl SessionState {
                     .and_then(|slot| self.slots.get_mut(slot as usize));
                 if let Some(s) = saved {
                     s.check = Some(now);
+                    s.check_after_run = false;
                     if s.lacks_database() {
                         s.retries = 0;
                         self.probe(uri, effects);
@@ -860,6 +864,7 @@ impl SessionState {
                 // It may have started with a catalog that was replaced since, and then nothing else
                 // would tell. It looks once the run is done.
                 s.check = Some(now);
+                s.check_after_run = true;
                 continue;
             }
             let Some(shown) = s.catalog.filter(|_| s.database.is_some()) else {
@@ -911,6 +916,7 @@ impl SessionState {
             for s in &mut self.slots {
                 if s.database == Some(database) && s.check.is_some_and(|at| at <= now) {
                     s.check = None;
+                    s.check_after_run = false;
                 }
             }
             let id = self.next_check;
@@ -927,11 +933,13 @@ impl SessionState {
     }
 
     /// When to look at the schema of the database of `s`, if its diagnostics are from a loaded
-    /// catalog, and unless a look in flight has to end first.
+    /// catalog, and unless a look in flight has to end first, or the run in flight, see
+    /// [`Slot::check_after_run`].
     fn check_at(&self, s: &Slot) -> Option<Duration> {
         let database = s.database.filter(|_| s.open && s.catalog.is_some())?;
         let waits = self.checking.len() >= SCHEMA_CHECKS_MAX
-            || self.checking.iter().any(|c| c.database == Some(database));
+            || self.checking.iter().any(|c| c.database == Some(database))
+            || s.check_after_run && s.run.is_some();
         s.check.filter(|_| !waits)
     }
 
@@ -978,6 +986,7 @@ impl SessionState {
             found_database: false,
             catalog: None,
             check: None,
+            check_after_run: false,
             checked_at: None,
             analysis: None,
         };
@@ -1215,7 +1224,7 @@ impl SessionState {
             (retry, s.retries, s.provisional, s.shown).hash(state);
             let check = s.check.map(|at| at.saturating_sub(now));
             let checked_at = s.checked_at.map(|at| now.saturating_sub(at));
-            (s.catalog, check, checked_at).hash(state);
+            (s.catalog, check, s.check_after_run, checked_at).hash(state);
             s.database.hash(state);
             // `found_database` only decides whether the task loads the catalog early.
             (s.checked_without_database, s.answered_while_loading).hash(state);
@@ -2745,6 +2754,35 @@ mod tests {
         assert_eq!(checks(&effects), 1);
         let effects = answer_check(&mut state, now, Some(3), None);
         assert_eq!(runs(&effects), 1);
+    }
+
+    /// The schema changes while a run of a large document takes long: one look finds it, and the next
+    /// one waits for the run, instead of finding the same again and again. Also during a pause,
+    /// in which the answer comes at once. A save meanwhile looks once.
+    #[test]
+    fn a_look_does_not_repeat_during_a_long_run() {
+        let now = Duration::from_secs(60);
+        for retry_after in [None, Some(Duration::from_secs(5))] {
+            let mut state = state();
+            looking(&mut state, now);
+            answer_check(&mut state, now, Some(1), None);
+            change_at(&mut state, now);
+            let at = state.next_deadline().unwrap();
+            let run = step_at(&mut state, at, Event::Timer);
+            assert_eq!(runs(&run), 1);
+            for _ in 0..3 {
+                let effects = step_at(&mut state, at, Event::DidSave { uri: uri() });
+                assert_eq!(checks(&effects), 1);
+                let effects = answer_check(&mut state, at, Some(2), retry_after);
+                assert_eq!(checks(&effects), 0);
+                assert_ne!(state.next_deadline(), Some(at));
+            }
+            // The run had the catalog from before the change.
+            let effects = finish(&mut state, at, run, Some(1));
+            assert_eq!(checks(&effects), 1);
+            let effects = answer_check(&mut state, at, Some(2), None);
+            assert_eq!(runs(&effects), 1);
+        }
     }
 
     /// The answer is for every document of the database, also for one that shows a newer catalog

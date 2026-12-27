@@ -47,6 +47,18 @@ const RELOAD_PAUSE_FACTOR: u32 = 20;
 #[cfg(feature = "db")]
 const CHECK_PAUSE_MAX: Duration = Duration::from_secs(5 * 60);
 
+/// How long the next look waits after one that loaded the catalog again without a mark that tells
+/// which state it is from, see [`CatalogMark::is_known`]: twice as long after each further one in a
+/// row, up to [`UNKNOWN_PAUSE_MAX`]. Every such look loads the catalog, e.g. behind a pooler that
+/// spreads the connections over several servers.
+#[cfg(feature = "db")]
+const UNKNOWN_PAUSE_MIN: Duration = Duration::from_secs(5);
+
+/// See [`UNKNOWN_PAUSE_MIN`]. A migration behind such a pooler is noticed up to a minute late, for
+/// at most one load a minute.
+#[cfg(feature = "db")]
+const UNKNOWN_PAUSE_MAX: Duration = Duration::from_secs(60);
+
 /// When a look for schema changes that found another one running is tried again.
 #[cfg(feature = "db")]
 const CHECK_RUNNING_RETRY: Duration = Duration::from_secs(1);
@@ -106,7 +118,7 @@ impl From<Arc<Snapshot>> for LoadedCatalog {
     fn from(catalog: Arc<Snapshot>) -> Self {
         Self {
             catalog,
-            mark: Some(CatalogMark::default()),
+            mark: Some(CatalogMark::simulated(0, 0, 0)),
         }
     }
 }
@@ -168,6 +180,8 @@ struct ChangeCheck {
     loads: u32,
     /// When that has passed.
     rested_at: Duration,
+    /// How many loads in a row had no known mark, see [`UNKNOWN_PAUSE_MIN`].
+    unknown: u32,
     /// The backoff after the last look, if that failed. The failure doesn't make the connection
     /// [`Health::Failing`]: requests go on with the catalog, which they'd lose by that.
     failed: Option<Backoff>,
@@ -193,6 +207,17 @@ impl ChangeCheck {
             );
         }
         pause.min(max)
+    }
+
+    /// How long the next look waits after [`Self::unknown`] loads in a row without a known mark.
+    fn pause_after_unknown(&self) -> Duration {
+        let Some(doublings) = self.unknown.checked_sub(1) else {
+            return Duration::ZERO;
+        };
+        let doubled = 1_u32.checked_shl(doublings).unwrap_or(u32::MAX);
+        UNKNOWN_PAUSE_MIN
+            .saturating_mul(doubled)
+            .min(UNKNOWN_PAUSE_MAX)
     }
 }
 
@@ -675,13 +700,24 @@ impl Catalogs {
             }
             CatalogChange::None(_) => {
                 changes.failed = None;
+                changes.unknown = 0;
                 if now >= changes.rested_at {
                     changes.loads = 0;
                 }
                 took.saturating_mul(CHECK_PAUSE_FACTOR)
             }
+            CatalogChange::SameSchema(mark)
+            | CatalogChange::Reloaded(LoadedCatalog {
+                mark: Some(mark), ..
+            }) if !mark.is_known() => {
+                changes.failed = None;
+                changes.unknown = changes.unknown.saturating_add(1);
+                let shortest = took.saturating_mul(RELOAD_PAUSE_FACTOR);
+                changes.pause_after_unknown().max(shortest)
+            }
             CatalogChange::SameSchema(_) | CatalogChange::Reloaded(_) => {
                 changes.failed = None;
+                changes.unknown = 0;
                 changes.loads = changes.loads.saturating_add(1);
                 let rest = took.saturating_mul(RELOAD_PAUSE_FACTOR);
                 changes.rested_at = now.saturating_add(rest);
@@ -1506,7 +1542,7 @@ mod tests {
             assert!(core.check(now));
             now += took;
             let change = if revision % 2 == 0 {
-                CatalogChange::SameSchema(CatalogMark::default())
+                CatalogChange::SameSchema(CatalogMark::simulated(0, 0, 0))
             } else {
                 CatalogChange::Reloaded(catalog(revision + 1).into())
             };
@@ -1522,7 +1558,7 @@ mod tests {
         assert_eq!(pauses, [0, 10, 20, 40, 80, 160, max, max, max, max]);
 
         assert!(core.check(now));
-        let none = CatalogChange::None(CatalogMark::default());
+        let none = CatalogChange::None(CatalogMark::simulated(0, 0, 0));
         core.checked(now, core.revision().unwrap(), millis(1), none);
         assert!(core.check(now + millis(10)));
     }
@@ -1541,7 +1577,7 @@ mod tests {
                 .check_retry_after(now, &key())
                 .unwrap_or_default();
             assert!(core.check(now));
-            let mark = CatalogMark::default();
+            let mark = CatalogMark::simulated(0, 0, 0);
             if look % 2 == 0 {
                 now += took;
                 loading += took;
@@ -1552,6 +1588,30 @@ mod tests {
         }
         // The first load has no time before it to share.
         assert!((loading - took) * 10 <= now, "{loading:?} of {now:?}");
+    }
+
+    /// Behind a pooler that always mixes servers, every look loads the catalog: they get rarer, down
+    /// to one a minute, and a load from one server ends that.
+    #[test]
+    fn loads_without_a_known_mark_get_rarer() {
+        let took = millis(100);
+        let mut core = Core::with_catalog(1);
+        let (mut now, mut pauses) = (secs(1), Vec::new());
+        for _ in 0..6 {
+            assert!(core.check(now));
+            let mark = CatalogMark::default();
+            core.checked(now, 1, took, CatalogChange::SameSchema(mark));
+            let pause = core.state.check_retry_after(now, &key()).unwrap();
+            assert!(!core.check(now + pause - millis(1)));
+            now += pause;
+            pauses.push(pause.as_secs());
+        }
+        assert_eq!(pauses, [5, 10, 20, 40, 60, 60]);
+
+        assert!(core.check(now));
+        let change = CatalogChange::Reloaded(catalog(2).into());
+        core.checked(now, 1, took, change);
+        assert!(core.check(now));
     }
 
     /// A look that fails changes nothing for the requests: they keep the catalog, and the

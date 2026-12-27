@@ -90,8 +90,20 @@ impl Drop for LoadConnection {
 /// What a worker did last.
 enum Step {
     Connected(Result<LoadConnection, sqlx::Error>),
+    /// The mark of the load, see [`Marking::Take`].
     Marked(LoadConnection, Option<CatalogMark>),
+    /// The server that the connection is on, see [`CatalogMark::if_on_one_server`].
+    Pointed(LoadConnection, CatalogMark),
     Queried(LoadConnection, Result<Store, sqlx::Error>),
+}
+
+/// How a load gets its [`CatalogMark`].
+pub(super) enum Marking {
+    None,
+    /// The connection that opens first starts with it.
+    Take,
+    /// The look before the load took it.
+    Since(CatalogMark),
 }
 
 async fn connect(pool: &PgPool) -> Step {
@@ -107,15 +119,25 @@ async fn run(mut connection: LoadConnection, query: LoadQuery) -> Step {
 }
 
 /// Reads the state of the catalogs at the start of the load. If that fails, the load goes on without
-/// it; if it failed because the connection died, the next query on it fails the load.
+/// it, see [`CatalogMark::after_error`]; if it failed because the connection died, the next query on
+/// it fails the load.
 async fn mark(mut connection: LoadConnection) -> Step {
     let mark = CatalogMark::take_at_load(&mut connection.connection)
         .await
         .inspect_err(|error| {
-            tracing::debug!("Loading the snapshot without a way to notice changes: {error}");
+            tracing::debug!("Loading the snapshot without its mark: {error}");
         })
-        .ok();
+        .map_or_else(|error| CatalogMark::after_error(&error), Some);
     Step::Marked(connection, mark)
+}
+
+/// Reads which server the connection is on. If that fails, the mark of the load isn't kept.
+async fn point(mut connection: LoadConnection) -> Step {
+    let point = CatalogMark::point(&mut connection.connection)
+        .await
+        .inspect_err(|error| tracing::debug!("Loading from an unknown server: {error}"))
+        .unwrap_or_default();
+    Step::Pointed(connection, point)
 }
 
 /// Loads the snapshot with up to [`LOAD_CONNECTIONS_MAX`] workers, fewer if the pool is smaller.
@@ -128,12 +150,13 @@ async fn mark(mut connection: LoadConnection) -> Step {
 /// A connection that can't be opened fails the load only if no other can: the rest runs all the
 /// queries. A query that fails, also because its connection died, fails the load at once.
 ///
-/// If `with_mark`, the connection that opens first starts with the [`CatalogMark`]. The queries on
-/// the others don't wait for it, but still read the catalogs after it: they are sent later, and
-/// take a round trip to prepare before they run.
+/// With [`Marking::Take`], the connection that opens first starts with the [`CatalogMark`]. The
+/// queries on the others don't wait for it, but still read the catalogs after it: they are sent
+/// later, and take a round trip to prepare before they run. The others start with a round trip for
+/// the server that they are on, as all of them do with [`Marking::Since`].
 pub(super) async fn load(
     pool: &PgPool,
-    with_mark: bool,
+    marking: Marking,
 ) -> Result<(Snapshot, Option<CatalogMark>), sqlx::Error> {
     let workers_max = LOAD_CONNECTIONS_MAX.min(pool.options().get_max_connections());
     let mut steps: FuturesUnordered<BoxFuture<'_, Step>> = FuturesUnordered::new();
@@ -145,8 +168,13 @@ pub(super) async fn load(
     let mut running = 0_usize;
     let mut snapshot = Snapshot::default();
     let mut connect_error = None;
-    let mut to_mark = with_mark;
-    let mut taken_mark = None;
+    let mut to_mark = matches!(marking, Marking::Take);
+    let mut points = Vec::new();
+    let (with_points, mut taken_mark) = match marking {
+        Marking::None => (false, None),
+        Marking::Take => (true, None),
+        Marking::Since(mark) => (true, Some(mark)),
+    };
     while let Some(step) = steps.next().await {
         let connection = match step {
             Step::Connected(Ok(connection)) if to_mark => {
@@ -155,7 +183,17 @@ pub(super) async fn load(
                 steps.push(Box::pin(mark(connection)));
                 continue;
             }
+            Step::Connected(Ok(connection)) if with_points => {
+                running += 1;
+                steps.push(Box::pin(point(connection)));
+                continue;
+            }
             Step::Connected(Ok(connection)) => connection,
+            Step::Pointed(connection, point) => {
+                points.push(point);
+                running -= 1;
+                connection
+            }
             Step::Marked(connection, mark) => {
                 taken_mark = mark;
                 running -= 1;
@@ -180,7 +218,8 @@ pub(super) async fn load(
             drop(steps);
             connection.keep().await;
             snapshot.typing_metadata = true;
-            return Ok((snapshot, taken_mark));
+            let mark = taken_mark.map(|mark| mark.if_on_one_server(&points));
+            return Ok((snapshot, mark));
         }
     }
     // Every worker failed to connect: one that connects goes on until the queue is empty.

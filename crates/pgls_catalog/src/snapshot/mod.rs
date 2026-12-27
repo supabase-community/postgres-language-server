@@ -34,6 +34,8 @@ pub use functions::{ArgumentMode, Behavior, Function, FunctionArg, FunctionArgs,
 pub use indexes::Index;
 #[cfg(feature = "db")]
 pub use load::LOAD_CONNECTIONS_MAX;
+#[cfg(feature = "db")]
+use load::Marking;
 pub use operators::PostgresOperator;
 pub use policies::{Policy, PolicyCommand};
 pub use roles::*;
@@ -84,7 +86,19 @@ impl Snapshot {
     /// one of them open.
     #[cfg(feature = "db")]
     pub async fn load(pool: &PgPool) -> Result<Snapshot, sqlx::Error> {
-        Ok(load::load(pool, false).await?.0)
+        Ok(load::load(pool, Marking::None).await?.0)
+    }
+
+    /// Like [`Self::load`], after a look found `mark`. That is the mark of the snapshot if every
+    /// connection of the load was on its server, otherwise none is known, see
+    /// [`CatalogMark::is_known`].
+    #[cfg(feature = "db")]
+    pub async fn load_since(
+        pool: &PgPool,
+        mark: CatalogMark,
+    ) -> Result<(Snapshot, CatalogMark), sqlx::Error> {
+        let (snapshot, mark) = load::load(pool, Marking::Since(mark)).await?;
+        Ok((snapshot, mark.unwrap_or_default()))
     }
 
     /// Like [`Self::load`], with the state of the catalogs at the start of the load, to tell later
@@ -94,7 +108,7 @@ impl Snapshot {
     pub async fn load_with_mark(
         pool: &PgPool,
     ) -> Result<(Snapshot, Option<CatalogMark>), sqlx::Error> {
-        load::load(pool, true).await
+        load::load(pool, Marking::Take).await
     }
 
     /// Reads a snapshot that `postgres-language-server schema-export` wrote. A snapshot without

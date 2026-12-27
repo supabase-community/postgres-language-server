@@ -87,12 +87,99 @@ struct Database {
     /// Whether something else than the workspace changed the schema, and no load or look has seen
     /// it since.
     migrated: bool,
+    replicas: Replicas,
+    /// How many looks and loads there were while there was a replica, to spread them.
+    spread: u32,
+}
+
+/// Whether the connections to a [`Database`] are spread over the server and a replica of it.
+#[derive(Clone, Copy, Debug, Default)]
+enum Replicas {
+    #[default]
+    None,
+    /// The replica has what the server has.
+    Current,
+    /// The replica still has the state of the server when it began to lag.
+    Lagging {
+        schema: usize,
+        changes: usize,
+        transactions: usize,
+    },
+}
+
+/// What the connections of a look and a load of a [`Database`] see.
+struct Seen {
+    /// The state that the look finds.
+    look: Database,
+    /// The states that the queries of the load read, one for each server. A load from both has the
+    /// catalog of the last one.
+    load: Vec<Database>,
 }
 
 impl Database {
+    /// The database as its replica has it, if there is one.
+    fn on_replica(self) -> Option<Self> {
+        // Another server, which no replacement gets.
+        let server = usize::MAX - self.server;
+        match self.replicas {
+            Replicas::None => None,
+            Replicas::Current => Some(Self { server, ..self }),
+            Replicas::Lagging {
+                schema,
+                changes,
+                transactions,
+            } => Some(Self {
+                schema,
+                changes,
+                transactions,
+                server,
+                ..self
+            }),
+        }
+    }
+
+    /// Whether a replica has another schema than the server.
+    fn lags(self) -> bool {
+        self.on_replica()
+            .is_some_and(|replica| replica.transactions != self.transactions)
+    }
+
+    /// The servers that the next look and its load are on.
+    fn spread(&mut self) -> Seen {
+        let primary = *self;
+        let Some(replica) = primary.on_replica() else {
+            return Seen {
+                look: primary,
+                load: vec![primary],
+            };
+        };
+        // In no order that the steps of a walk could follow.
+        self.spread = self.spread.wrapping_add(0x9E37_79B9);
+        let random = self.spread.wrapping_mul(0x85EB_CA6B) >> 16;
+        Seen {
+            look: if random.is_multiple_of(2) {
+                primary
+            } else {
+                replica
+            },
+            load: match random / 2 % 4 {
+                0 => vec![primary],
+                1 => vec![replica],
+                2 => vec![replica, primary],
+                _ => vec![primary, replica],
+            },
+        }
+    }
+
     fn mark(self) -> CatalogMark {
         CatalogMark::simulated(self.server, self.transactions, self.transactions)
     }
+}
+
+/// What is left of `mark` after a load whose queries read the states `seen`.
+fn mark_of_load(mark: CatalogMark, seen: &[Database]) -> CatalogMark {
+    let points: Vec<_> = seen.iter().map(|database| database.mark()).collect();
+    mark.if_on_one_server(&points)
 }
 
 /// What the simulation does while an operation is in flight, see [`SimulatedDatabase::set_hook`].
@@ -160,9 +247,14 @@ impl SimulatedDatabase {
 
     /// The catalog `database` has now, the same `Arc` for each schema.
     pub fn catalog(&self, database: &str) -> Option<Arc<Snapshot>> {
+        self.catalog_of(database, self.database(database))
+    }
+
+    /// The catalog of `database` in the state `then`.
+    fn catalog_of(&self, database: &str, then: Database) -> Option<Arc<Snapshot>> {
         let Database {
             schema, changes, ..
-        } = self.database(database);
+        } = then;
         let recorded = self.recording.catalogs.get(schema)?;
         let mut loaded = self.recording.loaded.lock();
         let revision = loaded.len() as u64 + 1;
@@ -198,6 +290,7 @@ impl SimulatedDatabase {
         database.changes = (database.changes + 1) % REVISIONS;
         database.server += 1;
         database.migrated = true;
+        database.replicas = Replicas::None;
     }
 
     /// Gives `database` the schema `schema` as a migration outside of the workspace does, which the
@@ -207,6 +300,44 @@ impl SimulatedDatabase {
         if let Some(database) = self.databases.lock().get_mut(database) {
             database.migrated = true;
         }
+    }
+
+    /// From now on, the connections to `database` are spread over the server and a replica, which
+    /// keeps the schema of this moment until it [catches up](Self::catch_up).
+    pub fn lag(&self, database: &str) {
+        let mut databases = self.databases.lock();
+        let database = databases.entry(database.to_string()).or_default();
+        database.migrated |= database.lags();
+        database.replicas = Replicas::Lagging {
+            schema: database.schema,
+            changes: database.changes,
+            transactions: database.transactions,
+        };
+    }
+
+    /// The replica of `database` catches up, if there is one, and doesn't lag from now on. The
+    /// connections stay spread.
+    pub fn catch_up(&self, database: &str) {
+        let mut databases = self.databases.lock();
+        let database = databases.entry(database.to_string()).or_default();
+        // Only a look finds out whether the workspace has the schema that the replica had.
+        database.migrated |= database.lags();
+        if matches!(database.replicas, Replicas::Lagging { .. }) {
+            database.replicas = Replicas::Current;
+        }
+    }
+
+    /// The servers of the next look or load of `database`.
+    fn spread(&self, database: &str) -> Seen {
+        let mut databases = self.databases.lock();
+        let database = databases.entry(database.to_string()).or_default();
+        database.spread()
+    }
+
+    /// Whether the workspace may have another schema than `database`, until it looks.
+    fn may_be_outdated(&self, database: &str) -> bool {
+        let database = self.database(database);
+        database.migrated || database.lags()
     }
 
     /// The workspace saw `database` as it was at `then`.
@@ -303,8 +434,9 @@ impl SimulatedDatabase {
             );
             loading.push(name.clone());
         }
-        let then = self.database(name);
-        let catalog = self.catalog(name);
+        let seen = self.spread(name).load;
+        let then = seen.last().copied().unwrap_or_default();
+        let catalog = self.catalog_of(name, then);
         let loaded = self.io(&Io::LoadCatalog(name.clone()));
         self.loading.lock().retain(|loading| loading != name);
         loaded?;
@@ -313,7 +445,7 @@ impl SimulatedDatabase {
             catalog.ok_or_else(|| WorkspaceError::runtime("The recording has no catalog."))?;
         Ok(LoadedCatalog {
             catalog,
-            mark: Some(then.mark()),
+            mark: Some(mark_of_load(then.mark(), &seen)),
         })
     }
 
@@ -325,19 +457,25 @@ impl SimulatedDatabase {
         loaded: &LoadedCatalog,
     ) -> CatalogChange {
         let name = &settings.database;
-        let then = self.database(name);
-        let catalog = self.catalog(name);
+        let seen = self.spread(name);
+        let then = seen.load.last().copied().unwrap_or_default();
+        let catalog = self.catalog_of(name, then);
         let checked = self.io(&Io::CheckCatalog(name.clone()));
         let (Ok(()), Some(catalog), Some(mark)) = (checked, catalog, &loaded.mark) else {
             return CatalogChange::Unknown;
         };
-        self.seen(name, then);
-        match mark.compare_with(then.mark()) {
-            CatalogComparison::Same(mark) => CatalogChange::None(mark),
-            CatalogComparison::Changed(mark) => CatalogChange::Reloaded(LoadedCatalog {
-                catalog,
-                mark: Some(mark),
-            }),
+        match mark.compare_with(seen.look.mark()) {
+            CatalogComparison::Same(mark) => {
+                self.seen(name, seen.look);
+                CatalogChange::None(mark)
+            }
+            CatalogComparison::Changed(mark) => {
+                self.seen(name, then);
+                CatalogChange::Reloaded(LoadedCatalog {
+                    catalog,
+                    mark: Some(mark_of_load(mark, &seen.load)),
+                })
+            }
         }
     }
 
@@ -432,7 +570,7 @@ impl super::WorkspaceServer {
         let state = self.state.lock();
         state.check_settings_only_get_newer(&mut checks.settings_versions);
         state.check_catalogs(|key, catalog| {
-            simulated.database(&key.database).migrated
+            simulated.may_be_outdated(&key.database)
                 || simulated
                     .catalog(&key.database)
                     .is_some_and(|current| Arc::ptr_eq(&current, catalog))

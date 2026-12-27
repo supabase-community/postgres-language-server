@@ -259,9 +259,9 @@ impl Database {
                 CatalogComparison::Changed(mark) => mark,
             };
             let started = Instant::now();
-            let load = address.unless_refused(Snapshot::load(&pool));
+            let load = address.unless_refused(Snapshot::load_since(&pool, mark));
             // Dropping the load closes its connections.
-            let catalog = tokio::time::timeout(RELOAD_TIMEOUT, load)
+            let (catalog, mark) = tokio::time::timeout(RELOAD_TIMEOUT, load)
                 .await
                 .map_err(|_| sqlx::Error::Io(std::io::ErrorKind::TimedOut.into()))??;
             Ok::<_, sqlx::Error>((mark, Some(catalog), started.elapsed()))
