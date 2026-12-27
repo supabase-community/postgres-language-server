@@ -32,7 +32,7 @@ use pgls_workspace::features::diagnostics::{
     CheckDatabaseConnectionResult, CheckSchemaResult, PullFileDiagnosticsParams,
 };
 use pgls_workspace::workspace::{ChangeFileParams, CloseFileParams, OpenFileParams, ProjectKey};
-use rustc_hash::{FxHashMap, FxHasher};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use tower_lsp_server::ls_types::{self as lsp, Uri};
 use tracing::{debug, error};
 
@@ -54,10 +54,8 @@ const PROBE_RETRIES_MAX: u32 = 8;
 /// once one of them timed out.
 pub(crate) const PROBES_IN_FLIGHT_MAX: usize = 16;
 
-/// The most documents whose probe waits for one in flight, see [`SessionState::waiting`]. A
-/// probe answers at once unless its connection times out, so the queue holds about the documents
-/// that published while one connection attempt was in flight. Beyond that the oldest is dropped,
-/// and its document is checked again on its next run.
+/// The most documents whose probe waits for one in flight, see [`SessionState::waiting`]. Beyond
+/// that the oldest is dropped, and its document is checked again on its next run.
 const PROBES_WAITING_MAX: usize = 256;
 
 /// The most looks at the schema in flight, see [`SessionState::checking`]: one for each database
@@ -91,10 +89,9 @@ pub(crate) struct SessionState {
     /// that doesn't answer holds back only its own documents, and at most
     /// [`PROBES_IN_FLIGHT_MAX`].
     probes: Vec<Probe>,
-    /// The documents whose database is probed after a probe in flight, oldest first, each once,
-    /// at most [`PROBES_WAITING_MAX`]. Each document keeps its own, since the documents of a burst
-    /// of publishes can belong to projects with other databases: one that replaced another's
-    /// could find its own database and leave the other's document stale.
+    /// The documents whose database is probed after a probe in flight, oldest first, at most
+    /// [`PROBES_WAITING_MAX`]: one for each database, as the answer is for all of its documents, and
+    /// each document whose database isn't known yet.
     waiting: VecDeque<Uri>,
     /// The looks at a schema in flight, see [`Effect::CheckSchema`]: one for each database at a time,
     /// so that one that hangs doesn't delay the looks at the others, and at most
@@ -126,6 +123,14 @@ struct Probe {
     /// since. It then holds back no document whose run found out its database, and its answer isn't
     /// for them.
     database: Option<u64>,
+}
+
+impl Probe {
+    /// Whether the answer is for the document of `s`: it has the database of the probe, or it is the
+    /// one that asked, before a run found out which one it has.
+    fn answers(&self, s: &Slot) -> bool {
+        self.database == s.database && (self.database.is_some() || self.uri == s.uri)
+    }
 }
 
 #[derive(Clone)]
@@ -587,6 +592,7 @@ impl SessionState {
                     return;
                 };
                 let mut unchecked = None;
+                let database = self.database_of(&uri);
                 if let Some(s) = self.slots.get_mut(slot as usize) {
                     unchecked = s.check.take().map(|at| (at, s.database));
                     s.open = false;
@@ -607,7 +613,20 @@ impl SessionState {
                         }
                     }
                 }
-                self.waiting.retain(|waiting| *waiting != uri);
+                if let Some(index) = self.waiting.iter().position(|waiting| *waiting == uri) {
+                    self.waiting.remove(index);
+                    // It was to ask for all documents of its database.
+                    let mut others = self.slots.iter();
+                    let next = others.find(|s| {
+                        s.open
+                            && s.lacks_database()
+                            && s.database.is_some()
+                            && s.database == database
+                    });
+                    if let Some(next) = next.map(|s| s.uri.clone()) {
+                        self.probe(next, effects);
+                    }
+                }
                 write(Write::Close { uri });
                 self.publish(slot, (None, Vec::new()), effects);
             }
@@ -734,66 +753,18 @@ impl SessionState {
                 reachable,
                 retry_after,
             } => {
-                let ended = self.probes.iter().position(|p| p.id == probe);
-                let probed = ended.map(|index| self.probes.remove(index));
+                let Some(index) = self.probes.iter().position(|p| p.id == probe) else {
+                    return;
+                };
+                let probe = self.probes.remove(index);
+                if reachable && probe.database.is_some() {
+                    // The answer is for them too.
+                    let mut waiting = std::mem::take(&mut self.waiting);
+                    waiting.retain(|uri| self.database_of(uri) != probe.database);
+                    self.waiting = waiting;
+                }
                 self.start_probes(effects);
-                // A document that got another database since has its own probe.
-                let Some(slot) = probed.and_then(|probed| {
-                    let slot = self.open_slot(&probed.uri)?;
-                    (self.slots.get(slot as usize)?.database == probed.database).then_some(slot)
-                }) else {
-                    return;
-                };
-                let Some(s) = self.slots.get_mut(slot as usize) else {
-                    return;
-                };
-                if !reachable {
-                    // A probe during the backoff of a database that is back finds it unreachable
-                    // too, and nothing else may come until the backoff ends.
-                    s.checked_without_database = true;
-                    s.retry = None;
-                    if s.retries < PROBE_RETRIES_MAX {
-                        s.retry = retry_after.map(|retry| now + retry);
-                    } else {
-                        debug!(
-                            "not probing the database of {} again after {PROBE_RETRIES_MAX} probes in a row",
-                            s.uri.as_str()
-                        );
-                    }
-                    // The run finds the failure that the workspace remembers, and doesn't wait
-                    // for the catalog any more.
-                    if std::mem::take(&mut s.provisional) {
-                        self.start(slot, now, effects);
-                    }
-                    return;
-                }
-                s.retry = None;
-                s.retries = 0;
-                s.provisional = false;
-                let answered = std::mem::take(&mut s.answered_while_loading);
-                let checked = std::mem::take(&mut s.checked_without_database);
-                if checked {
-                    self.start(slot, now, effects);
-                }
-                if checked || answered {
-                    effects.push(Effect::RefreshEditorFeatures);
-                }
-                // The session doesn't know which database a document has. The other documents
-                // checked without theirs are probed: those of this database find it and are
-                // checked again, those of a database that is still down are not. As any other
-                // probe, it starts the count of the probes after a backoff again: one during the
-                // backoff of a database that is back would leave a document past its probes stale.
-                for other in 0..self.slots.len() {
-                    let flagged = self
-                        .slots
-                        .get_mut(other)
-                        .filter(|s| other != slot as usize && s.open && s.lacks_database());
-                    if let Some(s) = flagged {
-                        s.retries = 0;
-                        let uri = s.uri.clone();
-                        self.probe(uri, effects);
-                    }
-                }
+                self.probed(now, &probe, reachable, retry_after, effects);
             }
             Event::SchemaChecked {
                 check,
@@ -827,6 +798,75 @@ impl SessionState {
                 }
                 self.probe(uri, effects);
             }
+        }
+    }
+
+    /// `probe` found its database reachable or not, see [`Event::Probed`]. The answer is for every
+    /// document that waits for this database, also if the one that asked was closed or got another
+    /// database since. O(documents), so that many open documents are checked again after one probe.
+    fn probed(
+        &mut self,
+        now: Duration,
+        probe: &Probe,
+        reachable: bool,
+        retry_after: Option<Duration>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let mut refresh = false;
+        let mut others = Vec::new();
+        let mut other_databases = FxHashSet::default();
+        for slot in 0..self.slots.len() {
+            let Some(s) = self.slots.get_mut(slot).filter(|s| s.open) else {
+                continue;
+            };
+            let lacks_database = s.lacks_database();
+            if !probe.answers(s) || !(lacks_database || s.uri == probe.uri) {
+                // Another database may be back too, which one of its documents finds out for all.
+                // As any other probe, it starts the count of the probes after a backoff again: one
+                // during the backoff of a database that is back would leave a document past its
+                // probes stale.
+                if reachable
+                    && lacks_database
+                    && s.database.is_none_or(|other| other_databases.insert(other))
+                {
+                    s.retries = 0;
+                    others.push(s.uri.clone());
+                }
+                continue;
+            }
+            s.retry = None;
+            let check = if reachable {
+                s.retries = 0;
+                s.provisional = false;
+                let answered = std::mem::take(&mut s.answered_while_loading);
+                let checked = std::mem::take(&mut s.checked_without_database);
+                refresh |= checked || answered;
+                checked
+            } else {
+                // A probe during the backoff of a database that is back finds it unreachable
+                // too, and nothing else may come until the backoff ends.
+                s.checked_without_database = true;
+                if s.retries < PROBE_RETRIES_MAX {
+                    s.retry = retry_after.map(|retry| now + retry);
+                } else {
+                    debug!(
+                        "not probing the database of {} again after {PROBE_RETRIES_MAX} probes in a row",
+                        s.uri.as_str()
+                    );
+                }
+                // The run finds the failure that the workspace remembers, and doesn't wait
+                // for the catalog any more.
+                std::mem::take(&mut s.provisional)
+            };
+            if check {
+                self.start(slot as u32, now, effects);
+            }
+        }
+        if refresh {
+            effects.push(Effect::RefreshEditorFeatures);
+        }
+        for uri in others {
+            self.probe(uri, effects);
         }
     }
 
@@ -964,6 +1004,11 @@ impl SessionState {
             .then_some(slot)
     }
 
+    /// The [`Slot::database`] of the document `uri`, if it is open.
+    fn database_of(&self, uri: &Uri) -> Option<u64> {
+        self.slots.get(self.open_slot(uri)? as usize)?.database
+    }
+
     /// The slot of `uri`, which is new or reused if the document has none.
     fn slot_of(&mut self, uri: &Uri, doc: &Document) -> u32 {
         if let Some(&slot) = self.by_uri.get(uri) {
@@ -1009,7 +1054,11 @@ impl SessionState {
     /// Checks whether the database of `uri` is reachable, after the probe of it in flight if there
     /// is one.
     fn probe(&mut self, uri: Uri, effects: &mut Vec<Effect>) {
-        if !self.waiting.contains(&uri) {
+        let database = self.database_of(&uri);
+        let is_waiting = self.waiting.iter().any(|waiting| {
+            *waiting == uri || database.is_some() && self.database_of(waiting) == database
+        });
+        if !is_waiting {
             self.waiting.push_back(uri);
         }
         self.start_probes(effects);
@@ -1028,9 +1077,7 @@ impl SessionState {
     fn start_probes(&mut self, effects: &mut Vec<Effect>) {
         let mut next = 0;
         while let Some(uri) = self.waiting.get(next) {
-            let database = self
-                .open_slot(uri)
-                .and_then(|slot| self.slots.get(slot as usize)?.database);
+            let database = self.database_of(uri);
             if self.probes.iter().any(|p| p.database == database) {
                 next += 1;
                 continue;
@@ -1057,14 +1104,12 @@ impl SessionState {
         }
     }
 
-    /// Whether the answer of `probe` is for its document, which may have been closed or got another
-    /// database since.
+    /// Whether the answer of `probe` is for the document `uri`.
     #[cfg(feature = "testing")]
     pub(crate) fn is_answer_of(&self, probe: usize, uri: &Uri) -> bool {
         let slot = self.open_slot(uri).and_then(|s| self.slots.get(s as usize));
         let probe = self.probes.iter().find(|p| p.id == probe);
-        slot.zip(probe)
-            .is_some_and(|(s, p)| s.database == p.database)
+        slot.zip(probe).is_some_and(|(s, p)| p.answers(s))
     }
 
     /// Runs every open document again, and asks the client to request inlay hints and semantic
@@ -2195,6 +2240,94 @@ mod tests {
         ));
     }
 
+    /// Many documents wait for their databases: what one probe finds out is for all documents of its
+    /// database, so the probes grow with the databases, not with the documents. All are checked
+    /// again, once if the database is there, and also if it isn't, to complete their diagnostics.
+    #[test]
+    fn one_probe_answers_for_every_document_of_its_database() {
+        const DOCUMENTS: usize = 600;
+        const DATABASES: usize = 10;
+        for reachable in [true, false] {
+            let mut state = state();
+            let runs: Vec<_> = (0..DOCUMENTS)
+                .map(|index| open_document(&mut state, &index.to_string()))
+                .collect();
+            let mut effects = VecDeque::new();
+            for (index, run) in runs.into_iter().enumerate() {
+                let database = (index % DATABASES) as u64;
+                effects.extend(analysed_while_loading(&mut state, run, database));
+            }
+            let (mut probes, mut checked) = (0, vec![0; DOCUMENTS]);
+            while let Some(effect) = effects.pop_front() {
+                let event = match effect {
+                    Effect::Analyse(analyse) => {
+                        let index = analyse.slot as usize;
+                        checked[index] += 1;
+                        Event::Analysed {
+                            slot: analyse.slot,
+                            run: analyse.run,
+                            found: Found {
+                                diagnostics: Some(Vec::new()),
+                                without_database: !reachable,
+                                database: Some((index % DATABASES) as u64),
+                                ..Found::default()
+                            },
+                        }
+                    }
+                    Effect::Send { .. } => Event::Sent,
+                    Effect::CheckSchema { check, .. } => Event::SchemaChecked {
+                        check,
+                        database: None,
+                        catalog: None,
+                        retry_after: None,
+                    },
+                    Effect::Probe { probe, .. } => {
+                        probes += 1;
+                        Event::Probed {
+                            probe,
+                            reachable,
+                            retry_after: (!reachable).then_some(Duration::from_secs(5)),
+                        }
+                    }
+                    Effect::RefreshEditorFeatures => continue,
+                };
+                effects.extend(step(&mut state, event));
+            }
+            assert_eq!(checked, vec![1; DOCUMENTS], "reachable: {reachable}");
+            assert!(probes <= 6 * DATABASES, "{probes} probes");
+            // The probes after the backoff are as few.
+            assert_eq!(state.next_deadline().is_some(), !reachable);
+            let retried = probes_of(&timer(&mut state)).len();
+            assert_eq!(retried, if reachable { 0 } else { DATABASES });
+            assert!(state.waiting.len() <= DATABASES);
+        }
+    }
+
+    /// The document that was to ask for all documents of its database is closed, while its probe
+    /// waits or is in flight: the others are checked again all the same.
+    #[test]
+    fn a_closed_document_leaves_its_probe_to_the_others() {
+        let close = |state: &mut SessionState, name: &str| {
+            let uri = document(name);
+            step(state, Event::DidClose { uri })
+        };
+        let mut state = state();
+        for name in ["a", "b", "c", "d"] {
+            let run = open_document(&mut state, name);
+            analysed_while_loading(&mut state, run, 1);
+        }
+        assert_eq!(state.waiting, [document("b")]);
+        close(&mut state, "b");
+        assert_eq!(state.waiting.len(), 1);
+        close(&mut state, "a");
+        assert_eq!(state.waiting, [document("c")]);
+        let found = answer(&mut state, 0, true);
+        let checked = |effect: &&Effect| matches!(effect, Effect::Analyse(_));
+        assert_eq!(found.iter().filter(checked).count(), 2);
+        assert_eq!(probes_of(&found), []);
+        assert!(state.waiting.is_empty());
+    }
+
     /// At most [`PROBES_IN_FLIGHT_MAX`] databases are probed at a time. The next one follows once
     /// one of them answered.
     #[test]
@@ -2814,13 +2947,7 @@ mod tests {
             retry_after: None,
         };
         let effects = step_at(&mut state, now, probed);
-        assert_eq!(runs(&effects), 1);
-        assert!(
-            effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::Probe { .. })),
-            "the other document is checked again too"
-        );
+        assert_eq!(runs(&effects), 2);
     }
 
     /// The settings give a document another database while the look for it is on its way, and that

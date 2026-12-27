@@ -836,8 +836,8 @@ impl World {
     }
 
     /// Steps the answer of the probe of `uri`, an [`Event::Probed`]. #1692: the probe checks
-    /// again only its own document, and only if something of it was checked without its database
-    /// since it was last checked again.
+    /// again only the documents of its database, and only those of which something was checked
+    /// without it since they were last checked again. It leaves none of these waiting.
     pub(super) fn probed_with(&mut self, uri: &Uri, probed: Event, workspaces: &mut Workspaces) {
         let doc = workspaces.doc(uri);
         let Event::Probed {
@@ -846,31 +846,41 @@ impl World {
         else {
             unreachable!("not the answer of a probe");
         };
-        if !self.core.is_answer_of(probe, uri) {
-            let checked = self.step(probed, workspaces);
-            assert!(
-                checked.is_empty(),
-                "the probe of a database that document {doc} doesn't have checked {checked:?} again"
-            );
-            return;
+        let answered: Vec<bool> = workspaces
+            .uris
+            .iter()
+            .map(|uri| self.core.is_answer_of(probe, uri))
+            .collect();
+        if answered[doc] {
+            self.probed = reachable;
+            self.unrefreshed[doc] |= !reachable;
         }
-        self.probed = reachable;
-        self.unrefreshed[doc] |= !reachable;
-        // Provisional diagnostics are completed once, also if the database can't be reached.
-        let provisional = std::mem::take(&mut self.provisional[doc]);
+        let provisional = self.provisional.clone();
         for checked in self.step(probed, workspaces) {
+            let expected = if reachable {
+                &self.unrefreshed
+            } else {
+                &provisional
+            };
             assert!(
-                checked == doc
-                    && if reachable {
-                        self.unrefreshed[doc]
-                    } else {
-                        provisional
-                    },
+                answered[checked] && expected[checked],
                 "#1692: the probe of document {doc} checked document {checked} again"
             );
-            self.unrefreshed[doc] &= !reachable;
+            self.unrefreshed[checked] = !reachable;
         }
-        self.check_refreshed(doc);
+        for (doc, _) in answered
+            .iter()
+            .enumerate()
+            .filter(|(_, answered)| **answered)
+        {
+            // Provisional diagnostics are completed once, also if the database can't be reached.
+            self.provisional[doc] = false;
+            assert!(
+                !(reachable && self.answered_without[doc]),
+                "#1371: the database of document {doc} is back, but a request without it isn't \
+                 checked again"
+            );
+        }
     }
 
     /// Steps the answer of a look at the schema. If the workspace dropped the catalog, the documents

@@ -856,15 +856,6 @@ impl World {
         self.database && !self.backoff
     }
 
-    /// #1371: once a probe of `doc` found its database, no request of `doc` that answered
-    /// without it is left.
-    fn check_refreshed(&self, doc: usize) {
-        assert!(
-            !(self.probed && self.answered_without[doc]),
-            "#1371: the database of document {doc} is back, but a request without it isn't checked again"
-        );
-    }
-
     /// #1371: whenever the server has nothing left to do and the last probe found the database,
     /// no open document shows a request without it, nor, with `runs`, a run without it. With
     /// [`faults`], whose settles compare every open document with a fresh workspace's (I5), only
