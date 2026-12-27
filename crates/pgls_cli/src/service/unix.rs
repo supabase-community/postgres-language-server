@@ -250,6 +250,11 @@ async fn remove_if_stale(socket: &Path) -> io::Result<()> {
     fs::remove_file(&lock_path)
 }
 
+/// How often [ensure_daemon] tries to connect to a daemon that it started, and how long it waits in
+/// between: half a second in total. A daemon usually listens after some 20 ms.
+const CONNECT_ATTEMPTS_MAX: usize = 25;
+const CONNECT_INTERVAL: Duration = Duration::from_millis(20);
+
 /// Ensure the server daemon is running and ready to receive connections
 ///
 /// Returns false if the daemon process was already running or true if it had
@@ -265,7 +270,7 @@ pub(crate) async fn ensure_daemon(
     let mut last_error = None;
 
     // Try to initialize the connection a few times
-    for _ in 0..10 {
+    for _ in 0..CONNECT_ATTEMPTS_MAX {
         // Try to open a connection on the global socket
         match try_connect(key).await {
             // The connection is open and ready
@@ -294,7 +299,7 @@ pub(crate) async fn ensure_daemon(
                                     "the server process exited before the connection could be established",
                                 ));
                             }
-                            _ = time::sleep(Duration::from_millis(50)) => {}
+                            _ = time::sleep(CONNECT_INTERVAL) => {}
                         }
                     }
                     _ => {
@@ -306,7 +311,7 @@ pub(crate) async fn ensure_daemon(
                             config_path.clone(),
                             log_options,
                         )?);
-                        time::sleep(Duration::from_millis(50)).await;
+                        time::sleep(CONNECT_INTERVAL).await;
                     }
                 }
             }
@@ -315,7 +320,7 @@ pub(crate) async fn ensure_daemon(
         }
     }
 
-    // If the connection couldn't be opened after 10 tries fail with the last
+    // If the connection couldn't be opened after all tries fail with the last
     // error message from the OS, or a generic error message otherwise
     Err(last_error.unwrap_or_else(|| io::Error::other("could not connect to the daemon socket")))
 }
