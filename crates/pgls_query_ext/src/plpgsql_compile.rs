@@ -23,7 +23,8 @@ pub enum PlpgsqlCompiled {
     Function(Box<PLpgSqlFunction>),
     /// An error that libpg_query reports only because it compiles without a catalog: the
     /// function may be valid, but there is no tree, see
-    /// [`Self::is_false_positive_without_catalog`].
+    /// [`Self::is_false_positive_without_catalog`]. Also [`Error::TooDeep`]: the function
+    /// compiles, but its tree is too deep to read.
     RejectedWithoutCatalog(Error),
     /// An error that Postgres reports too.
     Rejected(Error),
@@ -67,7 +68,8 @@ impl PlpgsqlCompiled {
         {
             return Self::Function(Box::new(function));
         }
-        if Self::is_false_positive_without_catalog(stmt, body, split, &error) {
+        if error.is_too_deep() || Self::is_false_positive_without_catalog(stmt, body, split, &error)
+        {
             Self::RejectedWithoutCatalog(error)
         } else {
             Self::Rejected(error)

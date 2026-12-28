@@ -23,10 +23,11 @@ use super::{
 use crate::settings::Settings;
 
 /// How many indexed snapshots the workspace keeps, for as many databases and schema files that
-/// requests alternate between. Few workspaces should have more, and each base copies the names of
-/// its snapshot, so its memory grows with the schema. With more in rotation, each request builds
-/// its base again.
-pub(super) const CATALOG_BASES_MAX: usize = 4;
+/// requests alternate between, e.g. one database per service of a monorepo. With more in rotation,
+/// each request builds its base again, and each open document keeps one of its own alive. A base
+/// copies the names of its snapshot, but only those of databases in use are kept, see
+/// [`WorkspaceServer::catalog_base`].
+pub(super) const CATALOG_BASES_MAX: usize = 16;
 
 /// What an editor request on a document walks with.
 pub(super) struct EditorRequest<'a> {
@@ -67,7 +68,7 @@ pub(super) struct HoverReferences {
 impl EditorRequest<'_> {
     /// Runs `f` on what the walks over `doc` left for this request, see
     /// [`super::document_cache::DocumentCache::with_walk`].
-    fn with_walk<R>(&self, doc: &Document, f: impl FnOnce(&mut WalkCache) -> R) -> R {
+    pub(super) fn with_walk<R>(&self, doc: &Document, f: impl FnOnce(&mut WalkCache) -> R) -> R {
         doc.cache()
             .with_walk(&self.key, doc.generation(), &self.context, f)
     }
@@ -153,8 +154,8 @@ impl WorkspaceServer {
     /// and from `end` on aren't visited, but a statement sees them as in a walk of the whole
     /// file from the start, like a trigger function sees the triggers before and after it, see
     /// [`AnalysedFileContext::triggers_of`]. So what it resolves doesn't depend on where the walk
-    /// resumes or ends. The first statement that looks at the statements after it is recorded,
-    /// see [`WalkCache::record_lookahead`].
+    /// resumes or ends. The statements that look at the statements after them are recorded,
+    /// see [`WalkCache::record_looked_ahead`].
     ///
     /// Cost: the walk input, built once per edit and shared with the analysis, see
     /// [`Document::document_walk_input`], O(statements between the checkpoint and `end`) for
@@ -217,8 +218,8 @@ impl WorkspaceServer {
                 .get(ranges.partition_point(|range| range.end() <= stmt.range.start()))
                 .map_or(stmt.range.start(), |range| range.start())
         };
-        // The first top-level statement that looked at the statements after it.
-        let mut lookahead: Option<TextSize> = None;
+        // The top-level statements that looked at the statements after them, in file order.
+        let mut looked_ahead: Vec<TextSize> = Vec::new();
         let mut previous_top = None;
         let mut visit = visit;
 
@@ -246,15 +247,13 @@ impl WorkspaceServer {
             |stmt, file_context| {
                 let top = top_start(stmt);
                 // What the walk looked at after visiting the previous statement, and before
-                // this one, like the triggers of a trigger function: counted from the earlier
-                // of the two.
+                // this one, like the triggers of a trigger function: counted for both.
                 if file_context.take_lookahead().any() {
-                    let at = previous_top.unwrap_or(top);
-                    lookahead = Some(lookahead.map_or(at, |first: TextSize| first.min(at)));
+                    looked_ahead.extend(previous_top.into_iter().chain([top]));
                 }
                 visit(stmt, file_context);
                 if file_context.take_lookahead().any() {
-                    lookahead = Some(lookahead.map_or(top, |first: TextSize| first.min(top)));
+                    looked_ahead.push(top);
                 }
                 previous_top = Some(top);
             },
@@ -266,12 +265,67 @@ impl WorkspaceServer {
             for state in walk.checkpoints {
                 cache.record_checkpoint(state);
             }
-            if let Some(at) = lookahead {
-                cache.record_lookahead(at);
-            }
+            cache.record_looked_ahead(looked_ahead);
         });
         let visited = stmts.get(visited_stmts).unwrap_or_default().to_vec();
         Some((walk.catalog, visited))
+    }
+
+    /// Walks the statements of `doc` that start before `end` from the start of the file, without
+    /// the cache, with the parameters of [`Self::walk`].
+    #[cfg(debug_assertions)]
+    #[expect(clippy::too_many_arguments, reason = "the parameters of the walk")]
+    pub(super) fn walk_from_scratch(
+        &self,
+        request: &EditorRequest,
+        doc: &Document,
+        stmts: &[AnalysableStatement],
+        unparsable: &[pgls_walk::UnparsableStatement],
+        end: TextSize,
+        checkpoints: &[TextSize],
+        visit: impl FnMut(&AnalysableStatement, &AnalysedFileContext),
+    ) -> pgls_walk::Walk {
+        let search_path = request
+            .settings
+            .map(|settings| settings.db.search_path.clone())
+            .unwrap_or_default();
+        pgls_walk::walk_statements(
+            WalkParams {
+                stmts,
+                unparsable,
+                statement_ranges: doc.statement_ranges(),
+                catalog_base: Some(self.catalog_base(&request.snapshot)),
+                search_path: &request.snapshot.expand_search_path(&search_path),
+                sections: &request.sections,
+                end,
+                best_effort: true,
+                from: None,
+                checkpoints,
+                resolve: ResolveOptions {
+                    collect_references: CollectReferences::All,
+                    collect_lookups: false,
+                },
+                should_stop: &|| false,
+            },
+            visit,
+        )
+    }
+
+    /// Checks the cache, and `catalog`, which [`Self::catalog_before`] returns for `stmt` of the
+    /// top-level statement at `top`.
+    #[cfg(debug_assertions)]
+    fn check_catalog(
+        &self,
+        request: &EditorRequest,
+        doc: &Document,
+        top: TextSize,
+        stmt: &DocumentStatement,
+        catalog: &Catalog,
+    ) {
+        self.check_walk_cache(request, doc);
+        if stmt.is_embedded() {
+            self.check_body_catalog(request, doc, top, stmt.range().start(), catalog);
+        }
     }
 
     /// The statements of the top-level statements that intersect `range` and start before its
@@ -303,6 +357,8 @@ impl WorkspaceServer {
             .zip(&cached)
             .find_map(|(top, cached)| cached.is_none().then(|| top.start()))
         else {
+            #[cfg(debug_assertions)]
+            self.check_walk_cache(request, doc);
             return cached.into_iter().flatten().collect();
         };
         let end = tops.last().map_or(range.end(), |top| top.end());
@@ -365,6 +421,8 @@ impl WorkspaceServer {
                 }
             }
         });
+        #[cfg(debug_assertions)]
+        self.check_walk_cache(request, doc);
         cached.into_iter().flatten().collect()
     }
 
@@ -402,6 +460,8 @@ impl WorkspaceServer {
         if let Some((snapshot, catalog)) =
             request.with_walk(doc, |walk| walk.snapshot(top, in_body))
         {
+            #[cfg(debug_assertions)]
+            self.check_catalog(request, doc, top, stmt, &catalog);
             return (snapshot, Some(catalog));
         }
         let Some((catalog, _)) = self.walk(request, doc, top, stmt.range().start(), |_, _| {})
@@ -415,6 +475,8 @@ impl WorkspaceServer {
         request.with_walk(doc, |walk| {
             walk.record_snapshot(top, in_body, Arc::clone(&snapshot), Arc::clone(&catalog))
         });
+        #[cfg(debug_assertions)]
+        self.check_catalog(request, doc, top, stmt, &catalog);
         (snapshot, Some(catalog))
     }
 

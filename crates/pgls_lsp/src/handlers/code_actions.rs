@@ -425,6 +425,7 @@ pub(crate) async fn execute_command(
             Ok(Some(value))
         }
         "pgls.invalidateSnapshot" => {
+            session.forget_rejected_logins();
             session
                 .workspace
                 .invalidate_snapshot(InvalidateSnapshotParams {

@@ -198,9 +198,9 @@ mod tests {
         let result = prioritize_by_context(columns, &ctx);
 
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].table_name, "users");
-        assert_eq!(result[0].schema_name, "auth");
-        assert!(result[0].is_primary_key);
+        assert_eq!(result[0].0.table_name, "users");
+        assert_eq!(result[0].0.schema_name, "auth");
+        assert!(result[0].0.is_primary_key);
     }
 
     #[test]
@@ -220,7 +220,7 @@ mod tests {
         let result = prioritize_by_context(columns, &ctx);
 
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].table_name, "users");
+        assert_eq!(result[0].0.table_name, "users");
     }
 
     #[test]
@@ -240,8 +240,8 @@ mod tests {
         let result = prioritize_by_context(columns, &ctx);
 
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].table_name, "posts");
-        assert_eq!(result[0].schema_name, "public");
-        assert!(!result[0].is_primary_key);
+        assert_eq!(result[0].0.table_name, "posts");
+        assert_eq!(result[0].0.schema_name, "public");
+        assert!(!result[0].0.is_primary_key);
     }
 }
