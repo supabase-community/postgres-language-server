@@ -5,7 +5,9 @@ use std::{collections::HashSet, sync::Arc};
 
 use parking_lot::Mutex;
 
-use super::{ConnectionKey, WorkspaceServer, catalogs::CatalogStatus, unavailable_message};
+use super::{
+    Acquisition, ConnectionKey, WorkspaceServer, catalogs::CatalogStatus, unavailable_message,
+};
 use crate::settings::DatabaseSettings;
 use crate::workspace::maintenance::{
     DatabaseId, Driver, OnChange, Plan, Retry, SchemaState, SchemaVersion,
@@ -110,19 +112,28 @@ impl Driver for Client {
 
     fn poll(&self) -> Plan {
         let mut plan = Plan::default();
-        let databases = self.databases(|id| self.interest.contains(&id));
+        let databases = self.databases(|_| true);
         let now = self.workspace.now();
         let mut state = self.workspace.lock_state(now);
         for (database, key, settings) in databases {
+            let is_used = self.interest.contains(&database);
+            // The first check of a file asks for the catalog before the client knows its database.
+            if !is_used && !state.catalogs_mut().is_answered_early(&key) {
+                continue;
+            }
             let schema = SchemaVersion {
                 database,
                 version: state.catalogs_mut().schema_version(&key),
             };
-            plan.schemas.push(SchemaState {
-                schema,
-                is_first: state.catalogs_mut().is_first_version(&key),
-            });
-            if let CatalogStatus::Unavailable(error) = state.catalog(&key, now)
+            if is_used {
+                plan.schemas.push(SchemaState {
+                    schema,
+                    is_first: state.catalogs_mut().is_first_version(&key),
+                    is_failed: state.catalogs_mut().is_failed(&key),
+                });
+            }
+            if is_used
+                && let CatalogStatus::Unavailable(error) = state.catalog(&key, now)
                 && error.is_rejected_login()
             {
                 plan.rejected_logins
@@ -144,7 +155,12 @@ impl Driver for Client {
             plan.retries.push(Retry::new(move || {
                 let workspace = &end.workspace;
                 // A load that fails counts as this retry, not as a request that missed the schema.
-                let _ = workspace.load_or_wait(&settings, workspace.now());
+                let acquired = workspace.load_or_wait(&settings, workspace.now());
+                if !matches!(acquired, Acquisition::Ready(_)) {
+                    // Also if nothing was loaded, e.g. as the connection failed meanwhile.
+                    let mut state = workspace.state.lock();
+                    state.catalogs_mut().end_early_answer(&end.key);
+                }
             }));
         }
         drop(state);
@@ -236,7 +252,14 @@ mod tests {
             let acquired = self
                 .workspace
                 .acquire_catalog(&self.settings, self.clock.now());
-            matches!(acquired, super::super::Acquisition::Ready(_))
+            matches!(acquired, Acquisition::Ready(_))
+        }
+
+        fn request_early(&self) -> (Acquisition, bool) {
+            let settings = self.workspace.settings();
+            let settings = settings.every_settings().next().unwrap();
+            self.workspace
+                .request_early_catalog(settings, self.clock.now())
         }
 
         fn version(&self) -> u64 {
@@ -326,6 +349,52 @@ mod tests {
 
         assert!(!world.request());
         assert_eq!(retries(), RETRIES_MAX);
+    }
+
+    /// An early answer asks for the schema at once, also before the client knows the database of its
+    /// file, and is outdated once it's there.
+    #[pgls_test_utils::db_test]
+    async fn an_early_answer_loads_the_schema(test_db: PgPool) {
+        let mut world = World::new(&test_db, Fault::None).await;
+        let before = world.version();
+        let (acquired, is_early) = world.request_early();
+        assert!(is_early && matches!(acquired, Acquisition::Loading));
+        assert_eq!(world.loads(), 0, "it waited for the load");
+
+        let id = DatabaseId::from(&ConnectionKey::from(&world.settings));
+        world.driver.set_interest(&[]);
+        let plan = world.driver.poll();
+        assert!(plan.schemas.is_empty());
+        assert_eq!(plan.retries.len(), 1);
+        for retry in plan.retries {
+            retry.run();
+        }
+        world.driver.set_interest(&[id]);
+        assert_ne!(world.version(), before);
+        let (acquired, is_early) = world.request_early();
+        assert!(!is_early && matches!(acquired, Acquisition::Ready(_)));
+        assert_eq!(world.loads(), 1);
+    }
+
+    /// A load that fails ends an early answer too, so that its client asks again and gets what was
+    /// left out. That answer is complete, and doesn't cause the next one.
+    #[pgls_test_utils::db_test]
+    async fn a_failed_load_ends_an_early_answer(test_db: PgPool) {
+        let world = World::new(&test_db, Fault::Refused).await;
+        let before = world.version();
+        assert!(world.request_early().1);
+        for retry in world.driver.poll().retries {
+            retry.run();
+        }
+        let failed = world.version();
+        assert_ne!(failed, before);
+        assert!(world.driver.poll().schemas[0].is_failed);
+
+        let (acquired, is_early) = world.request_early();
+        assert!(!is_early && matches!(acquired, Acquisition::BackedOff(_)));
+        world.clock.advance(BACKOFF);
+        assert!(!world.request_early().1);
+        assert_eq!(world.driver.poll().schemas[0].schema.version, failed);
     }
 
     /// Databases that no client uses aren't retried, nor are those without a missed schema.

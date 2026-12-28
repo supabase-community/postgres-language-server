@@ -172,6 +172,19 @@ impl WorkspaceServer {
         request: &AnalysisRequest,
     ) -> Option<Arc<DocumentAnalysis>> {
         let snapshot = self.database_snapshot(settings, request.now);
+        self.analyse_document_with(project_key, settings, path, doc, snapshot, request)
+    }
+
+    /// Like [`Self::analyse_document`], with `snapshot` as the catalog.
+    pub(super) fn analyse_document_with(
+        &self,
+        project_key: ProjectKey,
+        settings: &PathSettings<'_>,
+        path: &PgLSPath,
+        doc: &Document,
+        snapshot: Option<Arc<pgls_catalog::Snapshot>>,
+        request: &AnalysisRequest,
+    ) -> Option<Arc<DocumentAnalysis>> {
         let is_default = request.categories == RuleCategories::all()
             && request.only.is_empty()
             && request.skip.is_empty();

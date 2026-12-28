@@ -639,8 +639,9 @@ impl Workspaces {
             slot: 0,
             run: 0,
             uri,
+            early: false,
         };
-        let (found, _) = analyse.execute(&**live, project_key);
+        let (found, ..) = analyse.execute(&**live, project_key);
         let found = found.unwrap_or_default();
         found
             .iter()
@@ -858,9 +859,9 @@ impl Walk {
             Choice::Execute(index) => {
                 let analyse = self.world.lock().runs.remove(index).0;
                 let project_key = Workspaces::project_key(&workspace, fallback, &analyse.uri);
-                let (found, schema) = analyse.execute(&*workspace, project_key);
+                let (found, schema, early) = analyse.execute(&*workspace, project_key);
                 let mut workspaces = self.workspaces.lock();
-                workspaces.results.push((found, schema, false));
+                workspaces.results.push((found, schema, early, false));
                 let result = workspaces.results.len() - 1;
                 self.world.lock().runs.push((analyse, Some(result)));
             }
@@ -1106,14 +1107,15 @@ mod tests {
             }));
         }
         run_until_timer(&walk);
-        assert_eq!(walk.world.lock().completed, [1, 1, 1]);
+        let before = walk.world.lock().completed.clone();
 
         walk.apply(Choice::Act(Act::Execute {
             doc: 0,
             execution: 0,
         }));
         run_until_timer(&walk);
-        assert_eq!(walk.world.lock().completed, [2, 2, 1]);
+        let after = walk.world.lock().completed.clone();
+        assert_eq!(after, [before[0] + 1, before[1] + 1, before[2]]);
         // The new diagnostics are those of a fresh workspace with the table.
         walk.settle();
     }
@@ -1146,19 +1148,20 @@ mod tests {
             }));
         }
         run();
-        assert_eq!(completed(), [1, 1]);
+        // Early, and once the load failed.
+        assert_eq!(completed(), [2, 2]);
 
         fault(0, Fault::None);
         // The retries of both databases after the first backoff.
         walk.apply(Choice::AdvanceTo);
         run();
         assert_eq!(walk.world.lock().now, BACKOFF.initial);
-        assert_eq!(completed(), [2, 1]);
+        assert_eq!(completed(), [3, 2]);
 
         // The other document is checked again too once its database is back.
         fault(1, Fault::None);
         walk.settle();
-        assert_eq!(completed(), [2, 2]);
+        assert_eq!(completed(), [3, 3]);
     }
 
     /// Records what the simulated databases answer from the test database. Run it after changing

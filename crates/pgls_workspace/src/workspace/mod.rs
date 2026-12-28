@@ -340,6 +340,16 @@ macro_rules! workspace_trait {
             ) -> Option<Box<dyn maintenance::Driver>> {
                 None
             }
+
+            /// Like [`Workspace::pull_file_diagnostics`], for a client of [`Workspace::maintenance`]:
+            /// it doesn't wait for a schema that isn't loaded, but returns the diagnostics that are
+            /// the same with any schema, see [`PullDiagnosticsResult::early`].
+            fn pull_early_file_diagnostics(
+                &self,
+                params: PullFileDiagnosticsParams,
+            ) -> Result<PullDiagnosticsResult, WorkspaceError> {
+                self.pull_file_diagnostics(params)
+            }
         }
     };
 }

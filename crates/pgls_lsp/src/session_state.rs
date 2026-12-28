@@ -84,6 +84,10 @@ struct Slot {
     /// are outdated and the document runs again (#1371). The documents of other databases don't
     /// (#1692).
     schema: Option<SchemaVersion>,
+    /// Whether a run since the document was opened had complete diagnostics. Until then, the runs
+    /// don't wait for a schema that isn't loaded, see [`Analyse::early`]. Later ones do: the client
+    /// would see findings disappear and come back whenever the schema changes.
+    is_complete: bool,
     /// How long the last finished run of the document took, from its start until its result
     /// came back, see [`SessionState::debounce_of`]. `None` until a run finished.
     analysis: Option<Duration>,
@@ -136,6 +140,8 @@ pub(crate) enum Event {
         diagnostics: Option<Vec<pgls_diagnostics::serde::Diagnostic>>,
         /// The version of the schema when the run began, see [`Slot::schema`].
         schema: Option<SchemaVersion>,
+        /// Whether the diagnostics are only those that need no schema.
+        early: bool,
     },
     /// The publish of the last [`Effect::Send`] was written to the client.
     Sent,
@@ -224,12 +230,15 @@ pub(crate) struct Analyse {
     pub(crate) slot: u32,
     pub(crate) run: u64,
     pub(crate) uri: Uri,
+    /// Whether the run may return only the diagnostics that need no schema if that isn't loaded.
+    pub(crate) early: bool,
 }
 
 impl Analyse {
     /// Analyses the document as `workspace` has it now. Its text is that of the run's start
     /// unless a step changed the document since, with a new generation, and then the step drops
-    /// the result. Returns the diagnostics, and the version of the schema when the run began.
+    /// the result. Returns the diagnostics, the version of the schema when the run began, and whether
+    /// the diagnostics are only those that need no schema.
     pub(crate) fn execute(
         &self,
         workspace: &dyn Workspace,
@@ -237,6 +246,7 @@ impl Analyse {
     ) -> (
         Option<Vec<pgls_diagnostics::serde::Diagnostic>>,
         Option<SchemaVersion>,
+        bool,
     ) {
         let params = PullFileDiagnosticsParams {
             project_key,
@@ -246,21 +256,30 @@ impl Analyse {
             only: Vec::new(),
             skip: Vec::new(),
         };
-        let result = match workspace.pull_file_diagnostics(params) {
+        let pulled = if self.early {
+            workspace.pull_early_file_diagnostics(params)
+        } else {
+            workspace.pull_file_diagnostics(params)
+        };
+        let result = match pulled {
             Ok(result) => result,
             Err(err) => {
                 error!(
                     "Failed to pull the diagnostics of {}: {err}",
                     self.uri.as_str()
                 );
-                return (None, None);
+                return (None, None, false);
             }
         };
         // Stopped by a change of the document or of its settings. A stopped pull has no
         // diagnostics, which doesn't mean that the document has none: the step that stopped it
         // starts another run, or the refresh after the settings reload does.
-        let schema = result.schema;
-        ((!result.stopped).then_some(result.diagnostics), schema)
+        let (schema, early) = (result.schema, result.early);
+        (
+            (!result.stopped).then_some(result.diagnostics),
+            schema,
+            early,
+        )
     }
 }
 
@@ -314,6 +333,7 @@ impl SessionState {
                 s.open = true;
                 s.doc = doc;
                 s.wanted = None;
+                s.is_complete = false;
                 // A clear that an earlier close left waiting stays: the run below replaces it,
                 // or, if the run fails, it clears the diagnostics of the closed document.
                 self.start(slot, now, effects);
@@ -383,6 +403,7 @@ impl SessionState {
                 run,
                 diagnostics,
                 schema,
+                early,
             } => {
                 let Some(s) = self.slots.get_mut(slot as usize) else {
                     return;
@@ -431,6 +452,7 @@ impl SessionState {
                 self.publish(slot, (version, diagnostics), effects);
                 if let Some(s) = self.slots.get_mut(slot as usize) {
                     s.schema = schema;
+                    s.is_complete |= !early;
                 }
                 // The schema may have changed during the run.
                 self.start_outdated(slot, now, effects);
@@ -442,7 +464,9 @@ impl SessionState {
             Event::Schemas(schemas) => {
                 // Hints and tokens don't tell their version. They can be from any that the workspace
                 // told before, or from one before the workspace told of the database.
-                let is_changed = schemas.iter().any(|state| {
+                // Without the schema they are as empty as before.
+                let mut available = schemas.iter().filter(|state| !state.is_failed);
+                let is_changed = available.any(|state| {
                     let told = |known: &&SchemaVersion| known.database == state.schema.database;
                     self.schemas
                         .iter()
@@ -460,11 +484,12 @@ impl SessionState {
         }
     }
 
-    /// Whether `schemas` has another version than `known` of its database.
+    /// Whether `schemas` has a later version than `known` of its database. A run can know a later one
+    /// than the workspace told so far.
     fn is_outdated(known: SchemaVersion, schemas: &[SchemaVersion]) -> bool {
         schemas
             .iter()
-            .any(|schema| schema.database == known.database && schema.version != known.version)
+            .any(|schema| schema.database == known.database && schema.version > known.version)
     }
 
     /// Runs the document in `slot` again if the schema has another version than the one its last run
@@ -529,6 +554,7 @@ impl SessionState {
             wanted: None,
             pending: None,
             schema: None,
+            is_complete: false,
             analysis: None,
         };
         let slot = match self.free.pop() {
@@ -589,6 +615,7 @@ impl SessionState {
             slot,
             run: id,
             uri: s.uri.clone(),
+            early: !s.is_complete,
         }));
     }
 
@@ -694,7 +721,7 @@ impl SessionState {
                 .hash(state);
             s.analysis.hash(state);
             s.wanted.map(|at| at.saturating_sub(now)).hash(state);
-            s.schema.hash(state);
+            (s.schema, s.is_complete).hash(state);
             if let Some((version, diagnostics)) = &s.pending {
                 version.hash(state);
                 for diagnostic in diagnostics {
@@ -795,6 +822,7 @@ mod tests {
                 run,
                 diagnostics: Some(Vec::new()),
                 schema: None,
+                early: false,
             },
         )
     }
@@ -819,6 +847,7 @@ mod tests {
                 run,
                 diagnostics: Some(vec![diagnostic; 3]),
                 schema: None,
+                early: false,
             },
         );
         assert_eq!(shown(&state), Some(3));
@@ -880,6 +909,7 @@ mod tests {
             run,
             diagnostics: Some(Vec::new()),
             schema: None,
+            early: false,
         };
         step_at(&mut state, took, finished);
         let changed = Event::DidChange {
@@ -926,6 +956,7 @@ mod tests {
             run: first.1,
             diagnostics: Some(Vec::new()),
             schema: None,
+            early: false,
         };
         step_at(&mut state, Duration::from_millis(400), finished);
         let refreshed = run_of(&step_at(&mut state, Duration::from_secs(1), Event::Refresh));
@@ -934,6 +965,7 @@ mod tests {
             run: refreshed.1,
             diagnostics: None,
             schema: None,
+            early: false,
         };
         step_at(&mut state, Duration::from_millis(1001), stopped);
         let now = Duration::from_secs(2);
@@ -961,6 +993,7 @@ mod tests {
             run,
             diagnostics: Some(Vec::new()),
             schema: None,
+            early: false,
         };
         assert_eq!(sent(&step_at(&mut state, ms(5), finished)), [Some(0)]);
         step(&mut state, Event::Sent);
@@ -1109,6 +1142,7 @@ mod tests {
             run,
             diagnostics: None,
             schema: None,
+            early: false,
         };
         assert!(sent(&step(&mut state, failed)).is_empty());
         assert_eq!(sent(&step(&mut state, Event::Sent)), [None]);
@@ -1166,13 +1200,14 @@ mod tests {
         let first = handle(&mut state, open("select 1;")).unwrap();
         handle(&mut state, Event::DidClose { uri: uri() });
         handle(&mut state, open("select 1;\n\nselect from;\n")).unwrap();
-        let (diagnostics, schema) = first.execute(&workspace, project_key);
+        let (diagnostics, schema, early) = first.execute(&workspace, project_key);
         assert!(diagnostics.as_ref().is_some_and(|found| !found.is_empty()));
         let analysed = Event::Analysed {
             slot: first.slot,
             run: first.run,
             diagnostics,
             schema,
+            early,
         };
         assert!(step(&mut state, analysed).is_empty());
     }
@@ -1188,6 +1223,7 @@ mod tests {
         let states = schemas.iter().map(|&schema| SchemaState {
             schema,
             is_first: schema.version == 1,
+            is_failed: false,
         });
         step(state, Event::Schemas(states.collect()))
     }
@@ -1203,6 +1239,7 @@ mod tests {
             run,
             diagnostics: Some(Vec::new()),
             schema: Some(schema),
+            early: false,
         };
         step(state, analysed)
     }
@@ -1276,6 +1313,54 @@ mod tests {
                 .iter()
                 .any(|effect| matches!(effect, Effect::Analyse(_)))
         );
+    }
+
+    /// The runs of a document may have early diagnostics until one had complete ones, also after a
+    /// change. After that they wait for the schema, until the document is opened again.
+    #[test]
+    fn runs_are_early_until_one_was_complete() {
+        let early_of = |effects: &[Effect]| {
+            effects.iter().find_map(|effect| match effect {
+                Effect::Analyse(analyse) => Some(analyse.early),
+                _ => None,
+            })
+        };
+        let mut state = state();
+        for version in [1, 4] {
+            let (slot, run) = open(&mut state, 0);
+            let analysed = Event::Analysed {
+                slot,
+                run,
+                diagnostics: Some(Vec::new()),
+                schema: Some(schema(DATABASE, version)),
+                early: true,
+            };
+            step(&mut state, analysed);
+            let loaded = told(&mut state, &[schema(DATABASE, version + 1)]);
+            assert_eq!(early_of(&loaded), Some(true));
+            analysed_with(&mut state, run_of(&loaded), schema(DATABASE, version + 1));
+
+            let changed = told(&mut state, &[schema(DATABASE, version + 2)]);
+            assert_eq!(early_of(&changed), Some(false));
+            analysed_with(&mut state, run_of(&changed), schema(DATABASE, version + 2));
+            close(&mut state);
+        }
+    }
+
+    /// A first load that fails adds what the early diagnostics left out, but hints and tokens have
+    /// nothing new.
+    #[test]
+    fn a_failed_load_only_checks_the_documents_again() {
+        let mut state = state();
+        let run = open(&mut state, 0);
+        analysed_with(&mut state, run, schema(DATABASE, 1));
+        let failed = SchemaState {
+            schema: schema(DATABASE, 2),
+            is_first: false,
+            is_failed: true,
+        };
+        let effects = step(&mut state, Event::Schemas(vec![failed]));
+        assert!(matches!(effects.as_slice(), [Effect::Analyse(_)]));
     }
 
     /// #1692: a database that comes back, or changes, checks only its own documents again.

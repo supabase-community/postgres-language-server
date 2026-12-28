@@ -27,6 +27,10 @@ impl Equivalent<(String, String)> for NameRef<'_> {
 }
 
 impl QualifiedNames {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(super) fn insert(&mut self, schema: String, name: String) {
         self.0.insert((schema, name));
     }

@@ -4623,6 +4623,200 @@ async fn a_database_that_comes_back_is_noticed_without_an_edit(test_db: PgPool) 
     Ok(())
 }
 
+/// While the database doesn't answer, the document is checked without it at once. The first
+/// diagnostics leave out what the database might refute, here that
+/// a suppression is unused. Once the connection timed out, one more publish adds it.
+#[tokio::test]
+async fn the_first_diagnostics_do_not_wait_for_the_database() -> Result<()> {
+    const TIMEOUT_SECS: u16 = 5;
+    // Accepts connections, but never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let fs = configured(PartialDatabaseConfiguration {
+        host: Some("127.0.0.1".to_string()),
+        port: Some(silent.local_addr()?.port()),
+        conn_timeout_secs: Some(TIMEOUT_SECS),
+        ..Default::default()
+    });
+    let (service, client) = ServerFactory::default()
+        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    server.initialize().await?;
+    server.initialized().await?;
+    server.load_configuration().await?;
+
+    let codes = |params: &PublishDiagnosticsParams| -> Vec<String> {
+        let code = |diagnostic: &lsp::Diagnostic| match &diagnostic.code {
+            Some(lsp::NumberOrString::String(code)) => code.clone(),
+            _ => String::new(),
+        };
+        let mut codes: Vec<_> = params.diagnostics.iter().map(code).collect();
+        codes.sort();
+        codes
+    };
+    let start = std::time::Instant::now();
+    server
+        .open_document(
+            "drop table t;\n-- pgls-ignore unknownColumn: b has it\nselect a from b;\nsel\n",
+        )
+        .await?;
+    let first = receive_diagnostics(&mut receiver, 1).await?.remove(0);
+    let early = codes(&first);
+    assert!(
+        early.iter().any(|code| code.contains("banDropTable")),
+        "{first:#?}"
+    );
+    let unused = |params: &PublishDiagnosticsParams| {
+        params
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("suppression has no effect"))
+    };
+    assert!(!unused(&first), "{first:#?}");
+
+    let timeout = Duration::from_secs(TIMEOUT_SECS.into());
+    assert!(start.elapsed() < timeout, "{:?}", start.elapsed());
+
+    let second = receive_diagnostics(&mut receiver, 1).await?.remove(0);
+    assert!(unused(&second), "{second:#?}");
+    let complete = codes(&second);
+    assert!(
+        early.iter().all(|code| complete.contains(code)),
+        "{early:?} {complete:?}"
+    );
+    // The retries go on, but publish nothing while the database stays down.
+    let third = tokio::time::timeout(
+        Duration::from_secs(1),
+        receive_diagnostics(&mut receiver, 1),
+    );
+    assert!(third.await.is_err());
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// While the schema loads again after a change, the client keeps the findings that the database gave:
+/// only the first diagnostics of a document are early.
+#[pgls_test_utils::db_test]
+async fn a_reload_of_the_catalog_takes_no_findings_away(test_db: PgPool) -> Result<()> {
+    test_db
+        .execute("create table public.users (id int, name text);")
+        .await?;
+    let (mut server, mut receiver, reader) = server_of_database(&test_db).await?;
+    server
+        .open_document("select unknown from public.users;\n")
+        .await?;
+    let before = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    receive_diagnostics(&mut receiver, before.diagnostics_published).await?;
+
+    server
+        .request::<_, serde_json::Value>(
+            "workspace/executeCommand",
+            "invalidate",
+            ExecuteCommandParams {
+                command: "pgls.invalidateSnapshot".into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let after = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    let count = after.diagnostics_published - before.diagnostics_published;
+    assert!(count > 0);
+    for published in receive_diagnostics(&mut receiver, count).await? {
+        assert!(
+            published.diagnostics.iter().any(is_database_backed),
+            "{published:#?}"
+        );
+    }
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// A file system whose configuration file has the database configuration `db`.
+fn configured(db: PartialDatabaseConfiguration) -> MemoryFileSystem {
+    let mut configuration = PartialConfiguration::init();
+    configuration.merge_with(PartialConfiguration {
+        db: Some(db),
+        ..Default::default()
+    });
+    let path = Server::uri("postgres-language-server.jsonc")
+        .to_file_path()
+        .unwrap()
+        .into_owned();
+    let mut fs = MemoryFileSystem::default();
+    fs.insert(path, serde_json::to_string_pretty(&configuration).unwrap());
+    fs
+}
+
+/// A server of `test_db` with its notifications, initialized and configured.
+async fn server_of_database(
+    test_db: &PgPool,
+) -> Result<(
+    Server,
+    Receiver<ServerNotification>,
+    tokio::task::JoinHandle<Result<()>>,
+)> {
+    let database = test_db.connect_options().get_database().map(String::from);
+    let fs = configured(PartialDatabaseConfiguration {
+        database,
+        ..Default::default()
+    });
+    let (service, client) = ServerFactory::default()
+        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    server.initialize().await?;
+    server.initialized().await?;
+    server.load_configuration().await?;
+    Ok((server, receiver, reader))
+}
+
+/// The first load of the catalog refreshes a document at most once: a publish without the catalog
+/// and one with it, or only that one if the load was as fast as the run.
+#[pgls_test_utils::db_test]
+async fn the_catalog_refreshes_an_open_document_once(test_db: PgPool) -> Result<()> {
+    test_db
+        .execute("create table public.users (id int, name text);")
+        .await?;
+    let (mut server, mut receiver, reader) = server_of_database(&test_db).await?;
+
+    const DOCUMENTS: usize = 3;
+    for index in 0..DOCUMENTS {
+        server
+            .open_named_document(
+                "select unknown from public.users;\n",
+                Server::uri(&format!("{index}.sql")),
+                "sql",
+            )
+            .await?;
+    }
+    let idle = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    let published = receive_diagnostics(&mut receiver, idle.diagnostics_published).await?;
+    for index in 0..DOCUMENTS {
+        let uri = Server::uri(&format!("{index}.sql"));
+        let of_document: Vec<_> = published
+            .iter()
+            .filter(|params| params.uri == uri)
+            .collect();
+        assert!((1..=2).contains(&of_document.len()), "{of_document:#?}");
+        let last = of_document.last().unwrap();
+        assert!(last.diagnostics.iter().any(is_database_backed), "{last:#?}");
+    }
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
 /// A document of another scheme with the path of an open file, like the `git:` side of a diff in
 /// VS Code, has a workspace document of its own. Closing it used to close the document of the
 /// file, and the next edit of the file was never analysed.

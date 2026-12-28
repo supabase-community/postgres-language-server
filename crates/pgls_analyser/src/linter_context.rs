@@ -1,4 +1,4 @@
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
 
 use pgls_analyse::{GroupCategory, RuleCategory, RuleGroup, RuleMetadata};
@@ -46,6 +46,8 @@ pub struct LinterRuleContext<'a, R: LinterRule> {
     options: R::Options,
     file_context: &'a AnalysedFileContext<'a>,
     statement: &'a StatementContext<'a>,
+    /// See [`Self::needed_database`].
+    needed_database: Cell<bool>,
 }
 
 impl<'a, R> LinterRuleContext<'a, R>
@@ -63,6 +65,24 @@ where
             options,
             file_context,
             statement,
+            needed_database: Cell::new(false),
+        }
+    }
+
+    /// Whether the rule used something that depends on the catalog, though it has no database
+    /// snapshot. What it reports may then be another with one, e.g. because the database has the
+    /// function whose volatility it didn't know. A rule that only read the statement reports the
+    /// same with any catalog.
+    ///
+    /// Everything that hands out the catalog, or what was computed with it, notes that here,
+    /// whatever the rule does with it, so a rule has to do nothing for it.
+    pub(crate) fn needed_database(&self) -> bool {
+        self.needed_database.get()
+    }
+
+    fn note_catalog_use(&self) {
+        if !self.file_context.catalog().has_base() {
+            self.needed_database.set(true);
         }
     }
 
@@ -82,6 +102,7 @@ where
     }
 
     pub fn file_context(&self) -> &AnalysedFileContext<'_> {
+        self.note_catalog_use();
         self.file_context
     }
 
@@ -93,12 +114,14 @@ where
     /// The catalog as it is before the current statement: the database snapshot plus the
     /// changes made by the statements before it.
     pub fn catalog(&self) -> &Catalog {
+        self.note_catalog_use();
         self.file_context.catalog()
     }
 
     /// The session state (search path, transaction, locks, timeouts) before the current
     /// statement.
     pub fn session(&self) -> &Session {
+        self.note_catalog_use();
         self.file_context.session()
     }
 
@@ -107,8 +130,14 @@ where
     /// one. A relation that an earlier transaction created and committed isn't new. The name is
     /// resolved with the catalog, see [`Session::has_created_relation`].
     pub fn is_new_relation(&self, relation: &RangeVar) -> bool {
-        self.session()
-            .has_created_relation(relation, self.catalog())
+        // Which relation the name is depends on the catalog, but there is none to find in a
+        // transaction that created nothing.
+        let session = self.file_context.session();
+        if !session.has_created_objects() {
+            return false;
+        }
+        self.note_catalog_use();
+        session.has_created_relation(relation, self.file_context.catalog())
     }
 
     /// Name resolution of the current statement against the catalog.
@@ -116,6 +145,7 @@ where
     /// Returns `None` without a database snapshot: typecheck rules only run with a database
     /// connection. The resolution is computed once per statement and shared by all rules.
     pub fn resolution(&self) -> Option<&Resolution> {
+        self.note_catalog_use();
         self.statement.resolution(self.file_context)
     }
 
@@ -130,6 +160,7 @@ where
             "rule {} reads lookups without READS_LOOKUPS",
             R::METADATA.name
         );
+        self.note_catalog_use();
         self.statement.lookups(self.file_context)
     }
 
@@ -152,6 +183,7 @@ where
     /// [`Self::resolution`], also without a database snapshot, where the catalog knows the
     /// objects that the file creates. The statement is resolved on the first call.
     pub fn output(&self) -> Option<&QueryOutput> {
+        self.note_catalog_use();
         self.statement.output(self.file_context)
     }
 
@@ -290,7 +322,8 @@ where
     /// Whether [`Self::in_transaction`] is known, rather than assumed because we don't know how
     /// the migration tool runs the file.
     pub fn knows_transaction(&self) -> bool {
-        self.statement.stmt.function.is_some() || self.session().in_transaction().is_some()
+        self.statement.stmt.function.is_some()
+            || self.file_context.session().in_transaction().is_some()
     }
 
     /// The tokens of the current statement, to compute the edits of fixes. `None` if the

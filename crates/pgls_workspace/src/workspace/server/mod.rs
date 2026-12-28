@@ -1,6 +1,6 @@
+use std::{cell::Cell, panic::RefUnwindSafe, path::Path, sync::Arc, time::Duration};
 #[cfg(feature = "db")]
 use std::{collections::HashSet, path::PathBuf, time::Instant};
-use std::{panic::RefUnwindSafe, path::Path, sync::Arc, time::Duration};
 
 #[cfg(feature = "db")]
 use crate::diagnostics::DatabaseConnectionError;
@@ -119,6 +119,10 @@ use state::{Effect, Event, FileSnapshot, WorkspaceState};
 /// ran. The configuration is loaded a few times at most in a row, so more means that something
 /// keeps changing it.
 const FORMATTING_RUNS_MAX: usize = 8;
+
+/// How often the check of a file starts without the catalog and again because a load ended. More than
+/// once means that the schema changes meanwhile; the last one finishes, and is outdated then.
+const EARLY_ANALYSES_MAX: usize = 3;
 
 /// How long a request waits for the catalog that another request loads, in connection timeouts
 /// of its settings. A load's connections time out after one; its queries take a fraction of that
@@ -437,6 +441,26 @@ impl WorkspaceServer {
         acquired.or_schema_file(schema_file)
     }
 
+    /// Like [`Self::request_catalog`], but if the catalog isn't loaded, it doesn't wait for it, and
+    /// returns true: a client then loads it, see [`super::maintenance`]. The `db.schemaFile` doesn't
+    /// stand in meanwhile, since the database can refute what is found with it.
+    fn request_early_catalog(&self, settings: &Settings, now: Duration) -> (Acquisition, bool) {
+        #[cfg(feature = "db")]
+        if settings.db.enable_connection {
+            let key = ConnectionKey::from(&settings.db);
+            let mut state = self.lock_state(now);
+            // Under the same lock, so that no load ends in between.
+            let is_early = matches!(state.catalog(&key, now), CatalogStatus::Loading)
+                && state.catalogs_mut().answer_early(&key);
+            drop(state);
+            if is_early {
+                self.clients.wake();
+                return (Acquisition::Loading, true);
+            }
+        }
+        (self.request_catalog(Some(settings), now), false)
+    }
+
     /// Steps `event` at `now` into the locked `state`, and does its effects, see [`Self::run`].
     #[cfg(feature = "db")]
     fn step(&self, state: &mut WorkspaceState, now: Duration, event: Event) -> Option<Effect> {
@@ -475,6 +499,15 @@ impl WorkspaceServer {
         if let Some(effect) = effects.into_iter().next() {
             match effect {}
         }
+    }
+
+    /// Without a database there is no schema that changes on its own.
+    #[cfg(not(feature = "db"))]
+    fn schema_version(
+        &self,
+        _settings: &crate::settings::DatabaseSettings,
+    ) -> Option<super::maintenance::SchemaVersion> {
+        None
     }
 
     /// Locks the state, after stepping [`Event::Timer`] if one of its deadlines passed at `now`.
@@ -818,6 +851,181 @@ impl WorkspaceServer {
         // Apply top-level `include`/`ignore`
         settings.files.is_ignored(settings.path())
             || is_ignored_by_migration_settings(&settings, path)
+    }
+
+    /// See [`Workspace::pull_file_diagnostics`], and [`Workspace::pull_early_file_diagnostics`] with
+    /// `may_be_early`.
+    #[ignored_path(project=params.project_key, path=&params.path)]
+    fn file_diagnostics(
+        &self,
+        params: PullFileDiagnosticsParams,
+        may_be_early: bool,
+    ) -> Result<PullDiagnosticsResult, WorkspaceError> {
+        let now = self.now();
+        let snapshot = self.snapshot(params.project_key, &params.path);
+
+        let settings = match snapshot.settings_for(params.project_key, params.path.as_path()) {
+            Some(settings) => settings,
+            None => {
+                // return an empty result if no settings are available
+                // we might want to return an error here in the future
+                return Ok(PullDiagnosticsResult::default());
+            }
+        };
+
+        let doc: &Document = snapshot.document(None)?;
+
+        /*
+         * The statements in the document might already have associated diagnostics,
+         * e.g. if they contain syntax errors that surfaced while parsing/splitting the statements
+         */
+        let mut diagnostics: Vec<SDiagnostic> = doc.document_diagnostics().to_vec();
+        let path = params.path.as_path().display().to_string();
+
+        diagnostics.extend(
+            doc.migration_script()
+                .marker_diagnostics(doc.statement_ranges())
+                .into_iter()
+                .map(|diagnostic| SDiagnostic::new(Error::from(diagnostic).with_file_path(&path))),
+        );
+        if self.file_kind(&settings, &params.path) == FileKind::Migration {
+            diagnostics.extend(
+                doc.psql_diagnostics().into_iter().map(|diagnostic| {
+                    SDiagnostic::new(Error::from(diagnostic).with_file_path(&path))
+                }),
+            );
+        }
+
+        let is_outdated = self.should_stop(&params.path, doc);
+        let mut runs = 0;
+        let (schema, early, analysis) = loop {
+            // Before the catalog is read, so that a change during the pull makes the result outdated.
+            let schema = self.schema_version(&settings.db);
+            let (acquired, early) = if may_be_early {
+                self.request_early_catalog(&settings, now)
+            } else {
+                (self.request_catalog(Some(&settings), now), false)
+            };
+            runs += 1;
+            // An early analysis of a large file takes longer than many loads. It starts again once the
+            // catalog is there rather than being thrown away when it is done.
+            let load_ended = Cell::new(false);
+            let should_stop = || {
+                if early && runs < EARLY_ANALYSES_MAX && self.schema_version(&settings.db) != schema
+                {
+                    load_ended.set(true);
+                }
+                load_ended.get() || is_outdated()
+            };
+            let request = AnalysisRequest {
+                categories: params.categories,
+                only: &params.only,
+                skip: &params.skip,
+                should_stop: &should_stop,
+                now,
+            };
+            let analysis = self.analyse_document_with(
+                params.project_key,
+                &settings,
+                &params.path,
+                doc,
+                acquired.skipping_backoff().ok().flatten(),
+                &request,
+            );
+            match analysis {
+                Some(analysis) => break (schema, early, analysis),
+                None if load_ended.get() && !is_outdated() => {}
+                // The document changed or the request was cancelled. The diagnostics would be
+                // outdated anyway.
+                None => return Ok(PullDiagnosticsResult::stopped()),
+            }
+        };
+
+        let lint_diagnostics: Vec<SDiagnostic> = analysis
+            .lint_diagnostics()
+            .iter()
+            // The others could show an error that disappears once the catalog is there.
+            .filter(|diagnostic| !(early && diagnostic.needs_database()))
+            .cloned()
+            .map(Error::from)
+            .map(|d| {
+                let severity = d
+                    .category()
+                    .and_then(|category| settings.get_severity_from_rule_code(category))
+                    .unwrap_or(Severity::Warning);
+
+                let span = d.location().span;
+                SDiagnostic::new(
+                    d.with_file_path(path.clone())
+                        .with_file_span(span)
+                        .with_severity(severity),
+                )
+            })
+            .collect();
+
+        // Ignore a syntax error if we already have more specialized diagnostics for the same
+        // statement. The spans are sorted
+        // by their start, so that each syntax error only looks at the diagnostics that start in
+        // it. The syntax errors are of different statements and don't overlap, so the ones added
+        // below don't cover each other.
+        let mut covering: Vec<TextRange> = diagnostics
+            .iter()
+            .filter_map(|d| d.location().span)
+            .collect();
+        covering.sort_unstable_by_key(|span| (span.start(), span.end()));
+        for diagnostic in analysis.syntax_diagnostics() {
+            // That a statement isn't checked is no less true with other diagnostics in it.
+            let covered = !diagnostic.is_too_deep()
+                && diagnostic.location().span.is_some_and(|syntax_span| {
+                    let first = covering.partition_point(|span| span.start() < syntax_span.start());
+                    covering
+                        .get(first..)
+                        .unwrap_or_default()
+                        .iter()
+                        .take_while(|span| span.start() <= syntax_span.end())
+                        .any(|span| span.end() <= syntax_span.end())
+                });
+            if !covered {
+                diagnostics.push(SDiagnostic::new(
+                    diagnostic.clone().with_file_path(path.clone()),
+                ));
+            }
+        }
+
+        diagnostics.extend(lint_diagnostics);
+
+        let suppressions = analysis.suppressions(doc);
+
+        let disabled_suppression_errors =
+            suppressions.get_disabled_diagnostic_suppressions_as_errors(analysis.disabled_rules());
+
+        let mut unused_suppression_errors =
+            suppressions.get_unused_suppressions_as_errors(&diagnostics);
+        // An early analysis can't tell: what a suppression is for may need the catalog.
+        unused_suppression_errors
+            .retain(|error| !early && !analysis.is_skipped(error.span.start()));
+
+        let suppression_errors: Vec<Error> = suppressions
+            .diagnostics
+            .iter()
+            .chain(disabled_suppression_errors.iter())
+            .chain(unused_suppression_errors.iter())
+            .cloned()
+            .map(Error::from)
+            .collect::<Vec<pgls_diagnostics::Error>>();
+
+        diagnostics.retain(|d| !suppressions.is_suppressed(d));
+        diagnostics.extend(suppression_errors.into_iter().map(SDiagnostic::new));
+
+        self.charge_document_caches(&params.path, doc);
+        info!("Pulled {:?} diagnostic(s)", diagnostics.len());
+        Ok(PullDiagnosticsResult {
+            version: Some(doc.version()),
+            without_database: settings.db.enable_connection && !analysis.with_database(),
+            schema,
+            early,
+            ..PullDiagnosticsResult::limited(diagnostics, params.max_diagnostics)
+        })
     }
 
     /// The refactors offered at `position`: expanding a `*` into its columns. `settings` are the
@@ -1356,148 +1564,18 @@ impl Workspace for WorkspaceServer {
         Ok(())
     }
 
-    #[ignored_path(project=params.project_key, path=&params.path)]
     fn pull_file_diagnostics(
         &self,
         params: PullFileDiagnosticsParams,
     ) -> Result<PullDiagnosticsResult, WorkspaceError> {
-        let now = self.now();
-        let snapshot = self.snapshot(params.project_key, &params.path);
+        self.file_diagnostics(params, false)
+    }
 
-        let settings = match snapshot.settings_for(params.project_key, params.path.as_path()) {
-            Some(settings) => settings,
-            None => {
-                // return an empty result if no settings are available
-                // we might want to return an error here in the future
-                return Ok(PullDiagnosticsResult::default());
-            }
-        };
-
-        // Before the catalog is read, so that a change during the pull makes the result outdated.
-        #[cfg(feature = "db")]
-        let schema = self.schema_version(&settings.db);
-        #[cfg(not(feature = "db"))]
-        let schema = None;
-
-        let doc: &Document = snapshot.document(None)?;
-
-        /*
-         * The statements in the document might already have associated diagnostics,
-         * e.g. if they contain syntax errors that surfaced while parsing/splitting the statements
-         */
-        let mut diagnostics: Vec<SDiagnostic> = doc.document_diagnostics().to_vec();
-        let path = params.path.as_path().display().to_string();
-
-        diagnostics.extend(
-            doc.migration_script()
-                .marker_diagnostics(doc.statement_ranges())
-                .into_iter()
-                .map(|diagnostic| SDiagnostic::new(Error::from(diagnostic).with_file_path(&path))),
-        );
-        if self.file_kind(&settings, &params.path) == FileKind::Migration {
-            diagnostics.extend(
-                doc.psql_diagnostics().into_iter().map(|diagnostic| {
-                    SDiagnostic::new(Error::from(diagnostic).with_file_path(&path))
-                }),
-            );
-        }
-
-        let should_stop = self.should_stop(&params.path, doc);
-        let request = AnalysisRequest {
-            categories: params.categories,
-            only: &params.only,
-            skip: &params.skip,
-            should_stop: &should_stop,
-            now,
-        };
-        let Some(analysis) =
-            self.analyse_document(params.project_key, &settings, &params.path, doc, &request)
-        else {
-            // The document changed or the request was cancelled. The diagnostics would be
-            // outdated anyway.
-            return Ok(PullDiagnosticsResult::stopped());
-        };
-
-        let lint_diagnostics: Vec<SDiagnostic> = analysis
-            .lint_diagnostics()
-            .iter()
-            .cloned()
-            .map(Error::from)
-            .map(|d| {
-                let severity = d
-                    .category()
-                    .and_then(|category| settings.get_severity_from_rule_code(category))
-                    .unwrap_or(Severity::Warning);
-
-                let span = d.location().span;
-                SDiagnostic::new(
-                    d.with_file_path(path.clone())
-                        .with_file_span(span)
-                        .with_severity(severity),
-                )
-            })
-            .collect();
-
-        // Ignore a syntax error if we already have more specialized diagnostics for the same
-        // statement. The spans are sorted
-        // by their start, so that each syntax error only looks at the diagnostics that start in
-        // it. The syntax errors are of different statements and don't overlap, so the ones added
-        // below don't cover each other.
-        let mut covering: Vec<TextRange> = diagnostics
-            .iter()
-            .filter_map(|d| d.location().span)
-            .collect();
-        covering.sort_unstable_by_key(|span| (span.start(), span.end()));
-        for diagnostic in analysis.syntax_diagnostics() {
-            // That a statement isn't checked is no less true with other diagnostics in it.
-            let covered = !diagnostic.is_too_deep()
-                && diagnostic.location().span.is_some_and(|syntax_span| {
-                    let first = covering.partition_point(|span| span.start() < syntax_span.start());
-                    covering
-                        .get(first..)
-                        .unwrap_or_default()
-                        .iter()
-                        .take_while(|span| span.start() <= syntax_span.end())
-                        .any(|span| span.end() <= syntax_span.end())
-                });
-            if !covered {
-                diagnostics.push(SDiagnostic::new(
-                    diagnostic.clone().with_file_path(path.clone()),
-                ));
-            }
-        }
-
-        diagnostics.extend(lint_diagnostics);
-
-        let suppressions = analysis.suppressions(doc);
-
-        let disabled_suppression_errors =
-            suppressions.get_disabled_diagnostic_suppressions_as_errors(analysis.disabled_rules());
-
-        let mut unused_suppression_errors =
-            suppressions.get_unused_suppressions_as_errors(&diagnostics);
-        unused_suppression_errors.retain(|error| !analysis.is_skipped(error.span.start()));
-
-        let suppression_errors: Vec<Error> = suppressions
-            .diagnostics
-            .iter()
-            .chain(disabled_suppression_errors.iter())
-            .chain(unused_suppression_errors.iter())
-            .cloned()
-            .map(Error::from)
-            .collect::<Vec<pgls_diagnostics::Error>>();
-
-        diagnostics.retain(|d| !suppressions.is_suppressed(d));
-        diagnostics.extend(suppression_errors.into_iter().map(SDiagnostic::new));
-
-        self.charge_document_caches(&params.path, doc);
-        info!("Pulled {:?} diagnostic(s)", diagnostics.len());
-        Ok(PullDiagnosticsResult {
-            version: Some(doc.version()),
-            without_database: settings.db.enable_connection && !analysis.with_database(),
-            schema,
-            ..PullDiagnosticsResult::limited(diagnostics, params.max_diagnostics)
-        })
+    fn pull_early_file_diagnostics(
+        &self,
+        params: PullFileDiagnosticsParams,
+    ) -> Result<PullDiagnosticsResult, WorkspaceError> {
+        self.file_diagnostics(params, true)
     }
 
     #[cfg(feature = "db")]
