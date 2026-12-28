@@ -84,10 +84,6 @@ struct Slot {
     /// are outdated and the document runs again (#1371). The documents of other databases don't
     /// (#1692).
     schema: Option<SchemaVersion>,
-    /// Whether a run since the document was opened had complete diagnostics. Until then, the runs
-    /// don't wait for a schema that isn't loaded, see [`Analyse::early`]. Later ones do: the client
-    /// would see findings disappear and come back whenever the schema changes.
-    is_complete: bool,
     /// How long the last finished run of the document took, from its start until its result
     /// came back, see [`SessionState::debounce_of`]. `None` until a run finished.
     analysis: Option<Duration>,
@@ -230,7 +226,9 @@ pub(crate) struct Analyse {
     pub(crate) slot: u32,
     pub(crate) run: u64,
     pub(crate) uri: Uri,
-    /// Whether the run may return only the diagnostics that need no schema if that isn't loaded.
+    /// Whether the run may return only the diagnostics that need no schema if that isn't loaded: until
+    /// the first complete ones. Later runs wait, or the client would see findings disappear and come
+    /// back whenever the schema changes.
     pub(crate) early: bool,
 }
 
@@ -325,6 +323,7 @@ impl SessionState {
                     version,
                     line_index,
                     diagnostics_shown: 0,
+                    is_complete: false,
                 };
                 let slot = self.slot_of(&uri, &doc);
                 let Some(s) = self.slots.get_mut(slot as usize) else {
@@ -333,7 +332,6 @@ impl SessionState {
                 s.open = true;
                 s.doc = doc;
                 s.wanted = None;
-                s.is_complete = false;
                 // A clear that an earlier close left waiting stays: the run below replaces it,
                 // or, if the run fails, it clears the diagnostics of the closed document.
                 self.start(slot, now, effects);
@@ -357,6 +355,7 @@ impl SessionState {
                     version,
                     line_index,
                     diagnostics_shown: s.doc.diagnostics_shown,
+                    is_complete: s.doc.is_complete,
                 };
                 let at = now + Self::debounce_of(self.debounce, s.analysis);
                 s.doc = doc;
@@ -452,7 +451,7 @@ impl SessionState {
                 self.publish(slot, (version, diagnostics), effects);
                 if let Some(s) = self.slots.get_mut(slot as usize) {
                     s.schema = schema;
-                    s.is_complete |= !early;
+                    s.doc.is_complete |= !early;
                 }
                 // The schema may have changed during the run.
                 self.start_outdated(slot, now, effects);
@@ -554,7 +553,6 @@ impl SessionState {
             wanted: None,
             pending: None,
             schema: None,
-            is_complete: false,
             analysis: None,
         };
         let slot = match self.free.pop() {
@@ -615,7 +613,7 @@ impl SessionState {
             slot,
             run: id,
             uri: s.uri.clone(),
-            early: !s.is_complete,
+            early: !s.doc.is_complete,
         }));
     }
 
@@ -721,7 +719,7 @@ impl SessionState {
                 .hash(state);
             s.analysis.hash(state);
             s.wanted.map(|at| at.saturating_sub(now)).hash(state);
-            (s.schema, s.is_complete).hash(state);
+            (s.schema, s.doc.is_complete).hash(state);
             if let Some((version, diagnostics)) = &s.pending {
                 version.hash(state);
                 for diagnostic in diagnostics {

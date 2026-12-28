@@ -446,19 +446,29 @@ impl WorkspaceServer {
     /// stand in meanwhile, since the database can refute what is found with it.
     fn request_early_catalog(&self, settings: &Settings, now: Duration) -> (Acquisition, bool) {
         #[cfg(feature = "db")]
-        if settings.db.enable_connection {
-            let key = ConnectionKey::from(&settings.db);
-            let mut state = self.lock_state(now);
-            // Under the same lock, so that no load ends in between.
-            let is_early = matches!(state.catalog(&key, now), CatalogStatus::Loading)
-                && state.catalogs_mut().answer_early(&key);
-            drop(state);
-            if is_early {
-                self.clients.wake();
-                return (Acquisition::Loading, true);
-            }
+        if self.answers_early(&settings.db, now) {
+            return (Acquisition::Loading, true);
         }
         (self.request_catalog(Some(settings), now), false)
+    }
+
+    /// Whether a client answers at `now` without the catalog of the database of `settings`, because it
+    /// isn't loaded. The client then loads it.
+    #[cfg(feature = "db")]
+    fn answers_early(&self, settings: &DatabaseSettings, now: Duration) -> bool {
+        if !settings.enable_connection {
+            return false;
+        }
+        let key = ConnectionKey::from(settings);
+        let mut state = self.lock_state(now);
+        // Under the same lock, so that no load ends in between.
+        let is_early = matches!(state.catalog(&key, now), CatalogStatus::Loading)
+            && state.catalogs_mut().answer_early(&key);
+        drop(state);
+        if is_early {
+            self.clients.wake();
+        }
+        is_early
     }
 
     /// Steps `event` at `now` into the locked `state`, and does its effects, see [`Self::run`].
@@ -1576,6 +1586,19 @@ impl Workspace for WorkspaceServer {
         params: PullFileDiagnosticsParams,
     ) -> Result<PullDiagnosticsResult, WorkspaceError> {
         self.file_diagnostics(params, true)
+    }
+
+    #[cfg(feature = "db")]
+    fn is_schema_ready(&self, project_key: ProjectKey, path: &PgLSPath) -> bool {
+        if self.is_ignored(project_key, path.as_path()) {
+            return true;
+        }
+        let settings = self.settings();
+        settings
+            .get_settings_for_path(project_key, path.as_path())
+            // If the database can't be used, `db.schemaFile` stands in. The client isn't told of that.
+            .filter(|settings| settings.db.schema_file.is_none())
+            .is_none_or(|settings| !self.answers_early(&settings.db, self.now()))
     }
 
     #[cfg(feature = "db")]

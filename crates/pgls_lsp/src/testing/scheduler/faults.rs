@@ -599,6 +599,11 @@ impl Workspaces {
         let text_len = TextSize::of(&*request.text);
         let project_key = Self::project_key(live, fallback, uri);
         let path = PgLSPath::new(document_path(uri));
+        // As the handler does for a client that can be asked to request them again.
+        let is_complete = request.snapshot.as_ref().is_some_and(|doc| doc.is_complete);
+        if !is_complete && !live.is_schema_ready(project_key, &path) {
+            return true;
+        }
         let result = live.pull_inlay_hints(PullInlayHintsParams {
             project_key,
             path: path.clone(),
