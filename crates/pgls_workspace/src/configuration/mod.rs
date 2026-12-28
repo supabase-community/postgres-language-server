@@ -176,6 +176,10 @@ pub struct NestedConfigurations {
     pub incomplete: Option<IncompleteSearch>,
 }
 
+/// The most paths that the search for configuration files looks at, with the targets of the links
+/// in them. A command line or a folder has far fewer.
+const LINKED_PATHS_MAX: usize = 100_000;
+
 /// Why [apply_nested_configurations] did not look at every folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IncompleteSearch {
@@ -196,8 +200,8 @@ impl std::fmt::Display for IncompleteSearch {
             ),
             Self::LimitReached(folder) => write!(
                 f,
-                "Stopped looking for configuration files below {} after {} files or {} levels of \
-                 folders, so some may not be used. Ignore the folders that hold no SQL files in \
+                "Stopped looking for configuration files below {} after {} files or links or {} levels \
+                 of folders, so some may not be used. Ignore the folders that hold no SQL files in \
                  `files.ignore` or `.gitignore`.",
                 folder.display(),
                 FindFiles::DEFAULT_MAX_ENTRIES,
@@ -323,10 +327,10 @@ pub fn find_nested_configurations(
         Arc::new(move |directory: &Path| root_files.is_ignored(directory)) as SkipDirectory
     });
     let mut incomplete = None;
-    let mut find = |folder: &Path| -> Vec<PathBuf> {
+    let mut find = |folder: &Path| -> (Vec<PathBuf>, Vec<PathBuf>) {
         if is_not_a_project_folder(fs, folder) {
             incomplete.get_or_insert(IncompleteSearch::NotAProjectFolder(folder.to_path_buf()));
-            return Vec::new();
+            return Default::default();
         }
         let found = fs.find_files(
             folder,
@@ -339,28 +343,50 @@ pub fn find_nested_configurations(
         if found.truncated {
             incomplete.get_or_insert(IncompleteSearch::LimitReached(folder.to_path_buf()));
         }
-        found
-            .files
-            .into_iter()
-            .filter_map(|file_path| file_path.parent().map(PathBuf::from))
-            .collect()
+        let files = found.files.into_iter();
+        let directories = files.filter_map(|file| file.parent().map(PathBuf::from));
+        (directories.collect(), found.links)
     };
 
     let Some(paths) = paths else {
-        let directories = find(root);
+        let (directories, _) = find(root);
         return (directories, incomplete);
     };
+
+    let real_root = fs.canonicalize(root).ok();
+    let in_root = |real: &Path| Some(root.join(real.strip_prefix(real_root.as_deref()?).ok()?));
+    let mut queue: Vec<PathBuf> = paths
+        .iter()
+        .map(|path| normalize_path(&root.join(path)))
+        .collect();
+    let mut queued: FxHashSet<PathBuf> = queue.iter().cloned().collect();
 
     let mut directories = Vec::new();
     // The folders between the root and a path that were looked at, with their ancestors.
     let mut looked_at = FxHashSet::default();
-    for path in paths {
-        let path = normalize_path(&root.join(path));
+    while let Some(path) = queue.pop() {
+        let mut links = Vec::new();
+        if fs.path_is_dir(&path) {
+            let (found, found_links) = find(&path);
+            directories.extend(found);
+            links = found_links;
+        }
+        // A file behind a link has the settings of the folder that it is in. The search of the
+        // whole root finds those of every folder.
+        for link in links {
+            if queued.contains(root) {
+                break;
+            }
+            let Ok(real) = fs.canonicalize(&link) else {
+                continue;
+            };
+            let target = in_root(&real).unwrap_or(real);
+            if queued.len() < LINKED_PATHS_MAX && queued.insert(target.clone()) {
+                queue.push(target);
+            }
+        }
         if !path.starts_with(root) {
             continue;
-        }
-        if fs.path_is_dir(&path) {
-            directories.extend(find(&path));
         }
         for directory in path
             .ancestors()
@@ -377,6 +403,9 @@ pub fn find_nested_configurations(
                 directories.push(directory.to_path_buf());
             }
         }
+    }
+    if queued.len() >= LINKED_PATHS_MAX {
+        incomplete.get_or_insert(IncompleteSearch::LimitReached(root.to_path_buf()));
     }
     (directories, incomplete)
 }

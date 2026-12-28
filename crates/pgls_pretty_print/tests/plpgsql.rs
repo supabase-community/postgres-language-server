@@ -74,6 +74,33 @@ fn no_space_after_non_ascii_whitespace_in_a_type() {
     assert!(formatted.contains("  y x\u{85}%type;"), "{formatted:?}");
 }
 
+/// `RAISE EXCEPTION ''` raises an error with an empty message, and has the same tree as `RAISE`,
+/// which raises the current error again.
+#[test]
+fn a_raise_with_an_empty_message_is_left_as_written() {
+    let format = |statement: &str| {
+        let sql = format!("do $$ begin {statement} end $$");
+        let ast = pgls_query::parse(&sql).unwrap().into_root().unwrap();
+        let body = PlpgsqlBody::of(&ast, &sql).unwrap();
+        format_plpgsql_body(&ast, &body, &FormatConfig::default())
+    };
+    for statement in [
+        "raise exception '';",
+        "raise '';",
+        "raise exception '' using errcode = 'P0001';",
+        "perform ''; raise exception '';",
+    ] {
+        assert_eq!(
+            format(statement),
+            Err(PlpgsqlRefusal::LostEmptyString),
+            "{statement}"
+        );
+    }
+    for statement in ["raise;", "raise exception 'a %', '';", "perform '', E'';"] {
+        assert!(format(statement).is_ok(), "{statement}");
+    }
+}
+
 /// The most bodies that [`unparsable_expressions`] compiles, two for each token of the fixtures'
 /// bodies: 2,464 for the fixtures of December 2026, 475 of which compile, about 7 s of CPU in a
 /// debug build. More fixtures make the test slower, so the limit is raised knowingly.

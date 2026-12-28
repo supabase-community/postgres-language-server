@@ -7,8 +7,10 @@ use crate::fs::OpenOptions;
 use crate::{
     FileSystem, PgLSPath, dir,
     fs::{TraversalContext, TraversalScope},
+    normalize_path,
 };
 use oxc_resolver::{Resolution, ResolveError, ResolveOptions, Resolver};
+use parking_lot::Mutex;
 use pgls_diagnostics::{DiagnosticExt, Error, Severity, adapters::IoError};
 use rayon::{Scope, scope};
 use std::fs::{DirEntry, FileType};
@@ -19,11 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     env, fs,
     io::{self, ErrorKind as IoErrorKind, Read, Seek, Write},
-    mem,
     path::{Path, PathBuf},
 };
-
-const MAX_SYMLINK_DEPTH: u8 = 3;
 
 /// Implementation of [FileSystem] that directly calls through to the underlying OS
 pub struct OsFileSystem {
@@ -67,10 +66,8 @@ impl FileSystem for OsFileSystem {
             })
     }
 
-    fn traversal(&self, func: BoxedTraversal) {
-        OsTraversalScope::with(move |scope| {
-            func(scope);
-        })
+    fn traversal<'scope>(&'scope self, func: BoxedTraversal<'_, 'scope>) {
+        OsTraversalScope::with(self, func);
     }
 
     fn working_directory(&self) -> Option<PathBuf> {
@@ -193,6 +190,7 @@ impl FileSystem for OsFileSystem {
         };
 
         let mut files = Vec::new();
+        let mut links = Vec::new();
         let walk = ignore::WalkBuilder::new(root)
             .hidden(true)
             .require_git(false)
@@ -205,6 +203,10 @@ impl FileSystem for OsFileSystem {
             if index >= search.max_entries {
                 truncated.store(true, Ordering::Relaxed);
                 break;
+            }
+            if entry.path_is_symlink() && entry.depth() > 0 {
+                links.push(entry.into_path());
+                continue;
             }
             let is_match = entry
                 .file_type()
@@ -220,6 +222,7 @@ impl FileSystem for OsFileSystem {
 
         FoundFiles {
             files,
+            links,
             truncated: truncated.load(Ordering::Relaxed),
         }
     }
@@ -260,28 +263,68 @@ impl File for OsFile {
     }
 }
 
-#[repr(transparent)]
-pub(super) struct OsTraversalScope<'scope> {
-    scope: Scope<'scope>,
+/// A file, folder or symbolic link that the traversal found.
+struct Entry {
+    /// The path that it is reported by.
+    path: PathBuf,
+    /// The path without symbolic links to its folder, which identifies it however it was reached.
+    real_path: PathBuf,
+    /// Its path through the symbolic link that led to it, which the ignore patterns for the link
+    /// match.
+    origin_path: Option<PathBuf>,
 }
 
-impl<'scope> OsTraversalScope<'scope> {
-    pub(crate) fn with<F>(func: F)
-    where
-        F: FnOnce(&Self) + Send,
-    {
-        scope(move |scope| func(Self::from_rayon(scope)))
-    }
+/// What the threads that read the folders leave for [OsTraversalScope::with].
+#[derive(Default)]
+struct Found<'scope> {
+    links: Mutex<Vec<(&'scope dyn TraversalContext, Entry)>>,
+    /// The inputs that lead through a symbolic link, with the type of their target.
+    named_links: Mutex<Vec<(&'scope dyn TraversalContext, Entry, FileType)>>,
+    /// Whether an entry was left out because of its [Entry::origin_path].
+    ignored_by_link: AtomicBool,
+}
 
-    fn from_rayon<'a>(scope: &'a Scope<'scope>) -> &'a Self {
-        // SAFETY: transmuting from Scope to OsTraversalScope is safe since
-        // OsTraversalScope has the `repr(transparent)` attribute that
-        // guarantees its layout is the same as Scope
-        unsafe { mem::transmute(scope) }
+pub(super) struct OsTraversalScope<'a, 'scope> {
+    scope: &'a Scope<'scope>,
+    fs: &'a OsFileSystem,
+    found: Arc<Found<'scope>>,
+}
+
+impl<'scope> OsTraversalScope<'_, 'scope> {
+    /// Runs `func`, and then follows the symbolic links that were found, one after the other. So a
+    /// file that is also reachable without a link has that path. It ends, since each link is
+    /// followed once.
+    fn with(fs: &OsFileSystem, func: BoxedTraversal<'_, 'scope>) {
+        let found = Arc::new(Found::default());
+        scope(|scope| {
+            func(&OsTraversalScope {
+                scope,
+                fs,
+                found: Arc::clone(&found),
+            })
+        });
+        for (ctx, entry, file_type) in std::mem::take(&mut *found.named_links.lock()) {
+            scope(|scope| handle_any_file(scope, ctx, &found, entry, file_type));
+        }
+        loop {
+            let mut links = std::mem::take(&mut *found.links.lock());
+            if links.is_empty() {
+                return;
+            }
+            // The threads find them in any order. A file outside of the project is only linted by a
+            // path that starts in the project, so the relative links come first.
+            links.sort_by_cached_key(|(_, link)| {
+                let is_absolute = std::fs::read_link(&link.path).is_ok_and(|to| to.is_absolute());
+                (is_absolute, link.path.clone())
+            });
+            for (ctx, link) in links {
+                follow_link(fs, ctx, &found, link);
+            }
+        }
     }
 }
 
-impl<'scope> TraversalScope<'scope> for OsTraversalScope<'scope> {
+impl<'scope> TraversalScope<'scope> for OsTraversalScope<'_, 'scope> {
     fn evaluate(&self, ctx: &'scope dyn TraversalContext, path: PathBuf) {
         let file_type = match path.metadata() {
             Ok(meta) => meta.file_type(),
@@ -292,7 +335,22 @@ impl<'scope> TraversalScope<'scope> for OsTraversalScope<'scope> {
                 return;
             }
         };
-        handle_any_file(&self.scope, ctx, path, file_type, None);
+        let real_path = self.fs.real_path(&path);
+        let in_project = self.fs.path_in_project(&real_path);
+        let folder = self.fs.working_directory.as_deref();
+        let absolute = normalize_path(&folder.unwrap_or(Path::new("")).join(&path));
+        let is_behind_link = absolute != *in_project.as_ref().unwrap_or(&real_path);
+        // It keeps the path that the user wrote, also for its settings.
+        let entry = Entry {
+            origin_path: is_behind_link.then(|| path.clone()),
+            path,
+            real_path,
+        };
+        if is_behind_link {
+            self.found.named_links.lock().push((ctx, entry, file_type));
+            return;
+        }
+        handle_any_file(self.scope, ctx, &self.found, entry, file_type);
     }
 
     fn handle(&self, context: &'scope dyn TraversalContext, path: PathBuf) {
@@ -302,19 +360,37 @@ impl<'scope> TraversalScope<'scope> for OsTraversalScope<'scope> {
     }
 }
 
+impl OsFileSystem {
+    /// `path` without symbolic links, or as it is on a drive that can't resolve it.
+    fn real_path(&self, path: &Path) -> PathBuf {
+        self.canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    /// The path below the working directory of the file at `real_path`, if it is there. The
+    /// settings of a file are found by this path.
+    fn path_in_project(&self, real_path: &Path) -> Option<PathBuf> {
+        let folder = self.working_directory.as_deref()?;
+        let relative = real_path.strip_prefix(self.real_path(folder)).ok()?;
+        Some(folder.join(relative))
+    }
+}
+
+fn is_skipped_directory(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|file_name| file_name.to_str())
+        .is_some_and(|file_name| SKIPPED_DIRECTORIES.contains(&file_name))
+}
+
 /// Traverse a single directory
 fn handle_dir<'scope>(
     scope: &Scope<'scope>,
     ctx: &'scope dyn TraversalContext,
-    path: &Path,
-    // The unresolved origin path in case the directory is behind a symbolic link
-    origin_path: Option<PathBuf>,
+    found: &Arc<Found<'scope>>,
+    dir: &Entry,
 ) {
-    if path
-        .file_name()
-        .and_then(|file_name| file_name.to_str())
-        .is_some_and(|file_name| SKIPPED_DIRECTORIES.contains(&file_name))
-    {
+    let path = &dir.path;
+    if is_skipped_directory(path) {
         return;
     }
     let iter = match fs::read_dir(path) {
@@ -327,7 +403,7 @@ fn handle_dir<'scope>(
 
     for entry in iter {
         match entry {
-            Ok(entry) => handle_dir_entry(scope, ctx, entry, origin_path.clone()),
+            Ok(entry) => handle_dir_entry(scope, ctx, found, &entry, dir),
             Err(err) => {
                 ctx.push_diagnostic(IoError::from(err).with_file_path(path.display().to_string()));
             }
@@ -340,9 +416,9 @@ fn handle_dir<'scope>(
 fn handle_dir_entry<'scope>(
     scope: &Scope<'scope>,
     ctx: &'scope dyn TraversalContext,
-    entry: DirEntry,
-    // The unresolved origin path in case the directory is behind a symbolic link
-    origin_path: Option<PathBuf>,
+    found: &Arc<Found<'scope>>,
+    entry: &DirEntry,
+    dir: &Entry,
 ) {
     let path = entry.path();
     let file_type = match entry.file_type() {
@@ -357,178 +433,129 @@ fn handle_dir_entry<'scope>(
     // `file_type` is that of the entry itself, so a symbolic link isn't a file here, whatever its
     // name. If the file system doesn't tell the type (`DT_UNKNOWN`), `file_type()` stats the entry.
     if file_type.is_file() && !ctx.can_handle_file_name(&path) {
-        // Still counts as seen, for the symbolic links to it.
-        ctx.interner().intern_path(path);
         return;
     }
-    handle_any_file(scope, ctx, path, file_type, origin_path);
+    let name = entry.file_name();
+    let entry = Entry {
+        path,
+        real_path: dir.real_path.join(&name),
+        origin_path: dir.origin_path.as_ref().map(|origin| origin.join(&name)),
+    };
+    handle_any_file(scope, ctx, found, entry, file_type);
 }
 
 fn handle_any_file<'scope>(
     scope: &Scope<'scope>,
     ctx: &'scope dyn TraversalContext,
-    mut path: PathBuf,
-    mut file_type: FileType,
-    // The unresolved origin path in case the directory is behind a symbolic link
-    mut origin_path: Option<PathBuf>,
+    found: &Arc<Found<'scope>>,
+    entry: Entry,
+    file_type: FileType,
 ) {
-    if !ctx.interner().intern_path(path.clone()) {
-        // If the path was already inserted, it could have been pointed at by
-        // multiple symlinks. No need to traverse again.
+    if file_type.is_symlink() {
+        found.links.lock().push((ctx, entry));
         return;
     }
-
-    if file_type.is_symlink() {
-        if !ctx.can_handle(&PgLSPath::new(path.clone())) {
-            return;
-        }
-        let Ok((target_path, target_file_type)) = expand_symbolic_link(path.clone(), ctx) else {
-            return;
-        };
-
-        if !ctx.interner().intern_path(target_path.clone()) {
-            // If the path was already inserted, it could have been pointed at by
-            // multiple symlinks. No need to traverse again.
-            return;
-        }
-
-        if target_file_type.is_dir() {
-            scope.spawn(move |scope| {
-                handle_dir(scope, ctx, &target_path, Some(path));
-            });
-            return;
-        }
-
-        path = target_path;
-        file_type = target_file_type;
-    }
-
-    // In case the file is inside a directory that is behind a symbolic link,
-    // the unresolved origin path is used to construct a new path.
-    // This is required to support ignore patterns to symbolic links.
-    let pgls_path = if let Some(old_origin_path) = &origin_path {
-        if let Some(file_name) = path.file_name() {
-            let new_origin_path = old_origin_path.join(file_name);
-            origin_path = Some(new_origin_path.clone());
-            PgLSPath::new(new_origin_path)
-        } else {
-            ctx.push_diagnostic(Error::from(FileSystemDiagnostic {
-                path: path.to_string_lossy().to_string(),
-                error_kind: ErrorKind::UnknownFileType,
-                severity: Severity::Warning,
-            }));
-            return;
-        }
-    } else {
-        PgLSPath::new(&path)
-    };
 
     // Performing this check here let's us skip unsupported
     // files entirely, as well as silently ignore unsupported files when
     // doing a directory traversal, but printing an error message if the
     // user explicitly requests an unsupported file to be handled.
-    // This check also works for symbolic links.
-    if !ctx.can_handle(&pgls_path) {
+    if !ctx.can_handle(&PgLSPath::new(
+        entry.origin_path.as_ref().unwrap_or(&entry.path),
+    )) {
+        if entry.origin_path.is_some() {
+            found.ignored_by_link.store(true, Ordering::Relaxed);
+        }
         return;
     }
 
     if file_type.is_dir() {
-        scope.spawn(move |scope| {
-            handle_dir(scope, ctx, &path, origin_path);
-        });
+        // A folder behind a link can be read again behind another one, which ignores other files.
+        if entry.origin_path.is_none() && !ctx.interner().intern_path(entry.real_path.clone()) {
+            return;
+        }
+        let found = Arc::clone(found);
+        scope.spawn(move |scope| handle_dir(scope, ctx, &found, &entry));
         return;
     }
 
     if file_type.is_file() {
-        scope.spawn(move |_| {
-            ctx.store_path(PgLSPath::new(path));
-        });
+        if ctx.interner().intern_path(entry.real_path) {
+            ctx.store_path(PgLSPath::new(entry.path));
+        }
         return;
     }
 
     ctx.push_diagnostic(Error::from(FileSystemDiagnostic {
-        path: path.to_string_lossy().to_string(),
+        path: entry.path.to_string_lossy().to_string(),
         error_kind: ErrorKind::from(file_type),
         severity: Severity::Warning,
     }));
 }
 
-/// Indicates a symbolic link could not be expanded.
-///
-/// Has no fields, since the diagnostics are already generated inside
-/// [follow_symbolic_link()] and the caller doesn't need to do anything except
-/// an early return.
-struct SymlinkExpansionError;
-
-/// Expands symlinks by recursively following them up to [MAX_SYMLINK_DEPTH].
-///
-/// ## Returns
-///
-/// Returns a tuple where the first argument is the target path being pointed to
-/// and the second argument is the target file type.
-fn expand_symbolic_link(
-    mut path: PathBuf,
-    ctx: &dyn TraversalContext,
-) -> Result<(PathBuf, FileType), SymlinkExpansionError> {
-    let mut symlink_depth = 0;
-    loop {
-        symlink_depth += 1;
-        if symlink_depth > MAX_SYMLINK_DEPTH {
-            let path = path.to_string_lossy().to_string();
-            ctx.push_diagnostic(Error::from(FileSystemDiagnostic {
-                path: path.clone(),
-                error_kind: ErrorKind::DeeplyNestedSymlinkExpansion(path),
-                severity: Severity::Warning,
-            }));
-            return Err(SymlinkExpansionError);
+/// The path to report the target of `link` by, which is outside of the project: as the link writes
+/// it, if that leads to `real_path`. Windows applies a `..` in it to the path as it is written.
+fn path_through_links(fs: &OsFileSystem, link: &Path, real_path: &Path) -> PathBuf {
+    let mut path = link.to_path_buf();
+    // A link can lead to another one. Longer chains than this are reported by the real path.
+    for _ in 0..3 {
+        if let (Some(folder), Ok(target)) = (path.parent(), std::fs::read_link(&path)) {
+            path = folder.join(target);
         }
-
-        let (target_path, target_file_type) = follow_symlink(&path, ctx)?;
-
-        if target_file_type.is_symlink() {
-            path = target_path;
-            continue;
-        }
-
-        return Ok((target_path, target_file_type));
+    }
+    if !path.is_symlink() && fs.real_path(&path) == real_path {
+        path
+    } else {
+        real_path.to_path_buf()
     }
 }
 
-fn follow_symlink(
-    path: &Path,
-    ctx: &dyn TraversalContext,
-) -> Result<(PathBuf, FileType), SymlinkExpansionError> {
-    let target_path = fs::read_link(path).map_err(|err| {
-        ctx.push_diagnostic(IoError::from(err).with_file_path(path.to_string_lossy().to_string()));
-        SymlinkExpansionError
-    })?;
-
-    // Make sure relative symlinks are resolved:
-    let target_path = path
-        .parent()
-        .map(|parent_dir| parent_dir.join(&target_path))
-        .unwrap_or(target_path);
-
-    let target_file_type = match fs::symlink_metadata(&target_path) {
+/// Traverses the target of `link`, unless it was traversed already.
+fn follow_link<'scope>(
+    fs: &OsFileSystem,
+    ctx: &'scope dyn TraversalContext,
+    found: &Arc<Found<'scope>>,
+    link: Entry,
+) {
+    if !ctx.can_handle(&PgLSPath::new(&link.path))
+        || !ctx.interner().intern_path(link.real_path.clone())
+    {
+        return;
+    }
+    // By its real path: Windows applies the `..` of a relative link to the path as it is written.
+    let file_type = match link.real_path.metadata() {
         Ok(meta) => meta.file_type(),
         Err(err) => {
-            if err.kind() == IoErrorKind::NotFound {
-                let path = path.to_string_lossy().to_string();
-                ctx.push_diagnostic(Error::from(FileSystemDiagnostic {
+            let path = link.path.to_string_lossy().to_string();
+            ctx.push_diagnostic(if err.kind() == IoErrorKind::NotFound {
+                Error::from(FileSystemDiagnostic {
                     path: path.clone(),
                     error_kind: ErrorKind::DereferencedSymlink(path),
                     severity: Severity::Warning,
-                }));
+                })
             } else {
-                ctx.push_diagnostic(
-                    IoError::from(err).with_file_path(path.to_string_lossy().to_string()),
-                );
-            }
-            return Err(SymlinkExpansionError);
+                IoError::from(err).with_file_path(path)
+            });
+            return;
         }
     };
-
-    Ok((target_path, target_file_type))
+    let real_path = fs.real_path(&link.real_path);
+    let is_dir = file_type.is_dir();
+    if is_dir && !ctx.interner().intern_path(real_path.clone()) {
+        return;
+    }
+    let target = Entry {
+        path: fs
+            .path_in_project(&real_path)
+            .unwrap_or_else(|| path_through_links(fs, &link.path, &real_path)),
+        real_path: real_path.clone(),
+        origin_path: is_dir.then_some(link.path),
+    };
+    found.ignored_by_link.store(false, Ordering::Relaxed);
+    scope(|scope| handle_any_file(scope, ctx, found, target, file_type));
+    if is_dir && found.ignored_by_link.load(Ordering::Relaxed) {
+        ctx.interner().forget_path(&real_path);
+    }
 }
 
 impl From<FileType> for ErrorKind {

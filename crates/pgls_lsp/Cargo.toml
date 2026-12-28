@@ -37,6 +37,7 @@ strum                    = { workspace = true }
 tokio                    = { workspace = true, features = ["rt", "io-std", "sync"] }
 tower                    = { version = "0.5.3", features = ["timeout", "util"], optional = true }
 tower-lsp-server         = { version = "0.23.0" }
+tower-service            = "0.3.3"
 tracing                  = { workspace = true, features = ["attributes"] }
 
 [dev-dependencies]

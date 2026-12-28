@@ -97,8 +97,10 @@ fn traverse(inputs: &[PathBuf], checks_file_names: bool) -> Traversed {
 #[test]
 fn skipping_files_by_name_finds_the_same_files() {
     let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().join("project");
-    let outside = directory.path().join("outside");
+    // Files behind links are reported by their real path, and the folder is behind one on macOS.
+    let directory_path = directory.path().canonicalize().unwrap();
+    let root = directory_path.join("project");
+    let outside = directory_path.join("outside");
     for (folder, file) in [
         (&root, "a.sql"),
         (&root, "b.ts"),

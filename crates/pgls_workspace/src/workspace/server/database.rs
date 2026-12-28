@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::io;
-use std::net::IpAddr;
 use std::str::FromStr;
 #[cfg(feature = "testing")]
 use std::sync::Arc;
@@ -12,7 +11,7 @@ use sqlx::{Connection, PgPool, Postgres, pool::PoolOptions, postgres::PgConnectO
 
 use crate::{
     WorkspaceError,
-    settings::{DEFAULT_DATABASE_PASSWORD, DatabaseSettings},
+    settings::{DEFAULT_DATABASE_PASSWORD, DatabaseSettings, connection_hostaddr},
 };
 
 use super::catalogs::POOL_IDLE_TIMEOUT;
@@ -76,19 +75,13 @@ impl DatabasePools {
     }
 }
 
-/// The pools of a connection, with the fingerprint of the settings they were created with.
-struct CachedPools {
-    pools: DatabasePools,
-    fingerprint: u64,
-}
-
 /// The part of the shell that talks to the databases: the connection pools, the runtime that
 /// the queries run on, and the credentials. It decides nothing: the core says which connections
 /// a request may use and when their pools are dropped (see [`super::state::Effect`]), and this
 /// does it.
 #[derive(Default)]
 pub(super) struct Database {
-    pools: RwLock<HashMap<ConnectionKey, CachedPools>>,
+    pools: RwLock<HashMap<ConnectionKey, DatabasePools>>,
 
     /// Where the database queries run.
     pub(super) runtime: WorkspaceRuntime,
@@ -115,11 +108,8 @@ impl Database {
             return Ok(None);
         }
         let key = ConnectionKey::from(settings);
-        let fingerprint = ConnectionKey::fingerprint(settings);
-        if let Some(cached) = self.pools.read().get(&key)
-            && cached.fingerprint == fingerprint
-        {
-            return Ok(Some(cached.pools.clone()));
+        if let Some(cached) = self.pools.read().get(&key) {
+            return Ok(Some(cached.clone()));
         }
 
         let options = match Self::connect_options(settings) {
@@ -131,12 +121,9 @@ impl Database {
         };
 
         let mut pools = self.pools.write();
-        // Another request may have created them meanwhile. Pools with stale connection
-        // parameters are replaced.
-        if let Some(cached) = pools.get(&key)
-            && cached.fingerprint == fingerprint
-        {
-            return Ok(Some(cached.pools.clone()));
+        // Another request may have created them meanwhile.
+        if let Some(cached) = pools.get(&key) {
+            return Ok(Some(cached.clone()));
         }
 
         let timeout = settings.conn_timeout_secs;
@@ -162,7 +149,10 @@ impl Database {
         };
         let _runtime = self.runtime.enter()?;
         let created = DatabasePools {
-            address: DatabaseAddress::new(&options, Self::hostaddr(settings)),
+            address: DatabaseAddress::new(
+                &options,
+                connection_hostaddr(settings.connection_string.as_deref()),
+            ),
             pool: pool_options()
                 .max_connections(POOL_CONNECTIONS_MAX)
                 // PgBouncer refuses a login with this parameter by default.
@@ -176,13 +166,7 @@ impl Database {
             // would hit the queries of other clients.
             statement_pool: pool_options().connect_lazy_with(options.statement_cache_capacity(0)),
         };
-        pools.insert(
-            key,
-            CachedPools {
-                pools: created.clone(),
-                fingerprint,
-            },
-        );
+        pools.insert(key, created.clone());
         Ok(Some(created))
     }
 
@@ -224,7 +208,7 @@ impl Database {
         let mut cached = self.pools.write();
         if cached
             .get(key)
-            .is_some_and(|cached| cached.pools.pool.is_closed())
+            .is_some_and(|cached| cached.pool.is_closed())
         {
             cached.remove(key);
         }
@@ -234,7 +218,7 @@ impl Database {
     /// statements. Closing doesn't wait for anything.
     pub(super) fn drop_connection(&self, key: &ConnectionKey) {
         if let Some(cached) = self.pools.write().remove(key) {
-            cached.pools.close();
+            cached.close();
             tracing::debug!(
                 "Closed the pools of {}:{}/{}",
                 key.host,
@@ -260,11 +244,7 @@ impl Database {
     /// The pools of every database.
     #[cfg(test)]
     pub(crate) fn cached_pools(&self) -> Vec<DatabasePools> {
-        self.pools
-            .read()
-            .values()
-            .map(|cached| cached.pools.clone())
-            .collect()
+        self.pools.read().values().cloned().collect()
     }
 
     /// The options to connect to the database of `settings`: those of its connection string, or
@@ -292,24 +272,6 @@ impl Database {
             .username(&settings.username)
             .password(&password)
             .database(&settings.database))
-    }
-
-    /// The IP address that sqlx connects to instead of the host: `hostaddr` of the connection
-    /// string, or else `PGHOSTADDR`.
-    fn hostaddr(settings: &DatabaseSettings) -> Option<IpAddr> {
-        let url = settings
-            .connection_string
-            .as_ref()
-            .and_then(|uri| url::Url::parse(uri).ok());
-        let parameter = url.and_then(|url| {
-            url.query_pairs()
-                .filter(|(key, _)| key == "hostaddr")
-                .last()
-                .map(|(_, value)| value.into_owned())
-        });
-        parameter
-            .or_else(|| std::env::var("PGHOSTADDR").ok())
-            .and_then(|hostaddr| hostaddr.parse().ok())
     }
 
     /// sqlx looks up the password file for a connection string too, but unlike libpq it does not
@@ -350,16 +312,17 @@ mod tests {
         time::Instant,
     };
 
-    use pgls_configuration::database::PartialDatabaseConfiguration;
+    use pgls_configuration::{PartialConfiguration, database::PartialDatabaseConfiguration};
     use sqlx::Executor;
 
     use super::super::{
         WorkspaceServer,
         backoff::BackoffDurations,
         relation_sizes::tests::{Proxy, Slow},
-        state::{Effect, Event},
+        state::{Effect, Event, WorkspaceState},
     };
     use super::*;
+    use crate::workspace::{RegisterProjectFolderParams, UpdateSettingsParams, Workspace};
 
     const START: Duration = Duration::ZERO;
 
@@ -394,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn changed_settings_replace_the_pools() {
+    fn changed_settings_have_their_own_pools() {
         let database = Database::default();
         let mut settings = settings();
         let first = database.pools(&settings).unwrap().unwrap();
@@ -403,7 +366,8 @@ mod tests {
         settings.password = Some("changed-password".to_string());
         let second = database.pools(&settings).unwrap().unwrap();
         assert!(!second.pool.is_closed());
-        assert_eq!(database.pool_count(), 1);
+        // Until the core drops the connection of the settings from before.
+        assert_eq!(database.pool_count(), 2);
     }
 
     /// A database that isn't running fails the load right away, not after the connection timeout,
@@ -442,6 +406,77 @@ mod tests {
                 "{error:?}"
             );
         }
+    }
+
+    /// A changed `hostaddr` leads to another server: the schema of the one from before isn't used
+    /// for it, although host, port, user and database stay the same.
+    #[test]
+    fn a_changed_hostaddr_does_not_use_the_schema_of_the_old_server() {
+        let refusing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = refusing.local_addr().unwrap().port();
+        drop(refusing);
+        let workspace = WorkspaceServer::new();
+        let project_key = workspace
+            .register_project_folder(RegisterProjectFolderParams {
+                path: None,
+                real_path: None,
+            })
+            .unwrap();
+        let configure = |hostaddr: &str| {
+            let uri = format!("postgres://postgres@db.invalid:{port}/app?hostaddr={hostaddr}");
+            workspace
+                .update_settings(UpdateSettingsParams {
+                    project_key,
+                    configuration: PartialConfiguration {
+                        db: Some(PartialDatabaseConfiguration {
+                            connection_string: Some(uri),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    gitignore_matches: vec![],
+                    vcs_base_path: None,
+                    workspace_directory: None,
+                    replace: true,
+                })
+                .unwrap();
+            let settings = workspace.settings();
+            settings.get_settings(project_key).unwrap().db.clone()
+        };
+
+        let old = configure("192.0.2.1");
+        install_catalog(&mut workspace.state.lock(), &old);
+        assert!(matches!(workspace.catalog(&old, START), Some(Ok(_))));
+
+        let new = configure("127.0.0.1");
+        let result = workspace.catalog(&new, START);
+        assert!(
+            matches!(
+                &result,
+                Some(Err(WorkspaceError::DatabaseConnectionError(error))) if error.connection_failure
+            ),
+            "the new server refuses connections: {result:?}"
+        );
+    }
+
+    /// Makes the core load an empty catalog for the database of `settings`.
+    fn install_catalog(state: &mut WorkspaceState, settings: &DatabaseSettings) {
+        let key = ConnectionKey::from(settings);
+        let mut effects = Vec::new();
+        let connect = Event::Connect {
+            key: key.clone(),
+            catalog: true,
+        };
+        state.step(START, connect, &mut effects);
+        let [Effect::LoadCatalog { load, .. }] = effects[..] else {
+            panic!("{effects:?}");
+        };
+        let loaded = Event::CatalogLoaded {
+            key,
+            load,
+            result: Ok(Arc::new(Snapshot::default())),
+        };
+        state.step(START, loaded, &mut Vec::new());
     }
 
     /// Both pools of a dropped connection are closed, also the one for executed statements, even
@@ -651,10 +686,6 @@ mod tests {
         assert!(permission_denied(workspace.catalog(&restricted, START)));
 
         let unrestricted = test_db_settings(&test_db, None);
-        assert_eq!(
-            ConnectionKey::from(&restricted),
-            ConnectionKey::from(&unrestricted)
-        );
         assert!(matches!(
             workspace.catalog(&unrestricted, START),
             Some(Ok(_))
@@ -710,23 +741,7 @@ mod tests {
             let mut state = workspace.state.lock();
             state.use_database(&slow);
             state.use_database(&cached);
-            let key = ConnectionKey::from(&cached);
-            let mut effects = Vec::new();
-            let connect = Event::Connect {
-                key: key.clone(),
-                fingerprint: ConnectionKey::fingerprint(&cached),
-                catalog: true,
-            };
-            state.step(START, connect, &mut effects);
-            let [Effect::LoadCatalog { load, .. }] = effects[..] else {
-                panic!("{effects:?}");
-            };
-            let loaded = Event::CatalogLoaded {
-                key,
-                load,
-                result: Ok(Arc::new(Snapshot::default())),
-            };
-            state.step(START, loaded, &mut Vec::new());
+            install_catalog(&mut state, &cached);
         }
 
         std::thread::scope(|scope| {

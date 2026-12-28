@@ -446,6 +446,10 @@ pub enum PlpgsqlRefusal {
     /// A declaration the printer can't read, like an `ALIAS`, which declares no variable.
     #[error("the body has a declaration that the formatter can't print yet, like an `ALIAS`")]
     Declaration,
+    /// The formatted body has fewer `''` than the body, see [`FormatError::LostEmptyString`]:
+    /// `RAISE EXCEPTION ''` has the same tree as `RAISE`, which raises the current error again.
+    #[error("the tree of the body doesn't keep an empty string")]
+    LostEmptyString,
     /// The formatted body doesn't compile to the same function.
     #[error("the formatted body would compile to another function")]
     RoundTrip,
@@ -530,6 +534,11 @@ pub fn format_plpgsql_body(
     renderer::Renderer::new(&mut formatted, renderer::RenderConfig::from(config))
         .render(emitter.events)
         .map_err(|_| PlpgsqlRefusal::RoundTrip)?;
+
+    let empty_strings = Source::scan(text).empty_string_count();
+    if empty_strings > 0 && Source::scan(&formatted).empty_string_count() < empty_strings {
+        return Err(PlpgsqlRefusal::LostEmptyString);
+    }
 
     let mut output_ast = ast.clone();
     *output_ast
