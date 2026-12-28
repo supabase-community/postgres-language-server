@@ -263,7 +263,10 @@ pub(crate) async fn run_daemon(
         let mut next_server = ServerOptions::new().create(get_pipe_name())?;
         swap(&mut prev_server, &mut next_server);
 
-        let connection = factory.create(config_path.clone());
+        // Closes the connection of a client that comes too late: it connects again, to a new daemon.
+        let Some(connection) = factory.try_create(config_path.clone()) else {
+            continue;
+        };
         let span = tracing::trace_span!("run_server");
         tokio::spawn(run_server(connection, next_server).instrument(span.or_current()));
     }

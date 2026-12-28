@@ -3,14 +3,13 @@ use crate::{
     commands::LogOptions,
     logging::LoggingFilter,
     open_transport,
-    service::{self, ensure_daemon, open_socket, run_daemon},
+    service::{self, ensure_daemon, run_daemon},
 };
 use pgls_console::{ConsoleExt, markup};
 use pgls_lsp::ServerFactory;
 use pgls_workspace::{TransportError, WorkspaceError, workspace::WorkspaceClient};
 use std::path::PathBuf;
-use tokio::io;
-use tokio::runtime::Runtime;
+use std::time::Duration;
 use tracing::{Instrument, debug_span};
 use tracing_appender::rolling::Rotation;
 use tracing_bunyan_formatter::{BunyanFormattingLayer, JsonStorageLayer};
@@ -65,6 +64,10 @@ pub(crate) fn stop(mut session: CliSession) -> Result<(), CliDiagnostic> {
     Ok(())
 }
 
+/// How long a daemon that an editor started runs without a session. The editor connects as soon as
+/// the daemon listens, unless it is gone by then.
+const UNUSED_DURATION_MAX: Duration = Duration::from_secs(60);
+
 pub(crate) fn run_server(
     stop_on_disconnect: bool,
     config_path: Option<PathBuf>,
@@ -80,6 +83,7 @@ pub(crate) fn run_server(
     let span = debug_span!("Running Server", pid = std::process::id());
 
     rt.block_on(async move {
+        tokio::spawn(factory.stop_unless_used(UNUSED_DURATION_MAX));
         tokio::select! {
             res = run_daemon(factory, config_path).instrument(span) => {
                 match res {
@@ -103,66 +107,6 @@ pub(crate) fn print_socket() -> Result<(), CliDiagnostic> {
     let rt = crate::runtime()?;
     rt.block_on(service::print_socket())?;
     Ok(())
-}
-
-pub(crate) fn lsp_proxy(
-    config_path: Option<PathBuf>,
-    log_options: &LogOptions,
-) -> Result<(), CliDiagnostic> {
-    let rt = crate::runtime()?;
-    rt.block_on(start_lsp_proxy(&rt, config_path, log_options))?;
-
-    Ok(())
-}
-
-/// Start a proxy process.
-/// Receives a process via `stdin` and then copy the content to the LSP socket.
-/// Copy to the process on `stdout` when the LSP responds to a message
-async fn start_lsp_proxy(
-    rt: &Runtime,
-    config_path: Option<PathBuf>,
-    log_options: &LogOptions,
-) -> Result<(), CliDiagnostic> {
-    ensure_daemon(true, config_path, Some(log_options)).await?;
-
-    match open_socket().await? {
-        Some((mut owned_read_half, mut owned_write_half)) => {
-            // forward stdin to socket
-            let mut stdin = io::stdin();
-            let input_handle = rt.spawn(async move {
-                loop {
-                    match io::copy(&mut stdin, &mut owned_write_half).await {
-                        Ok(b) => {
-                            if b == 0 {
-                                return Ok(());
-                            }
-                        }
-                        Err(err) => return Err(err),
-                    };
-                }
-            });
-
-            // receive socket response to stdout
-            let mut stdout = io::stdout();
-            let out_put_handle = rt.spawn(async move {
-                loop {
-                    match io::copy(&mut owned_read_half, &mut stdout).await {
-                        Ok(b) => {
-                            if b == 0 {
-                                return Ok(());
-                            }
-                        }
-                        Err(err) => return Err(err),
-                    };
-                }
-            });
-
-            let _ = input_handle.await;
-            let _ = out_put_handle.await;
-            Ok(())
-        }
-        None => Ok(()),
-    }
 }
 
 /// Set up the [tracing]-based logging system for the server

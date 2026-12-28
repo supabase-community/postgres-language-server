@@ -20,6 +20,7 @@ pub(crate) mod daemon;
 pub(crate) mod dblint;
 pub(crate) mod format;
 pub(crate) mod init;
+pub(crate) mod lsp_proxy;
 pub(crate) mod migrate;
 pub(crate) mod parse;
 pub(crate) mod schema_export;
