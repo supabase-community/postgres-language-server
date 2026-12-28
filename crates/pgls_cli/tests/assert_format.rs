@@ -15,6 +15,7 @@ const FORMATTED_PATH: &str = "tests/fixtures/format/formatted.sql";
 const UNFORMATTED_PATH: &str = "tests/fixtures/format/unformatted.sql";
 const BLANK_LINES_PATH: &str = "tests/fixtures/format/blank_lines.sql";
 const THREE_UNFORMATTED_PATH: &str = "tests/fixtures/format/three_unformatted.sql";
+const REST_LEFT_AS_WRITTEN_PATH: &str = "tests/fixtures/format/rest_left_as_written.sql";
 const PLPGSQL_LEFT_AS_WRITTEN_PATH: &str = "tests/fixtures/format/plpgsql_left_as_written.sql";
 
 #[test]
@@ -150,6 +151,57 @@ fn format_stdin_with_syntax_error_snapshot() {
         &["--stdin-file-path", "virtual.sql"],
         "SELECT a,b FROM t;\nselect from where;\n"
     ));
+}
+
+/// The code goes to stdout byte for byte, also control characters and joined emojis.
+#[test]
+fn format_and_check_stdin_keep_every_byte() {
+    let content =
+        "copy t from stdin;\na\u{1}\u{1b}[1m\tb\r\n\n\n\n\u{200d}\u{1f468}\u{200d}\u{1f469}\n\\.\n";
+    for command in ["format", "check"] {
+        cargo_bin_cmd!("postgres-language-server")
+            .args([
+                command,
+                "--config-path",
+                CONFIG_PATH,
+                "--log-level",
+                "none",
+                "--stdin-file-path",
+                "virtual.sql",
+            ])
+            .write_stdin(content)
+            .assert()
+            .stdout(content);
+    }
+}
+
+/// `format --write` leaves a file over `files.maxSize` as it is and says so, like `check`.
+#[test]
+fn format_write_keeps_a_file_over_the_size_limit() {
+    let content = "insert into t values ('a\n\n\n\nb');\n";
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("postgres-language-server.jsonc");
+    std::fs::write(&config, r#"{ "files": { "maxSize": 10 } }"#).unwrap();
+    let path = dir.path().join("large.sql");
+    std::fs::write(&path, content).unwrap();
+
+    let output = cargo_bin_cmd!("postgres-language-server")
+        .args(["format", "--log-level", "none", "--write", "--config-path"])
+        .args([&config, &path])
+        .output()
+        .expect("failed to run CLI");
+
+    let report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+    assert!(output.status.success(), "{report}");
+    assert!(
+        report.contains("exceeds the configured maximum"),
+        "{report}"
+    );
 }
 
 /// A formatted file with a syntax error comes back as written, with a diagnostic.
@@ -298,6 +350,16 @@ fn format_without_write_says_why_a_plpgsql_body_is_left_as_written_snapshot() {
 }
 
 /// With `--skip-errors`, a file with a syntax error is left as it is, and doesn't fail the run.
+/// An information, so the exit code is that of a formatted file.
+#[test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "snapshot expectations only validated on unix-like platforms"
+)]
+fn format_without_write_says_why_the_rest_of_a_file_is_left_as_written_snapshot() {
+    assert_snapshot!(run_format(&[REST_LEFT_AS_WRITTEN_PATH]));
+}
+
 #[test]
 fn format_write_skip_errors_leaves_files_with_syntax_errors() {
     let content = "SELECT a,b FROM t;\nselect from where;\n";

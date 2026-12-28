@@ -5,7 +5,7 @@ use crate::reporter::Report;
 use crate::{CliDiagnostic, CliSession};
 use pgls_analyse::RuleCategoriesBuilder;
 use pgls_configuration::RuleSelector;
-use pgls_console::{Console, ConsoleExt, markup};
+use pgls_console::{Console, ConsoleExt, LogLevel, markup};
 use pgls_diagnostics::{DiagnosticExt, Error, PrintDiagnostic, SharedSourceCode};
 use pgls_fs::PgLSPath;
 use pgls_workspace::features::code_actions::{FixFileMode, FixFileParams};
@@ -104,7 +104,7 @@ fn check(
     };
 
     let console = session.console();
-    console.append(markup! {{content}});
+    print_code(console, &content);
 
     Ok(print_diagnostics(
         console,
@@ -157,7 +157,7 @@ fn format(
     };
 
     let console = session.console();
-    console.append(markup! {{output}});
+    print_code(console, &output);
 
     Ok(print_diagnostics(
         console,
@@ -171,7 +171,7 @@ impl StdinPayload {
     /// Skips the code for `--skip-errors` because of its syntax errors: prints it to stdout as it
     /// is, and reports that it was skipped instead of its diagnostics.
     fn print_skipped(&self, console: &mut dyn Console) -> Vec<Error> {
-        console.append(markup! {{self.content}});
+        print_code(console, &self.content);
         print_diagnostics(
             console,
             [SkippedDiagnostic],
@@ -179,6 +179,12 @@ impl StdinPayload {
             &self.content,
         )
     }
+}
+
+/// Prints the code to stdout byte for byte. As markup, the console would replace control characters
+/// and some Unicode, like in COPY data and string literals.
+fn print_code(console: &mut dyn Console, code: &str) {
+    console.write_bytes(LogLevel::Log, code.as_bytes());
 }
 
 /// Prints the diagnostics of the code read from stdin to stderr, as stdout gets the code.
