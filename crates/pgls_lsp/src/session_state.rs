@@ -43,6 +43,14 @@ use crate::utils;
 /// time goes to runs of text that the next keystroke replaces.
 const DIAGNOSTICS_DEBOUNCE_FACTOR: u32 = 2;
 
+/// How long the changes of a document wait for a run while more changes come, counted from the first
+/// one after the last run started. The next change after that gets its run without a debounce:
+/// otherwise the diagnostics would freeze while someone types faster than the debounce, which can
+/// be longer than the pause between two keys. A run that the next change stops isn't repeated for
+/// as long again, so a document whose analysis takes longer than such a pause costs at most one
+/// stopped run in this time.
+const DIAGNOSTICS_WAIT_MAX: Duration = Duration::from_secs(1);
+
 /// See the module documentation.
 #[derive(Clone)]
 pub(crate) struct SessionState {
@@ -76,6 +84,8 @@ struct Slot {
     run: Option<Run>,
     /// When the debounced run that an edit asked for starts, see [`Event::Timer`].
     wanted: Option<Duration>,
+    /// When the first change after the last run started came, see [`DIAGNOSTICS_WAIT_MAX`].
+    changed: Option<Duration>,
     /// The version and diagnostics the client gets next for the document, no version and none
     /// for the clear of a close. It is in the outbox exactly when it is `Some`.
     pending: Option<(Option<i32>, Vec<lsp::Diagnostic>)>,
@@ -133,11 +143,7 @@ pub(crate) enum Event {
     Analysed {
         slot: u32,
         run: u64,
-        diagnostics: Option<Vec<pgls_diagnostics::serde::Diagnostic>>,
-        /// The version of the schema when the run began, see [`Slot::schema`].
-        schema: Option<SchemaVersion>,
-        /// Whether the diagnostics are only those that need no schema.
-        early: bool,
+        found: Found,
     },
     /// The publish of the last [`Effect::Send`] was written to the client.
     Sent,
@@ -145,6 +151,19 @@ pub(crate) enum Event {
     /// workspace decides when a schema has a new version: it may have changed, or it is available
     /// after a request had to do without it.
     Schemas(Vec<SchemaState>),
+}
+
+/// What a run found.
+#[derive(Clone, Default)]
+pub(crate) struct Found {
+    /// The diagnostics, or none if the run failed or a change stopped it.
+    pub(crate) diagnostics: Option<Vec<pgls_diagnostics::serde::Diagnostic>>,
+    /// The version of the schema when the run began, see [`Slot::schema`].
+    pub(crate) schema: Option<SchemaVersion>,
+    /// Whether the diagnostics are only those that need no schema.
+    pub(crate) early: bool,
+    /// How much of its time the run waited for the schema.
+    pub(crate) waited: Duration,
 }
 
 /// What a step asks the task to do.
@@ -235,17 +254,8 @@ pub(crate) struct Analyse {
 impl Analyse {
     /// Analyses the document as `workspace` has it now. Its text is that of the run's start
     /// unless a step changed the document since, with a new generation, and then the step drops
-    /// the result. Returns the diagnostics, the version of the schema when the run began, and whether
-    /// the diagnostics are only those that need no schema.
-    pub(crate) fn execute(
-        &self,
-        workspace: &dyn Workspace,
-        project_key: ProjectKey,
-    ) -> (
-        Option<Vec<pgls_diagnostics::serde::Diagnostic>>,
-        Option<SchemaVersion>,
-        bool,
-    ) {
+    /// the result.
+    pub(crate) fn execute(&self, workspace: &dyn Workspace, project_key: ProjectKey) -> Found {
         let params = PullFileDiagnosticsParams {
             project_key,
             path: PgLSPath::new(document_path(&self.uri)),
@@ -266,18 +276,18 @@ impl Analyse {
                     "Failed to pull the diagnostics of {}: {err}",
                     self.uri.as_str()
                 );
-                return (None, None, false);
+                return Found::default();
             }
         };
         // Stopped by a change of the document or of its settings. A stopped pull has no
         // diagnostics, which doesn't mean that the document has none: the step that stopped it
         // starts another run, or the refresh after the settings reload does.
-        let (schema, early) = (result.schema, result.early);
-        (
-            (!result.stopped).then_some(result.diagnostics),
-            schema,
-            early,
-        )
+        Found {
+            diagnostics: (!result.stopped).then_some(result.diagnostics),
+            schema: result.schema,
+            early: result.early,
+            waited: result.waited,
+        }
     }
 }
 
@@ -357,7 +367,12 @@ impl SessionState {
                     diagnostics_shown: s.doc.diagnostics_shown,
                     is_complete: s.doc.is_complete,
                 };
-                let at = now + Self::debounce_of(self.debounce, s.analysis);
+                let changed = *s.changed.get_or_insert(now);
+                let at = if now.saturating_sub(changed) >= DIAGNOSTICS_WAIT_MAX {
+                    now
+                } else {
+                    now + Self::debounce_of(self.debounce, s.analysis)
+                };
                 s.doc = doc;
                 // The run of the old text stays current until the debounce fires, and its
                 // diagnostics are dropped.
@@ -400,9 +415,13 @@ impl SessionState {
             Event::Analysed {
                 slot,
                 run,
-                diagnostics,
-                schema,
-                early,
+                found:
+                    Found {
+                        diagnostics,
+                        schema,
+                        early,
+                        waited,
+                    },
             } => {
                 let Some(s) = self.slots.get_mut(slot as usize) else {
                     return;
@@ -417,7 +436,9 @@ impl SessionState {
                 // document takes. One whose text changed while it ran does: it analysed a whole
                 // text of the document.
                 if diagnostics.is_some() {
-                    s.analysis = Some(now.saturating_sub(current.started));
+                    // The wait for the schema isn't work that a run of the next text repeats.
+                    let took = now.saturating_sub(current.started);
+                    s.analysis = Some(took.saturating_sub(waited));
                 }
                 // The document was closed or changed since the run started, possibly closed and
                 // opened again with the same version.
@@ -551,6 +572,7 @@ impl SessionState {
             doc: doc.clone(),
             run: None,
             wanted: None,
+            changed: None,
             pending: None,
             schema: None,
             analysis: None,
@@ -602,6 +624,7 @@ impl SessionState {
         let Some(s) = self.slots.get_mut(slot as usize) else {
             return;
         };
+        s.changed = None;
         let id = self.next_run;
         self.next_run += 1;
         s.run = Some(Run {
@@ -719,6 +742,10 @@ impl SessionState {
                 .hash(state);
             s.analysis.hash(state);
             s.wanted.map(|at| at.saturating_sub(now)).hash(state);
+            // Longer than the limit is as good as the limit.
+            s.changed
+                .map(|at| now.saturating_sub(at).min(DIAGNOSTICS_WAIT_MAX))
+                .hash(state);
             (s.schema, s.doc.is_complete).hash(state);
             if let Some((version, diagnostics)) = &s.pending {
                 version.hash(state);
@@ -818,9 +845,10 @@ mod tests {
             Event::Analysed {
                 slot,
                 run,
-                diagnostics: Some(Vec::new()),
-                schema: None,
-                early: false,
+                found: Found {
+                    diagnostics: Some(Vec::new()),
+                    ..Found::default()
+                },
             },
         )
     }
@@ -843,9 +871,10 @@ mod tests {
             Event::Analysed {
                 slot,
                 run,
-                diagnostics: Some(vec![diagnostic; 3]),
-                schema: None,
-                early: false,
+                found: Found {
+                    diagnostics: Some(vec![diagnostic; 3]),
+                    ..Found::default()
+                },
             },
         );
         assert_eq!(shown(&state), Some(3));
@@ -905,9 +934,10 @@ mod tests {
         let finished = Event::Analysed {
             slot,
             run,
-            diagnostics: Some(Vec::new()),
-            schema: None,
-            early: false,
+            found: Found {
+                diagnostics: Some(Vec::new()),
+                ..Found::default()
+            },
         };
         step_at(&mut state, took, finished);
         let changed = Event::DidChange {
@@ -952,18 +982,20 @@ mod tests {
         let finished = Event::Analysed {
             slot: first.0,
             run: first.1,
-            diagnostics: Some(Vec::new()),
-            schema: None,
-            early: false,
+            found: Found {
+                diagnostics: Some(Vec::new()),
+                ..Found::default()
+            },
         };
         step_at(&mut state, Duration::from_millis(400), finished);
         let refreshed = run_of(&step_at(&mut state, Duration::from_secs(1), Event::Refresh));
         let stopped = Event::Analysed {
             slot: refreshed.0,
             run: refreshed.1,
-            diagnostics: None,
-            schema: None,
-            early: false,
+            found: Found {
+                diagnostics: None,
+                ..Found::default()
+            },
         };
         step_at(&mut state, Duration::from_millis(1001), stopped);
         let now = Duration::from_secs(2);
@@ -979,6 +1011,137 @@ mod tests {
         );
     }
 
+    /// Someone types a character every `pause` for `typing`, from `start` on. Each run takes
+    /// `analysis`, and is stopped if the next character comes before. Returns when diagnostics were
+    /// found, since `start`.
+    fn type_steadily(
+        state: &mut SessionState,
+        start: Duration,
+        typing: Duration,
+        pause: Duration,
+        analysis: Duration,
+    ) -> Vec<Duration> {
+        let (mut updates, mut version) = (Vec::new(), 1);
+        let mut key = start;
+        while key < start + typing {
+            version += 1;
+            let text = "select 1;".repeat(version as usize);
+            let (uri, next) = (uri(), key + pause);
+            step_at(state, key, Event::DidChange { uri, version, text });
+            if let Some(at) = state.next_deadline().filter(|at| *at < next) {
+                let (slot, run) = run_of(&step_at(state, at, Event::Timer));
+                let stopped = at + analysis >= next;
+                let found = Found {
+                    diagnostics: (!stopped).then(Vec::new),
+                    ..Found::default()
+                };
+                let done = if stopped { next } else { at + analysis };
+                step_at(state, done, Event::Analysed { slot, run, found });
+                if !stopped {
+                    updates.push(done - start);
+                }
+            }
+            key = next;
+        }
+        updates
+    }
+
+    /// The longest time without an update while someone types for `typing`.
+    fn longest_freeze(updates: &[Duration], typing: Duration) -> Duration {
+        let starts = [Duration::ZERO].into_iter().chain(updates.iter().copied());
+        let ends = updates.iter().copied().chain([typing]);
+        starts
+            .zip(ends)
+            .map(|(from, to)| to.saturating_sub(from))
+            .max()
+            .unwrap()
+    }
+
+    /// After a statement that changed the schema, the run of the refresh waits for the new catalog.
+    /// The wait counted as the duration of the analysis, so that every key waited the longest
+    /// debounce, and the diagnostics froze until the typing stopped.
+    #[test]
+    fn a_wait_for_the_schema_does_not_lengthen_the_debounce() {
+        let ms = Duration::from_millis;
+        let mut state = state();
+        let (slot, run) = open(&mut state, 0);
+        let found = |waited| Found {
+            diagnostics: Some(Vec::new()),
+            waited,
+            ..Found::default()
+        };
+        let opened = Event::Analysed {
+            slot,
+            run,
+            found: found(Duration::ZERO),
+        };
+        step_at(&mut state, ms(8), opened);
+
+        let (slot, run) = run_of(&step_at(&mut state, ms(1_000), Event::Refresh));
+        let reloaded = Event::Analysed {
+            slot,
+            run,
+            found: found(ms(892)),
+        };
+        step_at(&mut state, ms(1_900), reloaded);
+        let typing = ms(4_000);
+        let updates = type_steadily(&mut state, ms(2_000), typing, ms(60), ms(8));
+        assert!(longest_freeze(&updates, typing) <= ms(70), "{updates:?}");
+    }
+
+    /// The longest debounce is longer than the pause between two keys. After an analysis that took
+    /// long, e.g. the first one with a new catalog, the diagnostics still update while someone types,
+    /// and at every key once an analysis was fast.
+    #[test]
+    fn steady_typing_does_not_freeze_the_diagnostics() {
+        let ms = Duration::from_millis;
+        for pause in [60, 90, 150].map(ms) {
+            let mut state = state();
+            let (slot, run) = open(&mut state, 0);
+            let slow = Event::Analysed {
+                slot,
+                run,
+                found: Found {
+                    diagnostics: Some(Vec::new()),
+                    ..Found::default()
+                },
+            };
+            step_at(&mut state, ms(400), slow);
+            let typing = ms(4_000);
+            let updates = type_steadily(&mut state, ms(1_000), typing, pause, ms(8));
+            let freeze = longest_freeze(&updates, typing);
+            assert!(
+                freeze <= DIAGNOSTICS_WAIT_MAX + pause + ms(8),
+                "{updates:?}"
+            );
+            assert!(updates.len() > 15, "{updates:?}");
+        }
+    }
+
+    /// In a document whose analysis takes longer than the pause between two keys, every run while
+    /// someone types is stopped by the next key. So there is at most one for each
+    /// [`DIAGNOSTICS_WAIT_MAX`], and not one for each key once that passed.
+    #[test]
+    fn runs_do_not_pile_up_while_typing_in_a_large_document() {
+        let ms = Duration::from_millis;
+        let mut state = state();
+        let first_run = open(&mut state, 0).1;
+        let analysed = Event::Analysed {
+            slot: 0,
+            run: first_run,
+            found: Found {
+                diagnostics: Some(Vec::new()),
+                ..Found::default()
+            },
+        };
+        step_at(&mut state, ms(400), analysed);
+        let typing = 10 * DIAGNOSTICS_WAIT_MAX;
+        let updates = type_steadily(&mut state, ms(1_000), typing, ms(60), ms(400));
+        assert!(updates.is_empty());
+        let runs = state.next_run - first_run - 1;
+        assert!((5..=10).contains(&runs), "{runs}");
+    }
+
     /// Changes within the short debounce of a small document still start one run, of the last
     /// text, and the run of an older text publishes nothing.
     #[test]
@@ -989,9 +1152,10 @@ mod tests {
         let finished = Event::Analysed {
             slot,
             run,
-            diagnostics: Some(Vec::new()),
-            schema: None,
-            early: false,
+            found: Found {
+                diagnostics: Some(Vec::new()),
+                ..Found::default()
+            },
         };
         assert_eq!(sent(&step_at(&mut state, ms(5), finished)), [Some(0)]);
         step(&mut state, Event::Sent);
@@ -1138,9 +1302,10 @@ mod tests {
         let failed = Event::Analysed {
             slot,
             run,
-            diagnostics: None,
-            schema: None,
-            early: false,
+            found: Found {
+                diagnostics: None,
+                ..Found::default()
+            },
         };
         assert!(sent(&step(&mut state, failed)).is_empty());
         assert_eq!(sent(&step(&mut state, Event::Sent)), [None]);
@@ -1198,14 +1363,17 @@ mod tests {
         let first = handle(&mut state, open("select 1;")).unwrap();
         handle(&mut state, Event::DidClose { uri: uri() });
         handle(&mut state, open("select 1;\n\nselect from;\n")).unwrap();
-        let (diagnostics, schema, early) = first.execute(&workspace, project_key);
-        assert!(diagnostics.as_ref().is_some_and(|found| !found.is_empty()));
+        let found = first.execute(&workspace, project_key);
+        assert!(
+            found
+                .diagnostics
+                .as_ref()
+                .is_some_and(|found| !found.is_empty())
+        );
         let analysed = Event::Analysed {
             slot: first.slot,
             run: first.run,
-            diagnostics,
-            schema,
-            early,
+            found,
         };
         assert!(step(&mut state, analysed).is_empty());
     }
@@ -1235,9 +1403,11 @@ mod tests {
         let analysed = Event::Analysed {
             slot,
             run,
-            diagnostics: Some(Vec::new()),
-            schema: Some(schema),
-            early: false,
+            found: Found {
+                diagnostics: Some(Vec::new()),
+                schema: Some(schema),
+                ..Found::default()
+            },
         };
         step(state, analysed)
     }
@@ -1329,9 +1499,12 @@ mod tests {
             let analysed = Event::Analysed {
                 slot,
                 run,
-                diagnostics: Some(Vec::new()),
-                schema: Some(schema(DATABASE, version)),
-                early: true,
+                found: Found {
+                    diagnostics: Some(Vec::new()),
+                    schema: Some(schema(DATABASE, version)),
+                    early: true,
+                    ..Found::default()
+                },
             };
             step(&mut state, analysed);
             let loaded = told(&mut state, &[schema(DATABASE, version + 1)]);

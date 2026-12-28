@@ -182,6 +182,7 @@ const WAITS: [Duration; 5] = [
 const BACKOFF: BackoffDurations = BackoffDurations {
     initial: Duration::from_secs(5),
     max: Duration::from_secs(60),
+    refused: Duration::from_secs(2),
 };
 
 /// The most statements a document opens with.
@@ -305,9 +306,10 @@ impl Picker {
                 fault: [
                     Fault::None,
                     Fault::Refused,
+                    Fault::TimedOut,
                     Fault::Denied,
                     Fault::Terminated,
-                ][self.pick(4)],
+                ][self.pick(5)],
             },
             16 | 17 => Act::Wait(self.pick(WAITS.len())),
             18 => Act::Execute {
@@ -646,7 +648,7 @@ impl Workspaces {
             uri,
             early: false,
         };
-        let (found, ..) = analyse.execute(&**live, project_key);
+        let found = analyse.execute(&**live, project_key).diagnostics;
         let found = found.unwrap_or_default();
         found
             .iter()
@@ -864,9 +866,9 @@ impl Walk {
             Choice::Execute(index) => {
                 let analyse = self.world.lock().runs.remove(index).0;
                 let project_key = Workspaces::project_key(&workspace, fallback, &analyse.uri);
-                let (found, schema, early) = analyse.execute(&*workspace, project_key);
+                let found = analyse.execute(&*workspace, project_key);
                 let mut workspaces = self.workspaces.lock();
-                workspaces.results.push((found, schema, early, false));
+                workspaces.results.push((found, false));
                 let result = workspaces.results.len() - 1;
                 self.world.lock().runs.push((analyse, Some(result)));
             }
@@ -1160,7 +1162,7 @@ mod tests {
         // The retries of both databases after the first backoff.
         walk.apply(Choice::AdvanceTo);
         run();
-        assert_eq!(walk.world.lock().now, BACKOFF.initial);
+        assert_eq!(walk.world.lock().now, BACKOFF.refused);
         assert_eq!(completed(), [3, 2]);
 
         // The other document is checked again too once its database is back.

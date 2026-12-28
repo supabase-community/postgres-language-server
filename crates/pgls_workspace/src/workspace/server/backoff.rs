@@ -9,12 +9,17 @@ pub(crate) const REJECTED_LOGIN_RETRY: Duration = Duration::from_secs(10 * 60);
 /// How long the workspace waits before it retries a database operation that failed: `initial`
 /// after the first failure, doubling with every failure in a row, up to `max`.
 ///
-/// The defaults are 5 seconds and a minute. Tests set them short, so that they can wait for a
-/// retry on the real clock.
+/// A database that refuses the connection is tried again every `refused` instead: it answers in a
+/// single round trip, and is usually one that starts after the editor. So one that stays down costs at
+/// most 30 attempts a minute, however many files use it.
+///
+/// The defaults are 5 seconds, a minute and 2 seconds. Tests set them short, so that they can wait
+/// for a retry on the real clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BackoffDurations {
     pub initial: Duration,
     pub max: Duration,
+    pub refused: Duration,
 }
 
 impl Default for BackoffDurations {
@@ -22,6 +27,7 @@ impl Default for BackoffDurations {
         Self {
             initial: Duration::from_secs(5),
             max: Duration::from_secs(60),
+            refused: Duration::from_secs(2),
         }
     }
 }
@@ -55,6 +61,20 @@ impl Backoff {
             attempts,
             delay,
             next_retry_at: now.saturating_add(delay),
+        }
+    }
+
+    /// The backoff after the connection was refused at `now`. That neither continues nor ends the
+    /// failures in a row before it.
+    pub(crate) fn after_refusal(
+        previous: Option<&Backoff>,
+        durations: BackoffDurations,
+        now: Duration,
+    ) -> Self {
+        Self {
+            attempts: previous.map_or(0, |backoff| backoff.attempts),
+            delay: durations.refused,
+            next_retry_at: now.saturating_add(durations.refused),
         }
     }
 
@@ -103,12 +123,33 @@ mod tests {
         assert_eq!(delays, [5, 10, 20, 40, 60, 60]);
     }
 
+    /// A refused connection is tried again at the same interval, and neither continues nor ends the
+    /// backoff of the other failures.
+    #[test]
+    fn a_refused_connection_does_not_back_off() {
+        let durations = BackoffDurations::default();
+        let mut backoff = None;
+        let mut delays = vec![];
+        for refused in [true, true, false, false, true, true, false] {
+            let after = if refused {
+                Backoff::after_refusal
+            } else {
+                Backoff::after_failure
+            };
+            let next = after(backoff.as_ref(), durations, Duration::ZERO);
+            delays.push(next.delay().as_secs());
+            backoff = Some(next);
+        }
+        assert_eq!(delays, [2, 2, 5, 10, 2, 2, 20]);
+    }
+
     /// The operation is held back from the failure up to, not including, its retry.
     #[test]
     fn is_active_until_the_retry() {
         let durations = BackoffDurations {
             initial: Duration::from_millis(10),
             max: Duration::from_millis(15),
+            refused: Duration::from_millis(5),
         };
         let failed_at = Duration::from_secs(1);
         let first = Backoff::after_failure(None, durations, failed_at);

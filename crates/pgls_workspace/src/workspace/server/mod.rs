@@ -908,14 +908,17 @@ impl WorkspaceServer {
 
         let is_outdated = self.should_stop(&params.path, doc);
         let mut runs = 0;
+        let mut waited = Duration::ZERO;
         let (schema, early, analysis) = loop {
             // Before the catalog is read, so that a change during the pull makes the result outdated.
             let schema = self.schema_version(&settings.db);
+            let asked_at = self.now();
             let (acquired, early) = if may_be_early {
                 self.request_early_catalog(&settings, now)
             } else {
                 (self.request_catalog(Some(&settings), now), false)
             };
+            waited = waited.saturating_add(self.now().saturating_sub(asked_at));
             runs += 1;
             // An early analysis of a large file takes longer than many loads. It starts again once the
             // catalog is there rather than being thrown away when it is done.
@@ -1034,6 +1037,7 @@ impl WorkspaceServer {
             without_database: settings.db.enable_connection && !analysis.with_database(),
             schema,
             early,
+            waited,
             ..PullDiagnosticsResult::limited(diagnostics, params.max_diagnostics)
         })
     }
@@ -1628,6 +1632,7 @@ impl Workspace for WorkspaceServer {
                     ),
                     code: None,
                     connection_failure: false,
+                    refused: false,
                 },
             ));
         }

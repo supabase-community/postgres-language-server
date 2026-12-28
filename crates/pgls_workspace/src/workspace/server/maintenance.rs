@@ -187,9 +187,13 @@ mod tests {
         state::Event,
     };
     use super::*;
-    use crate::workspace::{InvalidateSnapshotParams, SnapshotScope, Workspace};
+    use crate::features::diagnostics::PullFileDiagnosticsParams;
+    use crate::workspace::{InvalidateSnapshotParams, OpenFileParams, SnapshotScope, Workspace};
+    use pgls_analyse::RuleCategories;
+    use pgls_fs::PgLSPath;
 
     const BACKOFF: Duration = Duration::from_secs(5);
+    const REFUSED: Duration = Duration::from_secs(2);
 
     struct World {
         workspace: Arc<WorkspaceServer>,
@@ -209,6 +213,7 @@ mod tests {
             let backoff = BackoffDurations {
                 initial: BACKOFF,
                 max: BACKOFF,
+                refused: REFUSED,
             };
             let database = SimulatedDatabase::new(Arc::new(recording), backoff, clock.clone());
             let database = Arc::new(database);
@@ -277,7 +282,7 @@ mod tests {
     /// another request, and has a new version then. Not before, and not once it is there.
     #[pgls_test_utils::db_test]
     async fn a_missed_schema_is_loaded_when_the_database_is_back(test_db: PgPool) {
-        let world = World::new(&test_db, Fault::Refused).await;
+        let world = World::new(&test_db, Fault::TimedOut).await;
         let before = world.version();
         assert!(!world.request());
         assert!(world.wakes.load(Ordering::Relaxed) > 0);
@@ -305,10 +310,48 @@ mod tests {
         assert_eq!(world.version(), after);
     }
 
+    /// A database that refuses the connection, e.g. one that starts after the editor, is retried every
+    /// 2 seconds for as long as a client uses it. If it then doesn't answer, the other retries begin.
+    #[pgls_test_utils::db_test]
+    async fn a_refused_connection_is_retried_until_the_database_starts(test_db: PgPool) {
+        let mut world = World::new(&test_db, Fault::Refused).await;
+        assert!(!world.request());
+        let retry = |world: &World| {
+            let wait = world.driver.poll().wake_after.expect("a retry");
+            world.clock.advance(wait);
+            let mut retries = world.driver.poll().retries;
+            retries.pop().expect("a retry is due").run();
+            assert!(retries.is_empty());
+            wait
+        };
+        for _ in 0..10 * RETRIES_MAX {
+            assert_eq!(retry(&world), REFUSED);
+        }
+        let id = DatabaseId::from(&ConnectionKey::from(&world.settings));
+        world.driver.set_interest(&[]);
+        assert_eq!(world.driver.poll().wake_after, None);
+        world.driver.set_interest(&[id]);
+
+        world.database.set_fault("db", Fault::TimedOut);
+        assert_eq!(retry(&world), REFUSED);
+        for _ in 0..RETRIES_MAX {
+            assert_eq!(retry(&world), BACKOFF);
+        }
+        assert_eq!(world.driver.poll().wake_after, None);
+
+        world.database.set_fault("db", Fault::Refused);
+        world.clock.advance(BACKOFF);
+        assert!(!world.request());
+        let before = world.version();
+        world.database.set_fault("db", Fault::None);
+        assert_eq!(retry(&world), REFUSED);
+        assert_ne!(world.version(), before);
+    }
+
     /// Any request that loads a missed schema gives it a new version, e.g. a completion.
     #[pgls_test_utils::db_test]
     async fn a_request_brings_a_missed_schema_back(test_db: PgPool) {
-        let world = World::new(&test_db, Fault::Refused).await;
+        let world = World::new(&test_db, Fault::TimedOut).await;
         assert!(!world.request());
         let before = world.version();
         world.database.set_fault("db", Fault::None);
@@ -322,7 +365,7 @@ mod tests {
     /// misses the schema or a recheck. A retry that is dropped before it runs doesn't block others.
     #[pgls_test_utils::db_test]
     async fn the_retries_of_a_database_end(test_db: PgPool) {
-        let world = World::new(&test_db, Fault::Refused).await;
+        let world = World::new(&test_db, Fault::TimedOut).await;
         assert!(!world.request());
         let retries = || {
             let mut count = 0;
@@ -380,7 +423,7 @@ mod tests {
     /// left out. That answer is complete, and doesn't cause the next one.
     #[pgls_test_utils::db_test]
     async fn a_failed_load_ends_an_early_answer(test_db: PgPool) {
-        let world = World::new(&test_db, Fault::Refused).await;
+        let world = World::new(&test_db, Fault::TimedOut).await;
         let before = world.version();
         assert!(world.request_early().1);
         for retry in world.driver.poll().retries {
@@ -397,10 +440,47 @@ mod tests {
         assert_eq!(world.driver.poll().schemas[0].schema.version, failed);
     }
 
+    /// The time that a pull waited for the schema is told apart from the time of its analysis.
+    #[pgls_test_utils::db_test]
+    async fn a_pull_tells_how_long_it_waited(test_db: PgPool) {
+        const LOAD: Duration = Duration::from_secs(3);
+        let world = World::new(&test_db, Fault::None).await;
+        let clock = world.clock.clone();
+        world.database.set_hook(move |_| clock.advance(LOAD));
+        let project_key = world.workspace.state.lock().use_database(&world.settings);
+        let path = PgLSPath::new("db/a.sql");
+        world
+            .workspace
+            .open_file(OpenFileParams {
+                project_key,
+                path: path.clone(),
+                content: "select 1;".to_string(),
+                version: 1,
+            })
+            .unwrap();
+        let waited = || {
+            let params = PullFileDiagnosticsParams {
+                project_key,
+                path: path.clone(),
+                categories: RuleCategories::all(),
+                max_diagnostics: u32::MAX,
+                only: Vec::new(),
+                skip: Vec::new(),
+            };
+            world
+                .workspace
+                .pull_file_diagnostics(params)
+                .unwrap()
+                .waited
+        };
+        assert_eq!(waited(), LOAD);
+        assert_eq!(waited(), Duration::ZERO, "the schema is loaded");
+    }
+
     /// Databases that no client uses aren't retried, nor are those without a missed schema.
     #[pgls_test_utils::db_test]
     async fn only_used_databases_are_retried(test_db: PgPool) {
-        let mut world = World::new(&test_db, Fault::Refused).await;
+        let mut world = World::new(&test_db, Fault::TimedOut).await;
         assert!(world.driver.poll().retries.is_empty());
         assert!(!world.request());
         world.clock.advance(BACKOFF);

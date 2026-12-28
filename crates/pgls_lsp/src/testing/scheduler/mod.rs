@@ -73,7 +73,7 @@ use super::simulation::{
 };
 use crate::documents::Document;
 use crate::session::{DebounceDurations, document_path};
-use crate::session_state::{Analyse, Effect, Event, SessionState, Write};
+use crate::session_state::{Analyse, Effect, Event, Found, SessionState, Write};
 
 /// The version of every open, so that a reopen repeats a version (#1008).
 const OPEN_VERSION: i32 = 1;
@@ -219,15 +219,8 @@ struct Workspaces {
     analyses: FxHashMap<AnalysisKey, usize>,
 }
 
-/// What a run found, the version of the schema when it began, whether its diagnostics
-/// are only those that need none, and whether it missed the schema, which only the world without
-/// [`faults`] knows.
-type RunResult = (
-    Option<Vec<pgls_diagnostics::serde::Diagnostic>>,
-    Option<SchemaVersion>,
-    bool,
-    bool,
-);
+/// What a run found, and whether it missed the schema, which only the world without [`faults`] knows.
+type RunResult = (Found, bool);
 
 /// What the result of a run of the exhaustive exploration depends on, see
 /// [`Workspaces::analyses`].
@@ -347,7 +340,7 @@ impl Workspaces {
                 });
             }
         }
-        analyse.execute(&**workspace, *key).0
+        analyse.execute(&**workspace, *key).diagnostics
     }
 
     /// The diagnostics that a fresh session and workspace publish for `text`.
@@ -390,13 +383,11 @@ impl Workspaces {
                         ..analyse
                     };
                     let key = Self::project_key(workspace, *project_key, &analyse.uri);
-                    let (diagnostics, schema, early) = analyse.execute(&**workspace, key);
+                    let found = analyse.execute(&**workspace, key);
                     let analysed = Event::Analysed {
                         slot: analyse.slot,
                         run: analyse.run,
-                        diagnostics,
-                        schema,
-                        early,
+                        found,
                     };
                     core.step(Duration::ZERO, analysed, write, &mut next);
                     effects.extend(next.drain(..));
@@ -598,9 +589,13 @@ impl World {
             Event::Analysed {
                 slot,
                 run,
-                diagnostics,
-                schema,
-                early,
+                found:
+                    Found {
+                        diagnostics,
+                        schema,
+                        early,
+                        ..
+                    },
             } => format!(
                 "run {run} in slot {slot} found {:?} with {schema:?}, early {early}",
                 diagnostics.as_ref().map(Vec::len)
@@ -752,10 +747,10 @@ impl World {
                 let result = match &workspaces.live {
                     Some((live, key)) => {
                         let key = Workspaces::project_key(live, *key, &analyse.uri);
-                        let (found, live_schema, early) = analyse.execute(&**live, key);
+                        let found = analyse.execute(&**live, key);
                         let result = match &workspaces.faults {
-                            Some(_) => (found, live_schema, early, false),
-                            None => (found, schema, false, without_database),
+                            Some(_) => (found, false),
+                            None => (Found { schema, ..found }, without_database),
                         };
                         workspaces.results.push(result);
                         workspaces.results.len() - 1
@@ -773,9 +768,12 @@ impl World {
                             None => {
                                 let file = key.file.as_deref();
                                 let found = workspaces.scratch_run(analyse, file, self.linter);
-                                workspaces
-                                    .results
-                                    .push((found, schema, false, without_database));
+                                let found = Found {
+                                    diagnostics: found,
+                                    schema,
+                                    ..Found::default()
+                                };
+                                workspaces.results.push((found, without_database));
                                 let index = workspaces.results.len() - 1;
                                 workspaces.analyses.insert(key, index);
                                 index
@@ -787,10 +785,10 @@ impl World {
             }
             Choice::Complete(index) => {
                 let (analyse, result) = self.runs.remove(index);
-                let (diagnostics, schema, early, without_database) =
-                    workspaces.results[result.unwrap()].clone();
+                let (found, without_database) = workspaces.results[result.unwrap()].clone();
                 let doc = workspaces.doc(&analyse.uri);
-                let published = !self.superseded.contains(&analyse.run) && diagnostics.is_some();
+                let published =
+                    !self.superseded.contains(&analyse.run) && found.diagnostics.is_some();
                 self.superseded.retain(|run| *run != analyse.run);
                 self.completed[doc] += 1;
                 if published {
@@ -799,9 +797,7 @@ impl World {
                 let event = Event::Analysed {
                     slot: analyse.slot,
                     run: analyse.run,
-                    diagnostics,
-                    schema,
-                    early,
+                    found,
                 };
                 self.step(event, workspaces);
             }

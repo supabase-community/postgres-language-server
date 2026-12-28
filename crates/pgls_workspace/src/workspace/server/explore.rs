@@ -146,6 +146,7 @@ impl Load {
                     message: "permission denied for table pg_proc".to_string(),
                     code: Some("42501".to_string()),
                     connection_failure: false,
+                    refused: false,
                 };
                 (Err(CatalogError::Query(error.clone())), Err(error))
             }
@@ -158,6 +159,7 @@ impl Load {
                     message: "password authentication failed".to_string(),
                     code: Some("28P01".to_string()),
                     connection_failure: true,
+                    refused: false,
                 };
                 (Err(CatalogError::Unavailable), Err(error))
             }
@@ -169,6 +171,7 @@ impl Load {
             message: "connection refused".to_string(),
             code: None,
             connection_failure: true,
+            refused: false,
         }
     }
 }
