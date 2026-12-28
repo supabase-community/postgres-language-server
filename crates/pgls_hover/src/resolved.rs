@@ -3,6 +3,7 @@
 use pgls_catalog::{Catalog, Function, FunctionInfo, Snapshot, TypeId};
 use pgls_resolve::{ColumnSource, FunctionContext, Reference};
 use pgls_text_size::{TextRange, TextSize};
+use pgls_treesitter::context::TreesitterContext;
 
 use crate::{
     hoverables::{DerivedColumn, Hoverable, Variable},
@@ -25,24 +26,9 @@ pub(crate) fn resolved_hoverable<'a>(
                 find_function(snapshot, function).map(Hoverable::Function)
             }
             // The span of a column reference includes its qualifiers, like `u` in `u.name`.
-            (
-                HoveredNode::Column(_),
-                Reference::Column {
-                    source,
-                    column,
-                    span,
-                    ..
-                },
-            ) if span.is_some_and(|span| is_in_last_part(sql, span, position)) => match source {
-                ColumnSource::Relation { schema, name } => snapshot
-                    .find_cols(&column.name, Some(name), Some(schema))
-                    .into_iter()
-                    .next()
-                    .map(Hoverable::Column),
-                ColumnSource::Cte { .. } | ColumnSource::Subquery { .. } => Some(
-                    Hoverable::DerivedColumn(DerivedColumn::new(source.clone(), column)),
-                ),
-            },
+            (HoveredNode::Column(_), Reference::Column { .. }) => {
+                column_of(reference, snapshot, sql, position)
+            }
             (HoveredNode::Table(_), Reference::Relation { relation, .. }) => snapshot
                 .tables
                 .iter()
@@ -50,6 +36,57 @@ pub(crate) fn resolved_hoverable<'a>(
                 .map(Hoverable::from),
             _ => None,
         })
+}
+
+/// Whether the node under the cursor is a whole item of ORDER BY, GROUP BY or PARTITION BY.
+pub(crate) fn is_sort_or_group_key(ctx: &TreesitterContext) -> bool {
+    ["order_target", "group_by", "partition_by"]
+        .iter()
+        .any(|clause| ctx.history_ends_with(&[clause, "object_reference", "any_identifier"]))
+}
+
+/// The column that the name at `position` in `sql`, the statement, resolves to, where the name
+/// alone doesn't tell what it is: in ORDER BY and GROUP BY, it can be an output column too.
+pub(crate) fn resolved_column<'a>(
+    references: &[Reference],
+    snapshot: &'a Snapshot,
+    sql: &str,
+    position: TextSize,
+) -> Option<Hoverable<'a>> {
+    references
+        .iter()
+        .find_map(|reference| column_of(reference, snapshot, sql, position))
+}
+
+/// The column that `reference` references, if `position` is on its name.
+fn column_of<'a>(
+    reference: &Reference,
+    snapshot: &'a Snapshot,
+    sql: &str,
+    position: TextSize,
+) -> Option<Hoverable<'a>> {
+    let Reference::Column {
+        source,
+        column,
+        span,
+        ..
+    } = reference
+    else {
+        return None;
+    };
+    if !span.is_some_and(|span| is_in_last_part(sql, span, position)) {
+        return None;
+    }
+    match source {
+        ColumnSource::Relation { schema, name } => snapshot
+            .find_cols(&column.name, Some(name), Some(schema))
+            .into_iter()
+            .next()
+            .map(Hoverable::Column),
+        ColumnSource::Cte { .. } | ColumnSource::Subquery { .. } => Some(Hoverable::DerivedColumn(
+            DerivedColumn::new(source.clone(), column),
+        )),
+    }
 }
 
 /// The function that a call resolves to, for statements whose names the editor grammar doesn't

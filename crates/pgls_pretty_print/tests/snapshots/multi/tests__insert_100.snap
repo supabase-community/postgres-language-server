@@ -981,7 +981,7 @@ alter table donothingbrtrig_test
 
 insert into donothingbrtrig_test values (1, 'foo'), (2, 'bar');
 
-copy donothingbrtrig_test from stdout;
+copy donothingbrtrig_test from stdin;
 
 select cast(tableoid as regclass), * from donothingbrtrig_test;
 

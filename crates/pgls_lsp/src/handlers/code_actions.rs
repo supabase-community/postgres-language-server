@@ -256,10 +256,10 @@ fn fixed_file(
         skip: vec![],
         generation: doc.generation,
     })?;
-    if fixed.fixes_applied == 0 || fixed.code == content {
-        return Ok(None);
-    }
-    Ok(Some((content, fixed.code)))
+    // `None` for an ignored file, which has no fixes.
+    Ok(fixed
+        .filter(|fixed| fixed.fixes_applied > 0 && fixed.code != content)
+        .map(|fixed| (content, fixed.code)))
 }
 
 /// The action that turns `content`, the text of the document, into `fixed`.
@@ -425,6 +425,7 @@ pub(crate) async fn execute_command(
             Ok(Some(value))
         }
         "pgls.invalidateSnapshot" => {
+            session.forget_rejected_logins();
             session
                 .workspace
                 .invalidate_snapshot(InvalidateSnapshotParams {

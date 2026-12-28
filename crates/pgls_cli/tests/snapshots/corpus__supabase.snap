@@ -27,7 +27,7 @@ check:
   lint/disallowUniqueConstraint: 2
   lint/identifierTooLong: 1
   lint/lockTimeoutWarning: 40
-  lint/multipleAlterTable: 32
+  lint/multipleAlterTable: 31
   lint/noShadowedParameters: 4
   lint/noUnreadVariables: 4
   lint/preferAssignment: 4

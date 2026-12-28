@@ -1,0 +1,20 @@
+---
+source: crates/pgls_hover/tests/hover_integration_tests.rs
+expression: snapshot
+---
+# Input
+```sql
+select o.id from orders o join customers c on true order by c.name, o.placed_at desc
+                                                                         ↑ hovered here
+```
+
+# Hover Results
+**`public.orders.placed_at`**  
+```plain  
+timestamptz - nullable
+  
+```  
+---    
+```plain  
+  
+```

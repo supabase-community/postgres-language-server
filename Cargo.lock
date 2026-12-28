@@ -1998,6 +1998,7 @@ dependencies = [
  "globset",
  "indexmap 2.13.0",
  "insta",
+ "pgls_postgres_regress",
  "pgls_query",
  "pgls_test_utils",
  "rustc-hash",
@@ -2061,6 +2062,7 @@ dependencies = [
  "tracing-bunyan-formatter",
  "tracing-subscriber",
  "tracing-tree",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2350,6 +2352,7 @@ dependencies = [
  "insta",
  "pgls_analyse",
  "pgls_catalog",
+ "pgls_configuration",
  "pgls_console",
  "pgls_diagnostics",
  "pgls_test_utils",
@@ -2688,6 +2691,7 @@ dependencies = [
  "pgls_matcher",
  "pgls_migrations",
  "pgls_pglinter",
+ "pgls_postgres_regress",
  "pgls_pretty_print",
  "pgls_query",
  "pgls_query_ext",

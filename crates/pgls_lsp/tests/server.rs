@@ -55,9 +55,9 @@ use tower_lsp_server::ls_types::WorkDoneProgressParams;
 use tower_lsp_server::ls_types::WorkspaceFolder;
 use tower_lsp_server::ls_types::{
     ClientCapabilities, DidChangeConfigurationParams, DidChangeWatchedFilesParams,
-    DidChangeWorkspaceFoldersParams, DidCloseTextDocumentParams, FileChangeType, FileEvent,
-    PublishDiagnosticsParams, TextDocumentContentChangeEvent, TextDocumentIdentifier, Uri,
-    WorkspaceFoldersChangeEvent,
+    DidChangeWorkspaceFoldersParams, DidCloseTextDocumentParams, DidSaveTextDocumentParams,
+    FileChangeType, FileEvent, PublishDiagnosticsParams, TextDocumentContentChangeEvent,
+    TextDocumentIdentifier, Uri, WorkspaceFoldersChangeEvent,
 };
 
 /// How long a test waits for a message of the server. A passing test doesn't wait for it, and 5
@@ -4088,6 +4088,108 @@ impl Drop for DatabaseProxy {
     }
 }
 
+/// The editor shows once why a login was rejected, however many documents and edits find that out,
+/// and once more if the retry that the user asked for is rejected too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_login_is_shown_once() -> Result<()> {
+    let database = pgls_test_utils::rejecting_server::RejectingServer::start(
+        "28P01",
+        "password authentication failed for user \"postgres\"",
+    )?;
+    let mut fs = MemoryFileSystem::default();
+    fs.insert(
+        Server::uri("postgres-language-server.jsonc")
+            .to_file_path()
+            .unwrap()
+            .into_owned(),
+        json!({ "db": { "host": "127.0.0.1", "port": database.port, "password": "hunter2" } })
+            .to_string(),
+    );
+    let (service, client) = ServerFactory::default()
+        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    // Reads all the time, as the server waits for the client to take a message. The server isn't
+    // idle during the wait, which counts as work, so the test waits for what it sends.
+    let messages = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let published = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = tokio::spawn({
+        let (messages, published) = (Arc::clone(&messages), Arc::clone(&published));
+        async move {
+            while let Some(notification) = receiver.next().await {
+                match notification {
+                    ServerNotification::ShowMessage(message) => {
+                        messages.lock().unwrap().push(message.message);
+                    }
+                    ServerNotification::PublishDiagnostics(_) => {
+                        published.fetch_add(1, Ordering::SeqCst);
+                    }
+                    ServerNotification::Refresh(_) => {}
+                }
+            }
+        }
+    });
+    // Waits until `done`, and then a moment for messages that shouldn't come.
+    let wait_until = async |done: &dyn Fn() -> bool| {
+        tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("the server didn't send what the test waits for")?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        anyhow::Ok(())
+    };
+    let shown = || messages.lock().unwrap().clone();
+
+    server.initialize().await?;
+    server.initialized().await?;
+    server.load_configuration().await?;
+    server.open_document("select 1;").await?;
+    wait_until(&|| !shown().is_empty()).await?;
+    let before = published.load(Ordering::SeqCst);
+    server
+        .open_named_document("select 2;", Server::uri("other.sql"), "sql")
+        .await?;
+    wait_until(&|| published.load(Ordering::SeqCst) > before).await?;
+
+    let first = shown();
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(first[0].contains("password authentication failed"));
+    assert!(first[0].contains("pgls.invalidateSnapshot"));
+    assert!(!first[0].contains("hunter2"));
+    let logins = database.passwords().len();
+
+    server
+        .request::<ExecuteCommandParams, Option<Value>>(
+            "workspace/executeCommand",
+            "_invalidate",
+            ExecuteCommandParams {
+                command: "pgls.invalidateSnapshot".to_string(),
+                arguments: vec![],
+                ..Default::default()
+            },
+        )
+        .await?;
+    wait_until(&|| shown().len() >= 3).await?;
+    assert!(database.passwords().len() > logins);
+    let mut again = shown().split_off(1);
+    again.sort_unstable();
+    assert_eq!(
+        again,
+        ["Snapshot invalidated".to_string(), first[0].clone()]
+    );
+
+    server.shutdown().await?;
+    listener.abort();
+    reader.abort();
+    Ok(())
+}
+
 /// Waits for the diagnostics of the given document version, and fails on an inlay hint or semantic
 /// token refresh before them.
 async fn wait_for_diagnostics_without_refresh(
@@ -4780,6 +4882,71 @@ async fn test_fix_all_code_action(test_db: PgPool) -> Result<()> {
     Ok(())
 }
 
+/// The fix-all action, which editors apply on save, and formatting leave a document alone that the
+/// configuration ignores.
+#[tokio::test]
+async fn ignored_documents_are_not_fixed_or_formatted() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::write(
+        root.path().join(ConfigName::pgls_jsonc()),
+        r#"{ "files": { "ignore": ["a.sql"] }, "format": { "enabled": true } }"#,
+    )?;
+    let factory = ServerFactory::default();
+    let (service, client) = factory
+        .create_with_fs(
+            None,
+            DynRef::Owned(Box::new(OsFileSystem::new(root.path().to_path_buf()))),
+        )
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    server
+        .initialize_with_root(Uri::from_file_path(root.path()).unwrap())
+        .await?;
+    server.initialized().await?;
+
+    let uri = Uri::from_file_path(root.path().join("a.sql")).unwrap();
+    server
+        .open_named_document("select   1;\nreindex index my_index;\n", uri.clone(), "sql")
+        .await?;
+    let text_document = TextDocumentIdentifier { uri };
+    let actions = server
+        .request::<CodeActionParams, CodeActionResponse>(
+            "textDocument/codeAction",
+            "fix_all",
+            CodeActionParams {
+                text_document: text_document.clone(),
+                range: Range::default(),
+                context: CodeActionContext {
+                    only: Some(vec![lsp::CodeActionKind::from("source.fixAll.pgls")]),
+                    ..Default::default()
+                },
+                partial_result_params: PartialResultParams::default(),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            },
+        )
+        .await?;
+    assert_eq!(actions.unwrap_or_default(), []);
+    let edits = server
+        .request::<_, Option<Vec<lsp::TextEdit>>>(
+            "textDocument/formatting",
+            "format",
+            lsp::DocumentFormattingParams {
+                text_document,
+                options: lsp::FormattingOptions::default(),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            },
+        )
+        .await?;
+    assert_eq!(edits.flatten(), None);
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
 /// Waits for the next diagnostics of the document at `uri`.
 async fn wait_for_diagnostics_of(
     receiver: &mut Receiver<ServerNotification>,
@@ -5114,6 +5281,155 @@ async fn configuration_changes_are_coalesced() -> Result<()> {
 
     server.shutdown().await?;
     reader.abort();
+    Ok(())
+}
+
+/// Starts a server in `root` whose client can register file watchers if `watches`.
+async fn server_of_client(
+    root: &Path,
+    watches: bool,
+) -> Result<(
+    Server,
+    Receiver<ServerNotification>,
+    tokio::task::JoinHandle<Result<()>>,
+)> {
+    let factory = ServerFactory::default();
+    let (service, client) = factory
+        .create_with_fs(
+            None,
+            DynRef::Owned(Box::new(OsFileSystem::new(root.to_path_buf()))),
+        )
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    let capabilities = ClientCapabilities {
+        workspace: Some(lsp::WorkspaceClientCapabilities {
+            did_change_watched_files: Some(lsp::DidChangeWatchedFilesClientCapabilities {
+                dynamic_registration: Some(watches),
+                relative_pattern_support: None,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    server
+        .initialize_with_options(Uri::from_file_path(root), None, capabilities)
+        .await?;
+    server.initialized().await?;
+    Ok((server, receiver, reader))
+}
+
+fn saved(uri: &Uri) -> DidSaveTextDocumentParams {
+    DidSaveTextDocumentParams {
+        text_document: TextDocumentIdentifier { uri: uri.clone() },
+        text: None,
+    }
+}
+
+/// A client that can't watch files, like Neovim on Linux, sends no change of the configuration
+/// files: they are looked at when a document is opened or saved.
+#[tokio::test]
+async fn changed_configuration_files_are_found_without_file_watching() -> Result<()> {
+    const WARNING: &[lsp::DiagnosticSeverity] = &[lsp::DiagnosticSeverity::WARNING];
+    const ERROR: &[lsp::DiagnosticSeverity] = &[lsp::DiagnosticSeverity::ERROR];
+    const DISABLED: &str = r#"{ "linter": { "enabled": false } }"#;
+    let error_rule = r#"{ "linter": { "rules": { "banDropColumn": "error" } } }"#;
+
+    let root = tempfile::tempdir()?;
+    let config = root.path().join(ConfigName::pgls_jsonc());
+    let nested = root.path().join("db1").join(ConfigName::pgls_jsonc());
+    let extended = root.path().join("base.jsonc");
+    std::fs::create_dir_all(root.path().join("db1"))?;
+    std::fs::write(&extended, "{}")?;
+    std::fs::write(&config, r#"{ "extends": ["./base.jsonc"] }"#)?;
+    let (mut server, mut receiver, reader) = server_of_client(root.path(), false).await?;
+    let document = Uri::from_file_path(root.path().join("db1/a.sql")).unwrap();
+    assert_eq!(
+        open_and_check(&mut server, &mut receiver, document.clone()).await?,
+        WARNING
+    );
+
+    // Each file is written, or deleted, and then the document saved: an extended file, a new
+    // nested one, the nested one deleted again, a broken root file, which changes nothing, and
+    // the root file fixed.
+    for (path, content, expected) in [
+        (&extended, Some(DISABLED), Some(&[][..])),
+        (&nested, Some(error_rule), Some(ERROR)),
+        (&nested, None, Some(&[][..])),
+        (&config, Some("{ this is not json"), None),
+        (&config, Some("{}"), Some(WARNING)),
+    ] {
+        match content {
+            Some(content) => std::fs::write(path, content)?,
+            None => std::fs::remove_file(path)?,
+        }
+        server
+            .notify("textDocument/didSave", saved(&document))
+            .await?;
+        match expected {
+            Some(expected) => wait_for_severities(&mut receiver, &document, expected).await?,
+            None => {
+                server.wait_until_idle(NOTIFICATION_TIMEOUT).await?;
+                drain_notifications(&mut receiver);
+            }
+        }
+    }
+
+    // The configuration file is saved in the editor, which sends only that.
+    std::fs::write(&config, DISABLED)?;
+    server
+        .notify(
+            "textDocument/didSave",
+            saved(&Uri::from_file_path(&config).unwrap()),
+        )
+        .await?;
+    wait_for_severities(&mut receiver, &document, &[]).await?;
+
+    // Another document is opened.
+    std::fs::write(&config, "{}")?;
+    let other = Uri::from_file_path(root.path().join("b.sql")).unwrap();
+    server
+        .open_named_document("select 1;", other, "sql")
+        .await?;
+    wait_for_severities(&mut receiver, &document, WARNING).await?;
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// Nothing is reloaded if the client watches files, or if no configuration file changed.
+#[tokio::test]
+async fn saves_reload_nothing_with_file_watching_or_without_a_change() -> Result<()> {
+    for watches in [true, false] {
+        let root = tempfile::tempdir()?;
+        let config = root.path().join(ConfigName::pgls_jsonc());
+        std::fs::write(&config, "{}")?;
+        let nested = root.path().join("db1").join(ConfigName::pgls_jsonc());
+        std::fs::create_dir_all(root.path().join("db1"))?;
+        std::fs::write(&nested, "{}")?;
+        let (mut server, mut receiver, reader) = server_of_client(root.path(), watches).await?;
+        let document = Uri::from_file_path(root.path().join("db1/a.sql")).unwrap();
+        open_and_check(&mut server, &mut receiver, document.clone()).await?;
+        let before = server.wait_until_idle(NOTIFICATION_TIMEOUT).await?;
+
+        if watches {
+            std::fs::write(&config, r#"{ "linter": { "enabled": false } }"#)?;
+        }
+        server
+            .notify("textDocument/didSave", saved(&document))
+            .await?;
+        let after = server.wait_until_idle(NOTIFICATION_TIMEOUT).await?;
+        assert_eq!(
+            after.diagnostics_published, before.diagnostics_published,
+            "watches files: {watches}"
+        );
+
+        server.shutdown().await?;
+        reader.abort();
+    }
     Ok(())
 }
 
@@ -5652,6 +5968,101 @@ async fn a_section_removed_from_the_configuration_goes_back_to_its_defaults() ->
     )
     .await
     .context("the removed `linter` section still applies after the reload")?;
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// A document that is opened or edited while the configuration ignores its file is checked with
+/// its current text once the configuration stops ignoring it.
+#[tokio::test]
+async fn documents_edited_while_ignored_are_checked_with_their_current_text() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let config = root.path().join(ConfigName::pgls_jsonc());
+    std::fs::write(&config, r#"{ "files": { "ignore": ["b.sql"] } }"#)?;
+
+    let factory = ServerFactory::default();
+    let (service, client) = factory
+        .create_with_fs(
+            None,
+            DynRef::Owned(Box::new(OsFileSystem::new(root.path().to_path_buf()))),
+        )
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+
+    server
+        .initialize_with_root(Uri::from_file_path(root.path()).unwrap())
+        .await?;
+    server.initialized().await?;
+
+    let configuration_changed = || DidChangeWatchedFilesParams {
+        changes: vec![FileEvent {
+            uri: Uri::from_file_path(&config).unwrap(),
+            typ: FileChangeType::CHANGED,
+        }],
+    };
+    let [a, b] =
+        ["a.sql", "b.sql"].map(|file| Uri::from_file_path(root.path().join(file)).unwrap());
+    let warning = [lsp::DiagnosticSeverity::WARNING];
+    assert_eq!(
+        open_and_check(&mut server, &mut receiver, a.clone()).await?,
+        warning
+    );
+    // Opened while it is ignored.
+    assert_eq!(
+        open_and_check(&mut server, &mut receiver, b.clone()).await?,
+        []
+    );
+
+    std::fs::write(&config, r#"{ "files": { "ignore": ["a.sql", "b.sql"] } }"#)?;
+    server
+        .notify("workspace/didChangeWatchedFiles", configuration_changed())
+        .await?;
+    wait_for_severities(&mut receiver, &a, &[]).await?;
+
+    // Edited while they are ignored: a line before the statement.
+    for uri in [&a, &b] {
+        let line = TextDocumentContentChangeEvent {
+            range: Some(Range::default()),
+            range_length: None,
+            text: "select 1;\n".to_string(),
+        };
+        server
+            .change_named_document(uri.clone(), 1, vec![line])
+            .await?;
+        assert!(
+            wait_for_diagnostics_of(&mut receiver, uri)
+                .await?
+                .is_empty()
+        );
+    }
+
+    std::fs::write(&config, "{}")?;
+    server
+        .notify("workspace/didChangeWatchedFiles", configuration_changed())
+        .await?;
+    // The documents publish in any order.
+    let mut lines = std::collections::HashMap::new();
+    while lines.len() < 2 {
+        let published = tokio::time::timeout(Duration::from_secs(5), receiver.next())
+            .await
+            .with_context(|| format!("only the diagnostics of {lines:?} came"))?;
+        let Some(ServerNotification::PublishDiagnostics(params)) = published else {
+            continue;
+        };
+        let line = params.diagnostics.iter().find_map(|diagnostic| {
+            (!ban_drop_column_severities(std::slice::from_ref(diagnostic)).is_empty())
+                .then_some(diagnostic.range.start.line)
+        });
+        if let Some(line) = line {
+            lines.insert(params.uri, line);
+        }
+    }
+    assert_eq!(lines, [(a, 1), (b, 1)].into());
 
     server.shutdown().await?;
     reader.abort();
