@@ -5,14 +5,14 @@ use std::collections::BTreeMap;
 use crate::renderer::RenderConfig;
 
 /// Whether indentation is written with spaces or tabs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndentStyle {
     Spaces,
     Tabs,
 }
 
 /// The case of keywords, constants or type names.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum KeywordCase {
     Upper,
     #[default]
@@ -72,7 +72,7 @@ pub enum LogicalOperatorPlacement {
 }
 
 /// Configuration for the SQL formatter.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormatConfig {
     /// Maximum line width before breaking. Default: 100.
     pub line_width: usize,

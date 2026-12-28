@@ -1,7 +1,8 @@
 //! Everything that is cached for a document.
 //!
-//! - Per statement text: the parse results and the tree-sitter trees. An edit only drops what
-//!   was cached for the statements it removed, see [`DocumentCache::remove_statements`].
+//! - Per statement text: the parse results, the tree-sitter trees, and whether the statement is
+//!   known to be formatted, see [`FormattedStatements`]. An edit only drops what was cached for
+//!   the statements it removed, see [`DocumentCache::remove_statements`].
 //! - Per generation of the content: the walk input of all statements, which the analysis and the
 //!   editor features share, see [`DocumentCache::walk_input`].
 //! - Per [`CacheKey`]: what also depends on the settings and the database, like the analysis of
@@ -24,16 +25,21 @@ use pgls_query_ext::plpgsql_body::PlpgsqlBody;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{StatementId, analysis::DocumentAnalysis, document::DocumentWalkInput};
+use super::{
+    StatementId, analysis::DocumentAnalysis, document::DocumentWalkInput, formatting::FormatStyle,
+};
 use crate::workspace::ProjectKey;
 
 mod budget;
+mod formatted;
 mod lint;
 mod parse;
 mod tree;
 mod walk;
 
 pub(crate) use budget::CacheBudget;
+pub(crate) use formatted::FormattedStatements;
+use formatted::FormattedStore;
 pub(crate) use lint::{LintCache, LintContext, LintResumption};
 pub(crate) use parse::{Embedded, ParameterScan, ParseResult};
 use parse::{ParseEntries, PgQueryStore};
@@ -206,6 +212,7 @@ pub(crate) struct DocumentCache {
     generation: AtomicU64,
     parses: PgQueryStore,
     trees: TreeSitterStore,
+    formatted: FormattedStore,
     keyed: Mutex<KeyedCaches>,
     /// The walk input of the content of a generation, see [`Self::walk_input`]. Only that of the
     /// current generation is kept.
@@ -239,6 +246,7 @@ impl DocumentCache {
             generation: AtomicU64::new(generation),
             parses: PgQueryStore::new(),
             trees: TreeSitterStore::new(),
+            formatted: FormattedStore::default(),
             keyed: Mutex::default(),
             walk_input: Mutex::default(),
             building_walk_input: Mutex::default(),
@@ -334,6 +342,7 @@ impl DocumentCache {
     /// Takes everything that is cached out, for the caller to drop, see
     /// [`StaleEntries::drop_in_background`]. It is recomputed when it is needed again.
     pub(crate) fn clear(&self) -> StaleEntries {
+        self.formatted.clear();
         let keyed = std::mem::take(&mut *self.keyed.lock());
         StaleEntries {
             analysis: keyed.analysis,
@@ -524,6 +533,23 @@ impl DocumentCache {
         self.trees.get_or_cache_tree(id, || false)
     }
 
+    /// The top-level statements that are known to be formatted in `style`, to add to with
+    /// [`Self::add_formatted`].
+    pub(crate) fn formatted(&self, style: FormatStyle) -> Arc<FormattedStatements> {
+        self.formatted.in_style(style)
+    }
+
+    /// Adds the statement `id` of the content of `generation` to `formatted`.
+    pub(crate) fn add_formatted(
+        &self,
+        formatted: &FormattedStatements,
+        id: &StatementId,
+        generation: u64,
+    ) {
+        debug_assert!(id.is_root());
+        formatted.insert(id, || self.is_current(generation));
+    }
+
     /// Drops what is cached for the top-level statements with the texts `removed`, and for the
     /// statements of their function bodies. Called after [`Self::content_changed`], with the
     /// statements that the change removed from the document.
@@ -534,9 +560,11 @@ impl DocumentCache {
                 self.trees.remove(&embedded);
             }
             self.trees.remove(&statement);
+            self.formatted.remove(&statement);
         }
         self.parses.shrink();
         self.trees.shrink();
+        self.formatted.shrink();
     }
 }
 
