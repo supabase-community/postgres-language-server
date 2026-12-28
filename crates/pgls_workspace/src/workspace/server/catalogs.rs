@@ -551,14 +551,6 @@ impl Catalogs {
         !std::mem::replace(&mut schema.look_wanted, true) || has_retried
     }
 
-    /// Whether `catalog` is the one that is loaded for `key`.
-    #[cfg(feature = "db")]
-    fn is_loaded(&self, key: &ConnectionKey, catalog: &Arc<Snapshot>) -> bool {
-        self.connections.get(key).is_some_and(|connection| {
-            matches!(&connection.catalog, Catalog::Loaded { catalog: loaded, .. } if Arc::ptr_eq(&loaded.snapshot, catalog))
-        })
-    }
-
     /// When the next look at the database of `key` starts, `now` if at once. Not while its connection is
     /// backed off. `None` if no client asked for one, one is in flight, or there is nothing to compare
     /// with.
@@ -602,7 +594,6 @@ impl Catalogs {
         looked: Looked,
         took: Duration,
     ) {
-        let is_loaded = self.is_loaded(key, catalog);
         let Some(schema) = self.schemas.get_mut(key) else {
             return;
         };
@@ -627,19 +618,17 @@ impl Catalogs {
                 return;
             }
         };
-        if !is_loaded {
-            return;
-        }
-        if replacement.is_some() {
-            schema.change(&mut self.next_version);
-            schema.failed = false;
-        }
         if let Some(connection) = self.connections.get_mut(key)
-            && let Catalog::Loaded { catalog, .. } = &mut connection.catalog
+            && let Catalog::Loaded {
+                catalog: loaded, ..
+            } = &mut connection.catalog
+            && Arc::ptr_eq(&loaded.snapshot, catalog)
         {
-            catalog.mark = mark;
+            loaded.mark = mark;
             if let Some(replacement) = replacement {
-                catalog.snapshot = replacement;
+                loaded.snapshot = replacement;
+                schema.change(&mut self.next_version);
+                schema.failed = false;
             }
         }
     }

@@ -9,7 +9,6 @@ use pgls_catalog::{CatalogMark, Snapshot};
 use super::{
     Acquisition, ConnectionKey, WorkspaceServer,
     catalogs::{CatalogStatus, Looked},
-    state::Event,
     unavailable_message,
 };
 use crate::workspace::maintenance::{
@@ -84,8 +83,8 @@ impl WorkspaceServer {
     }
 
     /// Looks whether the schema of the database of `settings` changed since `catalog` was loaded, from
-    /// the state `mark`, and loads it again if so. Meanwhile requests get `catalog`. A look that fails
-    /// says nothing to them: they don't lose the catalog by it.
+    /// the state `mark`, and loads it again if so. Meanwhile requests get `catalog`. They
+    /// don't lose it by a look that fails.
     fn look(
         &self,
         settings: &DatabaseSettings,
@@ -94,64 +93,47 @@ impl WorkspaceServer {
         mark: &CatalogMark,
     ) {
         let started = self.now();
-        let looked = self.look_at_database(settings, key, catalog, mark);
-        let looked = looked.unwrap_or_else(|error| {
-            tracing::debug!("Couldn't look whether the database schema changed: {error}");
-            Looked::Failed
+        let looked = self.with_connection(settings, started, || {
+            let looked = self.database.pools(settings).and_then(|pools| match pools {
+                Some(pools) => self.database.look(&pools, catalog, mark),
+                None => Err(WorkspaceError::runtime("The database can't be used.")),
+            });
+            #[cfg(feature = "testing")]
+            let looked = match &self.database.simulated {
+                Some(simulated) => simulated.look(settings, catalog, mark),
+                None => looked,
+            };
+            Some(looked.map_err(Self::look_error))
         });
+        let looked = match looked {
+            Some(Ok(looked)) => looked,
+            Some(Err(error)) => {
+                tracing::debug!("Couldn't look whether the database schema changed: {error}");
+                Looked::Failed
+            }
+            // The connection is backed off.
+            None => Looked::Failed,
+        };
         let now = self.now();
         let took = now.saturating_sub(started);
         let mut state = self.state.lock();
         (state.catalogs_mut()).end_look(now, key, catalog, looked, took);
     }
 
-    fn look_at_database(
-        &self,
-        settings: &DatabaseSettings,
-        key: &ConnectionKey,
-        catalog: &Snapshot,
-        mark: &CatalogMark,
-    ) -> Result<Looked, WorkspaceError> {
-        let now = self.now();
-        let mut state = self.lock_state(now);
-        // Keeps the pools, unless the connection failed recently.
-        let connect = Event::Connect {
-            key: key.clone(),
-            catalog: false,
-        };
-        self.step(&mut state, now, connect);
-        if let CatalogStatus::Unavailable(error) = state.catalog(key, now) {
-            return Err(WorkspaceError::DatabaseConnectionError(error));
-        }
-        drop(state);
-        let looked = self.database.pools(settings).and_then(|pools| match pools {
-            Some(pools) => self.database.look(&pools, catalog, mark),
-            None => Err(WorkspaceError::runtime("The database can't be used.")),
-        });
-        #[cfg(feature = "testing")]
-        let looked = match &self.database.simulated {
-            Some(simulated) => simulated.look(settings, catalog, mark),
-            None => looked,
-        };
-        // Like every operation, so that nothing logs in again soon with a password that the server
-        // rejected, and the pools are dropped if no settings use them any more. Another failure says
-        // nothing about the connection: a look also times out behind the lock of a migration.
-        let result = match &looked {
-            Ok(_) => Ok(()),
-            Err(WorkspaceError::DatabaseConnectionError(error)) if error.is_rejected_login() => {
-                Err(error.clone())
+    /// What the `error` of a look says about the connection: only a rejected login holds back the
+    /// requests. A look also times out behind the lock of a migration, on a database that works.
+    fn look_error(error: WorkspaceError) -> WorkspaceError {
+        match error {
+            WorkspaceError::DatabaseConnectionError(error) if error.is_rejected_login() => {
+                WorkspaceError::DatabaseConnectionError(error)
             }
-            Err(error) => Err(DatabaseConnectionError {
+            error => WorkspaceError::DatabaseConnectionError(DatabaseConnectionError {
                 message: error.to_string(),
                 code: None,
                 connection_failure: false,
                 refused: false,
             }),
-        };
-        let key = key.clone();
-        let returned = Event::ConnectionResult { key, result };
-        self.step(&mut self.state.lock(), self.now(), returned);
-        looked
+        }
     }
 
     /// The version of the schema of the database of `settings` now, if they use one.
@@ -310,6 +292,7 @@ mod tests {
         backoff::REJECTED_LOGIN_RETRY,
         catalogs::RETRIES_MAX,
         simulated::{Fault, Io, Recording, SimulatedDatabase},
+        state::Event,
     };
     use super::*;
     use crate::features::diagnostics::PullFileDiagnosticsParams;
