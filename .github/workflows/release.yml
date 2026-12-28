@@ -2,6 +2,14 @@ name: Release Binary
 
 on:
   workflow_dispatch:
+  # A change to this file builds and tests everything a release does, without publishing it.
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: write
@@ -18,7 +26,8 @@ jobs:
   # windows does not run git cliff so we need to do it here
   extract_version:
     name: Extract Version
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.set_version.outputs.version }}
 
@@ -45,6 +54,7 @@ jobs:
       # Homebrew's formula links Homebrew's own libpg_query, which packages releases only. A pin
       # to an untagged commit would not build there, or would decode its parse trees wrongly.
       - name: Check that libpg_query is pinned to a release
+        if: github.event_name != 'pull_request'
         run: |
           pin="$(git rev-parse HEAD:crates/pgls_query/vendor/libpg_query)"
           tags="$(git ls-remote --tags https://github.com/pganalyze/libpg_query)"
@@ -59,7 +69,8 @@ jobs:
   wasm:
     name: Build & Test WASM
     needs: extract_version
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 30
     env:
       # Inline the version, like in the CLI binary: `pgls_version()` and the language server's
       # `serverInfo` report it, and the tests check it.
@@ -69,11 +80,8 @@ jobs:
         with:
           submodules: true
 
-      - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
-
-      - name: Setup Magic Nix Cache
-        uses: DeterminateSystems/magic-nix-cache-action@main
+      - name: Setup Nix
+        uses: ./.github/actions/setup-nix
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -107,25 +115,65 @@ jobs:
             packages/@postgres-language-server/wasm/wasm/pgls.wasm
           if-no-files-found: error
 
-  build_and_test:
-    name: Build & Test for ${{ matrix.config.target }}
+  # The tests build for the host, whatever the target, so they run once per kind of host, next to the builds.
+  test:
+    name: Test on ${{ matrix.os }}
+    strategy:
+      # A failure on one host doesn't cancel the others, so it shows where it fails.
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, runner: blacksmith-8vcpu-ubuntu-2204 }
+          - { os: ubuntu-24.04-arm, runner: blacksmith-16vcpu-ubuntu-2404-arm }
+          - { os: macos-15, runner: blacksmith-6vcpu-macos-15 }
+          - { os: windows-2025, runner: blacksmith-16vcpu-windows-2025 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Setup tree-sitter
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
+
+      - name: Setup Postgres
+        uses: ./.github/actions/setup-postgres
+
+      - name: 🧪 Run Tests
+        run: cargo test --release
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+
+  build:
+    name: Build for ${{ matrix.config.target }}
     needs: extract_version
     strategy:
       matrix:
         config:
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-22.04, target: aarch64-unknown-linux-gnu }
-          - { os: macos-15, target: x86_64-apple-darwin }
-          - { os: macos-15, target: aarch64-apple-darwin }
-          - { os: windows-2022, target: x86_64-pc-windows-msvc }
-          - { os: windows-2022, target: aarch64-pc-windows-msvc }
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-musl }
+          # Ubuntu 22.04, because a binary needs at least the glibc of the machine that built it.
+          - { os: blacksmith-8vcpu-ubuntu-2204, target: x86_64-unknown-linux-gnu }
+          - { os: blacksmith-8vcpu-ubuntu-2204, target: aarch64-unknown-linux-gnu }
+          - { os: blacksmith-6vcpu-macos-15, target: x86_64-apple-darwin }
+          - { os: blacksmith-6vcpu-macos-15, target: aarch64-apple-darwin }
+          - { os: blacksmith-8vcpu-windows-2025, target: x86_64-pc-windows-msvc }
+          - { os: blacksmith-8vcpu-windows-2025, target: aarch64-pc-windows-msvc }
+          - { os: blacksmith-8vcpu-ubuntu-2204, target: x86_64-unknown-linux-musl }
           # Built natively: there's no aarch64 musl cross compiler in Ubuntu's archive. It uses the
           # system allocator instead of jemalloc (see `pgls_cli`'s `main.rs`), so the page size
           # note above doesn't apply.
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: blacksmith-8vcpu-ubuntu-2404-arm, target: aarch64-unknown-linux-musl }
 
     runs-on: ${{ matrix.config.os }}
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v4
@@ -135,9 +183,12 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           target: ${{ matrix.config.target }}
+          cache: false
 
-      - uses: Swatinem/rust-cache@v2
-        id: rust-cache
+      # The tests of the same machine keep a cache of their own: they share no artifacts with the build.
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: ${{ matrix.config.target }}
 
       # The Aarch64 Linux is a special snowflake, we need to install its toolchain
       - name: Install arm64 toolchain
@@ -152,24 +203,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y musl-tools
 
-      - uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/bin/tree-sitter
-            target/**/build/pgls_treesitter_grammar-*/out/generated
-          key: ${{ runner.os }}-${{ runner.arch }}-tree-sitter-${{ hashFiles('.tree-sitter-cli-version', 'crates/pgls_treesitter_grammar/grammar.js', 'crates/pgls_treesitter_grammar/tree-sitter.json', 'rust-toolchain.toml', 'Cargo.lock') }}
-
       - name: Setup tree-sitter
-        run: command -v tree-sitter || cargo install tree-sitter-cli --version "$(cat .tree-sitter-cli-version)" --locked
-        shell: bash
-
-      - name: Setup Postgres
-        uses: ./.github/actions/setup-postgres
-
-      - name: 🧪 Run Tests
-        run: cargo test --release
-        env:
-          DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
 
       - name: 🛠️ Run Build
         run: cargo build -p pgls_cli --release --target ${{ matrix.config.target }}
@@ -181,13 +218,13 @@ jobs:
 
       # windows is a special snowflake too, it saves binaries as .exe
       - name: 👦 Name the Binary
-        if: matrix.config.os == 'windows-2022'
+        if: runner.os == 'Windows'
         run: |
           mkdir dist
           cp target/${{ matrix.config.target }}/release/postgres-language-server.exe ./dist/postgres-language-server_${{ matrix.config.target }}.exe
 
       - name: 👦 Name the Binary
-        if: matrix.config.os != 'windows-2022'
+        if: runner.os != 'Windows'
         run: |
           mkdir dist
           cp target/${{ matrix.config.target }}/release/postgres-language-server ./dist/postgres-language-server_${{ matrix.config.target }}
@@ -214,8 +251,10 @@ jobs:
       version: ${{ needs.extract_version.outputs.version }}
 
   create_changelog_and_release:
-    runs-on: ubuntu-latest
-    needs: [extract_version, build_and_test, wasm, source_tarball]
+    if: github.event_name != 'pull_request'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 15
+    needs: [extract_version, test, build, wasm, source_tarball]
     steps:
       - name: Checkout Repo
         uses: actions/checkout@v4
@@ -294,7 +333,8 @@ jobs:
   # PR that sets it.
   stamp_rule_versions:
     name: Stamp Rule Versions
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
     needs: [extract_version, create_changelog_and_release]
     permissions:
       contents: write
