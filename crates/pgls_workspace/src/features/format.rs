@@ -20,7 +20,10 @@ pub struct PullFileFormattingParams {
 pub struct StatementFormatResult {
     pub original: String,
     pub formatted: String,
+    /// Where `original` is in the file.
     pub range: TextRange,
+    /// Where `formatted` is in the formatted file.
+    pub formatted_range: TextRange,
 }
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
