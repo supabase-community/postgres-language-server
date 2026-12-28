@@ -92,7 +92,11 @@ fn path(schemas: &[&str]) -> Vec<String> {
 }
 
 fn catalog_after(sql: &str, search_path: &[String]) -> Catalog {
-    let mut catalog = Catalog::from_base(base());
+    catalog_of(base(), sql, search_path)
+}
+
+fn catalog_of(base: Arc<CatalogBase>, sql: &str, search_path: &[String]) -> Catalog {
+    let mut catalog = Catalog::from_base(base);
     let parsed = pgls_query::parse(sql).expect("valid sql");
     for stmt in parsed.stmts() {
         catalog.apply(stmt, search_path, None);
@@ -892,6 +896,75 @@ fn dropping_one_of_several_overloads() {
         catalog.functions(None, "twice", &search_path),
         Lookup::Unknown
     );
+}
+
+#[cfg(feature = "db")]
+#[pgls_test_utils::db_test]
+async fn dropping_a_signature_that_does_not_exist(test_db: sqlx::PgPool) {
+    sqlx::raw_sql("create function hail(text, text) returns text language sql as 'select $1';")
+        .execute(&test_db)
+        .await
+        .unwrap();
+    let base = Arc::new(CatalogBase::new(Arc::new(
+        Snapshot::load(&test_db).await.unwrap(),
+    )));
+    let search_path = path(&["public"]);
+    let after = |sql: &str, name: &str| {
+        catalog_of(base.clone(), sql, &search_path).functions(None, name, &search_path)
+    };
+
+    // Postgres skips or rejects these, so the function stays.
+    for sql in [
+        "drop function if exists hail(int);",
+        "drop function if exists hail(text, int);",
+        "drop function hail();",
+        "alter function hail(int) rename to greeting;",
+    ] {
+        assert!(after(sql, "hail").found().is_some(), "{sql}");
+        assert_eq!(after(sql, "greeting"), Lookup::Missing, "{sql}");
+    }
+    for sql in [
+        "drop function if exists hail(text, text);",
+        "drop function hail;",
+        "alter function hail(text, text) rename to greeting;",
+    ] {
+        assert_eq!(after(sql, "hail"), Lookup::Missing, "{sql}");
+    }
+}
+
+/// The snapshot has no foreign tables, so the catalog doesn't know whether they exist.
+#[cfg(feature = "db")]
+#[pgls_test_utils::db_test]
+async fn renaming_a_foreign_table_of_the_database(test_db: sqlx::PgPool) {
+    sqlx::raw_sql(
+        "create schema app;
+         create foreign data wrapper nothing;
+         create server nowhere foreign data wrapper nothing;
+         create foreign table ft (id int) server nowhere;",
+    )
+    .execute(&test_db)
+    .await
+    .unwrap();
+    let base = Arc::new(CatalogBase::new(Arc::new(
+        Snapshot::load(&test_db).await.unwrap(),
+    )));
+    let search_path = path(&["public"]);
+    let after = |sql: &str, schema: Option<&str>, name: &str| {
+        catalog_of(base.clone(), sql, &search_path).relation(schema, name, &search_path)
+    };
+
+    assert_eq!(after("", None, "ft"), Lookup::Unknown);
+    for sql in [
+        "alter foreign table ft rename to ft2;",
+        "alter table public.ft rename to ft2;",
+    ] {
+        assert_eq!(after(sql, None, "ft2"), Lookup::Unknown, "{sql}");
+    }
+    let moved = "alter foreign table ft set schema app;";
+    assert_eq!(after(moved, Some("app"), "ft"), Lookup::Unknown);
+    // A relation that doesn't exist isn't renamed.
+    let missing = "alter foreign table nope rename to ft2;";
+    assert_eq!(after(missing, None, "ft2"), Lookup::Missing);
 }
 
 #[test]
