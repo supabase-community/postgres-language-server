@@ -94,6 +94,8 @@ mod document_cache;
 mod explore;
 mod formatting;
 #[cfg(feature = "db")]
+mod maintenance;
+#[cfg(feature = "db")]
 mod pgpass;
 #[cfg(feature = "db")]
 mod refusal;
@@ -144,6 +146,10 @@ pub struct WorkspaceServer {
     /// Notified whenever a catalog load returned, for the requests that wait for it.
     #[cfg(feature = "db")]
     catalog_loaded: Condvar,
+
+    /// Woken whenever the state of a database may have changed.
+    #[cfg(feature = "db")]
+    clients: maintenance::Clients,
 
     /// The indexed database snapshots that catalogs start from, the most recently used last, see
     /// [`WorkspaceServer::catalog_base`].
@@ -257,6 +263,7 @@ impl WorkspaceServer {
         Self {
             state: Mutex::new(WorkspaceState::with_backoff(backoff)),
             catalog_loaded: Condvar::new(),
+            clients: Default::default(),
             catalog_bases: Mutex::default(),
             document_caches: CacheBudget::new(DOCUMENT_CACHE_ENTRIES_MAX),
             database: Database::default(),
@@ -504,8 +511,25 @@ impl WorkspaceServer {
     /// [`CATALOG_WAIT_CONNECTION_TIMEOUTS_MAX`] connection timeouts, or until they are cancelled.
     /// A load that a schema change overtook is no answer: the request loads the catalog again, at
     /// most [`CATALOG_LOADS_MAX`] times.
+    ///
+    /// A request that has to do without the catalog is remembered: once the catalog is there, the
+    /// schema has a new version, and the clients ask again.
     #[cfg(feature = "db")]
     fn acquire_catalog(&self, settings: &DatabaseSettings, now: Duration) -> Acquisition {
+        let acquired = self.load_or_wait(settings, now);
+        let is_missed = !matches!(acquired, Acquisition::Ready(_) | Acquisition::Disabled);
+        // Nobody reads the answer of a cancelled request.
+        if is_missed && !crate::cancellation::is_cancelled() {
+            let key = ConnectionKey::from(settings);
+            self.state.lock().catalogs_mut().missed(&key);
+            self.clients.wake();
+        }
+        acquired
+    }
+
+    /// See [`Self::acquire_catalog`].
+    #[cfg(feature = "db")]
+    fn load_or_wait(&self, settings: &DatabaseSettings, now: Duration) -> Acquisition {
         if !settings.enable_connection {
             tracing::info!("Database connection disabled.");
             return Acquisition::Disabled;
@@ -633,6 +657,7 @@ impl WorkspaceServer {
         }
         drop(state);
         self.catalog_loaded.notify_all();
+        self.clients.wake();
         match loaded {
             Some(Ok(_)) if is_overtaken => None,
             Some(Ok(catalog)) => Some(Acquisition::Ready(catalog)),
@@ -997,6 +1022,14 @@ impl Workspace for WorkspaceServer {
         None
     }
 
+    #[cfg(feature = "db")]
+    fn maintenance(
+        self: Arc<Self>,
+        on_change: super::maintenance::OnChange,
+    ) -> Option<Box<dyn super::maintenance::Driver>> {
+        Some(self.connect_client(on_change))
+    }
+
     fn get_file_content(&self, params: GetFileContentParams) -> Result<String, WorkspaceError> {
         let snapshot = self.state.lock().snapshot(&params.path);
         let document = snapshot.document(params.generation)?;
@@ -1266,6 +1299,7 @@ impl Workspace for WorkspaceServer {
                 now,
                 Event::SchemaMayHaveChanged { key },
             );
+            self.clients.wake();
         }
         if let Some(position) = result
             .error
@@ -1317,6 +1351,8 @@ impl Workspace for WorkspaceServer {
                 scope: params.scope,
             },
         );
+        #[cfg(feature = "db")]
+        self.clients.wake();
         Ok(())
     }
 
@@ -1336,6 +1372,12 @@ impl Workspace for WorkspaceServer {
                 return Ok(PullDiagnosticsResult::default());
             }
         };
+
+        // Before the catalog is read, so that a change during the pull makes the result outdated.
+        #[cfg(feature = "db")]
+        let schema = self.schema_version(&settings.db);
+        #[cfg(not(feature = "db"))]
+        let schema = None;
 
         let doc: &Document = snapshot.document(None)?;
 
@@ -1453,6 +1495,7 @@ impl Workspace for WorkspaceServer {
         Ok(PullDiagnosticsResult {
             version: Some(doc.version()),
             without_database: settings.db.enable_connection && !analysis.with_database(),
+            schema,
             ..PullDiagnosticsResult::limited(diagnostics, params.max_diagnostics)
         })
     }

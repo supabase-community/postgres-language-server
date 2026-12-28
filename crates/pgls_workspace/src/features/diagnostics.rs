@@ -32,6 +32,9 @@ pub struct PullDiagnosticsResult {
     /// reached: the diagnostics lack those that need its catalog.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub without_database: bool,
+    /// The version of the schema when the pull began, if its settings use a database.
+    #[serde(skip)]
+    pub schema: Option<crate::workspace::maintenance::SchemaVersion>,
 }
 
 impl PullDiagnosticsResult {
@@ -62,6 +65,7 @@ impl PullDiagnosticsResult {
             version: None,
             stopped: false,
             without_database: false,
+            schema: None,
         }
     }
 }

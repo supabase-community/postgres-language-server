@@ -29,8 +29,8 @@ pub(crate) fn server_capabilities(capabilities: &ClientCapabilities) -> ServerCa
                 change: Some(TextDocumentSyncKind::INCREMENTAL),
                 will_save: None,
                 will_save_wait_until: None,
-                // The diagnostics are of the text that the changes send. A save probes the
-                // database of a document checked without it, see `Event::DidSave`.
+                // The diagnostics are of the text that the changes send. A save lets
+                // a database that was missing be tried again, see `Event::DidSave`.
                 save: Some(TextDocumentSyncSaveOptions::SaveOptions(SaveOptions {
                     include_text: Some(false),
                 })),

@@ -4545,6 +4545,84 @@ async fn test_diagnostics_are_checked_again_when_the_database_becomes_reachable(
     Ok(())
 }
 
+/// A database that comes back is noticed although the user does nothing: the workspace tries it again
+/// after its backoff, and the documents that were checked without it are checked again.
+#[pgls_test_utils::db_test]
+async fn a_database_that_comes_back_is_noticed_without_an_edit(test_db: PgPool) -> Result<()> {
+    let factory = ServerFactory::default().with_workspace(Arc::new(WorkspaceServer::with_backoff(
+        BackoffDurations {
+            initial: Duration::from_secs(1),
+            max: Duration::from_secs(1),
+        },
+    )));
+    let mut fs = MemoryFileSystem::default();
+
+    test_db
+        .execute("create table public.users (id int, name text);")
+        .await
+        .expect("Failed to setup test database");
+
+    let proxy = DatabaseProxy::start(&test_db)?;
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            host: Some("127.0.0.1".to_string()),
+            port: Some(proxy.port),
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    fs.insert(
+        Server::uri("postgres-language-server.jsonc")
+            .to_file_path()
+            .unwrap()
+            .into_owned(),
+        serde_json::to_string_pretty(&conf).unwrap(),
+    );
+
+    let (service, client) = factory
+        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+
+    server.initialize().await?;
+    server.initialized().await?;
+    server.load_configuration().await?;
+
+    let users = Server::uri("users.sql");
+    server
+        .open_named_document("select unknown from public.users;\n", users.clone(), "sql")
+        .await?;
+    let mut next = async || -> Result<lsp::PublishDiagnosticsParams> {
+        let published = tokio::time::timeout(
+            Duration::from_secs(30),
+            receive_diagnostics(&mut receiver, 1),
+        );
+        let mut published = published.await.context("no diagnostics")??;
+        published.pop().context("no diagnostics")
+    };
+    let published = next().await?;
+    assert_eq!(published.uri, users);
+    assert!(!published.diagnostics.iter().any(is_database_backed));
+
+    proxy.forward();
+    while !next().await?.diagnostics.iter().any(is_database_backed) {}
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
 /// A document of another scheme with the path of an open file, like the `git:` side of a diff in
 /// VS Code, has a workspace document of its own. Closing it used to close the document of the
 /// file, and the next edit of the file was never analysed.

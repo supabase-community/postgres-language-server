@@ -27,6 +27,13 @@ const CATALOG_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 #[cfg(feature = "db")]
 pub(super) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+/// How often in a row a schema that a request had to do without is loaded again without another
+/// request that needs it. The backoffs start at 5 seconds and double up to a minute, so the retries of
+/// a database that is down cover about five minutes. After a rejected login the workspace waits 10
+/// minutes each time. A database that stays down longer is tried again on the next request.
+#[cfg(feature = "db")]
+pub(super) const RETRIES_MAX: u32 = 8;
+
 /// The catalogs of the database connections and their health, part of the core, see
 /// [`super::state::WorkspaceState::step`]. Plain data: the shell loads the catalogs and holds the
 /// pools, and steps what it learns back in.
@@ -36,6 +43,15 @@ pub(super) struct Catalogs {
     /// The connections that a request used and that some settings use, by database.
     #[cfg(feature = "db")]
     connections: HashMap<ConnectionKey, Connection>,
+
+    /// What the clients know of the schemas of the connections that some settings use. Kept while the
+    /// connection is idle, so that they notice a change then too.
+    #[cfg(feature = "db")]
+    schemas: HashMap<ConnectionKey, Schema>,
+
+    /// The version of the next change of a schema, unique across all of them.
+    #[cfg(feature = "db")]
+    next_version: u64,
 
     /// How long a connection or a catalog that failed isn't tried again.
     #[cfg(feature = "db")]
@@ -54,6 +70,24 @@ pub(super) struct Catalogs {
 #[cfg(feature = "db")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct LoadId(u64);
+
+/// See [`Catalogs::schemas`].
+#[cfg(feature = "db")]
+#[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
+struct Schema {
+    /// See [`crate::workspace::maintenance::SchemaVersion`].
+    version: u64,
+    /// Its first version.
+    first: u64,
+    /// Whether a request had to do without the catalog since it was last available. It is loaded
+    /// again, and then has a new version.
+    missed: bool,
+    /// The retries since the last request that missed it, at most [`RETRIES_MAX`].
+    retries: u32,
+    /// Whether a retry is in flight.
+    retrying: bool,
+}
 
 /// Why a catalog didn't load.
 #[cfg(feature = "db")]
@@ -145,6 +179,18 @@ impl Failure {
 }
 
 #[cfg(feature = "db")]
+impl Schema {
+    /// Makes every result with the schema so far outdated. Their requests ask again, so nothing is
+    /// missed any more.
+    fn change(&mut self, next_version: &mut u64) {
+        *next_version += 1;
+        self.version = *next_version;
+        self.missed = false;
+        self.retries = 0;
+    }
+}
+
+#[cfg(feature = "db")]
 impl Connection {
     /// Whether it holds nothing worth keeping.
     fn is_empty(&self) -> bool {
@@ -205,6 +251,10 @@ impl Catalogs {
         // others to clear.
         if scope == SnapshotScope::All || cfg!(not(feature = "db")) {
             self.json = None;
+        }
+        #[cfg(feature = "db")]
+        for schema in self.schemas.values_mut() {
+            schema.change(&mut self.next_version);
         }
         #[cfg(feature = "db")]
         for connection in self.connections.values_mut() {
@@ -309,6 +359,7 @@ impl Catalogs {
             return;
         };
 
+        let is_installed = !invalidated && result.is_ok();
         connection.catalog = match result {
             _ if invalidated => Catalog::Absent,
             Ok(catalog) => Catalog::Loaded {
@@ -332,6 +383,82 @@ impl Catalogs {
         };
         if connection.is_empty() {
             self.connections.remove(key);
+        }
+        if is_installed
+            && let Some(schema) = self.schemas.get_mut(key)
+            && schema.missed
+        {
+            schema.change(&mut self.next_version);
+        }
+    }
+
+    /// The version of the schema of `key`, which gets one if it has none.
+    #[cfg(feature = "db")]
+    pub(super) fn schema_version(&mut self, key: &ConnectionKey) -> u64 {
+        if let Some(schema) = self.schemas.get(key) {
+            return schema.version;
+        }
+        let mut schema = Schema::default();
+        schema.change(&mut self.next_version);
+        schema.first = schema.version;
+        let version = schema.version;
+        self.schemas.insert(key.clone(), schema);
+        version
+    }
+
+    /// Whether the schema of `key` still has its first version.
+    #[cfg(feature = "db")]
+    pub(super) fn is_first_version(&self, key: &ConnectionKey) -> bool {
+        self.schemas
+            .get(key)
+            .is_none_or(|schema| schema.version == schema.first)
+    }
+
+    /// A request answered without the catalog of `key`. If it was loaded since the request asked for
+    /// it, the answer is outdated already.
+    #[cfg(feature = "db")]
+    pub(super) fn missed(&mut self, key: &ConnectionKey) {
+        self.schema_version(key);
+        let is_loaded = self
+            .connections
+            .get(key)
+            .is_some_and(|connection| matches!(connection.catalog, Catalog::Loaded { .. }));
+        if let Some(schema) = self.schemas.get_mut(key) {
+            schema.missed = true;
+            schema.retries = 0;
+            if is_loaded {
+                schema.change(&mut self.next_version);
+            }
+        }
+    }
+
+    /// Lets the catalog of `key` be retried again if a request missed it.
+    #[cfg(feature = "db")]
+    pub(super) fn recheck(&mut self, key: &ConnectionKey) {
+        if let Some(schema) = self.schemas.get_mut(key) {
+            schema.retries = 0;
+        }
+    }
+
+    /// When the catalog of `key` is loaded again without a request that needs it, `now` if at once.
+    /// `None` if no request missed it, it loads, or its retries ended.
+    #[cfg(feature = "db")]
+    pub(super) fn next_retry(&self, key: &ConnectionKey, now: Duration) -> Option<Duration> {
+        let schema = self.schemas.get(key)?;
+        let is_loading = self
+            .connections
+            .get(key)
+            .is_some_and(|connection| matches!(connection.catalog, Catalog::Loading { .. }));
+        let is_due = schema.missed && !schema.retrying && schema.retries < RETRIES_MAX;
+        (is_due && !is_loading).then(|| self.retry_at(key, now).unwrap_or(now))
+    }
+
+    /// A retry of the catalog of `key` starts, or ends.
+    #[cfg(feature = "db")]
+    pub(super) fn set_retrying(&mut self, key: &ConnectionKey, retrying: bool) {
+        if let Some(schema) = self.schemas.get_mut(key) {
+            schema.retrying = retrying;
+            schema.retries = schema.retries.saturating_add(u32::from(retrying));
         }
     }
 
@@ -411,6 +538,11 @@ impl Catalogs {
     /// Cost: O(connections), a handful.
     #[cfg(feature = "db")]
     pub(super) fn schema_may_have_changed(&mut self, key: &ConnectionKey) {
+        for (other, schema) in &mut self.schemas {
+            if key.may_share_database(other) {
+                schema.change(&mut self.next_version);
+            }
+        }
         self.connections.retain(|other, connection| {
             if key.may_share_database(other) {
                 connection.invalidate();
@@ -479,6 +611,7 @@ impl Catalogs {
         is_used: impl Fn(&ConnectionKey) -> bool,
         effects: &mut Vec<Effect>,
     ) {
+        self.schemas.retain(|key, _| is_used(key));
         self.connections.retain(|key, connection| {
             if is_used(key) {
                 return true;

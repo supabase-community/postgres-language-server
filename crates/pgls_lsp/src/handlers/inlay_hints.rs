@@ -30,10 +30,8 @@ pub(crate) fn pull_inlay_hints(
         generation: doc.generation,
     }) {
         Ok(result) => Ok(Some(result)),
-        Err(WorkspaceError::DatabaseConnectionError(_)) => {
-            session.answered_without_database(&url);
-            Ok(None)
-        }
+        // The client is asked to request them again once the database is back.
+        Err(WorkspaceError::DatabaseConnectionError(_)) => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
