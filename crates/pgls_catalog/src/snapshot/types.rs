@@ -1,11 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-#[cfg(feature = "db")]
-use sqlx::PgConnection;
 
-#[cfg(feature = "db")]
-use super::SnapshotItem;
 use super::code::Code;
+#[cfg(feature = "db")]
+use super::{SnapshotItem, load::Rows};
 use crate::TypeKind;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -92,9 +90,11 @@ pub struct PostgresType {
 impl SnapshotItem for PostgresType {
     type Item = PostgresType;
 
-    async fn load(connection: &mut PgConnection) -> Result<Vec<PostgresType>, sqlx::Error> {
-        sqlx::query_file_as!(PostgresType, "src/snapshot/queries/types.sql")
-            .fetch_all(connection)
-            .await
+    async fn load(rows: &mut Rows<'_>) -> Result<Vec<PostgresType>, sqlx::Error> {
+        rows.fetch_all(sqlx::query_file_as!(
+            PostgresType,
+            "src/snapshot/queries/types.sql"
+        ))
+        .await
     }
 }

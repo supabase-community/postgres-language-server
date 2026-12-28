@@ -212,6 +212,7 @@ impl LanguageServer for LSPServer {
     #[tracing::instrument(level = "trace", skip_all)]
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
         let _handled = self.session.activity.notification();
+        self.session.set_client_watches_files();
         let is_configuration_change =
             params
                 .changes
@@ -243,6 +244,7 @@ impl LanguageServer for LSPServer {
             text,
         };
         self.session.handle(event.into(), &uri).await;
+        self.session.check_configuration_files(&uri);
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
@@ -263,6 +265,7 @@ impl LanguageServer for LSPServer {
         let uri = params.text_document.uri;
         let event = Event::DidSave { uri: uri.clone() };
         self.session.handle(event.into(), &uri).await;
+        self.session.check_configuration_files(&uri);
     }
 
     #[tracing::instrument(level = "trace", skip_all)]

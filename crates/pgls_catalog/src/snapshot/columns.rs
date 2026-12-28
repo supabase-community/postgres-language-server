@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "db")]
-use super::SnapshotItem;
+use super::{SnapshotItem, load::Rows};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -156,15 +156,18 @@ pub struct ForeignKeyReference {
 impl SnapshotItem for Column {
     type Item = Column;
 
-    async fn load(connection: &mut sqlx::PgConnection) -> Result<Vec<Self::Item>, sqlx::Error> {
-        sqlx::query_file_as!(Column, "src/snapshot/queries/columns.sql")
-            .fetch_all(connection)
-            .await
+    async fn load(rows: &mut Rows<'_>) -> Result<Vec<Self::Item>, sqlx::Error> {
+        rows.fetch_all(sqlx::query_file_as!(
+            Column,
+            "src/snapshot/queries/columns.sql"
+        ))
+        .await
     }
 }
 
 #[cfg(all(test, feature = "db"))]
 mod tests {
+    use crate::snapshot::load::Rows;
     use sqlx::{Executor, PgPool, postgres::PgPoolOptions};
 
     use crate::snapshot::{
@@ -289,6 +292,47 @@ mod tests {
     }
 
     #[pgls_test_utils::db_test]
+    async fn only_a_single_key_column_is_unique(test_db: PgPool) {
+        test_db
+            .execute(
+                "create table public.comp (a int, b int, c int, d int, e int unique, unique (a, b));
+                create unique index on public.comp (c) where d > 0;
+                create table public.inc (a int, b int, primary key (a) include (b));
+                create table public.pair (a int, b int, primary key (a, b));",
+            )
+            .await
+            .unwrap();
+        let snapshot = Snapshot::load(&test_db).await.unwrap();
+        let flags = |table: &str| {
+            snapshot
+                .columns
+                .iter()
+                .filter(|column| column.table_name == table)
+                .map(|column| {
+                    (
+                        column.name.as_str(),
+                        column.is_primary_key,
+                        column.is_unique,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            flags("comp"),
+            [
+                ("a", false, false),
+                ("b", false, false),
+                ("c", false, false),
+                ("d", false, false),
+                ("e", false, true),
+            ]
+        );
+        assert_eq!(flags("inc"), [("a", true, true), ("b", false, false)]);
+        assert_eq!(flags("pair"), [("a", true, false), ("b", true, false)]);
+    }
+
+    #[pgls_test_utils::db_test]
     async fn loads_the_expressions_of_all_kinds_of_columns(test_db: PgPool) {
         test_db
             .execute(
@@ -309,7 +353,7 @@ mod tests {
             .await
             .expect("Failed to setup test database");
 
-        let columns = Column::load(&mut test_db.acquire().await.unwrap())
+        let columns = Column::load(&mut Rows::of(&mut test_db.acquire().await.unwrap()))
             .await
             .expect("Failed to load");
         let exprs: Vec<_> = columns
@@ -353,7 +397,7 @@ mod tests {
             .await
             .expect("Failed to connect");
 
-        let columns = Column::load(&mut reader.acquire().await.unwrap())
+        let columns = Column::load(&mut Rows::of(&mut reader.acquire().await.unwrap()))
             .await
             .expect("Loading the columns waited for the migration");
         let exprs: Vec<_> = columns

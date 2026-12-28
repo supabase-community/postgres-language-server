@@ -63,6 +63,23 @@ describe("postgres-language-server bin", () => {
 
     expect(result.code).not.toBe(0);
   });
+
+  // Windows has no shell scripts and no signals.
+  it.skipIf(process.platform === "win32").each([
+    ["kill -ABRT $$", 134],
+    ["kill -KILL $$", 137],
+    ["exit 3", 3],
+    ["exit 0", 0],
+  ])("should exit like the binary after `%s`", (script, code) => {
+    const binary = join(mkdtempSync(join(tmpdir(), "pgls-bin-")), "binary");
+    writeFileSync(binary, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+
+    const result = spawnSync("node", [binPath, "check"], {
+      env: { ...process.env, PGLS_BINARY: binary },
+    });
+
+    expect(result.status).toBe(code);
+  });
 });
 
 // The shim reads `ldd --version` to tell musl from glibc. These run a copy of it outside the

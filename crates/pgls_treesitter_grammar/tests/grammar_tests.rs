@@ -326,3 +326,16 @@ fn default_privileges_options_in_any_order() {
         "alter default privileges in schema public for role admin grant select on tables to bob;",
     );
 }
+
+#[test]
+fn policy_expressions() {
+    valid_snapshot(
+        "create_policy_using_with_check",
+        "create policy p on t for update to public using (a) with check (b);",
+    );
+    valid_snapshot(
+        "alter_policy_to_using_with_check",
+        "alter policy p on t to public using (a) with check (b);",
+    );
+    valid_snapshot("alter_policy_using", "alter policy p on t using (a);");
+}
