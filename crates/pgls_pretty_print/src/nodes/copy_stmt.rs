@@ -49,6 +49,10 @@ pub(super) fn emit_copy_stmt(e: &mut EventEmitter, n: &CopyStmt) {
     // `PROGRAM` takes a command, which may be `''`.
     if n.is_program || !n.filename.is_empty() {
         emit_single_quoted_str(e, &n.filename);
+    } else if n.is_from {
+        // The tree is the same for `STDIN` and `STDOUT`, which Postgres takes in both directions:
+        // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L3458-L3462
+        emit_keyword(e, "STDIN");
     } else {
         emit_keyword(e, "STDOUT");
     }

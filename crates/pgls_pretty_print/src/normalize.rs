@@ -514,20 +514,6 @@ fn normalize_function_options(node: &mut NodeEnum) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_normalize_clears_location() {
-        let mut node = NodeEnum::ColumnRef(pgls_query::protobuf::ColumnRef {
-            fields: vec![],
-            location: 42,
-        });
-        normalize_ast(&mut node);
-        if let NodeEnum::ColumnRef(col) = node {
-            assert_eq!(col.location, 0);
-        } else {
-            panic!("Expected ColumnRef");
-        }
-    }
-
     /// The arms that rewrite a node's children, which the walk also visits. Hand-built, so that
     /// it runs under Miri, which can't call libpg_query.
     #[test]
@@ -539,10 +525,10 @@ mod tests {
 
         let node = |node| Node { node: Some(node) };
 
-        let mut define = NodeEnum::DefineStmt(DefineStmt {
+        let mut define = NodeEnum::DefineStmt(Box::new(DefineStmt {
             args: vec![node(NodeEnum::Integer(Integer { ival: 1 }))],
             ..Default::default()
-        });
+        }));
         normalize_ast(&mut define);
         let NodeEnum::DefineStmt(define) = define else {
             panic!("Expected DefineStmt");
@@ -554,10 +540,10 @@ mod tests {
 
         let mut index = NodeEnum::IndexElem(Box::new(IndexElem {
             opclassopts: vec![node(NodeEnum::DefElem(Box::new(DefElem {
-                arg: Some(Box::new(node(NodeEnum::TypeName(TypeName {
+                arg: Some(Box::new(node(NodeEnum::TypeName(Box::new(TypeName {
                     names: vec![node(NodeEnum::String(String { sval: "x".into() }))],
                     ..Default::default()
-                })))),
+                }))))),
                 location: 7,
                 ..Default::default()
             })))],

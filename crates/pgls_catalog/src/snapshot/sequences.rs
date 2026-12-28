@@ -1,8 +1,5 @@
 #[cfg(feature = "db")]
-use sqlx::PgPool;
-
-#[cfg(feature = "db")]
-use super::SnapshotItem;
+use super::{SnapshotItem, load::Rows};
 
 use serde::{Deserialize, Serialize};
 
@@ -18,9 +15,11 @@ pub struct Sequence {
 impl SnapshotItem for Sequence {
     type Item = Sequence;
 
-    async fn load(pool: &PgPool) -> Result<Vec<Sequence>, sqlx::Error> {
-        sqlx::query_file_as!(Sequence, "src/snapshot/queries/sequences.sql")
-            .fetch_all(pool)
-            .await
+    async fn load(rows: &mut Rows<'_>) -> Result<Vec<Sequence>, sqlx::Error> {
+        rows.fetch_all(sqlx::query_file_as!(
+            Sequence,
+            "src/snapshot/queries/sequences.sql"
+        ))
+        .await
     }
 }

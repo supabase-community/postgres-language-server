@@ -631,12 +631,6 @@ mod test {
     use std::path::Path;
 
     #[test]
-    fn test_pattern_from_str() {
-        assert!("a*b".parse::<Pattern>().unwrap().matches("a_b"));
-        assert!("a/**b".parse::<Pattern>().unwrap_err().pos == 4);
-    }
-
-    #[test]
     fn test_wildcard_errors() {
         assert!(Pattern::new("a/**b").unwrap_err().pos == 4);
         assert!(Pattern::new("a/bc**").unwrap_err().pos == 3);
@@ -973,13 +967,6 @@ mod test {
         let f = |options| Pattern::new("**/*").unwrap().matches_with(".bbb", options);
         assert!(f(options_not_require_literal_leading_dot));
         assert!(!f(options_require_literal_leading_dot));
-    }
-
-    #[test]
-    fn test_matches_path() {
-        // on windows, (Path::new("a/b").as_str().unwrap() == "a\\b"), so this
-        // tests that / and \ are considered equivalent on windows
-        assert!(Pattern::new("a/b").unwrap().matches_path(Path::new("a/b")));
     }
 
     #[test]

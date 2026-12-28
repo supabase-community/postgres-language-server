@@ -655,7 +655,7 @@ fn update_categories_file(rules: &BTreeMap<String, PglinterRuleMeta>) -> Result<
         &format!("\n{groups_content}\n    "),
     )?;
 
-    fs2::write(categories_path, content)?;
+    update(&categories_path, &content, &Mode::Overwrite)?;
 
     Ok(())
 }

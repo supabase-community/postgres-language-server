@@ -236,6 +236,21 @@ pub struct PlpgsqlBodyLeftAsWritten {
     pub reason: String,
 }
 
+/// A `COPY … FROM STDIN` after which the formatter leaves the rest of the file as written, and
+/// why. An information, like [`PlpgsqlBodyLeftAsWritten`].
+#[derive(Debug, Serialize, Deserialize, Diagnostic)]
+#[diagnostic(
+    category = "format",
+    severity = Information,
+    message(
+        message("The rest of the file is left as written: "{self.reason}"."),
+        description = "The rest of the file is left as written: {reason}."
+    )
+)]
+pub struct RestOfFileLeftAsWritten {
+    pub reason: String,
+}
+
 #[cfg(feature = "db")]
 impl From<JoinError> for WorkspaceError {
     fn from(err: JoinError) -> Self {
@@ -279,6 +294,12 @@ impl DatabaseConnectionError {
     /// failing on a working connection, e.g. for a missing permission.
     pub fn is_connection_failure(&self) -> bool {
         self.connection_failure
+    }
+
+    /// Whether the server rejected the login: 28P01 is a wrong password, 28000 e.g. a role that may
+    /// not log in or an address that `pg_hba.conf` doesn't allow.
+    pub(crate) fn is_rejected_login(&self) -> bool {
+        self.connection_failure && matches!(self.code.as_deref(), Some("28P01" | "28000"))
     }
 }
 

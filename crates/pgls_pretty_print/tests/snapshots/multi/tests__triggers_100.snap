@@ -1955,9 +1955,9 @@ with upd as (update parted2_stmt_trig set a = a) update parted_stmt_trig set a =
 
 delete from parted_stmt_trig;
 
-copy parted_stmt_trig (a) from stdout;
+copy parted_stmt_trig (a) from stdin;
 
-copy parted_stmt_trig1 (a) from stdout;
+copy parted_stmt_trig1 (a) from stdin;
 
 alter table parted_stmt_trig
   disable trigger trig_ins_after_parent;
@@ -2996,7 +2996,7 @@ delete from child2;
 
 delete from child3;
 
-copy parent (a, b) from stdout;
+copy parent (a, b) from stdin;
 
 alter table parent
   detach partition
@@ -3026,7 +3026,7 @@ drop trigger child3_delete_trig on child3;
 
 delete from parent;
 
-copy parent (a, b) from stdout;
+copy parent (a, b) from stdin;
 
 create or replace function intercept_insert()
 returns trigger
@@ -3046,7 +3046,7 @@ execute function intercept_insert();
 
 insert into parent values ('AAA', 42), ('BBB', 42), ('CCC', 66);
 
-copy parent (a, b) from stdout;
+copy parent (a, b) from stdin;
 
 drop table child1, child2, child3, parent;
 
@@ -3290,11 +3290,11 @@ delete from child2;
 
 delete from child3;
 
-copy parent (a, b) from stdout;
+copy parent (a, b) from stdin;
 
 create index on parent (b);
 
-copy parent (a, b) from stdout;
+copy parent (a, b) from stdin;
 
 alter table child1
   no inherit parent;

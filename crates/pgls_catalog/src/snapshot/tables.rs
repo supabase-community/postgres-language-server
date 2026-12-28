@@ -1,9 +1,7 @@
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "db")]
-use sqlx::PgPool;
 
 #[cfg(feature = "db")]
-use super::SnapshotItem;
+use super::{SnapshotItem, load::Rows};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -80,10 +78,12 @@ pub struct Table {
 impl SnapshotItem for Table {
     type Item = Table;
 
-    async fn load(pool: &PgPool) -> Result<Vec<Table>, sqlx::Error> {
-        sqlx::query_file_as!(Table, "src/snapshot/queries/tables.sql")
-            .fetch_all(pool)
-            .await
+    async fn load(rows: &mut Rows<'_>) -> Result<Vec<Table>, sqlx::Error> {
+        rows.fetch_all(sqlx::query_file_as!(
+            Table,
+            "src/snapshot/queries/tables.sql"
+        ))
+        .await
     }
 }
 

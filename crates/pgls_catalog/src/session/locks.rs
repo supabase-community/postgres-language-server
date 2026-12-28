@@ -1,12 +1,9 @@
-//! Lock, timeout, and constraint state of the current transaction, for the safety rules.
+//! Lock and constraint state of the current transaction, for the safety rules.
 //!
 //! The state is reset at the end of each transaction, to avoid false positives across separate
 //! transactions in the same file.
 
-use pgls_query::{
-    NodeEnum,
-    protobuf::{self, VariableSetKind},
-};
+use pgls_query::{NodeEnum, protobuf};
 
 use super::{
     lock_level::{LockMode, TableLock, relation_locks},
@@ -16,12 +13,6 @@ use crate::Catalog;
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct Locks {
-    /// Whether `SET lock_timeout` has been called in this transaction
-    pub(super) lock_timeout_set: bool,
-    /// Whether `SET statement_timeout` has been called in this transaction
-    pub(super) statement_timeout_set: bool,
-    /// Whether `SET idle_in_transaction_session_timeout` has been called in this transaction
-    pub(super) idle_in_transaction_timeout_set: bool,
     /// Objects (schema, name) created in this transaction, in the schema Postgres created them in
     created_objects: QualifiedNames,
     /// Whether an ACCESS EXCLUSIVE lock is currently being held, set by an `ALTER TABLE` that
@@ -114,40 +105,11 @@ impl Locks {
     }
 
     /// Forgets the locks and the unvalidated constraints of a statement that committed on its
-    /// own. Session-level timeouts stay set, and tables created before are still new.
+    /// own. Tables created before are still new.
     pub(super) fn release(&mut self) {
         self.holding_access_exclusive = false;
         self.access_exclusive_tables.clear();
         self.not_valid_constraints.clear();
-    }
-
-    pub(super) fn apply_variable_set(&mut self, stmt: &protobuf::VariableSetStmt) {
-        let kind = VariableSetKind::try_from(stmt.kind).unwrap_or(VariableSetKind::Undefined);
-        if kind == VariableSetKind::VarResetAll {
-            self.lock_timeout_set = false;
-            self.statement_timeout_set = false;
-            self.idle_in_transaction_timeout_set = false;
-            return;
-        }
-        let sets = matches!(
-            kind,
-            VariableSetKind::VarSetValue
-                | VariableSetKind::VarSetCurrent
-                | VariableSetKind::VarSetMulti
-        );
-        let flag = if stmt.name.eq_ignore_ascii_case("lock_timeout") {
-            &mut self.lock_timeout_set
-        } else if stmt.name.eq_ignore_ascii_case("statement_timeout") {
-            &mut self.statement_timeout_set
-        } else if stmt
-            .name
-            .eq_ignore_ascii_case("idle_in_transaction_session_timeout")
-        {
-            &mut self.idle_in_transaction_timeout_set
-        } else {
-            return;
-        };
-        *flag = sets;
     }
 
     /// Applies a statement. `catalog` is the catalog after the statement, which knows where

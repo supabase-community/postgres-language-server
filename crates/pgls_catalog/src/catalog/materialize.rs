@@ -77,7 +77,7 @@ impl Catalog {
             });
         }
         builder.index();
-        for (key, entry) in &self.types {
+        for (key, entry) in self.types.iter() {
             if let Entry::Defined(type_) = entry
                 && type_.origin == Origin::File
             {
@@ -560,7 +560,6 @@ impl Builder {
                 .and_then(|s| s.return_type.as_ref())
                 .and_then(|id| self.id_for(id)),
             args: crate::snapshot::FunctionArgs { args },
-            identity_argument_types: argument_types.clone(),
             argument_types,
             return_type: signature.and_then(|signature| signature.result_text(catalog, procedure)),
             behavior: info.volatility.unwrap_or_default(),
