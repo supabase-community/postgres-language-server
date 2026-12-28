@@ -35,6 +35,10 @@ pub struct PullDiagnosticsResult {
     /// The version of the schema when the pull began, if its settings use a database.
     #[serde(skip)]
     pub schema: Option<crate::workspace::maintenance::SchemaVersion>,
+    /// Whether the schema was still loading, so that these are only the diagnostics that need none.
+    /// `schema` has another version once the load ended, also if it failed.
+    #[serde(skip)]
+    pub early: bool,
 }
 
 impl PullDiagnosticsResult {
@@ -66,6 +70,7 @@ impl PullDiagnosticsResult {
             stopped: false,
             without_database: false,
             schema: None,
+            early: false,
         }
     }
 }

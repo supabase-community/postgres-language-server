@@ -801,14 +801,15 @@ impl Session {
             .await
             .unwrap_or_else(|err| {
                 error!("A diagnostics run failed: {err}");
-                (None, None)
+                (None, None, false)
             });
-        let (diagnostics, schema) = diagnostics;
+        let (diagnostics, schema, early) = diagnostics;
         let analysed = Event::Analysed {
             slot,
             run,
             diagnostics,
             schema,
+            early,
         };
         self.send(analysed.into());
     }

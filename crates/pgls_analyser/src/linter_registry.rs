@@ -122,6 +122,11 @@ impl RegistryLinterRule {
                     fix.applicability = applicability;
                 }
             }
+            if ctx.needed_database() {
+                for diagnostic in &mut diagnostics {
+                    diagnostic.needs_database = true;
+                }
+            }
             diagnostics
         }
 

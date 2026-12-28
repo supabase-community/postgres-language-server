@@ -87,6 +87,11 @@ struct Schema {
     retries: u32,
     /// Whether a retry is in flight.
     retrying: bool,
+    /// Whether a client got an early answer and waits for the end of the load that it caused, see
+    /// [`Catalogs::answer_early`].
+    early: bool,
+    /// Whether the last load failed.
+    failed: bool,
 }
 
 /// Why a catalog didn't load.
@@ -186,6 +191,7 @@ impl Schema {
         *next_version += 1;
         self.version = *next_version;
         self.missed = false;
+        self.early = false;
         self.retries = 0;
     }
 }
@@ -255,6 +261,7 @@ impl Catalogs {
         #[cfg(feature = "db")]
         for schema in self.schemas.values_mut() {
             schema.change(&mut self.next_version);
+            schema.failed = false;
         }
         #[cfg(feature = "db")]
         for connection in self.connections.values_mut() {
@@ -384,12 +391,47 @@ impl Catalogs {
         if connection.is_empty() {
             self.connections.remove(key);
         }
-        if is_installed
-            && let Some(schema) = self.schemas.get_mut(key)
-            && schema.missed
-        {
-            schema.change(&mut self.next_version);
+        if invalidated {
+            return;
         }
+        if let Some(schema) = self.schemas.get_mut(key) {
+            // An early answer left out what a complete one has also without the database.
+            if schema.early || (is_installed && schema.missed) {
+                schema.change(&mut self.next_version);
+            }
+            schema.failed = !is_installed;
+        }
+    }
+
+    /// A client asks for the catalog of `key` and doesn't wait for it. Whether it answers without: the
+    /// catalog is then loaded at once, as a retry that is due, and the schema has a new version when
+    /// that ends. Not after a load that failed. Otherwise each failure could cause the next load.
+    #[cfg(feature = "db")]
+    pub(super) fn answer_early(&mut self, key: &ConnectionKey) -> bool {
+        self.schema_version(key);
+        let Some(schema) = self.schemas.get_mut(key).filter(|schema| !schema.failed) else {
+            return false;
+        };
+        schema.missed = true;
+        schema.early = true;
+        schema.retries = 0;
+        true
+    }
+
+    /// The load that an early answer asked for didn't bring the catalog of `key`: the clients ask
+    /// again, and then get complete answers without it.
+    #[cfg(feature = "db")]
+    pub(super) fn end_early_answer(&mut self, key: &ConnectionKey) {
+        if let Some(schema) = self.schemas.get_mut(key).filter(|schema| schema.early) {
+            schema.change(&mut self.next_version);
+            schema.failed = true;
+        }
+    }
+
+    /// Whether a client got an early answer without the catalog of `key`.
+    #[cfg(feature = "db")]
+    pub(super) fn is_answered_early(&self, key: &ConnectionKey) -> bool {
+        self.schemas.get(key).is_some_and(|schema| schema.early)
     }
 
     /// The version of the schema of `key`, which gets one if it has none.
@@ -412,6 +454,12 @@ impl Catalogs {
         self.schemas
             .get(key)
             .is_none_or(|schema| schema.version == schema.first)
+    }
+
+    /// Whether the last load of the catalog of `key` failed.
+    #[cfg(feature = "db")]
+    pub(super) fn is_failed(&self, key: &ConnectionKey) -> bool {
+        self.schemas.get(key).is_some_and(|schema| schema.failed)
     }
 
     /// A request answered without the catalog of `key`. If it was loaded since the request asked for

@@ -219,11 +219,13 @@ struct Workspaces {
     analyses: FxHashMap<AnalysisKey, usize>,
 }
 
-/// What a run found, the version of the schema when it began, and whether it missed the schema, which
-/// only the world without [`faults`] knows.
+/// What a run found, the version of the schema when it began, whether its diagnostics
+/// are only those that need none, and whether it missed the schema, which only the world without
+/// [`faults`] knows.
 type RunResult = (
     Option<Vec<pgls_diagnostics::serde::Diagnostic>>,
     Option<SchemaVersion>,
+    bool,
     bool,
 );
 
@@ -382,13 +384,19 @@ impl Workspaces {
         while let Some(effect) = effects.pop_front() {
             match effect {
                 Effect::Analyse(analyse) => {
+                    // This loop doesn't run what brings the schema.
+                    let analyse = Analyse {
+                        early: false,
+                        ..analyse
+                    };
                     let key = Self::project_key(workspace, *project_key, &analyse.uri);
-                    let (diagnostics, schema) = analyse.execute(&**workspace, key);
+                    let (diagnostics, schema, early) = analyse.execute(&**workspace, key);
                     let analysed = Event::Analysed {
                         slot: analyse.slot,
                         run: analyse.run,
                         diagnostics,
                         schema,
+                        early,
                     };
                     core.step(Duration::ZERO, analysed, write, &mut next);
                     effects.extend(next.drain(..));
@@ -592,8 +600,9 @@ impl World {
                 run,
                 diagnostics,
                 schema,
+                early,
             } => format!(
-                "run {run} in slot {slot} found {:?} with {schema:?}",
+                "run {run} in slot {slot} found {:?} with {schema:?}, early {early}",
                 diagnostics.as_ref().map(Vec::len)
             ),
             Event::Sent => "sent".to_string(),
@@ -743,10 +752,10 @@ impl World {
                 let result = match &workspaces.live {
                     Some((live, key)) => {
                         let key = Workspaces::project_key(live, *key, &analyse.uri);
-                        let (found, live_schema) = analyse.execute(&**live, key);
+                        let (found, live_schema, early) = analyse.execute(&**live, key);
                         let result = match &workspaces.faults {
-                            Some(_) => (found, live_schema, false),
-                            None => (found, schema, without_database),
+                            Some(_) => (found, live_schema, early, false),
+                            None => (found, schema, false, without_database),
                         };
                         workspaces.results.push(result);
                         workspaces.results.len() - 1
@@ -764,7 +773,9 @@ impl World {
                             None => {
                                 let file = key.file.as_deref();
                                 let found = workspaces.scratch_run(analyse, file, self.linter);
-                                workspaces.results.push((found, schema, without_database));
+                                workspaces
+                                    .results
+                                    .push((found, schema, false, without_database));
                                 let index = workspaces.results.len() - 1;
                                 workspaces.analyses.insert(key, index);
                                 index
@@ -776,7 +787,7 @@ impl World {
             }
             Choice::Complete(index) => {
                 let (analyse, result) = self.runs.remove(index);
-                let (diagnostics, schema, without_database) =
+                let (diagnostics, schema, early, without_database) =
                     workspaces.results[result.unwrap()].clone();
                 let doc = workspaces.doc(&analyse.uri);
                 let published = !self.superseded.contains(&analyse.run) && diagnostics.is_some();
@@ -790,6 +801,7 @@ impl World {
                     run: analyse.run,
                     diagnostics,
                     schema,
+                    early,
                 };
                 self.step(event, workspaces);
             }
@@ -889,6 +901,7 @@ impl World {
             None => vec![SchemaState {
                 schema: self.schema(),
                 is_first: self.version == 0,
+                is_failed: false,
             }],
         };
         self.step(Event::Schemas(schemas), workspaces);

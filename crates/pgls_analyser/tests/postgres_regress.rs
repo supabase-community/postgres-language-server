@@ -570,6 +570,111 @@ const PLPGSQL_FUNCTION_FINDINGS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// The SQL files of the rules' specs, as files of the regression suite whose statements are those of
+/// the splitter.
+fn spec_files() -> Vec<File> {
+    let mut files = Vec::new();
+    let mut directories = vec![std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/specs"
+    ))];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                directories.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "sql") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+        .into_iter()
+        .map(|path| {
+            let source = std::fs::read_to_string(&path).unwrap();
+            let statements = pgls_statement_splitter::split(&source)
+                .ranges
+                .into_iter()
+                .map(|range| pgls_postgres_regress::Statement {
+                    range,
+                    verdict: Verdict::Accepted,
+                    output_types: None,
+                })
+                .collect();
+            File {
+                name: path.display().to_string(),
+                source,
+                statements,
+                objects: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// The language server publishes the findings of an analysis without the catalog while it loads,
+/// except those that depended on it ([`LinterDiagnostic::needs_database`]). Those that are left
+/// must be found with any catalog, or the client would show an error that disappears: here with
+/// the one of a fresh database, and with one that already has the objects of the file. Every
+/// rule runs, on the specs of the rules and on Postgres' regression suite.
+#[test]
+fn findings_that_need_no_database_are_found_with_every_catalog() {
+    let versions = pgls_postgres_regress::versions();
+    let newest = versions.last().unwrap();
+    let fresh = catalog(newest);
+    let options = LinterOptions::default();
+    let files: Vec<File> = newest.files().into_iter().chain(spec_files()).collect();
+    let (certain, uncertain) = files
+        .par_iter()
+        .map(|file| {
+            let statements = Statements::of(file, &file.statements);
+            let applied = statements
+                .walk(&fresh, |_, _| {})
+                .catalog
+                .snapshot()
+                .unwrap();
+            let applied = Arc::new(CatalogBase::new(applied));
+            let stmts: Arc<[AnalysableStatement]> = statements.stmts.into();
+            let analyse = |catalog_base: Option<Arc<CatalogBase>>| {
+                let analyser = Analyser::new(AnalyserConfig {
+                    options: &options,
+                    filter: AnalysisFilter::default(),
+                });
+                analyser
+                    .analyse(AnalyserParams {
+                        stmts: Arc::clone(&stmts),
+                        unparsable: statements.unparsable.clone(),
+                        typecheck: catalog_base.is_some(),
+                        catalog_base,
+                        search_path: vec!["public".into()],
+                        ..Default::default()
+                    })
+                    .diagnostics
+            };
+            let without = analyse(None);
+            for catalog in [&fresh, &applied] {
+                let mut with = analyse(Some(Arc::clone(catalog)));
+                assert!(with.iter().all(|diagnostic| !diagnostic.needs_database()));
+                for diagnostic in without.iter().filter(|found| !found.needs_database()) {
+                    let at = with.iter().position(|found| found == diagnostic);
+                    let at = at.unwrap_or_else(|| {
+                        panic!("{}: a catalog retracts {diagnostic:?}", file.name)
+                    });
+                    with.swap_remove(at);
+                }
+            }
+            let uncertain = without
+                .iter()
+                .filter(|found| found.needs_database())
+                .count();
+            (without.len() - uncertain, uncertain)
+        })
+        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    println!("{certain} findings need no database, {uncertain} do");
+    // Otherwise the test compares nothing, or nothing depends on the catalog.
+    assert!(certain > 1_000 && uncertain > 100, "{certain} {uncertain}");
+}
+
 /// Runs the rules over whole PL/pgSQL functions on the functions and `DO` blocks Postgres
 /// accepted, on the newest version, and snapshots what they report with the reason from
 /// [`PLPGSQL_FUNCTION_FINDINGS`], for review: each finding must be right. The analyser checks in
