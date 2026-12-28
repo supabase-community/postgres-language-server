@@ -55,7 +55,7 @@ pub(crate) use execute::{ExecutionConfig, ExecutionMode};
 pub use panic::setup_panic_handler;
 pub(crate) use pgls_workspace::configuration::VcsIntegration;
 use reporter::Reporter;
-pub use service::open_transport;
+pub use service::{is_any_daemon_running, open_transport};
 
 pub(crate) use pgls_env::VERSION;
 
@@ -181,7 +181,9 @@ impl<'app> CliSession<'app> {
                 log_options,
                 log_level,
                 log_kind,
+                own_key,
             } => commands::daemon::run_server(
+                own_key,
                 stop_on_disconnect,
                 config_path,
                 &log_options,

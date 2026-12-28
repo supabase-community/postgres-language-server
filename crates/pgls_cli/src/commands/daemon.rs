@@ -2,8 +2,7 @@ use crate::{
     CliDiagnostic, CliSession, LoggingLevel,
     commands::LogOptions,
     logging::LoggingFilter,
-    open_transport,
-    service::{self, ensure_daemon, run_daemon},
+    service::{self, DaemonKey, Launch, daemon_keys, ensure_daemon, open_transport_of, run_daemon},
 };
 use pgls_console::{ConsoleExt, markup};
 use pgls_lsp::ServerFactory;
@@ -22,8 +21,9 @@ pub(crate) fn start(
     config_path: Option<PathBuf>,
     log_options: &LogOptions,
 ) -> Result<(), CliDiagnostic> {
+    let launch = Launch::shared(config_path)?;
     let rt = crate::runtime()?;
-    let did_spawn = rt.block_on(ensure_daemon(false, config_path, Some(log_options)))?;
+    let did_spawn = rt.block_on(ensure_daemon(&launch, false, Some(log_options)))?;
 
     if did_spawn {
         session.console().log(markup! {
@@ -38,38 +38,57 @@ pub(crate) fn start(
     Ok(())
 }
 
+/// Stops every daemon of the user, whatever project it was started for.
 pub(crate) fn stop(mut session: CliSession) -> Result<(), CliDiagnostic> {
-    let rt = crate::runtime()?;
-
-    match open_transport(rt)? {
-        Some(transport) => {
-            let client = WorkspaceClient::new(transport)?;
-            match client.shutdown() {
-                // The `ChannelClosed` error is expected since the server can
-                // shutdown before sending a response
-                Ok(()) | Err(WorkspaceError::TransportError(TransportError::ChannelClosed)) => {}
-                Err(err) => return Err(CliDiagnostic::from(err)),
-            };
-
-            session.console().log(markup! {
-                "The server was successfully stopped"
-            });
-        }
-        _ => {
-            session.console().log(markup! {
-                "The server was not running"
-            });
+    let mut stopped = 0;
+    let mut failed = None;
+    for key in daemon_keys()? {
+        match stop_daemon(&key) {
+            Ok(true) => stopped += 1,
+            Ok(false) => {}
+            // The others are stopped nevertheless.
+            Err(error) => failed = Some(error),
         }
     }
 
-    Ok(())
+    match stopped {
+        0 if failed.is_some() => {}
+        0 => session.console().log(markup! {
+            "The server was not running"
+        }),
+        1 => session.console().log(markup! {
+            "The server was successfully stopped"
+        }),
+        _ => session.console().log(markup! {
+            {stopped}" servers were successfully stopped"
+        }),
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+/// Stops the daemon of `key`. Returns false if none runs, or it belongs to another user.
+fn stop_daemon(key: &DaemonKey) -> Result<bool, CliDiagnostic> {
+    let transport = match open_transport_of(crate::runtime()?, key) {
+        Ok(Some(transport)) => transport,
+        Ok(None) => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    match WorkspaceClient::new(transport)?.shutdown() {
+        // The `ChannelClosed` error is expected since the server can
+        // shutdown before sending a response
+        Ok(()) | Err(WorkspaceError::TransportError(TransportError::ChannelClosed)) => Ok(true),
+        Err(err) => Err(CliDiagnostic::from(err)),
+    }
 }
 
 /// How long a daemon that an editor started runs without a session. The editor connects as soon as
 /// the daemon listens, unless it is gone by then.
 const UNUSED_DURATION_MAX: Duration = Duration::from_secs(60);
 
+/// Runs the daemon of the context of this process, or the one with `own_key`.
 pub(crate) fn run_server(
+    own_key: Option<DaemonKey>,
     stop_on_disconnect: bool,
     config_path: Option<PathBuf>,
     log_options: &LogOptions,
@@ -78,6 +97,10 @@ pub(crate) fn run_server(
 ) -> Result<(), CliDiagnostic> {
     setup_tracing_subscriber(log_options, log_level, log_kind);
 
+    let launch = match own_key {
+        Some(key) => Launch::own(key, config_path)?,
+        None => Launch::shared(config_path)?,
+    };
     let rt = crate::runtime()?;
     let factory = ServerFactory::new(stop_on_disconnect);
     let cancellation = factory.cancellation();
@@ -86,7 +109,7 @@ pub(crate) fn run_server(
     rt.block_on(async move {
         tokio::spawn(factory.stop_unless_used(UNUSED_DURATION_MAX));
         tokio::select! {
-            res = run_daemon(factory, config_path).instrument(span) => {
+            res = run_daemon(&launch, factory).instrument(span) => {
                 match res {
                     Ok(never) => match never {},
                     Err(err) => {
@@ -105,8 +128,10 @@ pub(crate) fn run_server(
 }
 
 pub(crate) fn print_socket() -> Result<(), CliDiagnostic> {
+    let config_path = std::env::var_os(pgls_env::PGLS_CONFIG_PATH.name()).map(PathBuf::from);
+    let launch = Launch::shared_or_own(config_path)?;
     let rt = crate::runtime()?;
-    rt.block_on(service::print_socket())?;
+    rt.block_on(service::print_socket(&launch))?;
     Ok(())
 }
 

@@ -11,14 +11,15 @@ use tokio::time::sleep;
 
 use crate::CliDiagnostic;
 use crate::commands::LogOptions;
-use crate::service::{ensure_daemon, open_socket};
+use crate::service::{Launch, ensure_daemon, open_socket};
 
 pub(crate) fn lsp_proxy(
     config_path: Option<PathBuf>,
     log_options: &LogOptions,
 ) -> Result<(), CliDiagnostic> {
+    let launch = Launch::shared_or_own(config_path)?;
     let rt = crate::runtime()?;
-    let result = rt.block_on(start_lsp_proxy(config_path, log_options));
+    let result = rt.block_on(start_lsp_proxy(&launch, log_options));
     // A read of stdin can't be cancelled. Dropping the runtime would wait for it, i.e. for the client
     // to send something or to close, although the daemon is gone.
     rt.shutdown_background();
@@ -38,10 +39,7 @@ const DAEMON_ATTEMPT_INTERVAL: Duration = Duration::from_millis(10);
 /// Copy to the process on `stdout` when the LSP responds to a message
 ///
 /// Ends when the daemon closes the connection, so that the client can start the server again.
-async fn start_lsp_proxy(
-    config_path: Option<PathBuf>,
-    log_options: &LogOptions,
-) -> Result<(), CliDiagnostic> {
+async fn start_lsp_proxy(launch: &Launch, log_options: &LogOptions) -> Result<(), CliDiagnostic> {
     let mut client = Client {
         input: io::stdin(),
         output: io::stdout(),
@@ -50,8 +48,8 @@ async fn start_lsp_proxy(
     };
     for attempt in 0..DAEMON_ATTEMPTS_MAX {
         sleep(DAEMON_ATTEMPT_INTERVAL * attempt).await;
-        ensure_daemon(true, config_path.clone(), Some(log_options)).await?;
-        let Some((read, write)) = open_socket().await? else {
+        ensure_daemon(launch, true, Some(log_options)).await?;
+        let Some((read, write)) = open_socket(launch.key()).await? else {
             continue;
         };
         client.forward(read, write).await?;
