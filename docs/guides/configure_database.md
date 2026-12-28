@@ -89,7 +89,7 @@ If there is no SQL file to check, `check` tests the databases of the root config
 
 To check without a database, disable the connection with `--disable-db` or `"disableConnection": true` (see [Disabling Database Features](#disabling-database-features)).
 
-The language server keeps working without the database when the connection fails, and retries it in the background: after 5 seconds, then less often, up to once a minute. A query that fails, such as an executed statement that divides by zero, does not count as a failed connection.
+The language server keeps working without the database when the connection fails, and retries it in the background. If the database refuses the connection, e.g. because it isn't started yet, it is tried again every 2 seconds while a file that uses it is open. After other failures it is tried again after 5 seconds, then less often, up to once a minute, and after about five minutes only when you edit or save a file. A query that fails, such as an executed statement that divides by zero, does not count as a failed connection.
 
 If the server rejects the login, e.g. because the password is wrong, the editor shows the reason once and the language server waits 10 minutes before it tries again. Hosted databases block your address after a few failed logins, and then refuse the corrected password too. A changed connection setting is used at once. After you corrected the password file, or something on the server such as the role or a firewall rule, run the `pgls.invalidateSnapshot` command to try again without waiting.
 

@@ -1628,6 +1628,7 @@ impl Workspace for WorkspaceServer {
                     ),
                     code: None,
                     connection_failure: false,
+                    refused: false,
                 },
             ));
         }
