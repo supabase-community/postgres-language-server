@@ -16,6 +16,10 @@ use crate::lookup::{
 pub struct CatalogBase {
     snapshot: Arc<Snapshot>,
     schemas: FxHashSet<String>,
+    /// Schemas that exist but that the snapshot doesn't list, because the user has no privileges
+    /// on them: those of the types, functions and sequences, which the snapshot lists whatever
+    /// the privileges. Every table has a type. Lookups of them are unknown, not missing.
+    hidden_schemas: FxHashSet<String>,
     roles: FxHashSet<String>,
     relations: FxHashMap<Key, RelationInfo>,
     /// Names that may be relations the snapshot doesn't list: foreign tables, relations the
@@ -46,10 +50,16 @@ pub struct CatalogBase {
 
 impl CatalogBase {
     pub fn new(snapshot: Arc<Snapshot>) -> Self {
-        let schemas = snapshot
+        let schemas: FxHashSet<String> = snapshot
             .schemas
             .iter()
             .map(|schema| schema.name.clone())
+            .collect();
+        let hidden_schemas = (snapshot.types.iter().map(|type_| &type_.schema))
+            .chain(snapshot.functions.iter().map(|function| &function.schema))
+            .chain(snapshot.sequences.iter().map(|sequence| &sequence.schema))
+            .filter(|schema| !schemas.contains(*schema))
+            .cloned()
             .collect();
         let roles = snapshot
             .roles
@@ -401,6 +411,7 @@ impl CatalogBase {
         Self {
             snapshot,
             schemas,
+            hidden_schemas,
             roles,
             relations,
             possible_relations,
@@ -449,6 +460,11 @@ impl CatalogBase {
 
     pub(super) fn has_schema(&self, name: &str) -> bool {
         self.schemas.contains(name)
+    }
+
+    /// Whether the schema exists, but the user has no privileges on it.
+    pub(super) fn is_hidden_schema(&self, name: &str) -> bool {
+        self.hidden_schemas.contains(name)
     }
 
     pub(super) fn relation(&self, schema: &str, name: &str) -> Option<&RelationInfo> {
