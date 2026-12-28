@@ -1255,6 +1255,66 @@ async fn test_update_hover_value_qualifier(test_db: PgPool) {
     .await;
 }
 
+/// A whole item of ORDER BY, GROUP BY and PARTITION BY is the column that it resolves to. It can
+/// also be an output column of the query, which isn't a column of any table, whatever its name.
+#[pgls_test_utils::db_test]
+async fn hover_on_sort_and_group_keys(test_db: PgPool) {
+    let setup = r#"
+        create table orders (id int primary key, größe int, placed_at timestamptz);
+        create table customers (id int primary key, name text);
+        create view shipped as select 1 as total;
+    "#;
+    test_db.execute(setup).await.unwrap();
+    let cursor = QueryWithCursorPosition::cursor_marker();
+
+    for (name, query) in [
+        ("order_by", "select id from orders order by pla{}ced_at"),
+        (
+            "order_by_selected",
+            "select placed_at from orders order by pla{}ced_at",
+        ),
+        (
+            "group_by_selected",
+            "select placed_at from orders group by pla{}ced_at",
+        ),
+        (
+            "order_by_qualified",
+            "select o.id from orders o join customers c on true order by c.name, o.pla{}ced_at desc",
+        ),
+        (
+            "order_by_multibyte",
+            "select '😀' from orders order by grö{}ße",
+        ),
+        (
+            "group_by",
+            "select count(*) from orders o group by o.id, o.pla{}ced_at",
+        ),
+        (
+            "partition_by",
+            "select row_number() over (partition by pla{}ced_at) from orders",
+        ),
+        (
+            "window_order_by",
+            "select row_number() over (order by pla{}ced_at) from orders",
+        ),
+        (
+            "order_by_cte_column",
+            "with r as (select id as x from orders) select * from r order by {}x",
+        ),
+        (
+            "order_by_output_name",
+            "select id as total from orders order by to{}tal",
+        ),
+        (
+            "order_by_qualifier",
+            "select id from orders order by ord{}ers.id",
+        ),
+    ] {
+        let query = query.replace("{}", &cursor.to_string());
+        test_hover_at_cursor(&format!("sort_key_{name}"), query, None, &test_db).await;
+    }
+}
+
 #[pgls_test_utils::db_test]
 async fn test_column_hover_cte_column_list(test_db: PgPool) {
     let setup = r#"
