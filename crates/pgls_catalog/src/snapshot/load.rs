@@ -937,6 +937,10 @@ mod tests {
             }
         }
         assert_eq!(batched.policies.len(), 2);
+        // All databases share `pg_database`, whose rows other tests change meanwhile.
+        for table in batched.tables.iter_mut().chain(&mut single.tables) {
+            (table.live_rows_estimate, table.dead_rows_estimate) = (0, 0);
+        }
         let (batched, single) = (
             serde_json::to_value(&batched).unwrap(),
             serde_json::to_value(&single).unwrap(),
