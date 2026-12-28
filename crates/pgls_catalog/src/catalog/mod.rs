@@ -15,6 +15,7 @@ mod materialize;
 mod overlay;
 #[cfg(test)]
 mod tests;
+mod types;
 
 use crate::Snapshot;
 use std::sync::{
@@ -38,6 +39,7 @@ pub use base::CatalogBase;
 pub use debug_state::renumber_file_types;
 use journal::{Journal, JournaledChildren, JournaledMap, JournaledSet};
 pub use overlay::rename;
+use types::FileTypes;
 
 /// `(schema, name)` of a catalog object.
 type Key = (String, String);
@@ -84,7 +86,7 @@ pub struct Catalog {
     /// lookups of database objects go through it, so a rename doesn't copy them.
     renamed_schemas: JournaledMap<String, String>,
     relations: JournaledMap<Key, Entry<RelationInfo>>,
-    types: JournaledMap<Key, Entry<TypeInfo>>,
+    types: FileTypes,
     /// All overloads with a given name.
     functions: JournaledMap<Key, Entry<Vec<Arc<FunctionInfo>>>>,
     /// The operators with a schema and name that the file changed: those of the database it kept,
@@ -122,7 +124,7 @@ pub struct Catalog {
 }
 
 /// How many maps [`Catalog::journals`] returns.
-const JOURNALS: usize = 10;
+const JOURNALS: usize = 11;
 
 /// `BEGIN` (`name: None`) or `SAVEPOINT`: the length of each map's undo log and the flags at
 /// that point.
@@ -168,7 +170,7 @@ impl Catalog {
             dropped_schemas: JournaledSet::default(),
             renamed_schemas: JournaledMap::default(),
             relations: JournaledMap::default(),
-            types: JournaledMap::default(),
+            types: FileTypes::default(),
             functions: JournaledMap::default(),
             operators: JournaledMap::default(),
             children: JournaledChildren::default(),
@@ -188,12 +190,14 @@ impl Catalog {
 
     /// The maps of the overlay, whose writes a transaction can undo.
     fn journals(&mut self) -> [&mut dyn Journal; JOURNALS] {
+        let [types, type_keys] = self.types.journals();
         [
             &mut self.schemas,
             &mut self.dropped_schemas,
             &mut self.renamed_schemas,
             &mut self.relations,
-            &mut self.types,
+            types,
+            type_keys,
             &mut self.functions,
             &mut self.operators,
             &mut self.children,
@@ -814,7 +818,8 @@ impl Catalog {
         }
     }
 
-    /// Looks up a schema. `pg_temp` and `pg_catalog` always exist.
+    /// Looks up a schema. `pg_temp` and `pg_catalog` always exist. A schema that the user has no
+    /// privileges on is unknown.
     pub fn schema(&self, name: &str) -> Lookup<()> {
         if name == "pg_catalog" || name == "pg_temp" {
             return Lookup::Found(());
@@ -828,8 +833,15 @@ impl Catalog {
             {
                 Lookup::Found(())
             }
+            None if self.is_hidden_schema(name) => Lookup::Unknown,
             None => self.not_found(),
         }
+    }
+
+    /// Whether the schema is one of the database that the user has no privileges on.
+    fn is_hidden_schema(&self, name: &str) -> bool {
+        self.base_for(name)
+            .is_some_and(|(base, database_schema)| base.is_hidden_schema(database_schema))
     }
 
     /// Returns all overloads with this name that are visible. With `schema: None`, all schemas
@@ -930,14 +942,8 @@ impl Catalog {
                 .unwrap_or_else(|| self.not_found()),
             TypeId::File(id) => self
                 .types
-                .values()
-                .find_map(|entry| match entry {
-                    Entry::Defined(info) if info.id == Some(TypeId::File(*id)) => {
-                        Some(Arc::clone(info))
-                    }
-                    _ => None,
-                })
-                .map(Lookup::Found)
+                .by_id(*id)
+                .map(|info| Lookup::Found(Arc::clone(info)))
                 .unwrap_or_else(|| self.not_found()),
         }
     }

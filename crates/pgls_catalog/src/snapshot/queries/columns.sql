@@ -18,16 +18,20 @@ with
   ),
   available_indexes as (
     select
-      unnest (ix.indkey) as attnum,
+      keys.attnum,
       bool_or(ix.indisprimary) as is_primary,
-      bool_or(ix.indisunique) as is_unique,
+      -- a column is only unique by itself if it's the only key of an index of all rows
+      bool_or(ix.indisunique and ix.indnkeyatts = 1 and ix.indpred is null) as is_unique,
       ix.indrelid as table_oid
     from
       pg_catalog.pg_class c
       join pg_catalog.pg_index ix on c.oid = ix.indexrelid
+      cross join lateral unnest (ix.indkey) with ordinality as keys (attnum, position)
     where
       c.relkind = 'i'
-    group by table_oid, attnum
+      -- the columns of `include` follow the keys
+      and keys.position <= ix.indnkeyatts
+    group by ix.indrelid, keys.attnum
   )
 select
   atts.attname as name,

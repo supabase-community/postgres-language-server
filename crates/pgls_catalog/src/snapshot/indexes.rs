@@ -1,8 +1,5 @@
 #[cfg(feature = "db")]
-use sqlx::PgConnection;
-
-#[cfg(feature = "db")]
-use super::SnapshotItem;
+use super::{SnapshotItem, load::Rows};
 
 use serde::{Deserialize, Serialize};
 
@@ -25,9 +22,11 @@ pub struct Index {
 impl SnapshotItem for Index {
     type Item = Index;
 
-    async fn load(connection: &mut PgConnection) -> Result<Vec<Index>, sqlx::Error> {
-        sqlx::query_file_as!(Index, "src/snapshot/queries/indexes.sql")
-            .fetch_all(connection)
-            .await
+    async fn load(rows: &mut Rows<'_>) -> Result<Vec<Index>, sqlx::Error> {
+        rows.fetch_all(sqlx::query_file_as!(
+            Index,
+            "src/snapshot/queries/indexes.sql"
+        ))
+        .await
     }
 }

@@ -414,6 +414,15 @@ pub trait TraversalContext: Sync {
     /// be able to process the file anyway
     fn can_handle(&self, path: &PgLSPath) -> bool;
 
+    /// Whether [TraversalContext::can_handle] may accept a regular file with the name of `path`.
+    ///
+    /// The traversal asks this first for the regular files of a directory, whose type it knows
+    /// from reading the directory, and skips those it returns `false` for. It must not access the
+    /// file system: a repository holds many more files of other types than SQL files.
+    fn can_handle_file_name(&self, _path: &Path) -> bool {
+        true
+    }
+
     /// This method will be called by the traversal for each file it finds
     /// where [TraversalContext::can_handle] returned true
     fn handle_path(&self, path: PgLSPath);

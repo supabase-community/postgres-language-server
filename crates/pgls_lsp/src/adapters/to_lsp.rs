@@ -112,6 +112,9 @@ mod tests {
     use crate::adapters::from_lsp;
     use pgls_line_index::{PositionEncoding, WideEncoding};
     use pgls_text_edit::RangeEdit;
+    use pgls_text_size::{TextRange, TextSize};
+    use pgls_workspace::testing::{Template, TemplateFormat, psql_file};
+    use proptest::prelude::*;
 
     #[test]
     fn test_diff_1() {
@@ -299,5 +302,44 @@ line 7 new";
                 assert_eq!(applied.as_deref(), Some(new), "{edits:?}");
             }
         }
+    }
+
+    /// Applied, the edits of a formatting are the text that the CLI writes, for random files of
+    /// COPY data, statements and comments, whole and in a range.
+    #[test]
+    fn formatting_edits_of_random_files_apply_to_the_text_of_the_cli() {
+        let format = TemplateFormat::new(Template::None);
+        proptest!(|(
+            parts in prop::collection::vec(any::<u64>(), 1..=7),
+            range in any::<Option<(prop::sample::Index, prop::sample::Index)>>(),
+            utf8 in any::<bool>(),
+        )| {
+            let file = psql_file(&parts).text;
+            let index = LineIndex::new(&file);
+            let encoding = if utf8 {
+                PositionEncoding::Utf8
+            } else {
+                PositionEncoding::Wide(WideEncoding::Utf16)
+            };
+            let offset = |at: prop::sample::Index| {
+                TextSize::try_from(file.floor_char_boundary(at.index(file.len() + 1))).unwrap()
+            };
+            let range = range.map(|(from, to)| {
+                let (from, to) = (offset(from), offset(to));
+                TextRange::new(from.min(to), from.max(to))
+            });
+            let formatted = format.format(&file, range);
+            let diff = TextEdit::from_unicode_words(&file, &formatted);
+            let edits: Vec<RangeEdit> = text_edits(&diff, &file, &index, encoding)
+                .unwrap()
+                .into_iter()
+                .map(|edit| {
+                    let range = from_lsp::text_range(&index, edit.range, encoding).unwrap();
+                    RangeEdit::new(range, edit.new_text)
+                })
+                .collect();
+            let applied = RangeEdit::apply_all(&file, 0u32.into(), &edits);
+            prop_assert_eq!(applied.as_deref(), Some(&formatted[..]), "{:?}", file);
+        });
     }
 }

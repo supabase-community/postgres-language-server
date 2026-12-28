@@ -444,6 +444,49 @@ async fn column_references(test_db: PgPool) {
     );
 }
 
+/// In ORDER BY and DISTINCT ON, the name of a selected column is an output column, and so that
+/// column, unless it is renamed or several output columns have the name.
+#[pgls_test_utils::db_test]
+async fn sort_keys_reference_the_selected_column(test_db: PgPool) {
+    let (catalog, search_path) = catalog(&test_db).await;
+    let last = |sql: &str| {
+        let references = references(&catalog, &search_path, sql);
+        references.last().cloned().unwrap_or_default()
+    };
+    for sql in [
+        "select id from users order by id",
+        "select u.id from users u join posts p on true order by id desc",
+        "select lower(name), id as id from users order by id",
+    ] {
+        assert_eq!(
+            references(&catalog, &search_path, sql)
+                .iter()
+                .filter(|reference| reference.contains("id => column"))
+                .count(),
+            2,
+            "{sql}"
+        );
+    }
+    for sql in [
+        "select id as uid from users order by uid",
+        "select name as id from users order by id",
+        "select u.id, p.id from users u, posts p order by id",
+        "select id from users union select id from posts order by id",
+    ] {
+        assert!(
+            references(&catalog, &search_path, sql)
+                .iter()
+                .all(|reference| !reference.starts_with("uid =>")
+                    && !reference.starts_with("id => column public.users.name")),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        last("select u.id, p.id from users u, posts p order by id"),
+        "p.id => column public.posts.id: bigint (int8)"
+    );
+}
+
 #[pgls_test_utils::db_test]
 async fn group_by_prefers_columns_of_from_to_output_names(test_db: PgPool) {
     let (catalog, search_path) = catalog(&test_db).await;

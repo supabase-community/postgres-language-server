@@ -11,10 +11,12 @@ pub(crate) trait ContextualPriority {
 /// `[200, 180, 15, 10]` => first two items are returned
 ///
 /// `[200, 30, 20, 10]` => only first item is returned
+///
+/// Returns each item with its score. Items with the same score keep their order.
 pub(crate) fn prioritize_by_context<T: ContextualPriority + std::fmt::Debug>(
     items: Vec<T>,
     ctx: &TreesitterContext,
-) -> Vec<T> {
+) -> Vec<(T, f32)> {
     let mut scored: Vec<_> = items
         .into_iter()
         .map(|item| {
@@ -31,8 +33,8 @@ pub(crate) fn prioritize_by_context<T: ContextualPriority + std::fmt::Debug>(
 
     // always include the top result
     let top_result = scored.remove(0);
-    let mut results = vec![top_result.0];
     let mut prev_score = top_result.1;
+    let mut results = vec![top_result];
 
     // include additional results until we hit a significant score gap of 30%
     for (item, score) in scored.into_iter() {
@@ -40,7 +42,7 @@ pub(crate) fn prioritize_by_context<T: ContextualPriority + std::fmt::Debug>(
         if gap > prev_score * 0.3 {
             break;
         }
-        results.push(item);
+        results.push((item, score));
         prev_score = score;
     }
 
