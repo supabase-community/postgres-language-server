@@ -659,7 +659,9 @@ impl WorkspaceServer {
         load: LoadId,
     ) -> Option<Acquisition> {
         let loaded = self.database.pools(settings).map(|pools| {
-            pools.map(|pools| self.database.load_catalog(settings, &pools).map(Arc::new))
+            // Only a client looks for changes, and the mark takes time.
+            let with_mark = !self.clients.is_empty();
+            pools.map(|pools| self.database.load_catalog(settings, &pools, with_mark))
         });
         #[cfg(feature = "testing")]
         let loaded = match &self.database.simulated {
@@ -671,6 +673,13 @@ impl WorkspaceServer {
             Ok(None) => None,
             Err(err) => Some(Err(err)),
         };
+        let mut mark = None;
+        let loaded = loaded.map(|loaded| {
+            loaded.map(|(catalog, marked)| {
+                mark = marked;
+                catalog
+            })
+        });
 
         let result = match &loaded {
             Some(Ok(catalog)) => Ok(Arc::clone(catalog)),
@@ -695,6 +704,9 @@ impl WorkspaceServer {
                 result,
             },
         );
+        if let Some(Ok(catalog)) = &loaded {
+            state.catalogs_mut().set_mark(&key, catalog, mark);
+        }
         if let Some(loaded) = &loaded {
             self.record_result(&mut state, now, key, loaded);
         }

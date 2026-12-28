@@ -7,7 +7,7 @@
 //!
 //! Beyond the client of the scheduler's random mode, on more documents, the walk changes the
 //! settings of two projects and of a nested folder, removes and adds one project, points them at
-//! two databases, breaks and repairs those, executes statements that change their schema,
+//! two databases, breaks and repairs those, executes statements that change their schema, migrates them outside of the editor,
 //! invalidates the catalogs, sets and clears the catalog from JSON, and lets time pass across the
 //! backoffs and idle deadlines. While the shell waits for a database, the walk does up to
 //! [`INTERLEAVED_MAX`] other choices (see [`SimulatedDatabase::set_hook`]): a run, a request or
@@ -48,7 +48,7 @@ use pgls_workspace::Workspace;
 use pgls_workspace::WorkspaceError;
 use pgls_workspace::features::code_actions::ExecuteStatementParams;
 use pgls_workspace::features::inlay_hints::PullInlayHintsParams;
-use pgls_workspace::workspace::maintenance::{DatabaseId, Driver, Retry, SchemaState};
+use pgls_workspace::workspace::maintenance::{DatabaseId, Driver, Job, SchemaState};
 use pgls_workspace::workspace::server::simulated::{
     CoreChecks, Fault, Recording, SimulatedDatabase,
 };
@@ -183,6 +183,7 @@ const BACKOFF: BackoffDurations = BackoffDurations {
     initial: Duration::from_secs(5),
     max: Duration::from_secs(60),
     refused: Duration::from_secs(2),
+    look: Duration::from_secs(3),
 };
 
 /// The most statements a document opens with.
@@ -241,6 +242,11 @@ pub(super) enum Act {
         execution: usize,
     },
     Invalidate(SnapshotScope),
+    /// A migration outside of the editor gives a database another schema.
+    Migrate {
+        database: usize,
+        schema: usize,
+    },
     /// Sets or clears the catalog from JSON.
     SchemaJson(bool),
 }
@@ -280,7 +286,7 @@ impl Picker {
     fn act(&mut self, documents: usize, statements: usize) -> Act {
         let doc = self.pick(documents);
         // Edits are the most frequent.
-        match self.pick(20) {
+        match self.pick(21) {
             0..=2 => Act::Open {
                 doc,
                 statements: std::array::from_fn(|_| self.pick(statements) as u8),
@@ -316,6 +322,10 @@ impl Picker {
                 doc,
                 execution: self.pick(EXECUTIONS.len()),
             },
+            19 => Act::Migrate {
+                database: self.pick(DATABASES.len()),
+                schema: self.pick(SCHEMAS.len()),
+            },
             _ => match self.pick(3) {
                 0 => Act::Invalidate(SnapshotScope::Connections),
                 1 => Act::Invalidate(SnapshotScope::All),
@@ -345,7 +355,7 @@ pub(super) struct Faults {
     /// Whether the live workspace called the driver's callback since the last poll.
     woken: Arc<AtomicBool>,
     /// The retries in flight.
-    retries: Vec<Retry>,
+    retries: Vec<Job>,
 }
 
 impl Faults {
@@ -679,13 +689,13 @@ impl World {
         faults.driver.set_interest(&self.interest);
         let plan = faults.driver.poll();
         self.poll_at = plan.wake_after.map(|wait| self.now + wait);
-        self.retries += plan.retries.len();
-        faults.retries.extend(plan.retries);
+        self.retries += plan.jobs.len();
+        faults.retries.extend(plan.jobs);
         plan.schemas
     }
 
     /// Takes the retry `index` in flight, to run it.
-    pub(super) fn start_retry(&mut self, index: usize, workspaces: &mut Workspaces) -> Retry {
+    pub(super) fn start_retry(&mut self, index: usize, workspaces: &mut Workspaces) -> Job {
         self.retries -= 1;
         workspaces.faults().retries.remove(index)
     }
@@ -770,6 +780,10 @@ impl World {
                 let (live, _) = workspaces.live.as_ref().unwrap();
                 live.invalidate_snapshot(InvalidateSnapshotParams { scope })
                     .unwrap();
+            }
+            Act::Migrate { database, schema } => {
+                let database = DATABASES[database % DATABASES.len()];
+                (workspaces.faults().live).migrate(database, schema % SCHEMAS.len());
             }
             Act::SchemaJson(set) => workspaces.schema_json(set),
             Act::Edit { .. } | Act::Save(_) | Act::Close(_) | Act::Request(_) => {}
@@ -950,6 +964,8 @@ impl Walk {
             std::panic::resume_unwind(panic);
         }
         workspaces.live.as_ref().unwrap().0.check_quiescent_core();
+        // Every open document was saved, and shows what its database has now.
+        workspaces.faults().live.forget_migrations();
         self.interleaving.store(true, Ordering::Relaxed);
     }
 
@@ -1124,6 +1140,49 @@ mod tests {
         let after = walk.world.lock().completed.clone();
         assert_eq!(after, [before[0] + 1, before[1] + 1, before[2]]);
         // The new diagnostics are those of a fresh workspace with the table.
+        walk.settle();
+    }
+
+    /// A migration outside of the editor: a save of one document checks every document of the database
+    /// again, once. Those of another database aren't.
+    #[test]
+    fn a_save_notices_a_migration() {
+        let picker = Picker::Bytes {
+            bytes: Vec::new(),
+            at: 0,
+        };
+        let walk = Walk::new(3, picker);
+        walk.interleaving.store(false, Ordering::Relaxed);
+        let insert = Faults::statements()
+            .iter()
+            .position(|sql| sql.trim() == "insert into t values ('x', 'y');")
+            .unwrap() as u8;
+        for doc in 0..3 {
+            walk.apply(Choice::Act(Act::Open {
+                doc,
+                statements: [insert; OPEN_STATEMENTS_MAX],
+                count: 1,
+            }));
+        }
+        run_until_timer(&walk);
+        let before = walk.world.lock().completed.clone();
+
+        walk.apply(Choice::Act(Act::Migrate {
+            database: 0,
+            schema: 1,
+        }));
+        run_until_timer(&walk);
+        assert_eq!(walk.world.lock().completed, before, "nobody looks");
+        walk.apply(Choice::Act(Act::Save(1)));
+        for _ in 0..3 {
+            run_until_timer(&walk);
+            if walk.world.lock().next_deadline().is_some() {
+                walk.apply(Choice::AdvanceTo);
+            }
+        }
+        let after = walk.world.lock().completed.clone();
+        assert_eq!(after, [before[0] + 1, before[1] + 1, before[2]]);
+        assert!(walk.world.lock().is_quiescent(), "an idle editor looks");
         walk.settle();
     }
 

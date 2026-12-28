@@ -1,23 +1,32 @@
 //! The workspace's side of [`crate::workspace::maintenance`]. The core decides what is due, see
 //! [`super::catalogs::Catalogs::next_retry`].
 
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use parking_lot::Mutex;
+use pgls_catalog::{CatalogMark, Snapshot};
 
 use super::{
-    Acquisition, ConnectionKey, WorkspaceServer, catalogs::CatalogStatus, unavailable_message,
+    Acquisition, ConnectionKey, WorkspaceServer,
+    catalogs::{CatalogStatus, Looked},
+    state::Event,
+    unavailable_message,
 };
-use crate::settings::DatabaseSettings;
 use crate::workspace::maintenance::{
-    DatabaseId, Driver, OnChange, Plan, Retry, SchemaState, SchemaVersion,
+    DatabaseId, Driver, Job, OnChange, Plan, SchemaState, SchemaVersion,
 };
+use crate::{WorkspaceError, settings::DatabaseSettings};
 
 /// The clients that keep what they show up to date, one per session of the language server.
 #[derive(Default)]
 pub(super) struct Clients(Mutex<Vec<Arc<OnChange>>>);
 
 impl Clients {
+    /// Whether nobody looks for changes of the schemas, e.g. in the CLI.
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.lock().is_empty()
+    }
+
     /// Wakes the clients. The state must not be locked, so that none of them waits for it.
     pub(super) fn wake(&self) {
         let clients = self.0.lock().clone();
@@ -31,6 +40,21 @@ struct Client {
     workspace: Arc<WorkspaceServer>,
     on_change: Arc<OnChange>,
     interest: HashSet<DatabaseId>,
+}
+
+/// Ends a look when it panicked or was dropped before it ran.
+struct EndLook {
+    workspace: Arc<WorkspaceServer>,
+    key: ConnectionKey,
+}
+
+impl Drop for EndLook {
+    fn drop(&mut self) {
+        let mut state = self.workspace.state.lock();
+        state.catalogs_mut().abort_look(&self.key);
+        drop(state);
+        self.workspace.clients.wake();
+    }
 }
 
 /// Ends a retry when it returned, panicked or was dropped before it ran.
@@ -59,6 +83,61 @@ impl WorkspaceServer {
         })
     }
 
+    /// Looks whether the schema of the database of `settings` changed since `catalog` was loaded, from
+    /// the state `mark`, and loads it again if so. Meanwhile requests get `catalog`. A look that fails
+    /// says nothing to them: they don't lose the catalog by it.
+    fn look(
+        &self,
+        settings: &DatabaseSettings,
+        key: &ConnectionKey,
+        catalog: &Arc<Snapshot>,
+        mark: &CatalogMark,
+    ) {
+        let started = self.now();
+        let looked = self.look_at_database(settings, key, mark);
+        let looked = looked.unwrap_or_else(|error| {
+            tracing::debug!("Couldn't look whether the database schema changed: {error}");
+            Looked::Failed
+        });
+        // O(n log n) in the objects, so without the lock.
+        let is_same = match &looked {
+            Looked::Changed(changed, _) => catalog.has_same_schema(changed),
+            Looked::Same(_) | Looked::Failed => true,
+        };
+        let now = self.now();
+        let took = now.saturating_sub(started);
+        let mut state = self.state.lock();
+        (state.catalogs_mut()).end_look(now, key, catalog, looked, is_same, took);
+    }
+
+    fn look_at_database(
+        &self,
+        settings: &DatabaseSettings,
+        key: &ConnectionKey,
+        mark: &CatalogMark,
+    ) -> Result<Looked, WorkspaceError> {
+        #[cfg(feature = "testing")]
+        if let Some(simulated) = &self.database.simulated {
+            return simulated.look(settings, mark);
+        }
+        let now = self.now();
+        let mut state = self.lock_state(now);
+        // Keeps the pools, unless the connection failed recently.
+        let connect = Event::Connect {
+            key: key.clone(),
+            catalog: false,
+        };
+        self.step(&mut state, now, connect);
+        if let CatalogStatus::Unavailable(error) = state.catalog(key, now) {
+            return Err(WorkspaceError::DatabaseConnectionError(error));
+        }
+        drop(state);
+        match self.database.pools(settings)? {
+            Some(pools) => self.database.look(&pools, mark),
+            None => Err(WorkspaceError::runtime("The database can't be used.")),
+        }
+    }
+
     /// The version of the schema of the database of `settings` now, if they use one.
     pub(super) fn schema_version(&self, settings: &DatabaseSettings) -> Option<SchemaVersion> {
         settings.enable_connection.then(|| {
@@ -68,6 +147,18 @@ impl WorkspaceServer {
                 version: self.state.lock().catalogs_mut().schema_version(&key),
             }
         })
+    }
+}
+
+impl Plan {
+    /// Whether what starts at `at` is due at `now`. Otherwise the client polls again then.
+    fn is_due(&mut self, at: Duration, now: Duration) -> bool {
+        let wait = at.saturating_sub(now);
+        if wait.is_zero() {
+            return true;
+        }
+        self.wake_after = Some(self.wake_after.map_or(wait, |first| first.min(wait)));
+        false
     }
 }
 
@@ -139,12 +230,25 @@ impl Driver for Client {
                 plan.rejected_logins
                     .push(unavailable_message(&settings, &error));
             }
-            let Some(at) = state.catalogs_mut().next_retry(&key, now) else {
-                continue;
-            };
-            if at > now {
-                let wait = at.saturating_sub(now);
-                plan.wake_after = Some(plan.wake_after.map_or(wait, |first| first.min(wait)));
+            let look = state
+                .catalogs_mut()
+                .next_look(&key, now)
+                .filter(|_| is_used);
+            if let Some(at) = look
+                && plan.is_due(at, now)
+                && let Some((catalog, mark)) = state.catalogs_mut().start_look(&key)
+            {
+                let end = EndLook {
+                    workspace: Arc::clone(&self.workspace),
+                    key: key.clone(),
+                };
+                let settings = settings.clone();
+                plan.jobs.push(Job::new(move || {
+                    end.workspace.look(&settings, &end.key, &catalog, &mark);
+                }));
+            }
+            let retry = state.catalogs_mut().next_retry(&key, now);
+            if !retry.is_some_and(|at| plan.is_due(at, now)) {
                 continue;
             }
             state.catalogs_mut().set_retrying(&key, true);
@@ -152,7 +256,7 @@ impl Driver for Client {
                 workspace: Arc::clone(&self.workspace),
                 key,
             };
-            plan.retries.push(Retry::new(move || {
+            plan.jobs.push(Job::new(move || {
                 let workspace = &end.workspace;
                 // A load that fails counts as this retry, not as a request that missed the schema.
                 let acquired = workspace.load_or_wait(&settings, workspace.now());
@@ -184,7 +288,6 @@ mod tests {
         BackoffDurations, Clock,
         catalogs::RETRIES_MAX,
         simulated::{Fault, Io, Recording, SimulatedDatabase},
-        state::Event,
     };
     use super::*;
     use crate::features::diagnostics::PullFileDiagnosticsParams;
@@ -194,6 +297,7 @@ mod tests {
 
     const BACKOFF: Duration = Duration::from_secs(5);
     const REFUSED: Duration = Duration::from_secs(2);
+    const LOOK: Duration = Duration::from_secs(3);
 
     struct World {
         workspace: Arc<WorkspaceServer>,
@@ -208,12 +312,18 @@ mod tests {
     impl World {
         /// A client that uses a database, which is down if `fault` says so.
         async fn new(test_db: &PgPool, fault: Fault) -> Self {
-            let recording = Recording::record(test_db, &[&[]], Vec::new()).await;
+            Self::with_schemas(test_db, fault, &[&[]]).await
+        }
+
+        /// Like [`Self::new`], with a database that can have each of `schemas`.
+        async fn with_schemas(test_db: &PgPool, fault: Fault, schemas: &[&[&str]]) -> Self {
+            let recording = Recording::record(test_db, schemas, Vec::new()).await;
             let clock = Clock::default();
             let backoff = BackoffDurations {
                 initial: BACKOFF,
                 max: BACKOFF,
                 refused: REFUSED,
+                look: LOOK,
             };
             let database = SimulatedDatabase::new(Arc::new(recording), backoff, clock.clone());
             let database = Arc::new(database);
@@ -269,7 +379,7 @@ mod tests {
 
         fn version(&self) -> u64 {
             let plan = self.driver.poll();
-            assert!(plan.retries.is_empty(), "nothing is due");
+            assert!(plan.jobs.is_empty(), "nothing is due");
             plan.schemas[0].schema.version
         }
 
@@ -293,9 +403,9 @@ mod tests {
         world.database.set_fault("db", Fault::None);
         world.clock.advance(BACKOFF);
         let mut plan = world.driver.poll();
-        let retry = plan.retries.pop().expect("a retry is due");
+        let retry = plan.jobs.pop().expect("a retry is due");
         assert!(
-            world.driver.poll().retries.is_empty(),
+            world.driver.poll().jobs.is_empty(),
             "a second retry in flight"
         );
         retry.run();
@@ -319,7 +429,7 @@ mod tests {
         let retry = |world: &World| {
             let wait = world.driver.poll().wake_after.expect("a retry");
             world.clock.advance(wait);
-            let mut retries = world.driver.poll().retries;
+            let mut retries = world.driver.poll().jobs;
             retries.pop().expect("a retry is due").run();
             assert!(retries.is_empty());
             wait
@@ -348,6 +458,150 @@ mod tests {
         assert_ne!(world.version(), before);
     }
 
+    /// Whether `catalog` is from after the migration of the tests below.
+    fn is_migrated(catalog: &Snapshot) -> bool {
+        catalog.tables.iter().any(|table| table.name == "migrated")
+    }
+
+    /// A migration outside of the editor is noticed when a client asks, at most once in a pause. The
+    /// schema has a new version then, and not before the new one is there.
+    #[pgls_test_utils::db_test]
+    async fn a_migration_is_noticed_when_a_client_asks(test_db: PgPool) {
+        let schemas: [&[&str]; 2] = [&[], &["create table migrated ()"]];
+        let world = World::with_schemas(&test_db, Fault::None, &schemas).await;
+        assert!(world.request());
+        // Without a poll, which starts a look that is due.
+        let version = || (world.workspace.schema_version(&world.settings).unwrap()).version;
+        let loaded = version();
+        let id = DatabaseId::from(&ConnectionKey::from(&world.settings));
+        let look = || {
+            world.driver.recheck(id);
+            let plan = world.driver.poll();
+            let count = plan.jobs.len();
+            plan.jobs.into_iter().for_each(Job::run);
+            (count, plan.wake_after)
+        };
+        let has_table = || {
+            let catalog = world.workspace.catalog(&world.settings, world.clock.now());
+            is_migrated(&catalog.unwrap().unwrap())
+        };
+
+        world.database.migrate("db", 1);
+        assert_eq!(world.version(), loaded, "nobody asked");
+        assert_eq!(look(), (1, None));
+        let migrated = version();
+        assert_ne!(migrated, loaded);
+        assert!(has_table());
+
+        // The next one is in the pause, and looks when that ends.
+        world.database.migrate("db", 0);
+        assert_eq!(look(), (0, Some(LOOK)));
+        world.clock.advance(LOOK);
+        assert_eq!(look(), (1, None));
+        assert_ne!(version(), migrated);
+        assert!(!has_table());
+
+        // Two changes in a row double the pause, and a look that finds none ends that.
+        assert_eq!(look(), (0, Some(2 * LOOK)));
+        world.clock.advance(2 * LOOK);
+        let same = version();
+        assert_eq!(look(), (1, None));
+        assert_eq!(version(), same);
+        assert_eq!(look(), (0, Some(LOOK)));
+        assert_eq!(world.loads(), 1, "the looks don't take the catalog away");
+    }
+
+    /// A look that fails leaves the catalog, says nothing to the requests, and is repeated.
+    #[pgls_test_utils::db_test]
+    async fn a_look_that_fails_is_repeated(test_db: PgPool) {
+        let schemas: [&[&str]; 2] = [&[], &["create table migrated ()"]];
+        let world = World::with_schemas(&test_db, Fault::None, &schemas).await;
+        assert!(world.request());
+        let loaded = world.version();
+        world.database.migrate("db", 1);
+        world.database.set_fault("db", Fault::TimedOut);
+        world
+            .driver
+            .recheck(DatabaseId::from(&ConnectionKey::from(&world.settings)));
+        for wait in [1, 2, 4].map(|factor| factor * LOOK) {
+            let jobs = world.driver.poll().jobs;
+            assert_eq!(jobs.len(), 1);
+            jobs.into_iter().for_each(Job::run);
+            assert!(world.request());
+            assert_eq!(world.driver.poll().wake_after, Some(wait));
+            assert_eq!(world.version(), loaded);
+            world.clock.advance(wait);
+        }
+        world.database.set_fault("db", Fault::None);
+        // One that never runs doesn't block the next.
+        drop(world.driver.poll().jobs);
+        world.driver.poll().jobs.into_iter().for_each(Job::run);
+        assert_ne!(world.version(), loaded);
+        assert_eq!(world.driver.poll().wake_after, None);
+    }
+
+    /// A look that a statement in the editor overtakes doesn't bring its older schema back.
+    #[pgls_test_utils::db_test]
+    async fn a_look_does_not_replace_a_newer_catalog(test_db: PgPool) {
+        let schemas: [&[&str]; 3] = [
+            &[],
+            &["create table older ()"],
+            &["create table migrated ()"],
+        ];
+        let world = World::with_schemas(&test_db, Fault::None, &schemas).await;
+        assert!(world.request());
+        world.database.migrate("db", 1);
+        let id = DatabaseId::from(&ConnectionKey::from(&world.settings));
+        world.driver.recheck(id);
+        let (database, workspace) = (
+            Arc::downgrade(&world.database),
+            Arc::downgrade(&world.workspace),
+        );
+        let settings = world.settings.clone();
+        world.database.set_hook(move |io| {
+            if !matches!(io, Io::Look(_)) {
+                return;
+            }
+            let (database, workspace) = (database.upgrade().unwrap(), workspace.upgrade().unwrap());
+            database.migrate("db", 2);
+            let key = ConnectionKey::from(&settings);
+            let now = workspace.now();
+            let changed = Event::SchemaMayHaveChanged { key };
+            workspace.step(&mut workspace.state.lock(), now, changed);
+            let acquired = workspace.acquire_catalog(&settings, now);
+            assert!(matches!(acquired, Acquisition::Ready(_)));
+        });
+        world.driver.poll().jobs.into_iter().for_each(Job::run);
+        let catalog = world.workspace.catalog(&world.settings, world.clock.now());
+        assert!(is_migrated(&catalog.unwrap().unwrap()));
+    }
+
+    /// A migration and a save while the schema loads: the load may have read the schema before the
+    /// migration, so its end doesn't answer the save.
+    #[pgls_test_utils::db_test]
+    async fn a_save_during_a_load_still_looks(test_db: PgPool) {
+        let schemas: [&[&str]; 2] = [&[], &["create table migrated ()"]];
+        let world = World::with_schemas(&test_db, Fault::None, &schemas).await;
+        // The file is known before the load.
+        world.version();
+        let (database, workspace) = (
+            Arc::downgrade(&world.database),
+            Arc::downgrade(&world.workspace),
+        );
+        let key = ConnectionKey::from(&world.settings);
+        world.database.set_hook(move |io| {
+            if matches!(io, Io::LoadCatalog(_)) {
+                database.upgrade().unwrap().migrate("db", 1);
+                let workspace = workspace.upgrade().unwrap();
+                workspace.state.lock().catalogs_mut().recheck(&key);
+            }
+        });
+        assert!(world.request());
+        world.driver.poll().jobs.into_iter().for_each(Job::run);
+        let catalog = world.workspace.catalog(&world.settings, world.clock.now());
+        assert!(is_migrated(&catalog.unwrap().unwrap()));
+    }
+
     /// Any request that loads a missed schema gives it a new version, e.g. a completion.
     #[pgls_test_utils::db_test]
     async fn a_request_brings_a_missed_schema_back(test_db: PgPool) {
@@ -371,7 +625,7 @@ mod tests {
             let mut count = 0;
             while let Some(wait) = world.driver.poll().wake_after {
                 world.clock.advance(wait);
-                for retry in world.driver.poll().retries {
+                for retry in world.driver.poll().jobs {
                     count += 1;
                     assert!(count <= RETRIES_MAX, "the retries never end");
                     retry.run();
@@ -381,14 +635,14 @@ mod tests {
         };
         assert_eq!(retries(), RETRIES_MAX);
         world.clock.advance(BACKOFF);
-        assert!(world.driver.poll().retries.is_empty());
+        assert!(world.driver.poll().jobs.is_empty());
 
         let id = DatabaseId::from(&ConnectionKey::from(&world.settings));
         world.driver.recheck(id);
         let plan = world.driver.poll();
-        assert_eq!(plan.retries.len(), 1);
+        assert_eq!(plan.jobs.len(), 1);
         drop(plan);
-        assert_eq!(world.driver.poll().retries.len(), 1);
+        assert_eq!(world.driver.poll().jobs.len(), 1);
 
         assert!(!world.request());
         assert_eq!(retries(), RETRIES_MAX);
@@ -408,8 +662,8 @@ mod tests {
         world.driver.set_interest(&[]);
         let plan = world.driver.poll();
         assert!(plan.schemas.is_empty());
-        assert_eq!(plan.retries.len(), 1);
-        for retry in plan.retries {
+        assert_eq!(plan.jobs.len(), 1);
+        for retry in plan.jobs {
             retry.run();
         }
         world.driver.set_interest(&[id]);
@@ -426,7 +680,7 @@ mod tests {
         let world = World::new(&test_db, Fault::TimedOut).await;
         let before = world.version();
         assert!(world.request_early().1);
-        for retry in world.driver.poll().retries {
+        for retry in world.driver.poll().jobs {
             retry.run();
         }
         let failed = world.version();
@@ -481,12 +735,12 @@ mod tests {
     #[pgls_test_utils::db_test]
     async fn only_used_databases_are_retried(test_db: PgPool) {
         let mut world = World::new(&test_db, Fault::TimedOut).await;
-        assert!(world.driver.poll().retries.is_empty());
+        assert!(world.driver.poll().jobs.is_empty());
         assert!(!world.request());
         world.clock.advance(BACKOFF);
         world.driver.set_interest(&[]);
         let plan = world.driver.poll();
-        assert!(plan.schemas.is_empty() && plan.retries.is_empty());
+        assert!(plan.schemas.is_empty() && plan.jobs.is_empty());
     }
 
     /// Every client learns of a schema change, also of one made by the statement of another one,

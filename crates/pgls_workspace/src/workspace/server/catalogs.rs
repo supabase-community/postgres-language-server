@@ -2,6 +2,8 @@ use std::sync::Arc;
 #[cfg(feature = "db")]
 use std::{collections::HashMap, time::Duration};
 
+#[cfg(feature = "db")]
+use pgls_catalog::CatalogMark;
 use pgls_catalog::Snapshot;
 
 #[cfg(feature = "db")]
@@ -26,6 +28,17 @@ const CATALOG_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// use.
 #[cfg(feature = "db")]
 pub(super) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// How many times as long as a look, and the load after it, the pause before the next one is. So they
+/// take at most about a tenth of a connection's time, however large the schema is.
+#[cfg(feature = "db")]
+const LOOK_PAUSE_FACTOR: u32 = 10;
+
+/// The longest pause between two looks. The pause doubles with each one in a row that found a change or
+/// failed, for databases whose schema changes all the time, or whose pooler spreads the connections
+/// over servers that differ.
+#[cfg(feature = "db")]
+const LOOK_PAUSE_MAX: Duration = Duration::from_secs(5 * 60);
 
 /// How often in a row a schema that a request had to do without is loaded again without another
 /// request that needs it. The backoffs start at 5 seconds and double up to a minute, so the retries of
@@ -93,6 +106,27 @@ struct Schema {
     early: bool,
     /// Whether the last load failed.
     failed: bool,
+    /// The state of the database that the loaded catalog is from. `None` if the server doesn't tell
+    /// it, or no client looks for changes.
+    mark: Option<CatalogMark>,
+    /// Whether a client asked for a look whether the schema changed.
+    look_wanted: bool,
+    /// Whether a look is in flight.
+    looking: bool,
+    /// When the next look may start.
+    next_look_at: Duration,
+    /// The looks in a row that found a change or failed.
+    looks_in_vain: u32,
+}
+
+/// What a look at a database found, see [`Catalogs::end_look`].
+#[cfg(feature = "db")]
+pub(super) enum Looked {
+    /// The schema is the same, with the mark for it now.
+    Same(CatalogMark),
+    /// The catalog that was loaded since, as the schema changed or may have.
+    Changed(Arc<Snapshot>, Option<CatalogMark>),
+    Failed,
 }
 
 /// Why a catalog didn't load.
@@ -481,11 +515,125 @@ impl Catalogs {
         }
     }
 
-    /// Lets the catalog of `key` be retried again if a request missed it.
+    /// Lets the catalog of `key` be retried again if a request missed it, and asks for a look whether
+    /// it changed.
     #[cfg(feature = "db")]
     pub(super) fn recheck(&mut self, key: &ConnectionKey) {
         if let Some(schema) = self.schemas.get_mut(key) {
             schema.retries = 0;
+            schema.look_wanted = true;
+        }
+    }
+
+    /// The loaded `catalog` of `key` is from the state `mark` of the database. A look that a client asked
+    /// for meanwhile still runs: the schema may have changed after the load started.
+    #[cfg(feature = "db")]
+    pub(super) fn set_mark(
+        &mut self,
+        key: &ConnectionKey,
+        catalog: &Arc<Snapshot>,
+        mark: Option<CatalogMark>,
+    ) {
+        // The first request may be one that knows no version, like a completion.
+        self.schema_version(key);
+        if self.is_loaded(key, catalog)
+            && let Some(schema) = self.schemas.get_mut(key)
+        {
+            schema.mark = mark;
+        }
+    }
+
+    /// Whether `catalog` is the one that is loaded for `key`.
+    #[cfg(feature = "db")]
+    fn is_loaded(&self, key: &ConnectionKey, catalog: &Arc<Snapshot>) -> bool {
+        self.connections.get(key).is_some_and(|connection| {
+            matches!(&connection.catalog, Catalog::Loaded { catalog: loaded, .. } if Arc::ptr_eq(loaded, catalog))
+        })
+    }
+
+    /// When the next look at the database of `key` starts, `now` if at once. `None` if no client asked
+    /// for one, one is in flight, or there is nothing to compare with.
+    #[cfg(feature = "db")]
+    pub(super) fn next_look(&self, key: &ConnectionKey, now: Duration) -> Option<Duration> {
+        let schema = self.schemas.get(key)?;
+        let connection = self.connections.get(key)?;
+        let is_due = schema.look_wanted && !schema.looking && schema.mark.is_some();
+        let is_loaded = matches!(connection.catalog, Catalog::Loaded { .. });
+        (is_due && is_loaded).then(|| schema.next_look_at.max(now))
+    }
+
+    /// A look at the database of `key` starts. Returns the loaded catalog and the state it is from.
+    #[cfg(feature = "db")]
+    pub(super) fn start_look(
+        &mut self,
+        key: &ConnectionKey,
+    ) -> Option<(Arc<Snapshot>, CatalogMark)> {
+        let schema = self.schemas.get_mut(key)?;
+        let Catalog::Loaded { catalog, .. } = &self.connections.get(key)?.catalog else {
+            return None;
+        };
+        let mark = schema.mark.clone()?;
+        schema.looking = true;
+        schema.look_wanted = false;
+        Some((Arc::clone(catalog), mark))
+    }
+
+    /// The look at the database of `key` that started with `catalog` ended at `now` after `took`. A
+    /// changed catalog takes the place of `catalog`, unless that was dropped or loaded again
+    /// meanwhile. One that is the same otherwise, `is_same`, doesn't make anything outdated.
+    #[cfg(feature = "db")]
+    pub(super) fn end_look(
+        &mut self,
+        now: Duration,
+        key: &ConnectionKey,
+        catalog: &Arc<Snapshot>,
+        looked: Looked,
+        is_same: bool,
+        took: Duration,
+    ) {
+        let is_loaded = self.is_loaded(key, catalog);
+        let Some(schema) = self.schemas.get_mut(key) else {
+            return;
+        };
+        schema.looking = false;
+        schema.looks_in_vain = match &looked {
+            Looked::Same(_) => 0,
+            Looked::Changed(..) | Looked::Failed => schema.looks_in_vain.saturating_add(1),
+        };
+        let doublings = schema.looks_in_vain.saturating_sub(1);
+        let pause = took
+            .saturating_mul(LOOK_PAUSE_FACTOR)
+            .max(self.backoff.look)
+            .saturating_mul(1u32.checked_shl(doublings).unwrap_or(u32::MAX))
+            .min(LOOK_PAUSE_MAX);
+        schema.next_look_at = now.saturating_add(pause);
+        match looked {
+            Looked::Same(mark) if is_loaded => schema.mark = Some(mark),
+            Looked::Changed(changed, mark) if is_loaded => {
+                schema.mark = mark;
+                if is_same {
+                    return;
+                }
+                schema.change(&mut self.next_version);
+                schema.failed = false;
+                if let Some(connection) = self.connections.get_mut(key)
+                    && let Catalog::Loaded { catalog, .. } = &mut connection.catalog
+                {
+                    *catalog = changed;
+                }
+            }
+            // The change that the user made may be one that nobody saw yet.
+            Looked::Failed => schema.look_wanted = true,
+            Looked::Same(_) | Looked::Changed(..) => {}
+        }
+    }
+
+    /// A look at the database of `key` ended without a result, as its thread didn't run it or panicked.
+    #[cfg(feature = "db")]
+    pub(super) fn abort_look(&mut self, key: &ConnectionKey) {
+        if let Some(schema) = self.schemas.get_mut(key).filter(|schema| schema.looking) {
+            schema.looking = false;
+            schema.look_wanted = true;
         }
     }
 

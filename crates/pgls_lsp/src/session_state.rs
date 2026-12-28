@@ -122,7 +122,7 @@ pub(crate) enum Event {
         text: String,
     },
     /// A `didSave`: the database of the document is tried again if it was missing, also once the
-    /// workspace's retries ended.
+    /// workspace's retries ended, and the workspace looks whether its schema changed.
     DidSave {
         uri: Uri,
     },
@@ -177,7 +177,7 @@ pub(crate) enum Effect {
         version: Option<i32>,
         diagnostics: Vec<lsp::Diagnostic>,
     },
-    /// Lets the workspace try the database again.
+    /// Lets the workspace try the database again, or look whether its schema changed.
     Recheck(DatabaseId),
     /// Asks the client to request inlay hints and semantic tokens again.
     RefreshEditorFeatures,
@@ -377,6 +377,7 @@ impl SessionState {
                 // The run of the old text stays current until the debounce fires, and its
                 // diagnostics are dropped.
                 s.wanted = Some(at);
+                effects.extend(s.schema.map(|schema| Effect::Recheck(schema.database)));
             }
             Event::DidSave { uri } => {
                 let schema = self
@@ -471,6 +472,11 @@ impl SessionState {
                 let version = Some(s.doc.version);
                 self.publish(slot, (version, diagnostics), effects);
                 if let Some(s) = self.slots.get_mut(slot as usize) {
+                    // The document was opened or got another database, whose schema may be loaded for
+                    // long already.
+                    let known = s.schema.map(|schema| schema.database);
+                    let database = schema.map(|schema| schema.database);
+                    effects.extend(database.filter(|_| database != known).map(Effect::Recheck));
                     s.schema = schema;
                     s.doc.is_complete |= !early;
                 }
@@ -1558,6 +1564,44 @@ mod tests {
             .filter(|effect| matches!(effect, Effect::Analyse(_)))
             .count();
         assert_eq!(count, 1);
+    }
+
+    /// The workspace is asked for a look whether the schema changed when a file is opened, edited or saved,
+    /// or gets another database, whose schema may be loaded for long. Not when a file is only checked
+    /// again.
+    #[test]
+    fn what_the_user_does_asks_for_a_look() {
+        let looks = |effects: &[Effect]| -> Vec<DatabaseId> {
+            effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::Recheck(database) => Some(*database),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut state = state();
+        let run = open(&mut state, 0);
+        let opened = analysed_with(&mut state, run, schema(DATABASE, 1));
+        assert_eq!(looks(&opened), [DATABASE]);
+
+        let run = run_of(&step(&mut state, Event::Refresh));
+        let again = analysed_with(&mut state, run, schema(DATABASE, 1));
+        assert_eq!(looks(&again), []);
+
+        let edited = Event::DidChange {
+            uri: uri(),
+            version: 1,
+            text: "select 2;".into(),
+        };
+        assert_eq!(looks(&step(&mut state, edited)), [DATABASE]);
+        let saved = step(&mut state, Event::DidSave { uri: uri() });
+        assert_eq!(looks(&saved), [DATABASE]);
+
+        let other = DatabaseId(2);
+        let run = run_of(&step(&mut state, Event::Refresh));
+        let configured = analysed_with(&mut state, run, schema(other, 1));
+        assert_eq!(looks(&configured), [other]);
     }
 
     /// Round 93 of the `lsp_steps` fuzz target: a database that stayed down past the retries is

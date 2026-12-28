@@ -1556,8 +1556,8 @@ impl CoreTask {
         self.poll_at = plan
             .wake_after
             .map(|wait| tokio::time::Instant::now() + wait);
-        for retry in plan.retries {
-            session.spawn_blocking(move || retry.run());
+        for job in plan.jobs {
+            session.spawn_blocking(move || job.run());
         }
         for message in plan.rejected_logins {
             let shown = Arc::clone(session);

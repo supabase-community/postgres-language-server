@@ -4468,6 +4468,7 @@ async fn test_diagnostics_are_checked_again_when_the_database_becomes_reachable(
             initial: Duration::ZERO,
             max: Duration::ZERO,
             refused: Duration::ZERO,
+            look: Duration::ZERO,
         },
     )));
     let mut fs = MemoryFileSystem::default();
@@ -4558,6 +4559,7 @@ async fn a_database_that_comes_back_is_noticed_without_an_edit(test_db: PgPool) 
             initial: Duration::from_secs(1),
             max: Duration::from_secs(1),
             refused: Duration::from_secs(1),
+            look: Duration::from_secs(1),
         },
     )));
     let mut fs = MemoryFileSystem::default();
@@ -4698,6 +4700,41 @@ async fn the_first_diagnostics_do_not_wait_for_the_database() -> Result<()> {
         receive_diagnostics(&mut receiver, 1),
     );
     assert!(third.await.is_err());
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// A migration that runs outside of the editor: a save is enough to see it.
+#[pgls_test_utils::db_test]
+async fn a_save_notices_a_migration_outside_of_the_editor(test_db: PgPool) -> Result<()> {
+    test_db
+        .execute("create table public.users (id int);")
+        .await?;
+    let (mut server, mut receiver, reader) = server_of_database(&test_db).await?;
+    server
+        .open_document("select email from public.users;\n")
+        .await?;
+    let before = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    let published = receive_diagnostics(&mut receiver, before.diagnostics_published).await?;
+    let last = published.last().unwrap();
+    assert!(last.diagnostics.iter().any(is_database_backed), "{last:#?}");
+
+    test_db
+        .execute("alter table public.users add column email text;")
+        .await?;
+    server
+        .notify("textDocument/didSave", saved(&Server::uri("document.sql")))
+        .await?;
+    let after = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    let count = after.diagnostics_published - before.diagnostics_published;
+    assert_eq!(count, 1);
+    let published = receive_diagnostics(&mut receiver, count).await?.remove(0);
+    assert!(
+        !published.diagnostics.iter().any(is_database_backed),
+        "{published:#?}"
+    );
 
     server.shutdown().await?;
     reader.abort();

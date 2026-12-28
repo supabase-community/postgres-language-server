@@ -42,8 +42,9 @@ pub trait Driver: Send {
     /// early answer waits for.
     fn set_interest(&mut self, databases: &[DatabaseId]);
 
-    /// Tries `database` again although its retries ended, if a request had to do without its schema,
-    /// e.g. because the user saved a file that uses it.
+    /// The user opened, saved or edited a file that uses `database`. If a request had to do without its
+    /// schema, it is tried again although its retries ended. Otherwise a job looks whether the schema
+    /// changed since it was loaded, e.g. by a migration that ran outside of the editor.
     fn recheck(&self, database: DatabaseId);
 
     /// The state of the databases of [`Self::set_interest`], and the work that is due.
@@ -58,17 +59,17 @@ pub struct Plan {
     pub schemas: Vec<SchemaState>,
     /// Why logins were rejected, and how to try again, to show to the user.
     pub rejected_logins: Vec<String>,
-    /// The retries to run, each on a thread that may block.
-    pub retries: Vec<Retry>,
+    /// The work to do, each on a thread that may block.
+    pub jobs: Vec<Job>,
     /// When to poll again, also if nothing changes.
     pub wake_after: Option<Duration>,
 }
 
-/// Loads a schema that a request had to do without. At most one of a database is in flight for all
-/// clients. Dropping it without running it lets the next poll plan it again.
-pub struct Retry(Box<dyn FnOnce() + Send>);
+/// Loads a schema that a request had to do without, or looks whether one changed and loads it again. At
+/// most one of each of a database is in flight for all clients. Dropping it without running it lets the next poll plan it again.
+pub struct Job(Box<dyn FnOnce() + Send>);
 
-impl Retry {
+impl Job {
     #[cfg(feature = "db")]
     pub(crate) fn new(run: impl FnOnce() + Send + 'static) -> Self {
         Self(Box::new(run))
