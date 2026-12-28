@@ -81,7 +81,7 @@ pub enum CatalogComparison {
 // With the simple query protocol: a round trip each, and nothing prepared that a pooler could lose.
 impl CatalogMark {
     /// A mark of a simulated database.
-    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn simulated(server: usize, transactions: usize, fingerprint: usize) -> Self {
         Self {
             server: server.to_string(),
