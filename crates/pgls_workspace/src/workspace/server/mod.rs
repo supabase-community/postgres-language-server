@@ -102,6 +102,8 @@ mod refusal;
 mod relation_sizes;
 #[cfg(feature = "db")]
 mod runtime;
+#[cfg(debug_assertions)]
+mod self_check;
 #[cfg(all(feature = "db", feature = "testing"))]
 pub mod simulated;
 mod sql_function;

@@ -7,6 +7,8 @@
 
 mod base;
 mod ddl;
+#[cfg(debug_assertions)]
+mod debug_state;
 mod derive;
 mod journal;
 mod materialize;
@@ -32,6 +34,8 @@ use crate::typing::{Polymorphic, TypeId};
 use crate::{CastInfo, OperatorInfo, OperatorKind};
 
 pub use base::CatalogBase;
+#[cfg(debug_assertions)]
+pub use debug_state::renumber_file_types;
 use journal::{Journal, JournaledChildren, JournaledMap, JournaledSet};
 pub use overlay::rename;
 
@@ -122,7 +126,7 @@ const JOURNALS: usize = 10;
 
 /// `BEGIN` (`name: None`) or `SAVEPOINT`: the length of each map's undo log and the flags at
 /// that point.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct Savepoint {
     name: Option<String>,
     undo_lens: [usize; JOURNALS],
@@ -130,7 +134,7 @@ struct Savepoint {
 }
 
 /// The flags of [`Catalog`] that `ROLLBACK` restores.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct Flags {
     indexes_incomplete: bool,
     database_columns_changed: bool,

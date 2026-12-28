@@ -24,6 +24,8 @@ mod session;
 pub mod snapshot;
 pub mod typing;
 
+#[cfg(debug_assertions)]
+pub use catalog::renumber_file_types;
 pub use catalog::{Catalog, CatalogBase, rename};
 pub use lookup::{
     Candidates, CastInfo, CastMethod, ClassKind, ColumnInfo, FunctionArgument,
