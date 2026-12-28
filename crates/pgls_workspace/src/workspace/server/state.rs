@@ -25,7 +25,7 @@ use super::catalogs::Catalogs;
 #[cfg(feature = "db")]
 use super::{
     backoff::BackoffDurations,
-    catalogs::{CatalogError, CatalogStatus, LoadId},
+    catalogs::{CatalogError, CatalogStatus, LoadId, LoadedCatalog},
     connection_key::ConnectionKey,
 };
 use super::{
@@ -43,7 +43,7 @@ pub(super) enum Event {
     CatalogLoaded {
         key: ConnectionKey,
         load: LoadId,
-        result: Result<Arc<Snapshot>, CatalogError>,
+        result: Result<LoadedCatalog, CatalogError>,
     },
     /// An operation on the connection of `key` returned.
     #[cfg(feature = "db")]

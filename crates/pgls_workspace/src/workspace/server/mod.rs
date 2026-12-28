@@ -673,16 +673,8 @@ impl WorkspaceServer {
             Ok(None) => None,
             Err(err) => Some(Err(err)),
         };
-        let mut mark = None;
-        let loaded = loaded.map(|loaded| {
-            loaded.map(|(catalog, marked)| {
-                mark = marked;
-                catalog
-            })
-        });
-
         let result = match &loaded {
-            Some(Ok(catalog)) => Ok(Arc::clone(catalog)),
+            Some(Ok(catalog)) => Ok(catalog.clone()),
             Some(Err(WorkspaceError::DatabaseConnectionError(error)))
                 if !error.connection_failure =>
             {
@@ -704,9 +696,6 @@ impl WorkspaceServer {
                 result,
             },
         );
-        if let Some(Ok(catalog)) = &loaded {
-            state.catalogs_mut().set_mark(&key, catalog, mark);
-        }
         if let Some(loaded) = &loaded {
             self.record_result(&mut state, now, key, loaded);
         }
@@ -715,7 +704,7 @@ impl WorkspaceServer {
         self.clients.wake();
         match loaded {
             Some(Ok(_)) if is_overtaken => None,
-            Some(Ok(catalog)) => Some(Acquisition::Ready(catalog)),
+            Some(Ok(catalog)) => Some(Acquisition::Ready(catalog.snapshot)),
             Some(Err(error)) => Some(Acquisition::Failed(error)),
             None => Some(Acquisition::Disabled),
         }

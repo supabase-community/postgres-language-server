@@ -1040,7 +1040,6 @@ impl World {
                     if let Some(faults) = &workspaces.faults {
                         faults.recheck(database);
                     }
-                    self.changed = true;
                 }
                 Effect::RefreshEditorFeatures => {
                     self.answered_without.fill(false);

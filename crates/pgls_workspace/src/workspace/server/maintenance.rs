@@ -15,7 +15,7 @@ use super::{
 use crate::workspace::maintenance::{
     DatabaseId, Driver, Job, OnChange, Plan, SchemaState, SchemaVersion,
 };
-use crate::{WorkspaceError, settings::DatabaseSettings};
+use crate::{WorkspaceError, diagnostics::DatabaseConnectionError, settings::DatabaseSettings};
 
 /// The clients that keep what they show up to date, one per session of the language server.
 #[derive(Default)]
@@ -94,32 +94,24 @@ impl WorkspaceServer {
         mark: &CatalogMark,
     ) {
         let started = self.now();
-        let looked = self.look_at_database(settings, key, mark);
+        let looked = self.look_at_database(settings, key, catalog, mark);
         let looked = looked.unwrap_or_else(|error| {
             tracing::debug!("Couldn't look whether the database schema changed: {error}");
             Looked::Failed
         });
-        // O(n log n) in the objects, so without the lock.
-        let is_same = match &looked {
-            Looked::Changed(changed, _) => catalog.has_same_schema(changed),
-            Looked::Same(_) | Looked::Failed => true,
-        };
         let now = self.now();
         let took = now.saturating_sub(started);
         let mut state = self.state.lock();
-        (state.catalogs_mut()).end_look(now, key, catalog, looked, is_same, took);
+        (state.catalogs_mut()).end_look(now, key, catalog, looked, took);
     }
 
     fn look_at_database(
         &self,
         settings: &DatabaseSettings,
         key: &ConnectionKey,
+        catalog: &Snapshot,
         mark: &CatalogMark,
     ) -> Result<Looked, WorkspaceError> {
-        #[cfg(feature = "testing")]
-        if let Some(simulated) = &self.database.simulated {
-            return simulated.look(settings, mark);
-        }
         let now = self.now();
         let mut state = self.lock_state(now);
         // Keeps the pools, unless the connection failed recently.
@@ -132,10 +124,34 @@ impl WorkspaceServer {
             return Err(WorkspaceError::DatabaseConnectionError(error));
         }
         drop(state);
-        match self.database.pools(settings)? {
-            Some(pools) => self.database.look(&pools, mark),
+        let looked = self.database.pools(settings).and_then(|pools| match pools {
+            Some(pools) => self.database.look(&pools, catalog, mark),
             None => Err(WorkspaceError::runtime("The database can't be used.")),
-        }
+        });
+        #[cfg(feature = "testing")]
+        let looked = match &self.database.simulated {
+            Some(simulated) => simulated.look(settings, catalog, mark),
+            None => looked,
+        };
+        // Like every operation, so that nothing logs in again soon with a password that the server
+        // rejected, and the pools are dropped if no settings use them any more. Another failure says
+        // nothing about the connection: a look also times out behind the lock of a migration.
+        let result = match &looked {
+            Ok(_) => Ok(()),
+            Err(WorkspaceError::DatabaseConnectionError(error)) if error.is_rejected_login() => {
+                Err(error.clone())
+            }
+            Err(error) => Err(DatabaseConnectionError {
+                message: error.to_string(),
+                code: None,
+                connection_failure: false,
+                refused: false,
+            }),
+        };
+        let key = key.clone();
+        let returned = Event::ConnectionResult { key, result };
+        self.step(&mut self.state.lock(), self.now(), returned);
+        looked
     }
 
     /// The version of the schema of the database of `settings` now, if they use one.
@@ -197,7 +213,12 @@ impl Driver for Client {
 
     fn recheck(&self, database: DatabaseId) {
         for (_, key, _) in self.databases(|id| id == database) {
-            self.workspace.state.lock().catalogs_mut().recheck(&key);
+            let mut state = self.workspace.state.lock();
+            let is_new = state.catalogs_mut().recheck(&key);
+            drop(state);
+            if is_new {
+                self.workspace.clients.wake();
+            }
         }
     }
 
@@ -286,12 +307,16 @@ mod tests {
 
     use super::super::{
         BackoffDurations, Clock,
+        backoff::REJECTED_LOGIN_RETRY,
         catalogs::RETRIES_MAX,
         simulated::{Fault, Io, Recording, SimulatedDatabase},
     };
     use super::*;
     use crate::features::diagnostics::PullFileDiagnosticsParams;
-    use crate::workspace::{InvalidateSnapshotParams, OpenFileParams, SnapshotScope, Workspace};
+    use crate::workspace::{
+        InvalidateSnapshotParams, OpenFileParams, SnapshotScope, UnregisterProjectFolderParams,
+        Workspace,
+    };
     use pgls_analyse::RuleCategories;
     use pgls_fs::PgLSPath;
 
@@ -540,6 +565,104 @@ mod tests {
         assert_eq!(world.driver.poll().wake_after, None);
     }
 
+    /// A login that is rejected in the background counts like any other: nothing logs in again for ten
+    /// minutes, or the server may ban the address. Requests keep the catalog.
+    #[pgls_test_utils::db_test]
+    async fn a_look_does_not_repeat_a_rejected_login(test_db: PgPool) {
+        let world = World::new(&test_db, Fault::None).await;
+        assert!(world.request());
+        world.database.set_fault("db", Fault::Rejected);
+        let id = DatabaseId::from(&ConnectionKey::from(&world.settings));
+        let looks = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&looks);
+        world.database.set_hook(move |io| {
+            counted.fetch_add(usize::from(matches!(io, Io::Look(_))), Ordering::Relaxed);
+        });
+        world.driver.recheck(id);
+        world.driver.poll().jobs.into_iter().for_each(Job::run);
+
+        let plan = world.driver.poll();
+        assert_eq!(plan.rejected_logins.len(), 1);
+        assert_eq!(plan.wake_after, Some(REJECTED_LOGIN_RETRY));
+        world
+            .clock
+            .advance(REJECTED_LOGIN_RETRY - Duration::from_millis(1));
+        world.driver.recheck(id);
+        assert!(world.driver.poll().jobs.is_empty());
+        assert!(world.request());
+        assert_eq!(looks.load(Ordering::Relaxed), 1);
+
+        // The password is right again.
+        world.database.set_fault("db", Fault::None);
+        world.clock.advance(Duration::from_millis(1));
+        world.driver.poll().jobs.into_iter().for_each(Job::run);
+        assert_eq!(looks.load(Ordering::Relaxed), 2);
+        assert!(world.driver.poll().rejected_logins.is_empty());
+    }
+
+    /// Seed 7007 of the seeded walks with faults: the settings stop using a database before the look at
+    /// it runs. That uses the connection once more, but doesn't keep it.
+    #[pgls_test_utils::db_test]
+    async fn a_look_keeps_no_connection_that_no_settings_use(test_db: PgPool) {
+        for fault in [Fault::None, Fault::TimedOut] {
+            let world = World::new(&test_db, Fault::None).await;
+            assert!(world.request());
+            world.database.set_fault("db", fault);
+            let id = DatabaseId::from(&ConnectionKey::from(&world.settings));
+            world.driver.recheck(id);
+            let jobs = world.driver.poll().jobs;
+            assert_eq!(jobs.len(), 1);
+            world
+                .workspace
+                .unregister_project_folder(UnregisterProjectFolderParams {
+                    path: PgLSPath::new("db"),
+                })
+                .unwrap();
+            jobs.into_iter().for_each(Job::run);
+            assert_eq!(world.workspace.state.lock().connection_count(), 0);
+        }
+    }
+
+    /// A migration that leaves the schema as it was causes a load, but makes nothing outdated. The next
+    /// look compares with the state after it.
+    #[pgls_test_utils::db_test]
+    async fn a_reload_of_the_same_schema_keeps_its_version(test_db: PgPool) {
+        let schemas: [&[&str]; 2] = [&[], &["create table t ()", "drop table t"]];
+        let world = World::with_schemas(&test_db, Fault::None, &schemas).await;
+        assert!(world.request());
+        let version = || (world.workspace.schema_version(&world.settings).unwrap()).version;
+        let loaded = version();
+        world.database.migrate("db", 1);
+        let id = DatabaseId::from(&ConnectionKey::from(&world.settings));
+        for pause in [LOOK, LOOK] {
+            world.driver.recheck(id);
+            world.driver.poll().jobs.into_iter().for_each(Job::run);
+            assert_eq!(version(), loaded);
+            world.driver.recheck(id);
+            // Twice as long if the second look found a change again.
+            assert_eq!(world.driver.poll().wake_after, Some(pause));
+            world.clock.advance(pause);
+        }
+    }
+
+    /// Typing asks for a look at each key. Only the first one wakes the clients until the look ran.
+    #[pgls_test_utils::db_test]
+    async fn a_look_that_is_asked_for_already_wakes_nobody(test_db: PgPool) {
+        let world = World::new(&test_db, Fault::None).await;
+        assert!(world.request());
+        let id = DatabaseId::from(&ConnectionKey::from(&world.settings));
+        let wakes = || world.wakes.load(Ordering::Relaxed);
+        for _ in 0..2 {
+            let before = wakes();
+            for _ in 0..10 {
+                world.driver.recheck(id);
+            }
+            assert_eq!(wakes(), before + 1);
+            world.driver.poll().jobs.into_iter().for_each(Job::run);
+            world.clock.advance(LOOK);
+        }
+    }
+
     /// A look that a statement in the editor overtakes doesn't bring its older schema back.
     #[pgls_test_utils::db_test]
     async fn a_look_does_not_replace_a_newer_catalog(test_db: PgPool) {
@@ -593,7 +716,7 @@ mod tests {
             if matches!(io, Io::LoadCatalog(_)) {
                 database.upgrade().unwrap().migrate("db", 1);
                 let workspace = workspace.upgrade().unwrap();
-                workspace.state.lock().catalogs_mut().recheck(&key);
+                let _ = workspace.state.lock().catalogs_mut().recheck(&key);
             }
         });
         assert!(world.request());

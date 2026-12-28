@@ -1596,9 +1596,6 @@ impl CoreTask {
                 if let Some(driver) = &self.driver {
                     driver.recheck(database);
                 }
-                if let Some(event) = self.poll(session) {
-                    session.send(event.into());
-                }
             }
             Effect::RefreshEditorFeatures => session.refresh_editor_features(),
         }

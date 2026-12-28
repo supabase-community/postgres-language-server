@@ -44,7 +44,10 @@ pub trait Driver: Send {
 
     /// The user opened, saved or edited a file that uses `database`. If a request had to do without its
     /// schema, it is tried again although its retries ended. Otherwise a job looks whether the schema
-    /// changed since it was loaded, e.g. by a migration that ran outside of the editor.
+    /// changed since it was loaded, e.g. by a migration that ran outside of the editor. Calls
+    /// [`OnChange`] unless that was asked for already.
+    ///
+    /// Cost: O(settings), a handful, for each edit.
     fn recheck(&self, database: DatabaseId);
 
     /// The state of the databases of [`Self::set_interest`], and the work that is due.

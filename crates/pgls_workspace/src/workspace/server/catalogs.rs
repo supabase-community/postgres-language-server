@@ -106,9 +106,6 @@ struct Schema {
     early: bool,
     /// Whether the last load failed.
     failed: bool,
-    /// The state of the database that the loaded catalog is from. `None` if the server doesn't tell
-    /// it, or no client looks for changes.
-    mark: Option<CatalogMark>,
     /// Whether a client asked for a look whether the schema changed.
     look_wanted: bool,
     /// Whether a look is in flight.
@@ -119,14 +116,38 @@ struct Schema {
     looks_in_vain: u32,
 }
 
+/// A catalog with the state of the database that it is from.
+#[cfg(feature = "db")]
+#[derive(Clone, Debug)]
+pub(super) struct LoadedCatalog {
+    pub(super) snapshot: Arc<Snapshot>,
+    /// `None` if the server doesn't tell it, or no client looks for changes.
+    pub(super) mark: Option<CatalogMark>,
+}
+
 /// What a look at a database found, see [`Catalogs::end_look`].
 #[cfg(feature = "db")]
 pub(super) enum Looked {
     /// The schema is the same, with the mark for it now.
-    Same(CatalogMark),
-    /// The catalog that was loaded since, as the schema changed or may have.
-    Changed(Arc<Snapshot>, Option<CatalogMark>),
+    Unchanged(CatalogMark),
+    /// The schema may have changed, so it was loaded again.
+    Reloaded {
+        mark: Option<CatalogMark>,
+        /// `None` if the schema turned out to be the same.
+        replacement: Option<Arc<Snapshot>>,
+    },
     Failed,
+}
+
+#[cfg(feature = "db")]
+impl Looked {
+    /// `reloaded` was loaded after a look that may have found a change of `previous`. O(n log n) in the
+    /// objects, so not for under the lock.
+    pub(super) fn reloaded(previous: &Snapshot, reloaded: LoadedCatalog) -> Self {
+        let LoadedCatalog { snapshot, mark } = reloaded;
+        let replacement = (!previous.has_same_schema(&snapshot)).then_some(snapshot);
+        Self::Reloaded { mark, replacement }
+    }
 }
 
 /// Why a catalog didn't load.
@@ -192,7 +213,7 @@ enum Catalog {
         failed: Option<Failure>,
     },
     Loaded {
-        catalog: Arc<Snapshot>,
+        catalog: LoadedCatalog,
         used_at: Duration,
     },
     /// Its queries failed, see [`CatalogError::Query`].
@@ -383,7 +404,7 @@ impl Catalogs {
         now: Duration,
         key: &ConnectionKey,
         load: LoadId,
-        result: Result<Arc<Snapshot>, CatalogError>,
+        result: Result<LoadedCatalog, CatalogError>,
     ) {
         let Some(connection) = self
             .connections
@@ -428,6 +449,10 @@ impl Catalogs {
         }
         if invalidated {
             return;
+        }
+        if is_installed {
+            // The first request may be one that knows no version, like a completion.
+            self.schema_version(key);
         }
         if let Some(schema) = self.schemas.get_mut(key) {
             // An early answer left out what a complete one has also without the database.
@@ -516,50 +541,36 @@ impl Catalogs {
     }
 
     /// Lets the catalog of `key` be retried again if a request missed it, and asks for a look whether
-    /// it changed.
+    /// it changed. Returns whether that wasn't asked for already, so that a client has to poll.
     #[cfg(feature = "db")]
-    pub(super) fn recheck(&mut self, key: &ConnectionKey) {
-        if let Some(schema) = self.schemas.get_mut(key) {
-            schema.retries = 0;
-            schema.look_wanted = true;
-        }
-    }
-
-    /// The loaded `catalog` of `key` is from the state `mark` of the database. A look that a client asked
-    /// for meanwhile still runs: the schema may have changed after the load started.
-    #[cfg(feature = "db")]
-    pub(super) fn set_mark(
-        &mut self,
-        key: &ConnectionKey,
-        catalog: &Arc<Snapshot>,
-        mark: Option<CatalogMark>,
-    ) {
-        // The first request may be one that knows no version, like a completion.
-        self.schema_version(key);
-        if self.is_loaded(key, catalog)
-            && let Some(schema) = self.schemas.get_mut(key)
-        {
-            schema.mark = mark;
-        }
+    pub(super) fn recheck(&mut self, key: &ConnectionKey) -> bool {
+        let Some(schema) = self.schemas.get_mut(key) else {
+            return false;
+        };
+        let has_retried = std::mem::take(&mut schema.retries) > 0;
+        !std::mem::replace(&mut schema.look_wanted, true) || has_retried
     }
 
     /// Whether `catalog` is the one that is loaded for `key`.
     #[cfg(feature = "db")]
     fn is_loaded(&self, key: &ConnectionKey, catalog: &Arc<Snapshot>) -> bool {
         self.connections.get(key).is_some_and(|connection| {
-            matches!(&connection.catalog, Catalog::Loaded { catalog: loaded, .. } if Arc::ptr_eq(loaded, catalog))
+            matches!(&connection.catalog, Catalog::Loaded { catalog: loaded, .. } if Arc::ptr_eq(&loaded.snapshot, catalog))
         })
     }
 
-    /// When the next look at the database of `key` starts, `now` if at once. `None` if no client asked
-    /// for one, one is in flight, or there is nothing to compare with.
+    /// When the next look at the database of `key` starts, `now` if at once. Not while its connection is
+    /// backed off. `None` if no client asked for one, one is in flight, or there is nothing to compare
+    /// with.
     #[cfg(feature = "db")]
     pub(super) fn next_look(&self, key: &ConnectionKey, now: Duration) -> Option<Duration> {
         let schema = self.schemas.get(key)?;
-        let connection = self.connections.get(key)?;
-        let is_due = schema.look_wanted && !schema.looking && schema.mark.is_some();
-        let is_loaded = matches!(connection.catalog, Catalog::Loaded { .. });
-        (is_due && is_loaded).then(|| schema.next_look_at.max(now))
+        let Catalog::Loaded { catalog, .. } = &self.connections.get(key)?.catalog else {
+            return None;
+        };
+        let is_due = schema.look_wanted && !schema.looking && catalog.mark.is_some();
+        let backed_off_until = self.retry_at(key, now).unwrap_or(now);
+        is_due.then(|| schema.next_look_at.max(backed_off_until))
     }
 
     /// A look at the database of `key` starts. Returns the loaded catalog and the state it is from.
@@ -572,15 +583,16 @@ impl Catalogs {
         let Catalog::Loaded { catalog, .. } = &self.connections.get(key)?.catalog else {
             return None;
         };
-        let mark = schema.mark.clone()?;
+        let LoadedCatalog { snapshot, mark } = catalog.clone();
+        let mark = mark?;
         schema.looking = true;
         schema.look_wanted = false;
-        Some((Arc::clone(catalog), mark))
+        Some((snapshot, mark))
     }
 
-    /// The look at the database of `key` that started with `catalog` ended at `now` after `took`. A
-    /// changed catalog takes the place of `catalog`, unless that was dropped or loaded again
-    /// meanwhile. One that is the same otherwise, `is_same`, doesn't make anything outdated.
+    /// The look at the database of `key` that started with `catalog` ended at `now` after `took`. What it
+    /// found is kept unless `catalog` was dropped or loaded again meanwhile. Only a replacement makes
+    /// results outdated.
     #[cfg(feature = "db")]
     pub(super) fn end_look(
         &mut self,
@@ -588,7 +600,6 @@ impl Catalogs {
         key: &ConnectionKey,
         catalog: &Arc<Snapshot>,
         looked: Looked,
-        is_same: bool,
         took: Duration,
     ) {
         let is_loaded = self.is_loaded(key, catalog);
@@ -597,8 +608,8 @@ impl Catalogs {
         };
         schema.looking = false;
         schema.looks_in_vain = match &looked {
-            Looked::Same(_) => 0,
-            Looked::Changed(..) | Looked::Failed => schema.looks_in_vain.saturating_add(1),
+            Looked::Unchanged(_) => 0,
+            Looked::Reloaded { .. } | Looked::Failed => schema.looks_in_vain.saturating_add(1),
         };
         let doublings = schema.looks_in_vain.saturating_sub(1);
         let pause = took
@@ -607,24 +618,29 @@ impl Catalogs {
             .saturating_mul(1u32.checked_shl(doublings).unwrap_or(u32::MAX))
             .min(LOOK_PAUSE_MAX);
         schema.next_look_at = now.saturating_add(pause);
-        match looked {
-            Looked::Same(mark) if is_loaded => schema.mark = Some(mark),
-            Looked::Changed(changed, mark) if is_loaded => {
-                schema.mark = mark;
-                if is_same {
-                    return;
-                }
-                schema.change(&mut self.next_version);
-                schema.failed = false;
-                if let Some(connection) = self.connections.get_mut(key)
-                    && let Catalog::Loaded { catalog, .. } = &mut connection.catalog
-                {
-                    *catalog = changed;
-                }
+        let (mark, replacement) = match looked {
+            Looked::Unchanged(mark) => (Some(mark), None),
+            Looked::Reloaded { mark, replacement } => (mark, replacement),
+            Looked::Failed => {
+                // The change that the user made may be one that nobody saw yet.
+                schema.look_wanted = true;
+                return;
             }
-            // The change that the user made may be one that nobody saw yet.
-            Looked::Failed => schema.look_wanted = true,
-            Looked::Same(_) | Looked::Changed(..) => {}
+        };
+        if !is_loaded {
+            return;
+        }
+        if replacement.is_some() {
+            schema.change(&mut self.next_version);
+            schema.failed = false;
+        }
+        if let Some(connection) = self.connections.get_mut(key)
+            && let Catalog::Loaded { catalog, .. } = &mut connection.catalog
+        {
+            catalog.mark = mark;
+            if let Some(replacement) = replacement {
+                catalog.snapshot = replacement;
+            }
         }
     }
 
@@ -857,7 +873,7 @@ impl Catalogs {
             return CatalogStatus::Unavailable(failure.error.clone());
         }
         match &connection.catalog {
-            Catalog::Loaded { catalog, .. } => CatalogStatus::Loaded(Arc::clone(catalog)),
+            Catalog::Loaded { catalog, .. } => CatalogStatus::Loaded(Arc::clone(&catalog.snapshot)),
             Catalog::Failed(failure) if failure.backoff.is_active(now) => {
                 CatalogStatus::Failed(failure.error.clone())
             }
@@ -901,7 +917,7 @@ impl Catalogs {
     ) -> impl Iterator<Item = (&ConnectionKey, Option<&Arc<Snapshot>>)> {
         self.connections.iter().map(|(key, connection)| {
             let catalog = match &connection.catalog {
-                Catalog::Loaded { catalog, .. } => Some(catalog),
+                Catalog::Loaded { catalog, .. } => Some(&catalog.snapshot),
                 _ => None,
             };
             (key, catalog)
@@ -973,7 +989,9 @@ mod tests {
         connection_key::ConnectionKey,
         state::{Effect, Event, WorkspaceState},
     };
-    use super::{CATALOG_IDLE_TIMEOUT, CatalogError, CatalogStatus, LoadId, POOL_IDLE_TIMEOUT};
+    use super::{
+        CATALOG_IDLE_TIMEOUT, CatalogError, CatalogStatus, LoadId, LoadedCatalog, POOL_IDLE_TIMEOUT,
+    };
     use crate::{
         diagnostics::DatabaseConnectionError,
         settings::{DatabaseSettings, SchemaFiles},
@@ -997,6 +1015,13 @@ mod tests {
     /// The connection to the same database with another password.
     fn other_key() -> ConnectionKey {
         ConnectionKey::from(&DatabaseSettings::from(Core::other_database()))
+    }
+
+    fn empty() -> LoadedCatalog {
+        LoadedCatalog {
+            snapshot: Arc::new(Snapshot::default()),
+            mark: None,
+        }
     }
 
     fn query_failed() -> CatalogError {
@@ -1112,7 +1137,7 @@ mod tests {
             &mut self,
             now: Duration,
             load: LoadId,
-            result: Result<Arc<Snapshot>, CatalogError>,
+            result: Result<LoadedCatalog, CatalogError>,
         ) {
             let loaded = Event::CatalogLoaded {
                 key: key(),
@@ -1153,14 +1178,21 @@ mod tests {
         assert!(matches!(core.status(START), CatalogStatus::Loading));
 
         let catalog = Arc::new(Snapshot::default());
-        core.loaded(secs(1), load, Ok(Arc::clone(&catalog)));
+        core.loaded(
+            secs(1),
+            load,
+            Ok(LoadedCatalog {
+                snapshot: Arc::clone(&catalog),
+                mark: None,
+            }),
+        );
         assert_eq!(core.connect(secs(2)), None);
         assert!(
             core.catalog(secs(2))
                 .is_some_and(|got| Arc::ptr_eq(&got, &catalog))
         );
         // The result of a load that isn't in flight is ignored.
-        core.loaded(secs(3), load, Ok(Arc::new(Snapshot::default())));
+        core.loaded(secs(3), load, Ok(empty()));
         assert!(
             core.catalog(secs(3))
                 .is_some_and(|got| Arc::ptr_eq(&got, &catalog))
@@ -1320,7 +1352,7 @@ mod tests {
         let mut core = Core::new();
         let load = core.connect(START).expect("a load");
         let loaded_at = secs(1);
-        core.loaded(loaded_at, load, Ok(Arc::new(Snapshot::default())));
+        core.loaded(loaded_at, load, Ok(empty()));
         assert_eq!(core.state.next_deadline(), Some(START + POOL_IDLE_TIMEOUT));
 
         // A use moves the deadline; a request that came in earlier doesn't move it back.
@@ -1364,10 +1396,10 @@ mod tests {
             assert_eq!(core.step(START, change), []);
             assert_eq!(core.connect(START), None);
 
-            core.loaded(secs(1), load, Ok(Arc::new(Snapshot::default())));
+            core.loaded(secs(1), load, Ok(empty()));
             assert!(core.catalog(secs(1)).is_none());
             let load = core.connect(secs(1)).expect("a new load");
-            core.loaded(secs(2), load, Ok(Arc::new(Snapshot::default())));
+            core.loaded(secs(2), load, Ok(empty()));
             assert!(core.catalog(secs(2)).is_some());
 
             // A loaded catalog is dropped right away.
@@ -1396,7 +1428,7 @@ mod tests {
         let loaded = Event::CatalogLoaded {
             key: key(),
             load,
-            result: Ok(Arc::new(Snapshot::default())),
+            result: Ok(empty()),
         };
         assert_eq!(
             core.step(secs(1), loaded),
@@ -1415,7 +1447,7 @@ mod tests {
         let loaded = Event::CatalogLoaded {
             key: key(),
             load,
-            result: Ok(Arc::new(Snapshot::default())),
+            result: Ok(empty()),
         };
         assert_eq!(
             core.step(secs(2), loaded),
@@ -1439,7 +1471,7 @@ mod tests {
             let before = core.connect(START).expect("a load");
             let mut old_load = Some(before);
             if load_returns_first {
-                core.loaded(START, before, Ok(Arc::new(Snapshot::default())));
+                core.loaded(START, before, Ok(empty()));
                 assert!(core.catalog(START).is_some());
                 old_load = None;
             }
@@ -1450,7 +1482,7 @@ mod tests {
             );
             let load = core.connect_to(START, other_key()).expect("its own load");
             if let Some(load) = old_load {
-                core.loaded(START, load, Ok(Arc::new(Snapshot::default())));
+                core.loaded(START, load, Ok(empty()));
             }
             assert!(core.catalog(START).is_none());
 
@@ -1458,7 +1490,10 @@ mod tests {
             let loaded = Event::CatalogLoaded {
                 key: other_key(),
                 load,
-                result: Ok(Arc::clone(&catalog)),
+                result: Ok(LoadedCatalog {
+                    snapshot: Arc::clone(&catalog),
+                    mark: None,
+                }),
             };
             assert_eq!(core.step(secs(1), loaded), []);
             assert!(matches!(
@@ -1494,7 +1529,7 @@ mod tests {
                 let loaded = Event::CatalogLoaded {
                     key: key.clone(),
                     load,
-                    result: Ok(Arc::new(Snapshot::default())),
+                    result: Ok(empty()),
                 };
                 assert_eq!(core.step(START, loaded), []);
                 key

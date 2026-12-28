@@ -18,7 +18,10 @@ use parking_lot::Mutex;
 use pgls_catalog::{CatalogComparison, CatalogMark, Snapshot};
 use serde::{Deserialize, Serialize};
 
-use super::{BackoffDurations, Clock, catalogs::Looked};
+use super::{
+    BackoffDurations, Clock,
+    catalogs::{LoadedCatalog, Looked},
+};
 use crate::WorkspaceError;
 use crate::diagnostics::DatabaseConnectionError;
 use crate::features::code_actions::{ExecuteStatementError, ExecuteStatementResult};
@@ -47,6 +50,9 @@ pub enum Fault {
     Refused,
     /// The connection times out.
     TimedOut,
+    /// The server rejects the password. The walks don't have it, as the workspace then waits longer
+    /// than they do.
+    Rejected,
     /// A catalog table may not be read, so the catalog's queries fail with 42501 on a working
     /// connection.
     Denied,
@@ -202,6 +208,7 @@ impl SimulatedDatabase {
             Fault::None => Ok(()),
             Fault::Refused => error("connection refused", None, true),
             Fault::TimedOut => error("connection timed out", None, true),
+            Fault::Rejected => error("password authentication failed", Some("28P01"), true),
             Fault::Terminated => {
                 database.fault = Fault::None;
                 error(
@@ -246,7 +253,7 @@ impl SimulatedDatabase {
     pub(super) fn load_catalog(
         &self,
         settings: &DatabaseSettings,
-    ) -> Result<(Arc<Snapshot>, Option<CatalogMark>), WorkspaceError> {
+    ) -> Result<LoadedCatalog, WorkspaceError> {
         let name = &settings.database;
         {
             let mut loading = self.loading.lock();
@@ -260,8 +267,10 @@ impl SimulatedDatabase {
         let loaded = self.io(&Io::LoadCatalog(name.clone()));
         self.loading.lock().retain(|loading| loading != name);
         loaded?;
-        let catalog = catalog.ok_or_else(Self::no_catalog)?;
-        Ok((catalog, Some(mark)))
+        Ok(LoadedCatalog {
+            snapshot: catalog.ok_or_else(Self::no_catalog)?,
+            mark: Some(mark),
+        })
     }
 
     fn no_catalog() -> WorkspaceError {
@@ -274,19 +283,23 @@ impl SimulatedDatabase {
         CatalogMark::simulated(0, schema, schema)
     }
 
-    /// Looks whether the schema of the database of `settings` changed since `mark`.
+    /// Looks whether the schema of the database of `settings` changed since `catalog` was loaded, from
+    /// the state `mark`.
     pub(super) fn look(
         &self,
         settings: &DatabaseSettings,
+        catalog: &Snapshot,
         mark: &CatalogMark,
     ) -> Result<Looked, WorkspaceError> {
         let name = &settings.database;
-        let (catalog, now) = (self.catalog(name), self.mark(name));
+        let (current, now) = (self.catalog(name), self.mark(name));
         self.io(&Io::Look(name.clone()))?;
         Ok(match mark.compare_with(now) {
-            CatalogComparison::Same(mark) => Looked::Same(mark),
+            CatalogComparison::Same(mark) => Looked::Unchanged(mark),
             CatalogComparison::Changed(mark) => {
-                Looked::Changed(catalog.ok_or_else(Self::no_catalog)?, Some(mark))
+                let snapshot = current.ok_or_else(Self::no_catalog)?;
+                let mark = Some(mark);
+                Looked::reloaded(catalog, LoadedCatalog { snapshot, mark })
             }
         })
     }

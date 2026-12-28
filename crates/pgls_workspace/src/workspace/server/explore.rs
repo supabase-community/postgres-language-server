@@ -48,7 +48,7 @@ use pgls_migrations::MigrationTool;
 use rustc_hash::{FxHashSet, FxHasher};
 
 use super::backoff::BackoffDurations;
-use super::catalogs::{CatalogError, CatalogStatus, LoadId};
+use super::catalogs::{CatalogError, CatalogStatus, LoadId, LoadedCatalog};
 use super::connection_key::ConnectionKey;
 use super::state::{Effect, Event, FileSnapshot, WorkspaceState};
 use crate::diagnostics::DatabaseConnectionError;
@@ -656,7 +656,10 @@ impl World {
         let loaded = Event::CatalogLoaded {
             key: key.clone(),
             load,
-            result,
+            result: result.map(|snapshot| LoadedCatalog {
+                snapshot,
+                mark: None,
+            }),
         };
         assert!(self.step(self.now, loaded).is_none());
         let returned = Event::ConnectionResult {

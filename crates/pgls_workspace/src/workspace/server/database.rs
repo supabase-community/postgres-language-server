@@ -13,7 +13,7 @@ use crate::{
     settings::{DEFAULT_DATABASE_PASSWORD, DatabaseSettings, connection_hostaddr},
 };
 
-use super::catalogs::{Looked, POOL_IDLE_TIMEOUT};
+use super::catalogs::{LoadedCatalog, Looked, POOL_IDLE_TIMEOUT};
 use super::connection_key::ConnectionKey;
 use super::pgpass::{PassfileTarget, password_from_passfile};
 use super::refusal::DatabaseAddress;
@@ -181,7 +181,7 @@ impl Database {
         settings: &DatabaseSettings,
         pools: &DatabasePools,
         with_mark: bool,
-    ) -> Result<(Arc<Snapshot>, Option<CatalogMark>), WorkspaceError> {
+    ) -> Result<LoadedCatalog, WorkspaceError> {
         self.load_catalog_unless_silent(settings, pools, with_mark, CATALOG_SILENCE_MAX)
     }
 
@@ -191,7 +191,7 @@ impl Database {
         pools: &DatabasePools,
         with_mark: bool,
         silence_max: Duration,
-    ) -> Result<(Arc<Snapshot>, Option<CatalogMark>), WorkspaceError> {
+    ) -> Result<LoadedCatalog, WorkspaceError> {
         let DatabasePools { pool, address, .. } = pools.clone();
         let loaded = self.runtime.run(async move {
             address
@@ -211,37 +211,43 @@ impl Database {
             self.drop_pools(&ConnectionKey::from(settings), pools);
         }
         loaded
-            .map(|(snapshot, mark)| (Arc::new(snapshot), mark))
+            .map(|(snapshot, mark)| LoadedCatalog {
+                snapshot: Arc::new(snapshot),
+                mark,
+            })
             .map_err(WorkspaceError::from)
     }
 
-    /// Looks whether the schema of the database of `pools` changed since `mark`, for at most
-    /// [`LOOK_DURATION_MAX`], and loads it again if so.
+    /// Looks whether the schema of the database of `pools` changed since `catalog` was loaded, from the
+    /// state `mark`, for at most [`LOOK_DURATION_MAX`], and loads it again if so.
     pub(super) fn look(
         &self,
         pools: &DatabasePools,
+        catalog: &Snapshot,
         mark: &CatalogMark,
     ) -> Result<Looked, WorkspaceError> {
         let (DatabasePools { pool, address, .. }, mark) = (pools.clone(), mark.clone());
-        self.runtime
-            .run(async move {
+        let compared = self.runtime.run({
+            let pool = pool.clone();
+            async move {
                 let compare = address.unless_refused(async {
                     let mut connection = pool.acquire().await?;
                     mark.compare(&mut connection).await
                 });
-                let compared = tokio::time::timeout(LOOK_DURATION_MAX, compare)
+                tokio::time::timeout(LOOK_DURATION_MAX, compare)
                     .await
-                    .map_err(|_| sqlx::Error::Io(io::ErrorKind::TimedOut.into()))??;
-                match compared {
-                    CatalogComparison::Same(mark) => Ok(Looked::Same(mark)),
-                    CatalogComparison::Changed(mark) => {
-                        let load = Snapshot::load_marked(&pool, Some(mark), CATALOG_SILENCE_MAX);
-                        let (snapshot, mark) = load.await?;
-                        Ok(Looked::Changed(Arc::new(snapshot), mark))
-                    }
-                }
-            })?
-            .map_err(|error: sqlx::Error| WorkspaceError::from(error))
+                    .unwrap_or_else(|_| Err(sqlx::Error::Io(io::ErrorKind::TimedOut.into())))
+            }
+        })??;
+        let mark = match compared {
+            CatalogComparison::Same(mark) => return Ok(Looked::Unchanged(mark)),
+            CatalogComparison::Changed(mark) => mark,
+        };
+        let (snapshot, mark) = self.runtime.run(async move {
+            Snapshot::load_marked(&pool, Some(mark), CATALOG_SILENCE_MAX).await
+        })??;
+        let snapshot = Arc::new(snapshot);
+        Ok(Looked::reloaded(catalog, LoadedCatalog { snapshot, mark }))
     }
 
     /// Closes `pools`, and drops them unless other pools took their place for `key` meanwhile.
@@ -523,7 +529,10 @@ mod tests {
         let loaded = Event::CatalogLoaded {
             key,
             load,
-            result: Ok(Arc::new(Snapshot::default())),
+            result: Ok(LoadedCatalog {
+                snapshot: Arc::new(Snapshot::default()),
+                mark: None,
+            }),
         };
         state.step(START, loaded, &mut Vec::new());
     }
@@ -1017,7 +1026,10 @@ mod tests {
 
         let before = opened.load(Ordering::SeqCst);
         let pools = database.pools(&settings).unwrap().unwrap();
-        let snapshot = database.load_catalog(&settings, &pools, false).unwrap().0;
+        let snapshot = database
+            .load_catalog(&settings, &pools, false)
+            .unwrap()
+            .snapshot;
         assert!(!snapshot.types.is_empty());
         assert!(opened.load(Ordering::SeqCst) > before);
     }
