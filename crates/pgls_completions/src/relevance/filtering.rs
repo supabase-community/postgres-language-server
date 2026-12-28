@@ -46,6 +46,7 @@ impl CompletionFilter<'_> {
             self.check_call_target(ctx)?;
             self.check_mentioned_schema_or_alias(ctx)?;
             self.check_column_in_scope(ctx)?;
+            self.check_sort_clause(ctx)?;
             self.check_merge_visibility(ctx)?;
 
             Some(())
@@ -86,6 +87,7 @@ impl CompletionFilter<'_> {
                     | Some(WrappingClause::Merge)
                     | Some(WrappingClause::MergeWhen)
                     | Some(WrappingClause::Insert)
+                    | Some(WrappingClause::OrderBy | WrappingClause::GroupBy)
                     | Some(WrappingClause::DropColumn)
                     | Some(WrappingClause::AlterColumn)
                     | Some(WrappingClause::RenameColumn) => {
@@ -333,6 +335,8 @@ impl CompletionFilter<'_> {
                             | WrappingClause::Delete
                             | WrappingClause::Returning
                             | WrappingClause::MergeWhen
+                            | WrappingClause::OrderBy
+                            | WrappingClause::GroupBy
                             | WrappingClause::DropColumn => true,
 
                             // The join condition.
@@ -385,6 +389,8 @@ impl CompletionFilter<'_> {
                         | WrappingClause::Delete
                         | WrappingClause::Returning
                         | WrappingClause::MergeWhen
+                        | WrappingClause::OrderBy
+                        | WrappingClause::GroupBy
                         | WrappingClause::Where => true,
 
                         WrappingClause::Merge => !is_merge_relation(ctx),
@@ -409,6 +415,8 @@ impl CompletionFilter<'_> {
                         | WrappingClause::Returning
                         | WrappingClause::MergeWhen
                         | WrappingClause::Where
+                        | WrappingClause::OrderBy
+                        | WrappingClause::GroupBy
                         | WrappingClause::Join { .. } => true,
 
                         WrappingClause::Merge => !is_merge_relation(ctx),
@@ -520,6 +528,18 @@ impl CompletionFilter<'_> {
         let CompletionRelevanceData::Column(column) = self.data else {
             return Some(());
         };
+        if matches!(
+            ctx.wrapping_clause_type,
+            Some(WrappingClause::OrderBy | WrappingClause::GroupBy)
+        ) {
+            // FROM is before these clauses, so the relations are known. An output column has no
+            // relation.
+            return (ctx.has_any_qualifier()
+                || column.table_name.is_empty()
+                || ctx.is_sorted_relation(&column.schema_name, &column.table_name))
+            .then_some(());
+        }
+
         let scoped_clause = matches!(
             ctx.wrapping_clause_type,
             Some(
@@ -544,6 +564,43 @@ impl CompletionFilter<'_> {
                 .is_some_and(|relations| relations.contains(&column.table_name))
         };
         (mentioned_in(None) || mentioned_in(Some(column.schema_name.clone()))).then_some(())
+    }
+
+    /// ORDER BY of a set operation takes only its output columns, and GROUP BY no aggregates and
+    /// window functions. In both, only the relations of FROM qualify a column. Like Postgres' [`transformSetOperationStmt`] and [`check_agglevels_and_constraints`].
+    ///
+    /// [`transformSetOperationStmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L1751
+    /// [`check_agglevels_and_constraints`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_agg.c#L307
+    fn check_sort_clause(&self, ctx: &TreesitterContext) -> Option<()> {
+        if ctx.sorts_set_operation() {
+            return matches!(
+                self.data,
+                CompletionRelevanceData::Column(column) if column.table_name.is_empty()
+            )
+            .then_some(());
+        }
+        let is_grouped = match ctx.wrapping_clause_type {
+            Some(WrappingClause::GroupBy) => true,
+            Some(WrappingClause::OrderBy) => false,
+            _ => return Some(()),
+        };
+        // The type of a cast.
+        if ctx.node_under_cursor_is_within_field(&["custom_type"]) {
+            return None;
+        }
+        let is_allowed = match self.data {
+            CompletionRelevanceData::Function(f) => match f.kind {
+                ProcKind::Aggregate | ProcKind::Window => !is_grouped,
+                ProcKind::Procedure => false,
+                _ => true,
+            },
+            // The qualifier of a column.
+            CompletionRelevanceData::Table(table) => {
+                ctx.is_sorted_relation(&table.schema, &table.name)
+            }
+            _ => true,
+        };
+        is_allowed.then_some(())
     }
 
     /// A `WHEN` clause of MERGE sees only the target, only the source, or both.
