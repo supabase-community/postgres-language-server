@@ -2,6 +2,8 @@
 //! `queries/`.
 
 mod casts;
+#[cfg(feature = "db")]
+mod changes;
 mod code;
 mod columns;
 mod extensions;
@@ -23,6 +25,8 @@ mod types;
 mod versions;
 
 pub use casts::PostgresCast;
+#[cfg(feature = "db")]
+pub use changes::{CatalogComparison, CatalogMark};
 pub use code::{CatalogCode, Code};
 pub use columns::*;
 pub use extensions::Extension;
@@ -78,7 +82,7 @@ impl Snapshot {
     /// one of them open.
     #[cfg(feature = "db")]
     pub async fn load(pool: &PgPool) -> Result<Snapshot, sqlx::Error> {
-        load::load(pool, None).await
+        Ok(load::load(pool, load::Marking::None, None).await?.0)
     }
 
     /// Like [`Snapshot::load`], but fails with an [`std::io::ErrorKind::TimedOut`] once the
@@ -90,7 +94,25 @@ impl Snapshot {
         pool: &PgPool,
         silence_max: Duration,
     ) -> Result<Snapshot, sqlx::Error> {
-        load::load(pool, Some(silence_max)).await
+        let (snapshot, _) = load::load(pool, load::Marking::None, Some(silence_max)).await?;
+        Ok(snapshot)
+    }
+
+    /// Like [`Snapshot::load_unless_silent`], with the mark that tells later whether the schema changed
+    /// since, see [`CatalogMark::compare`]. If a look already found the schema changed, `since` is
+    /// the mark that it returned, which saves taking another one.
+    ///
+    /// The mark is `None` if the server doesn't tell it, e.g. because the role may not read one of the
+    /// catalogs. That doesn't fail the load. It isn't [known](CatalogMark::is_known) if taking it
+    /// failed for a reason that may pass, or if the connections were to several servers.
+    #[cfg(feature = "db")]
+    pub async fn load_marked(
+        pool: &PgPool,
+        since: Option<CatalogMark>,
+        silence_max: Duration,
+    ) -> Result<(Snapshot, Option<CatalogMark>), sqlx::Error> {
+        let marking = since.map_or(load::Marking::Take, load::Marking::Since);
+        load::load(pool, marking, Some(silence_max)).await
     }
 
     /// Reads a snapshot that `postgres-language-server schema-export` wrote. A snapshot without
