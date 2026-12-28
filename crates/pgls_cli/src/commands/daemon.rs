@@ -9,7 +9,7 @@ use pgls_lsp::ServerFactory;
 use pgls_workspace::{TransportError, WorkspaceError, workspace::WorkspaceClient};
 use std::io;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{Instrument, debug_span};
 use tracing_appender::rolling::Rotation;
 use tracing_bunyan_formatter::{BunyanFormattingLayer, JsonStorageLayer};
@@ -66,8 +66,31 @@ pub(crate) fn stop(mut session: CliSession) -> Result<(), CliDiagnostic> {
     failed.map_or(Ok(()), Err)
 }
 
+/// How long [stop_daemon] waits for a daemon that ends already. That takes milliseconds.
+const STOP_DURATION_MAX: Duration = Duration::from_secs(5);
+
 /// Stops the daemon of `key`. Returns false if none runs, or it belongs to another user.
 fn stop_daemon(key: &DaemonKey) -> Result<bool, CliDiagnostic> {
+    let error = match request_stop(key) {
+        Ok(is_stopped) => return Ok(is_stopped),
+        Err(error) => error,
+    };
+    // The daemon may be ending already, because of another `stop` or because its last editor left. It
+    // then closes the connection at any point, which can be another error each time.
+    let has_ended = crate::runtime()?.block_on(async {
+        let start = Instant::now();
+        while !matches!(service::open_socket(key).await, Ok(None)) {
+            if start.elapsed() >= STOP_DURATION_MAX {
+                return false;
+            }
+            tokio::time::sleep(service::poll_interval(start.elapsed())).await;
+        }
+        true
+    });
+    if has_ended { Ok(true) } else { Err(error) }
+}
+
+fn request_stop(key: &DaemonKey) -> Result<bool, CliDiagnostic> {
     let transport = match open_transport_of(crate::runtime()?, key) {
         Ok(Some(transport)) => transport,
         Ok(None) => return Ok(false),

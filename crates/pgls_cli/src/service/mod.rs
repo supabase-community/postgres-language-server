@@ -34,7 +34,7 @@ use tokio::{
     sync::{
         Notify,
         mpsc::{Receiver, Sender, channel},
-        oneshot,
+        oneshot, watch,
     },
     time::sleep,
 };
@@ -66,7 +66,7 @@ const POLL_INTERVAL_MAX: Duration = Duration::from_millis(50);
 /// How long to pause before the next look at something another process does, after having waited for
 /// `waited`: a tenth of it. So the pauses add at most a tenth to a wait of 20 ms or more, and a wait
 /// of 30 seconds looks some 600 times, not 15,000 times.
-fn poll_interval(waited: Duration) -> Duration {
+pub(crate) fn poll_interval(waited: Duration) -> Duration {
     (waited / 10).clamp(POLL_INTERVAL_MIN, POLL_INTERVAL_MAX)
 }
 
@@ -178,6 +178,9 @@ pub(crate) struct SocketTransport {
     runtime: Runtime,
     write_send: Sender<(Vec<u8>, bool)>,
     pending_requests: PendingRequests,
+    /// Its sender is dropped when the read task ends: no response comes after that, also not for a
+    /// request that is only made then.
+    read_task_ended: watch::Receiver<()>,
     request_timeout: Duration,
 }
 
@@ -248,7 +251,9 @@ impl SocketTransport {
             socket_write,
         ));
 
+        let (reading, read_task_ended) = watch::channel(());
         runtime.spawn(async move {
+            let _reading = reading;
             tokio::select! {
                 _ = read_task(socket_read, &pending_requests) => {}
                 _ = broadcast_shutdown.notified() => {}
@@ -259,6 +264,7 @@ impl SocketTransport {
             runtime,
             write_send,
             pending_requests: pending_requests_2,
+            read_task_ended,
             request_timeout,
         }
     }
@@ -296,6 +302,7 @@ impl WorkspaceTransport for SocketTransport {
 
         self.pending_requests.insert(request_id, send);
 
+        let mut read_task_ended = self.read_task_ended.clone();
         let response = match self.runtime.block_on(async move {
             self.write_send
                 .send((request, is_shutdown))
@@ -303,6 +310,8 @@ impl WorkspaceTransport for SocketTransport {
                 .map_err(|_| TransportError::ChannelClosed)?;
 
             tokio::select! {
+                // In this order, as the read task can end right after it got the response.
+                biased;
                 result = recv => {
                     match result {
                         Ok(Ok(response)) => Ok(response),
@@ -310,6 +319,7 @@ impl WorkspaceTransport for SocketTransport {
                         Err(_) => Err(TransportError::ChannelClosed),
                     }
                 }
+                _ = read_task_ended.changed() => Err(TransportError::ChannelClosed),
                 _ = sleep(self.request_timeout) => {
                     Err(TransportError::Timeout)
                 }
@@ -572,7 +582,7 @@ mod tests {
     use std::fmt;
     use std::panic::RefUnwindSafe;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use pgls_analyse::RuleCategories;
     use pgls_configuration::database::PartialDatabaseConfiguration;
@@ -608,6 +618,33 @@ mod tests {
     use tokio::runtime::Runtime;
 
     use super::SocketTransport;
+
+    /// A daemon that closed the connection before a request can't answer it: the request fails at once
+    /// and not after its timeout.
+    #[test]
+    fn a_request_on_a_closed_connection_fails_at_once() {
+        let runtime = Runtime::new().unwrap();
+        let (client, daemon) = duplex(1024);
+        drop(daemon);
+        let (read, write) = split(client);
+        let timeout = Duration::from_secs(60);
+        let transport = SocketTransport::open_with_timeout(runtime, read, write, timeout);
+        // The read task ends.
+        std::thread::sleep(Duration::from_millis(100));
+
+        let start = Instant::now();
+        let request = TransportRequest {
+            id: 0,
+            method: "pgls/test",
+            params: (),
+        };
+        let response: Result<(), _> = transport.request(request);
+        assert!(
+            matches!(response, Err(TransportError::ChannelClosed)),
+            "{response:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
 
     /// A transport that records the method of every request it sends.
     struct RecordingTransport {

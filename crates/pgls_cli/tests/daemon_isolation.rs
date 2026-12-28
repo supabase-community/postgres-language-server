@@ -46,7 +46,7 @@ impl Sandbox {
         for name in ["a", "b"] {
             fs::create_dir(folder.path().join(name)).unwrap();
         }
-        Self {
+        let sandbox = Self {
             cache: folder.path().to_owned(),
             folder,
             #[cfg(windows)]
@@ -56,6 +56,27 @@ impl Sandbox {
                 file.lock().unwrap();
                 file
             },
+        };
+        // The daemons of the test before may still be ending.
+        #[cfg(windows)]
+        sandbox.wait_until_stopped();
+        sandbox
+    }
+
+    /// Runs `stop` and returns its output.
+    fn stop(&self) -> String {
+        let output = self.run("b", &["stop"], &[]);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{error}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// Daemons end shortly after they answered to `stop`.
+    fn wait_until_stopped(&self) {
+        let start = Instant::now();
+        while !self.stop().contains("The server was not running") {
+            assert!(start.elapsed() < WAIT_DURATION_MAX, "a daemon still runs");
+            thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -459,24 +480,13 @@ fn an_editor_uses_the_daemon_that_was_started_for_its_project() {
 #[test]
 fn stop_ends_the_daemons_of_every_project() {
     let sandbox = Sandbox::new();
-    let stop = || {
-        let output = sandbox.run("b", &["stop"], &[]);
-        assert!(output.status.success());
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    };
     sandbox.start(&[]);
     sandbox.start(&[("PGHOST", "a")]);
     sandbox.start(&[("PGHOST", "b")]);
 
-    let output = stop();
+    let output = sandbox.stop();
     assert!(output.contains("3 servers were"), "{output}");
-
-    // They end shortly after they answered.
-    let start = Instant::now();
-    while !stop().contains("The server was not running") {
-        assert!(start.elapsed() < WAIT_DURATION_MAX, "a daemon still runs");
-        thread::sleep(Duration::from_millis(50));
-    }
+    sandbox.wait_until_stopped();
 }
 
 /// Editors with the same configuration path still differ in the folder, from which the packages that
@@ -706,4 +716,20 @@ async fn an_executed_statement_runs_with_the_database_of_the_editor(test_db: PgP
             .await
             .unwrap();
     assert_eq!(schemas, ["b"]);
+}
+
+/// A `stop` that finds a daemon that is ending, here because of the others, succeeds.
+#[test]
+fn stops_at_the_same_time_succeed() {
+    let sandbox = Sandbox::new();
+    for _ in 0..5 {
+        sandbox.start(&[]);
+        sandbox.start(&[("PGHOST", "a")]);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| sandbox.stop());
+            }
+        });
+        sandbox.wait_until_stopped();
+    }
 }
