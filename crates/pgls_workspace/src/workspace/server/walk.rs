@@ -23,10 +23,11 @@ use super::{
 use crate::settings::Settings;
 
 /// How many indexed snapshots the workspace keeps, for as many databases and schema files that
-/// requests alternate between. Few workspaces should have more, and each base copies the names of
-/// its snapshot, so its memory grows with the schema. With more in rotation, each request builds
-/// its base again.
-pub(super) const CATALOG_BASES_MAX: usize = 4;
+/// requests alternate between, e.g. one database per service of a monorepo. With more in rotation,
+/// each request builds its base again, and each open document keeps one of its own alive. A base
+/// copies the names of its snapshot, but only those of databases in use are kept, see
+/// [`WorkspaceServer::catalog_base`].
+pub(super) const CATALOG_BASES_MAX: usize = 16;
 
 /// What an editor request on a document walks with.
 pub(super) struct EditorRequest<'a> {

@@ -12717,9 +12717,8 @@ fn a_database_past_the_limit_evicts_the_least_recently_used_base() {
             .iter()
             .any(|base| base.is_built_from(snapshot))
     };
-    assert_eq!(
-        snapshots.iter().map(is_kept).collect::<Vec<_>>(),
-        [true, false, true, true, true]
-    );
+    // All but the second one.
+    let expected: Vec<_> = (0..snapshots.len()).map(|index| index != 1).collect();
+    assert_eq!(snapshots.iter().map(is_kept).collect::<Vec<_>>(), expected);
     assert!(!Arc::ptr_eq(&workspace.catalog_base(&kept[1]), &bases[1]));
 }
