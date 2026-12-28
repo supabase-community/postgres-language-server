@@ -1,23 +1,66 @@
-use std::sync::LazyLock;
-
-use crate::queries::{Query, QueryResult, object_references::parts_of_reference_query};
-use tree_sitter::StreamingIterator;
+use crate::queries::{
+    Query, QueryResult, nodes_of_kinds, object_references::parts_of_reference_query,
+};
 
 use super::QueryTryFrom;
 
-static TS_QUERY: LazyLock<Option<tree_sitter::Query>> = LazyLock::new(|| {
-    static QUERY_STR: &str = r#"
-    [
-        (statement (insert (table_reference) @target) (returning) @returning)
-        (statement (update (update_target (table_reference) @target)) (returning) @returning)
-        (delete_statement (from (table_reference) @target) (returning) @returning)
-        (statement (merge (keyword_into) . (table_reference) @target) (returning) @returning)
-    ]
-"#;
-    tree_sitter::Query::new(&pgls_treesitter_grammar::LANGUAGE.into(), QUERY_STR)
-        // A query that doesn't compile fails the tests of this module.
-        .ok()
-});
+/// The references to the target table of the statement that the `returning` clause belongs to, one
+/// unless the statement has errors. They are the `@target`s of the query below, which is slow to
+/// compile: tree-sitter follows every path of the grammar through a `statement`.
+///
+/// ```text
+/// (statement (insert (table_reference) @target) (returning))
+/// (statement (update (update_target (table_reference) @target)) (returning))
+/// (delete_statement (from (table_reference) @target) (returning))
+/// (statement (merge (keyword_into) . (table_reference) @target) (returning))
+/// ```
+///
+/// Cost: the children of the statement before the clause, and those of its INSERT, UPDATE, FROM or
+/// MERGE.
+pub(super) fn targets(returning: tree_sitter::Node<'_>) -> Vec<tree_sitter::Node<'_>> {
+    let Some(statement) = returning.parent() else {
+        return vec![];
+    };
+    let mut targets = vec![];
+    let mut cursor = statement.walk();
+    let before = statement
+        .named_children(&mut cursor)
+        .take_while(|child| child.id() != returning.id());
+    for clause in before {
+        let mut cursor = clause.walk();
+        let children = clause.named_children(&mut cursor);
+        match (statement.kind(), clause.kind()) {
+            ("statement", "insert") | ("delete_statement", "from") => {
+                targets.extend(children.filter(is_table_reference));
+            }
+            ("statement", "update") => {
+                for target in children.filter(|child| child.kind() == "update_target") {
+                    let mut cursor = target.walk();
+                    targets.extend(
+                        target
+                            .named_children(&mut cursor)
+                            .filter(is_table_reference),
+                    );
+                }
+            }
+            ("statement", "merge") => {
+                let mut after_into = false;
+                for child in children {
+                    if after_into && is_table_reference(&child) {
+                        targets.push(child);
+                    }
+                    after_into = child.kind() == "keyword_into";
+                }
+            }
+            _ => {}
+        }
+    }
+    targets
+}
+
+fn is_table_reference(node: &tree_sitter::Node<'_>) -> bool {
+    node.kind() == "table_reference"
+}
 
 /// The target table of an INSERT, UPDATE, DELETE, or MERGE with a RETURNING clause. Since
 /// Postgres 18, `old` and `new` in the RETURNING list are the target row before and after the
@@ -108,44 +151,21 @@ impl<'a> QueryTryFrom<'a> for ReturningAliasMatch<'a> {
 
 impl<'a> Query<'a> for ReturningAliasMatch<'a> {
     fn execute(root_node: tree_sitter::Node<'a>, stmt: &'a str) -> Vec<QueryResult<'a>> {
-        let mut cursor = tree_sitter::QueryCursor::new();
-
-        let Some(query) = TS_QUERY.as_ref() else {
-            return vec![];
-        };
-        let mut matches = cursor.matches(query, root_node, stmt.as_bytes());
-
-        let target_index = query.capture_index_for_name("target");
-        let returning_index = query.capture_index_for_name("returning");
-
         let mut to_return = vec![];
 
-        while let Some(m) = matches.next() {
-            let capture = |index| {
-                m.captures()
-                    .iter()
-                    .find(|capture| Some(capture.index) == index)
-                    .map(|capture| capture.node)
-            };
-            let (Some(target), Some(returning)) = (capture(target_index), capture(returning_index))
-            else {
-                continue;
-            };
-            if let Some((_, _, table)) = parts_of_reference_query(target, stmt) {
-                to_return.push(QueryResult::ReturningAliases(ReturningAliasMatch {
-                    table,
-                    returning,
-                }));
+        for returning in nodes_of_kinds(root_node, &["returning"]) {
+            for target in targets(returning) {
+                if let Some((_, _, table)) = parts_of_reference_query(target, stmt) {
+                    to_return.push(QueryResult::ReturningAliases(ReturningAliasMatch {
+                        table,
+                        returning,
+                    }));
+                }
             }
         }
 
         to_return
     }
-}
-
-/// Compiles the queries of this module, see [`super::compile_queries`]. Whether they compiled.
-pub(super) fn compile() -> bool {
-    TS_QUERY.is_some()
 }
 
 #[cfg(test)]
