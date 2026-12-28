@@ -231,7 +231,7 @@ impl Sandbox {
             let _ = std::io::copy(&mut stdout, &mut std::io::sink());
         });
         Editor {
-            _process: process,
+            process,
             _stdin: stdin,
             reply,
         }
@@ -314,7 +314,7 @@ impl Drop for Sandbox {
 }
 
 struct Editor {
-    _process: Process,
+    process: Process,
     _stdin: std::process::ChildStdin,
     reply: Receiver<Option<Duration>>,
 }
@@ -387,6 +387,54 @@ fn measures_the_start() {
         "from starting `lsp-proxy` without a daemon to the reply to `initialize`: median {:?} of {durations:?}",
         durations[durations.len() / 2]
     );
+}
+
+/// How many times the reload test replaces the editor. More with `PGLS_RELOAD_ROUNDS`.
+fn reload_rounds() -> u64 {
+    std::env::var("PGLS_RELOAD_ROUNDS").map_or(20, |rounds| rounds.parse().unwrap())
+}
+
+/// A new editor starts shortly before the old one ends. The daemon may stop just then, as its last
+/// client leaves.
+#[test]
+fn an_editor_can_be_replaced_quickly() {
+    let sandbox = Sandbox::new();
+    let mut editor = sandbox.open_editor();
+    editor.wait_for_reply();
+    for round in 0..reload_rounds() {
+        let gap = Duration::from_millis([0, 1, 2, 4, 8, 15, 30, 50][(round % 8) as usize]);
+        let next = sandbox.open_editor();
+        thread::sleep(gap);
+        drop(editor);
+        let reply = next.reply.recv_timeout(WAIT_DURATION_MAX);
+        assert!(
+            matches!(reply, Ok(Some(_))),
+            "round {round}, {gap:?}: {reply:?}"
+        );
+        // The daemon that answered goes on: it doesn't end with the old editor.
+        thread::sleep(Duration::from_millis(20));
+        editor = next;
+        assert!(
+            editor.process.0.try_wait().unwrap().is_none(),
+            "round {round}, {gap:?}: the server ended after its answer"
+        );
+    }
+}
+
+/// So that the editor can start the server again.
+#[test]
+fn an_editor_ends_with_its_daemon() {
+    let sandbox = Sandbox::new();
+    let mut editor = sandbox.open_editor();
+    editor.wait_for_reply();
+
+    assert!(sandbox.run("stop"));
+
+    let start = Instant::now();
+    while editor.process.0.try_wait().unwrap().is_none() {
+        assert!(start.elapsed() < WAIT_DURATION_MAX, "it still runs");
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
