@@ -646,7 +646,7 @@ impl Workspaces {
             uri,
             early: false,
         };
-        let (found, ..) = analyse.execute(&**live, project_key);
+        let found = analyse.execute(&**live, project_key).diagnostics;
         let found = found.unwrap_or_default();
         found
             .iter()
@@ -864,9 +864,9 @@ impl Walk {
             Choice::Execute(index) => {
                 let analyse = self.world.lock().runs.remove(index).0;
                 let project_key = Workspaces::project_key(&workspace, fallback, &analyse.uri);
-                let (found, schema, early) = analyse.execute(&*workspace, project_key);
+                let found = analyse.execute(&*workspace, project_key);
                 let mut workspaces = self.workspaces.lock();
-                workspaces.results.push((found, schema, early, false));
+                workspaces.results.push((found, false));
                 let result = workspaces.results.len() - 1;
                 self.world.lock().runs.push((analyse, Some(result)));
             }

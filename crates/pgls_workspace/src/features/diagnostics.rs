@@ -39,6 +39,10 @@ pub struct PullDiagnosticsResult {
     /// `schema` has another version once the load ended, also if it failed.
     #[serde(skip)]
     pub early: bool,
+    /// How much of its time the pull waited for the schema. It says nothing about how long the
+    /// diagnostics of the text take.
+    #[serde(skip)]
+    pub waited: std::time::Duration,
 }
 
 impl PullDiagnosticsResult {
@@ -71,6 +75,7 @@ impl PullDiagnosticsResult {
             without_database: false,
             schema: None,
             early: false,
+            waited: std::time::Duration::ZERO,
         }
     }
 }
