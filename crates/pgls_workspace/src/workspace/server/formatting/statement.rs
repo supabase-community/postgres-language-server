@@ -1,10 +1,9 @@
-//! Prints one statement for the formatter.
+//! Prints one statement.
 //!
-//! [`print_unless_formatted`] remembers the statements that are already formatted, so what a
-//! statement prints as may only depend on its text, the style and the terminator. That is why
-//! nothing here takes the document, the settings, or where the statement is: what depends on
-//! those, like the text around the statement or the template of the host, is up to
-//! [`super::formatting`], which decides it on every format.
+//! What a statement prints as only depends on its text, the style and the terminator, which is
+//! what lets [`super::printer`] remember the ones that are formatted. That is why nothing here
+//! takes the document, the settings, or where the statement is: what depends on those, like the
+//! text around the statement or the template of the host, is up to [`super::format_document`].
 
 use std::sync::Arc;
 
@@ -16,11 +15,13 @@ use pgls_query_ext::plpgsql_body::PlpgsqlBody;
 use pgls_templating::Tagged;
 use pgls_text_size::TextRange;
 
-use super::{
+use super::{named_parameters::restore_named_parameters, style::FormatStyle};
+use crate::workspace::{
     StatementId,
-    document_cache::{DocumentCache, DocumentStyle, FormatStyle, ParseResult},
-    formatting::restore_named_parameters,
-    sql_function,
+    server::{
+        document_cache::{DocumentCache, ParseResult},
+        sql_function,
+    },
 };
 
 /// What a statement is printed from. All of it is read from the text of the statement.
@@ -62,21 +63,22 @@ pub(super) enum PrintFailure {
 impl Printed {
     /// Whether the statement is formatted: it prints as `text`, its text, and there is nothing to
     /// report.
-    fn is_unchanged(&self, text: &str) -> bool {
+    pub(super) fn is_unchanged(&self, text: &str) -> bool {
         self.body_left_as_written.is_none() && matches!(&self.text, Ok(printed) if printed == text)
     }
 }
 
 impl<'a> PrintInput<'a> {
-    /// The input for the top-level statement `id`, or `None` if it doesn't parse.
+    /// The input for the top-level statement `id`, whose tree is `ast`.
     ///
     /// Cost: lookups of what was parsed, else the parses.
-    pub(super) fn of(cache: &DocumentCache, id: &'a StatementId, generation: u64) -> Option<Self> {
+    pub(super) fn of(
+        cache: &DocumentCache,
+        id: &'a StatementId,
+        ast: &Arc<NodeEnum>,
+        generation: u64,
+    ) -> Self {
         debug_assert!(id.is_root());
-        let parsed = cache.parse(id, generation);
-        let Ok(ast) = &*parsed else {
-            return None;
-        };
         let embedded = cache.embedded(id, generation);
         // The statements of PL/pgSQL bodies are printed with their body.
         let mut statements = embedded
@@ -94,12 +96,12 @@ impl<'a> PrintInput<'a> {
                 .plpgsql(id, generation)
                 .map_or(Body::AsWritten, Body::Plpgsql),
         };
-        Some(Self {
+        Self {
             text: id.content(),
             ast: Arc::clone(ast),
             body,
             tagged: None,
-        })
+        }
     }
 
     /// The input for the statement with a tag for each placeholder of the host, see [`Tagged`].
@@ -127,41 +129,6 @@ impl<'a> PrintInput<'a> {
             tagged: Some(tagged),
         })
     }
-}
-
-/// Prints the statement `id`, which a `;` ends and which has no placeholders of the host. `None`
-/// if it is known to be formatted, so that it stays as written and there is nothing to report.
-///
-/// A build with debug assertions prints a statement that is known to be formatted anyway, and
-/// panics if it isn't.
-///
-/// Cost: a lookup for a statement that is known to be formatted, else see [`print`].
-pub(super) fn print_unless_formatted(
-    cache: &DocumentCache,
-    id: &StatementId,
-    generation: u64,
-    style: &DocumentStyle,
-) -> Option<Printed> {
-    let print = || {
-        PrintInput::of(cache, id, generation)
-            .map(|input| print(input, &style.style, Terminator::Semicolon))
-    };
-    if cache.is_formatted(id, style.id) {
-        #[cfg(debug_assertions)]
-        assert!(
-            print().is_some_and(|printed| printed.is_unchanged(id.content())),
-            "a statement marked as formatted isn't: {:?}",
-            id.content()
-        );
-        return None;
-    }
-    #[cfg(test)]
-    cache.count_printed_statement();
-    let printed = print()?;
-    if printed.is_unchanged(id.content()) {
-        cache.mark_formatted(id, style.id);
-    }
-    Some(printed)
 }
 
 /// Prints a statement with its body.
@@ -230,25 +197,4 @@ fn print_sql_body(text: &str, parsed: &ParseResult, config: &FormatConfig) -> Op
     let result =
         pgls_pretty_print::format_statement(FormatStatementParams::new(ast, text, config)).ok()?;
     restore_named_parameters(text, &result.formatted, ast, None)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The check that debug builds make: tests, the simulation and the fuzzers.
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "a statement marked as formatted isn't")]
-    fn a_wrong_mark_is_found() {
-        let cache = DocumentCache::new(0);
-        let style = cache.format_style(FormatStyle {
-            config: FormatConfig::default(),
-            skip_fn_bodies: false,
-        });
-        let id = StatementId::new("SELECT  1;");
-        cache.parse(&id, 0);
-        cache.mark_formatted(&id, style.id);
-        print_unless_formatted(&cache, &id, 0, &style);
-    }
 }

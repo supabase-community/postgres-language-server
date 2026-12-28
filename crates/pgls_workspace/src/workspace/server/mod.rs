@@ -103,7 +103,6 @@ pub mod simulated;
 mod sql_function;
 mod state;
 mod statement_identifier;
-mod statement_printer;
 mod walk;
 
 use state::{Effect, Event, FileSnapshot, WorkspaceState};
