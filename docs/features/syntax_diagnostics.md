@@ -42,4 +42,8 @@ Syntax errors include:
 - Source location when available (though `libpg_query` does not always provide precise positions)
 - Error severity (always "Error" for syntax issues)
 
+### Deeply nested statements
+
+A statement that Postgres' parser accepts but that is nested too deeply for the language server to read, like about 50 operands joined with `||`, 45 joins or 95 `UNION ALL` branches, is not a syntax error. It is reported as an information that it isn't checked, and `format` leaves it as written. Neither changes the exit code, and `--skip-errors` doesn't skip its file.
+
 For `PL/pgSQL` validation beyond syntax, see [PL/pgSQL Support](plpgsql.md).

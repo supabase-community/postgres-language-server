@@ -354,6 +354,13 @@ fn handle_dir_entry<'scope>(
             return;
         }
     };
+    // `file_type` is that of the entry itself, so a symbolic link isn't a file here, whatever its
+    // name. If the file system doesn't tell the type (`DT_UNKNOWN`), `file_type()` stats the entry.
+    if file_type.is_file() && !ctx.can_handle_file_name(&path) {
+        // Still counts as seen, for the symbolic links to it.
+        ctx.interner().intern_path(path);
+        return;
+    }
     handle_any_file(scope, ctx, path, file_type, origin_path);
 }
 

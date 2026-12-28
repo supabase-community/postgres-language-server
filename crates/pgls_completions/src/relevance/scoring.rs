@@ -333,7 +333,10 @@ impl CompletionScore<'_> {
 
             "any_identifier" => match self.data {
                 CompletionRelevanceData::Table(table) => {
-                    if table.schema == "public" {
+                    // A CTE, which has no schema, was written to be used.
+                    if table.schema.is_empty() {
+                        self.score += 25;
+                    } else if table.schema == "public" {
                         self.score += 20;
                     }
                 }
