@@ -68,6 +68,7 @@ use super::{
 
 pub use statement_identifier::StatementId;
 
+mod acquisition;
 pub(crate) mod analyser;
 mod analysis;
 #[cfg(feature = "db")]
@@ -109,6 +110,7 @@ mod state;
 mod statement_identifier;
 mod walk;
 
+use acquisition::Acquisition;
 use state::{Effect, Event, FileSnapshot, WorkspaceState};
 
 /// How often a formatting request starts again because the document or its settings changed while it
@@ -121,6 +123,16 @@ const FORMATTING_RUNS_MAX: usize = 8;
 /// on a reachable database.
 #[cfg(feature = "db")]
 const CATALOG_WAIT_CONNECTION_TIMEOUTS_MAX: u32 = 2;
+
+/// How often a request that waits for another request's load checks whether it was cancelled. The
+/// wait holds a thread, and a cancel can't wake it.
+#[cfg(feature = "db")]
+const CATALOG_WAIT_CANCEL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How often one request loads the catalog, because the schema changed while it loaded. Statements
+/// executed in the editor change it, so more means that something keeps changing it.
+#[cfg(feature = "db")]
+const CATALOG_LOADS_MAX: usize = 3;
 
 pub struct WorkspaceServer {
     /// The settings, the open documents and the catalogs. Every change holds the lock for the
@@ -391,51 +403,31 @@ impl WorkspaceServer {
     /// The database snapshot of the database in `settings` for a request that came in at `now`,
     /// if it is reachable, or else the one of `db.schemaFile` or the one loaded from JSON.
     fn database_snapshot(&self, settings: &Settings, now: Duration) -> Option<Arc<Snapshot>> {
-        self.request_catalog(Some(settings), now, false)
+        self.request_catalog(Some(settings), now)
+            .skipping_backoff()
             .ok()
             .flatten()
     }
 
     /// The catalog that a request at `now` with `settings` works with: the one of their database,
     /// which takes precedence, or else the one of their `db.schemaFile`. Without a database
-    /// build, the one loaded from JSON takes precedence. `report_backoff` like
-    /// [`Self::try_catalog`].
-    ///
-    /// ## Errors
-    ///
-    /// The database can't be used and there is no schema file.
-    fn request_catalog(
-        &self,
-        settings: Option<&Settings>,
-        now: Duration,
-        report_backoff: bool,
-    ) -> Result<Option<Arc<Snapshot>>, WorkspaceError> {
+    /// build, the one loaded from JSON takes precedence.
+    fn request_catalog(&self, settings: Option<&Settings>, now: Duration) -> Acquisition {
+        #[cfg(feature = "db")]
+        let acquired = settings.map_or(Acquisition::Disabled, |settings| {
+            self.acquire_catalog(&settings.db, now)
+        });
+        #[cfg(not(feature = "db"))]
+        let acquired = {
+            let _ = now;
+            self.get_schema()
+                .map_or(Acquisition::Disabled, Acquisition::Ready)
+        };
+
         let schema_file = settings
             .and_then(|settings| settings.db.schema_file.as_ref())
             .map(|schema_file| Arc::clone(&schema_file.catalog));
-
-        #[cfg(feature = "db")]
-        let catalog = match settings
-            .and_then(|settings| self.catalog_or_backoff(&settings.db, now, report_backoff))
-        {
-            Some(Ok(catalog)) => Ok(Some(catalog)),
-            Some(Err(error)) => match schema_file {
-                Some(schema_file) => {
-                    debug!("Using the schema file, as the database can't be used: {error}");
-                    Ok(Some(schema_file))
-                }
-                None => Err(error),
-            },
-            None => Ok(schema_file),
-        };
-
-        #[cfg(not(feature = "db"))]
-        let catalog = {
-            let _ = (now, report_backoff);
-            Ok(self.get_schema().or(schema_file))
-        };
-
-        catalog
+        acquired.or_schema_file(schema_file)
     }
 
     /// Steps `event` at `now` into the locked `state`, and does its effects, see [`Self::run`].
@@ -494,46 +486,37 @@ impl WorkspaceServer {
 
     /// The catalog of the database of `settings` for a request that came in at `now`. `None` if
     /// connections are disabled or the connection failed recently.
-    ///
-    /// Only one request loads the catalog of a connection: the others wait for it, at most
-    /// [`CATALOG_WAIT_CONNECTION_TIMEOUTS_MAX`] connection timeouts.
     #[cfg(feature = "db")]
     fn catalog(
         &self,
         settings: &DatabaseSettings,
         now: Duration,
     ) -> Option<Result<Arc<Snapshot>, WorkspaceError>> {
-        self.catalog_or_backoff(settings, now, false)
+        self.acquire_catalog(settings, now)
+            .skipping_backoff()
+            .transpose()
     }
 
-    /// Like [`Self::catalog`], but returns the error of a connection that failed recently instead
-    /// of skipping it during the backoff.
+    /// Gets the catalog of the database of `settings` for a request that came in at `now`, and
+    /// loads it if needed.
+    ///
+    /// Only one request loads the catalog of a connection: the others wait for it, at most
+    /// [`CATALOG_WAIT_CONNECTION_TIMEOUTS_MAX`] connection timeouts, or until they are cancelled.
+    /// A load that a schema change overtook is no answer: the request loads the catalog again, at
+    /// most [`CATALOG_LOADS_MAX`] times.
     #[cfg(feature = "db")]
-    fn try_catalog(
-        &self,
-        settings: &DatabaseSettings,
-        now: Duration,
-    ) -> Option<Result<Arc<Snapshot>, WorkspaceError>> {
-        self.catalog_or_backoff(settings, now, true)
-    }
-
-    #[cfg(feature = "db")]
-    fn catalog_or_backoff(
-        &self,
-        settings: &DatabaseSettings,
-        now: Duration,
-        report_backoff: bool,
-    ) -> Option<Result<Arc<Snapshot>, WorkspaceError>> {
+    fn acquire_catalog(&self, settings: &DatabaseSettings, now: Duration) -> Acquisition {
         if !settings.enable_connection {
             tracing::info!("Database connection disabled.");
-            return None;
+            return Acquisition::Disabled;
         }
         let key = ConnectionKey::from(settings);
         let wait_max = settings
             .conn_timeout_secs
             .saturating_mul(CATALOG_WAIT_CONNECTION_TIMEOUTS_MAX);
-        // The wait is bounded on the clock, but decides nothing in the state.
-        let waiting_since = Instant::now();
+        // The waits are bounded on the clock, but decide nothing in the state.
+        let mut waited = Duration::ZERO;
+        let mut loads = 0;
 
         let mut state = self.lock_state(now);
         loop {
@@ -548,57 +531,66 @@ impl WorkspaceServer {
                     // e.g. for the size of a table that a hover shows, doesn't take it away. No
                     // backoff lasts until then.
                     if let CatalogStatus::Loaded(catalog) = state.catalog(&key, Duration::MAX) {
-                        return Some(Ok(catalog));
+                        return Acquisition::Ready(catalog);
                     }
-                    return report_backoff
-                        .then_some(Err(WorkspaceError::DatabaseConnectionError(error)));
+                    return Acquisition::BackedOff(error);
                 }
-                CatalogStatus::Loaded(catalog) => return Some(Ok(catalog)),
+                CatalogStatus::Loaded(catalog) => return Acquisition::Ready(catalog),
                 CatalogStatus::Failed(error) => {
-                    return Some(Err(WorkspaceError::DatabaseConnectionError(error)));
+                    return Acquisition::Failed(WorkspaceError::DatabaseConnectionError(error));
                 }
                 CatalogStatus::Loading => {}
             }
-            if let Some(Effect::LoadCatalog { key, load }) = load {
+            if let Some(Effect::LoadCatalog { key: loading, load }) = load {
                 drop(state);
-                return self.load_catalog(settings, key, load);
+                if let Some(acquired) = self.load_catalog(settings, loading, load) {
+                    return acquired;
+                }
+                loads += 1;
+                if loads == CATALOG_LOADS_MAX {
+                    tracing::warn!(
+                        "The schema of {}:{}/{} changed during {CATALOG_LOADS_MAX} loads",
+                        key.host,
+                        key.port,
+                        key.database
+                    );
+                    return Acquisition::Loading;
+                }
+                state = self.lock_state(now);
+                continue;
             }
 
             // Another request loads it.
-            let remaining = wait_max.saturating_sub(waiting_since.elapsed());
-            if remaining.is_zero()
-                || self
-                    .catalog_loaded
-                    .wait_for(&mut state, remaining)
-                    .timed_out()
-            {
+            if crate::cancellation::is_cancelled() {
+                return Acquisition::Loading;
+            }
+            let remaining = wait_max.saturating_sub(waited);
+            if remaining.is_zero() {
                 tracing::warn!(
                     "Waited {wait_max:?} for another request to load the catalog of {}:{}/{}",
                     key.host,
                     key.port,
                     key.database
                 );
-                return Some(Err(WorkspaceError::DatabaseConnectionError(
-                    DatabaseConnectionError {
-                        message: "The database schema is still loading.".to_string(),
-                        code: None,
-                        connection_failure: false,
-                    },
-                )));
+                return Acquisition::Loading;
             }
+            let waiting_since = Instant::now();
+            self.catalog_loaded
+                .wait_for(&mut state, remaining.min(CATALOG_WAIT_CANCEL_INTERVAL));
+            waited = waited.saturating_add(waiting_since.elapsed());
         }
     }
 
     /// Does the [`Effect::LoadCatalog`] `load` that a request for the database of `settings`
-    /// stepped, steps its result, and wakes the requests that wait for it. The request that loaded
-    /// it gets what it loaded, also if the state doesn't install it.
+    /// stepped, steps its result, and wakes the requests that wait for it. `None` if the schema may
+    /// have changed since the load started: its queries may have read the one from before.
     #[cfg(feature = "db")]
     fn load_catalog(
         &self,
         settings: &DatabaseSettings,
         key: ConnectionKey,
         load: LoadId,
-    ) -> Option<Result<Arc<Snapshot>, WorkspaceError>> {
+    ) -> Option<Acquisition> {
         let loaded = self.database.pools(settings).map(|pools| {
             pools.map(|pools| self.database.load_catalog(settings, &pools).map(Arc::new))
         });
@@ -626,6 +618,7 @@ impl WorkspaceServer {
         // backoffs start when the load returned.
         let now = self.now();
         let mut state = self.state.lock();
+        let is_overtaken = state.is_overtaken(&key, load);
         self.step(
             &mut state,
             now,
@@ -640,7 +633,12 @@ impl WorkspaceServer {
         }
         drop(state);
         self.catalog_loaded.notify_all();
-        loaded
+        match loaded {
+            Some(Ok(_)) if is_overtaken => None,
+            Some(Ok(catalog)) => Some(Acquisition::Ready(catalog)),
+            Some(Err(error)) => Some(Acquisition::Failed(error)),
+            None => Some(Acquisition::Disabled),
+        }
     }
 
     /// Steps the result of an operation on the connection of `key` that returned at `now`: a connection failure holds back the next connection
@@ -815,7 +813,12 @@ impl WorkspaceServer {
             return Vec::new();
         }
 
-        let Some(snapshot) = self.request_catalog(settings, now, false).ok().flatten() else {
+        let Some(snapshot) = self
+            .request_catalog(settings, now)
+            .skipping_backoff()
+            .ok()
+            .flatten()
+        else {
             return Vec::new();
         };
         let request = self.editor_request(project_key, path, settings, snapshot, doc);
@@ -1686,8 +1689,11 @@ impl Workspace for WorkspaceServer {
 
         // Concurrently, so that unreachable databases time out together rather than one after
         // the other.
-        let check =
-            |db: &DatabaseSettings| self.try_catalog(db, now).map(|catalog| catalog.map(|_| ()));
+        let check = |db: &DatabaseSettings| {
+            self.acquire_catalog(db, now)
+                .reporting_backoff()
+                .map(|_| ())
+        };
         // The simulated database answers at once, and in the order of the connections.
         #[cfg(feature = "testing")]
         let simulated = self.database.simulated.is_some();
@@ -1705,7 +1711,7 @@ impl Workspace for WorkspaceServer {
                     .into_iter()
                     .map(|check| {
                         check.join().unwrap_or_else(|_| {
-                            Some(Err(WorkspaceError::runtime("A connection check panicked.")))
+                            Err(WorkspaceError::runtime("A connection check panicked."))
                         })
                     })
                     .collect()
@@ -1717,8 +1723,8 @@ impl Workspace for WorkspaceServer {
         let mut rejected_logins = Vec::new();
         for ((db, folders), result) in connections.iter().zip(results) {
             match result {
-                None | Some(Ok(())) => {}
-                Some(Err(WorkspaceError::DatabaseConnectionError(error))) => {
+                Ok(()) => {}
+                Err(WorkspaceError::DatabaseConnectionError(error)) => {
                     if error.is_rejected_login() {
                         rejected_logins.push(unavailable_message(db, &error));
                     }
@@ -1749,7 +1755,7 @@ impl Workspace for WorkspaceServer {
                         db.username, db.host, db.port, db.database
                     ));
                 }
-                Some(Err(err)) => return Err(err),
+                Err(err) => return Err(err),
             }
         }
         Ok(CheckDatabaseConnectionResult {
@@ -1794,7 +1800,10 @@ impl Workspace for WorkspaceServer {
             .settings_for(params.project_key, params.path.as_path())
             .map(|settings| settings.settings());
 
-        let Some(snapshot) = self.request_catalog(settings, self.now(), false)? else {
+        let Some(snapshot) = self
+            .request_catalog(settings, self.now())
+            .skipping_backoff()?
+        else {
             tracing::debug!(
                 "No database connection or schema file available. Skipping completions."
             );
@@ -1850,7 +1859,10 @@ impl Workspace for WorkspaceServer {
             .settings_for(params.project_key, params.path.as_path())
             .map(|settings| settings.settings());
 
-        let Some(snapshot) = self.request_catalog(settings, self.now(), false)? else {
+        let Some(snapshot) = self
+            .request_catalog(settings, self.now())
+            .skipping_backoff()?
+        else {
             tracing::debug!("No database connection or schema file available. Skipping hover.");
             return Ok(OnHoverResult::default());
         };
@@ -1932,7 +1944,10 @@ impl Workspace for WorkspaceServer {
             .settings_for(params.project_key, params.path.as_path())
             .map(|settings| settings.settings());
 
-        let Some(snapshot) = self.request_catalog(settings, self.now(), false)? else {
+        let Some(snapshot) = self
+            .request_catalog(settings, self.now())
+            .skipping_backoff()?
+        else {
             tracing::debug!(
                 "No database connection or schema file available. Skipping go to definition."
             );
@@ -1969,7 +1984,10 @@ impl Workspace for WorkspaceServer {
             .settings_for(params.project_key, params.path.as_path())
             .map(|settings| settings.settings());
 
-        let Some(snapshot) = self.request_catalog(settings, self.now(), false)? else {
+        let Some(snapshot) = self
+            .request_catalog(settings, self.now())
+            .skipping_backoff()?
+        else {
             tracing::debug!(
                 "No database connection or schema file available. Skipping find references."
             );
@@ -2018,7 +2036,10 @@ impl Workspace for WorkspaceServer {
         // During the reconnect backoff this returns the connection error too, unless a schema
         // file stands in, so that the client is asked to request them again once the database is
         // reachable.
-        let Some(snapshot) = self.request_catalog(settings, self.now(), true)? else {
+        let Some(snapshot) = self
+            .request_catalog(settings, self.now())
+            .reporting_backoff()?
+        else {
             tracing::debug!(
                 "No database connection or schema file available. Skipping inlay hints."
             );
@@ -2081,7 +2102,10 @@ impl Workspace for WorkspaceServer {
         // During the reconnect backoff this returns the connection error too, unless a schema
         // file stands in, so that the client is asked to request them again once the database is
         // reachable.
-        let Some(snapshot) = self.request_catalog(settings, self.now(), true)? else {
+        let Some(snapshot) = self
+            .request_catalog(settings, self.now())
+            .reporting_backoff()?
+        else {
             tracing::debug!(
                 "No database connection or schema file available. Skipping semantic tokens."
             );
