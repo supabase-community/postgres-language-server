@@ -32,14 +32,22 @@ pub enum TransactionMode {
     Autocommit,
 }
 
+/// Whether an `ALTER TABLE` does nothing but `VALIDATE CONSTRAINT`. It scans the table under a lock
+/// that doesn't block writes, so it belongs in a transaction of its own.
+pub fn only_validates_constraints(stmt: &protobuf::AlterTableStmt) -> bool {
+    stmt.commands()
+        .all(|cmd| cmd.subtype() == protobuf::AlterTableType::AtValidateConstraint)
+}
+
 /// The state of the session as we analyse the statements of a file.
 #[derive(Debug, Default, Clone)]
 pub struct Session {
-    /// `search_path` and `role`.
+    /// `search_path`, `role`, `check_function_bodies` and the timeouts.
     settings: Settings,
-    /// Lock, timeout, and constraint state of the current transaction.
+    /// Lock and constraint state of the current transaction.
     locks: Locks,
-    /// Tables (schema, name) that an `ALTER TABLE` changed, also in earlier transactions.
+    /// Tables (schema, name) that an `ALTER TABLE` changed, also in earlier transactions, without
+    /// those that it only validated constraints of.
     altered_tables: QualifiedNames,
     /// Whether a `BEGIN` opened a transaction block that hasn't ended yet. Postgres doesn't nest
     /// transaction blocks: a `BEGIN` in one only warns, and savepoints don't end it.
@@ -138,17 +146,18 @@ impl Session {
         self.locks.release();
     }
 
-    /// Returns true if a lock timeout has been set in this transaction
+    /// Returns true if a lock timeout is set, for the session or with `SET LOCAL` for this
+    /// transaction
     pub fn has_lock_timeout(&self) -> bool {
-        self.locks.lock_timeout_set
+        self.settings.timeouts_set().lock
     }
-    /// Returns true if a statement timeout has been set in this transaction
+    /// Returns true if a statement timeout is set, see [`Session::has_lock_timeout`]
     pub fn has_statement_timeout(&self) -> bool {
-        self.locks.statement_timeout_set
+        self.settings.timeouts_set().statement
     }
-    /// Returns true if an idle-in-transaction timeout has been set in this transaction
+    /// Returns true if an idle-in-transaction timeout is set, see [`Session::has_lock_timeout`]
     pub fn has_idle_in_transaction_timeout(&self) -> bool {
-        self.locks.idle_in_transaction_timeout_set
+        self.settings.timeouts_set().idle_in_transaction
     }
     /// Returns true if a constraint with the given name on the given table was added with NOT VALID.
     /// `catalog` resolves the name of the table.
@@ -177,7 +186,8 @@ impl Session {
         self.locks
             .has_created_relation(relation, catalog, self.search_path())
     }
-    /// Returns true if an earlier `ALTER TABLE` changed the table. `catalog` resolves its name,
+    /// Returns true if an earlier `ALTER TABLE` changed the table, not counting one that
+    /// [`only_validates_constraints`]. `catalog` resolves its name,
     /// like in [`Session::has_created_relation`].
     pub fn has_altered_table(&self, relation: &protobuf::RangeVar, catalog: &Catalog) -> bool {
         let (schema, name) = catalog.relation_name_of(relation, self.search_path());
@@ -223,12 +233,11 @@ impl Session {
     pub fn apply_in_do_block(&mut self, stmt: &NodeEnum, catalog: &Catalog) {
         match stmt {
             NodeEnum::TransactionStmt(stmt) => self.apply_transaction(stmt),
-            NodeEnum::VariableSetStmt(stmt) => {
-                self.locks.apply_variable_set(stmt);
-                self.settings.apply_variable_set(stmt);
-            }
+            NodeEnum::VariableSetStmt(stmt) => self.settings.apply_variable_set(stmt),
             NodeEnum::AlterTableStmt(alter) => {
-                if let Some(relation) = &alter.relation {
+                if let Some(relation) = &alter.relation
+                    && !only_validates_constraints(alter)
+                {
                     let (schema, name) = catalog.relation_name_of(relation, self.search_path());
                     self.altered_tables.insert(schema, name);
                 }

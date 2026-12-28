@@ -669,6 +669,20 @@ mod tests {
                     )
                     .type_sql("id = 1 and created_at > '2025-01-01'"),
             )
+            .with_case(
+                TestCompletionsCase::new()
+                    .inside_static_statement(
+                        r#"create policy "my_pol" on public.instruments for update using (true) with check (<sql>)"#,
+                    )
+                    .type_sql("id = 1"),
+            )
+            .with_case(
+                TestCompletionsCase::new()
+                    .inside_static_statement(
+                        r#"alter policy "my_pol" on public.instruments to public using (<sql>)"#,
+                    )
+                    .type_sql("id = 1"),
+            )
             .snapshot("suggests_columns_policy_using_clause")
             .await;
     }

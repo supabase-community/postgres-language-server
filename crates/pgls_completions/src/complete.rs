@@ -10,6 +10,7 @@ use crate::{
         DerivedColumns, complete_columns, complete_functions, complete_keywords,
         complete_named_arguments, complete_parameters, complete_plpgsql_keywords,
         complete_policies, complete_roles, complete_schemas, complete_tables, complete_types,
+        visible_ctes,
     },
     relevance::scoring::SharedTableNames,
     sanitization::SanitizedCompletionParams,
@@ -67,6 +68,7 @@ pub fn complete(params: CompletionParams) -> Vec<CompletionItem> {
         server_version_num: sanitized_params.schema.version.version_num,
     });
 
+    let ctes = visible_ctes(&ctx);
     let mut builder = CompletionBuilder::new(&ctx);
     if plpgsql_slot == Some(PlpgsqlSlot::DataType) {
         complete_types(sanitized_params.schema, &mut builder);
@@ -75,7 +77,7 @@ pub fn complete(params: CompletionParams) -> Vec<CompletionItem> {
 
     let derived_columns = DerivedColumns::new(&ctx, catalog, search_path, function);
 
-    complete_tables(sanitized_params.schema, &mut builder);
+    complete_tables(sanitized_params.schema, &ctes, &mut builder);
     complete_functions(sanitized_params.schema, &mut builder);
     complete_columns(sanitized_params.schema, &derived_columns, &mut builder);
     complete_parameters(&ctx, function, &mut builder);

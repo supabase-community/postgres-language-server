@@ -1,9 +1,7 @@
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "db")]
-use sqlx::PgConnection;
 
 #[cfg(feature = "db")]
-use super::SnapshotItem;
+use super::{SnapshotItem, load::Rows};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -31,15 +29,18 @@ impl Schema {
 impl SnapshotItem for Schema {
     type Item = Schema;
 
-    async fn load(connection: &mut PgConnection) -> Result<Vec<Schema>, sqlx::Error> {
-        sqlx::query_file_as!(Schema, "src/snapshot/queries/schemas.sql")
-            .fetch_all(connection)
-            .await
+    async fn load(rows: &mut Rows<'_>) -> Result<Vec<Schema>, sqlx::Error> {
+        rows.fetch_all(sqlx::query_file_as!(
+            Schema,
+            "src/snapshot/queries/schemas.sql"
+        ))
+        .await
     }
 }
 
 #[cfg(all(test, feature = "db"))]
 mod tests {
+    use crate::snapshot::load::Rows;
     use sqlx::{Executor, PgPool};
 
     use super::Schema;
@@ -66,7 +67,7 @@ mod tests {
             .await
             .expect("Failed to setup test database");
 
-        let schemas = Schema::load(&mut test_db.acquire().await.unwrap())
+        let schemas = Schema::load(&mut Rows::of(&mut test_db.acquire().await.unwrap()))
             .await
             .expect("Failed to load schemas");
 

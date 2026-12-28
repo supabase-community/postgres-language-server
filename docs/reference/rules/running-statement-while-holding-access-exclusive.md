@@ -21,6 +21,9 @@ This is particularly problematic because:
 To minimize blocking, run the ALTER TABLE in its own transaction and execute
 other operations in separate transactions.
 
+Statements that only control the transaction or a setting, like COMMIT, SAVEPOINT or SET,
+take no time and are not reported.
+
 ## Examples
 
 ### Invalid

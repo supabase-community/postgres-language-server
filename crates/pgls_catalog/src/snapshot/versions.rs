@@ -1,9 +1,7 @@
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "db")]
-use sqlx::PgConnection;
 
 #[cfg(feature = "db")]
-use super::SnapshotItem;
+use super::{SnapshotItem, load::Rows};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -22,10 +20,12 @@ pub struct Version {
 impl SnapshotItem for Version {
     type Item = Version;
 
-    async fn load(connection: &mut PgConnection) -> Result<Vec<Version>, sqlx::Error> {
-        sqlx::query_file_as!(Version, "src/snapshot/queries/versions.sql")
-            .fetch_all(connection)
-            .await
+    async fn load(rows: &mut Rows<'_>) -> Result<Vec<Version>, sqlx::Error> {
+        rows.fetch_all(sqlx::query_file_as!(
+            Version,
+            "src/snapshot/queries/versions.sql"
+        ))
+        .await
     }
 
     /*

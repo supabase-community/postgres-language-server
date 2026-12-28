@@ -64,6 +64,10 @@ fn check_with_guard(ctx: &TraversalOptions, workspace_file: &mut WorkspaceFile) 
                         workspace_file.path.display().to_string(),
                         category!("check"),
                     )?;
+                // An ignored file has no diagnostics either.
+                let Some(fixed) = fixed else {
+                    return Ok(FileStatus::Unchanged);
+                };
 
                 if fixed.fixes_applied > 0 && fixed.code != input {
                     workspace_file.write(&fixed.code)?;
