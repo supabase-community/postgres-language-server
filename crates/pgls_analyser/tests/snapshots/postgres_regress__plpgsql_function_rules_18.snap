@@ -40,6 +40,7 @@ explain.sql:44 noUnsafeDynamicSql: $1
 expressions.sql:110 preferLowerVolatility: stable
 expressions.sql:116 preferLowerVolatility: stable
 fast_default.sql:34 preferLowerVolatility: LANGUAGE
+fast_default.sql:191 preferLowerVolatility: STABLE
 gin.sql:87 noUnsafeDynamicSql: query_sql
 gin.sql:99 noUnsafeDynamicSql: query_sql
 gin.sql:111 noUnsafeDynamicSql: query_sql
