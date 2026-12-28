@@ -816,7 +816,8 @@ fn test_unreachable_database_diagnostics_keep_static_results_and_back_off() {
             connection_string: Some(format!(
                 "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
             )),
-            conn_timeout_secs: Some(1),
+            // Windows takes about 2 seconds to report a refused connection.
+            conn_timeout_secs: Some(30),
             ..Default::default()
         }),
         ..Default::default()
@@ -881,17 +882,17 @@ fn test_unreachable_database_diagnostics_keep_static_results_and_back_off() {
     let tick = Duration::from_millis(1);
 
     pull_diagnostics();
-    assert!(backed_off(backoff.initial - tick));
-    assert!(!backed_off(backoff.initial));
+    assert!(backed_off(backoff.refused - tick));
+    assert!(!backed_off(backoff.refused));
     // A pull during the backoff doesn't connect: a failure would back it off longer.
-    clock.advance(backoff.initial - tick);
+    clock.advance(backoff.refused - tick);
     pull_diagnostics();
-    assert!(!backed_off(backoff.initial));
+    assert!(!backed_off(backoff.refused));
 
-    // The first pull after it connects again, fails again, and backs off twice as long.
+    // The first pull after it connects again, is refused again, and waits as long.
     clock.advance(tick);
     pull_diagnostics();
-    let retry_at = backoff.initial + 2 * backoff.initial;
+    let retry_at = 2 * backoff.refused;
     assert!(backed_off(retry_at - tick));
     assert!(!backed_off(retry_at));
 }
@@ -4931,6 +4932,7 @@ async fn a_running_statement_can_be_cancelled_after_a_rejected_login(test_db: Pg
         message: "password authentication failed".to_string(),
         code: Some("28P01".to_string()),
         connection_failure: true,
+        refused: false,
     };
     workspace.record_result::<()>(
         &mut workspace.state.lock(),

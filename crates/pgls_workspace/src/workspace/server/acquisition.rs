@@ -79,6 +79,7 @@ impl Acquisition {
                     message: "The database schema is still loading.".to_string(),
                     code: None,
                     connection_failure: false,
+                    refused: false,
                 },
             )),
         }

@@ -29,7 +29,8 @@ pub(super) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// How often in a row a schema that a request had to do without is loaded again without another
 /// request that needs it. The backoffs start at 5 seconds and double up to a minute, so the retries of
-/// a database that is down cover about five minutes. After a rejected login the workspace waits 10
+/// a database that doesn't answer cover about five minutes. One that refuses the connection is retried
+/// for as long as a client uses it: that costs little, and it is usually about to start. After a rejected login the workspace waits 10
 /// minutes each time. A database that stays down longer is tried again on the next request.
 #[cfg(feature = "db")]
 pub(super) const RETRIES_MAX: u32 = 8;
@@ -497,16 +498,26 @@ impl Catalogs {
             .connections
             .get(key)
             .is_some_and(|connection| matches!(connection.catalog, Catalog::Loading { .. }));
-        let is_due = schema.missed && !schema.retrying && schema.retries < RETRIES_MAX;
+        let has_retries = schema.retries < RETRIES_MAX || self.is_refused(key);
+        let is_due = schema.missed && !schema.retrying && has_retries;
         (is_due && !is_loading).then(|| self.retry_at(key, now).unwrap_or(now))
     }
 
-    /// A retry of the catalog of `key` starts, or ends.
+    /// Whether the last attempt to connect to the database of `key` was refused.
+    #[cfg(feature = "db")]
+    fn is_refused(&self, key: &ConnectionKey) -> bool {
+        self.connections.get(key).is_some_and(
+            |connection| matches!(&connection.health, Health::Failing(failure) if failure.error.refused),
+        )
+    }
+
+    /// A retry of the catalog of `key` starts, or ends. One after a refusal doesn't count.
     #[cfg(feature = "db")]
     pub(super) fn set_retrying(&mut self, key: &ConnectionKey, retrying: bool) {
+        let is_counted = retrying && !self.is_refused(key);
         if let Some(schema) = self.schemas.get_mut(key) {
             schema.retrying = retrying;
-            schema.retries = schema.retries.saturating_add(u32::from(retrying));
+            schema.retries = schema.retries.saturating_add(u32::from(is_counted));
         }
     }
 
@@ -557,10 +568,16 @@ impl Catalogs {
                     connection.used_at = None;
                     effects.push(Effect::ForgetPools { key });
                     Backoff::after_rejected_login(now)
+                } else if error.refused {
+                    let previous = previous.map(|failure| &failure.backoff);
+                    Backoff::after_refusal(previous, self.backoff, now)
                 } else {
                     Failure::next_backoff(previous, self.backoff, now)
                 };
-                if previous.is_some() {
+                if error.refused && previous.is_some_and(|failure| failure.error.refused) {
+                    // Every 2 seconds for as long as the database is down.
+                    tracing::trace!("Database connection refused again.");
+                } else if previous.is_some() {
                     tracing::debug!(
                         "Database connection failed again. Retrying after {:?}: {}",
                         backoff.delay(),
@@ -839,6 +856,7 @@ mod tests {
             message: "permission denied for table pg_proc".to_string(),
             code: Some("42501".to_string()),
             connection_failure: false,
+            refused: false,
         })
     }
 
@@ -847,6 +865,7 @@ mod tests {
             message: "database \"postgres\" does not exist".to_string(),
             code: Some("3D000".to_string()),
             connection_failure: true,
+            refused: false,
         }
     }
 
@@ -855,6 +874,7 @@ mod tests {
             message: "password authentication failed".to_string(),
             code: Some(code.to_string()),
             connection_failure: true,
+            refused: false,
         }
     }
 
@@ -1067,6 +1087,7 @@ mod tests {
 
         let query_failed = DatabaseConnectionError {
             connection_failure: false,
+            refused: false,
             ..connection_failed()
         };
         core.connection_result(failed_again_at, Err(query_failed));

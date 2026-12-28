@@ -4467,6 +4467,7 @@ async fn test_diagnostics_are_checked_again_when_the_database_becomes_reachable(
         BackoffDurations {
             initial: Duration::ZERO,
             max: Duration::ZERO,
+            refused: Duration::ZERO,
         },
     )));
     let mut fs = MemoryFileSystem::default();
@@ -4556,6 +4557,7 @@ async fn a_database_that_comes_back_is_noticed_without_an_edit(test_db: PgPool) 
         BackoffDurations {
             initial: Duration::from_secs(1),
             max: Duration::from_secs(1),
+            refused: Duration::from_secs(1),
         },
     )));
     let mut fs = MemoryFileSystem::default();
