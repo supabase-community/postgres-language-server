@@ -507,7 +507,6 @@ impl WorkspaceServer {
             return None;
         }
         let key = ConnectionKey::from(settings);
-        let fingerprint = ConnectionKey::fingerprint(settings);
         let wait_max = settings
             .conn_timeout_secs
             .saturating_mul(CATALOG_WAIT_CONNECTION_TIMEOUTS_MAX);
@@ -518,7 +517,6 @@ impl WorkspaceServer {
         loop {
             let connect = Event::Connect {
                 key: key.clone(),
-                fingerprint,
                 catalog: true,
             };
             let load = self.step(&mut state, now, connect);
@@ -535,7 +533,7 @@ impl WorkspaceServer {
             }
             if let Some(Effect::LoadCatalog { key, load }) = load {
                 drop(state);
-                return self.load_catalog(settings, key, fingerprint, load);
+                return self.load_catalog(settings, key, load);
             }
 
             // Another request loads it.
@@ -571,7 +569,6 @@ impl WorkspaceServer {
         &self,
         settings: &DatabaseSettings,
         key: ConnectionKey,
-        fingerprint: u64,
         load: LoadId,
     ) -> Option<Result<Arc<Snapshot>, WorkspaceError>> {
         let loaded = self
@@ -612,15 +609,14 @@ impl WorkspaceServer {
             },
         );
         if let Some(loaded) = &loaded {
-            self.record_result(&mut state, now, key, fingerprint, loaded);
+            self.record_result(&mut state, now, key, loaded);
         }
         drop(state);
         self.catalog_loaded.notify_all();
         loaded
     }
 
-    /// Steps the result of an operation on the connection of `key` with the settings of
-    /// `fingerprint` that returned at `now`: a connection failure holds back the next connection
+    /// Steps the result of an operation on the connection of `key` that returned at `now`: a connection failure holds back the next connection
     /// attempt, a success ends that.
     #[cfg(feature = "db")]
     fn record_result<T>(
@@ -628,7 +624,6 @@ impl WorkspaceServer {
         state: &mut WorkspaceState,
         now: Duration,
         key: ConnectionKey,
-        fingerprint: u64,
         result: &Result<T, WorkspaceError>,
     ) {
         let result = match result {
@@ -637,15 +632,7 @@ impl WorkspaceServer {
             // Not a result of the database, e.g. the runtime didn't start.
             Err(_) => return,
         };
-        self.step(
-            state,
-            now,
-            Event::ConnectionResult {
-                key,
-                fingerprint,
-                result,
-            },
-        );
+        self.step(state, now, Event::ConnectionResult { key, result });
     }
 
     /// Runs `operation` with the pool of the database in `settings` for a request that came in
@@ -690,12 +677,10 @@ impl WorkspaceServer {
             return None;
         }
         let key = ConnectionKey::from(settings);
-        let fingerprint = ConnectionKey::fingerprint(settings);
         {
             let mut state = self.lock_state(now);
             let connect = Event::Connect {
                 key: key.clone(),
-                fingerprint,
                 catalog: false,
             };
             self.step(&mut state, now, connect);
@@ -708,13 +693,7 @@ impl WorkspaceServer {
         // A connection fails when its timeout ends, which can be after the first backoff, so the
         // backoff starts when the operation returned.
         let returned_at = self.now();
-        self.record_result(
-            &mut self.state.lock(),
-            returned_at,
-            key,
-            fingerprint,
-            &result,
-        );
+        self.record_result(&mut self.state.lock(), returned_at, key, &result);
         Some(result)
     }
 
@@ -1624,12 +1603,10 @@ impl Workspace for WorkspaceServer {
             if !settings.db.enable_connection {
                 continue;
             }
-            let existing = connections.iter_mut().find(|(db, _)| {
-                ConnectionKey::from(db) == ConnectionKey::from(&settings.db)
-                    && db.connection_string == settings.db.connection_string
-                    && db.password == settings.db.password
-                    && db.conn_timeout_secs == settings.db.conn_timeout_secs
-            });
+            let key = ConnectionKey::from(&settings.db);
+            let existing = connections
+                .iter_mut()
+                .find(|(db, _)| ConnectionKey::from(db) == key);
             match existing {
                 Some((_, folders)) => folders.push(folder.to_path_buf()),
                 None => connections.push((settings.db.clone(), vec![folder.to_path_buf()])),
