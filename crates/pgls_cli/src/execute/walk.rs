@@ -11,8 +11,9 @@ use pgls_diagnostics::{DiagnosticExt, DiagnosticTags, Error, Severity, SharedSou
 use pgls_fs::{FileSystem, PathInterner, PgLSPath};
 use pgls_fs::{TraversalContext, TraversalScope};
 use pgls_workspace::Workspace;
+use pgls_workspace::features::diagnostics::CONNECTION_CHECK_PATHS_MAX;
 use pgls_workspace::workspace::{IsPathIgnoredParams, ProjectKey};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::AtomicU32;
 use std::sync::{PoisonError, RwLock};
 use std::{
@@ -192,7 +193,9 @@ fn traverse_inputs(
     let collecting = start.elapsed();
 
     let database_errors = if ctx.config.checks_connection(!paths.is_empty()) {
-        check_database_connection(ctx.workspace, ctx.project_key)?
+        // Without a file, every database is checked.
+        let folders = (!paths.is_empty()).then(|| one_path_per_folder(&paths));
+        check_database_connection(ctx.workspace, ctx.project_key, folders)?
     } else {
         Vec::new()
     };
@@ -209,6 +212,19 @@ fn traverse_inputs(
         evaluated_paths: ctx.evaluated_paths(),
         database_errors,
     })
+}
+
+/// One of `paths` per folder. The files of a folder share their configuration file, so these use
+/// the same databases as `paths`. With too many folders, it returns one path more than the check
+/// of the connection resolves, so that the check logs it and covers every database.
+fn one_path_per_folder(paths: &BTreeSet<PgLSPath>) -> Vec<PgLSPath> {
+    let mut folders = HashSet::new();
+    paths
+        .iter()
+        .filter(|path| folders.insert(path.parent()))
+        .take(CONNECTION_CHECK_PATHS_MAX + 1)
+        .cloned()
+        .collect()
 }
 
 struct DiagnosticsPrinter {
@@ -445,13 +461,13 @@ impl TraversalContext for TraversalOptions<'_, '_> {
     fn can_handle(&self, pgls_path: &PgLSPath) -> bool {
         let path = pgls_path.as_path();
 
-        let is_valid_file = self.fs.path_is_file(path)
-            && path
-                .extension()
-                .is_some_and(|ext| ext == "sql" || ext == "pg");
-
-        if self.fs.path_is_dir(path) || self.fs.path_is_symlink(path) || is_valid_file {
+        // Each check stats the path, so the one that most paths pass comes first.
+        if (self.can_handle_file_name(path) && self.fs.path_is_file(path))
+            || self.fs.path_is_dir(path)
+            || self.fs.path_is_symlink(path)
+        {
             // handle:
+            // - SQL files
             // - directories
             // - symlinks
             // - unresolved symlinks
@@ -470,12 +486,13 @@ impl TraversalContext for TraversalOptions<'_, '_> {
             return can_handle;
         }
 
-        // bail on fifo and socket files
-        if !is_valid_file {
-            return false;
-        }
+        // bail on other files, and on fifo and socket files
+        false
+    }
 
-        true
+    fn can_handle_file_name(&self, path: &Path) -> bool {
+        path.extension()
+            .is_some_and(|ext| ext == "sql" || ext == "pg")
     }
 
     fn handle_path(&self, path: PgLSPath) {
@@ -523,5 +540,32 @@ fn handle_file(ctx: &TraversalOptions, path: &PgLSPath) {
                 PanicDiagnostic { message }.with_file_path(path.display().to_string()),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One path per folder, also when the files of a folder aren't next to each other in the order
+    /// of the paths.
+    #[test]
+    fn the_connection_check_gets_one_path_per_folder() {
+        let paths = ["/r/a.sql", "/r/b/a.sql", "/r/b/b.sql", "/r/c.sql"].map(PgLSPath::new);
+        let folders = one_path_per_folder(&BTreeSet::from(paths));
+        assert_eq!(folders, ["/r/a.sql", "/r/b/a.sql"].map(PgLSPath::new));
+    }
+
+    /// Past the limit, the check of the connection gets too many paths, so it covers every
+    /// database, but never more than one too many.
+    #[test]
+    fn the_paths_of_the_connection_check_are_limited() {
+        let paths = (0..CONNECTION_CHECK_PATHS_MAX + 10)
+            .map(|index| PgLSPath::new(format!("/r/{index}/a.sql")))
+            .collect();
+        assert_eq!(
+            one_path_per_folder(&paths).len(),
+            CONNECTION_CHECK_PATHS_MAX + 1
+        );
     }
 }

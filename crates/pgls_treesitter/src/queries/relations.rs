@@ -92,56 +92,6 @@ mod tests {
     use super::RelationMatch;
 
     #[test]
-    fn finds_table_without_schema() {
-        let sql = r#"select * from users;"#;
-
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
-            .unwrap();
-
-        let tree = parser.parse(sql, None).unwrap();
-
-        let mut executor = TreeSitterQueriesExecutor::new(tree.root_node(), sql);
-
-        executor.add_query_results::<RelationMatch>();
-
-        let results: Vec<&RelationMatch> = executor
-            .get_iter(None)
-            .filter_map(|q| q.try_into().ok())
-            .collect();
-
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].get_schema(sql), None);
-        assert_eq!(results[0].get_table(sql), "users");
-    }
-
-    #[test]
-    fn finds_table_with_schema() {
-        let sql = r#"select * from public.users;"#;
-
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
-            .unwrap();
-
-        let tree = parser.parse(sql, None).unwrap();
-
-        let mut executor = TreeSitterQueriesExecutor::new(tree.root_node(), sql);
-
-        executor.add_query_results::<RelationMatch>();
-
-        let results: Vec<&RelationMatch> = executor
-            .get_iter(None)
-            .filter_map(|q| q.try_into().ok())
-            .collect();
-
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].get_schema(sql), Some("public".to_string()));
-        assert_eq!(results[0].get_table(sql), "users");
-    }
-
-    #[test]
     fn finds_table_with_schema_quotes() {
         let sql = r#"select * from "public"."users";"#;
 

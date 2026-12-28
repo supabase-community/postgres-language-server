@@ -1,0 +1,20 @@
+---
+source: crates/pgls_hover/tests/hover_integration_tests.rs
+expression: snapshot
+---
+# Input
+```sql
+with r as (select id as x from orders) select * from r order by x
+                                                                ↑ hovered here
+```
+
+# Hover Results
+**`r.x`**  
+```plain  
+int4 - CTE column
+  
+```  
+---    
+```plain  
+  
+```

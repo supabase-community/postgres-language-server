@@ -66,15 +66,25 @@ impl PullDiagnosticsResult {
     }
 }
 
+/// How many paths [`CheckDatabaseConnectionParams::paths`] can have. `check` sends one per folder
+/// with SQL files, so only a huge repository has more. This keeps the request at about a megabyte;
+/// past it, the databases of the whole project are checked, so that none is skipped silently.
+pub const CONNECTION_CHECK_PATHS_MAX: usize = 10_000;
+
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CheckDatabaseConnectionParams {
     /// The project whose databases are checked.
     pub project_key: crate::workspace::ProjectKey,
     /// The file whose database is checked: the one of the settings that apply to it. Without a
-    /// path, the databases of the root settings and of every nested configuration file are.
+    /// path and `paths`, the databases of the root settings and of every nested configuration file
+    /// are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PgLSPath>,
+    /// More files whose databases are checked, each database once. An empty list adds none. With
+    /// more than 10,000 paths, every database of the project is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<PgLSPath>>,
 }
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -86,6 +96,10 @@ pub struct CheckDatabaseConnectionResult {
     /// if they are backed off. A check before then finds them unusable without connecting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
+    /// Why the databases that rejected the login did, and how to try again: one message for each,
+    /// to show to the user. `errors` has them too.
+    #[serde(default)]
+    pub rejected_logins: Vec<String>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

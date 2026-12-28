@@ -79,12 +79,11 @@ impl<'a> GitLabDiagnostics<'a> {
 
     fn compute_initial_fingerprint(&self, diagnostic: &Error, path: &str) -> u64 {
         let location = diagnostic.location();
-        let code = match location.span {
-            Some(span) => match location.source_code {
-                Some(source_code) => &source_code.text[span],
-                None => "",
-            },
-            None => "",
+        // Without code, the description tells the findings of a rule apart, e.g. those of
+        // `dblint`, which have no file either.
+        let code = match (location.span, location.source_code) {
+            (Some(span), Some(source_code)) => source_code.text[span].to_string(),
+            _ => PrintDescription(diagnostic).to_string(),
         };
 
         let check_name = diagnostic
@@ -95,7 +94,7 @@ impl<'a> GitLabDiagnostics<'a> {
         calculate_hash(&Fingerprint {
             check_name,
             path,
-            code,
+            code: &code,
         })
     }
 }
@@ -108,7 +107,7 @@ impl Display for GitLabDiagnostics<'_> {
             .diagnostics
             .iter()
             .filter(|d| self.config.should_emit(d))
-            .filter_map(|pgls_diagnostic| {
+            .map(|pgls_diagnostic| {
                 let absolute_path = match pgls_diagnostic.location().resource {
                     Some(Resource::File(file)) => Some(file),
                     _ => None,
@@ -123,11 +122,7 @@ impl Display for GitLabDiagnostics<'_> {
                 let initial_fingerprint = self.compute_initial_fingerprint(pgls_diagnostic, &path);
                 let fingerprint = hasher.rehash_until_unique(initial_fingerprint);
 
-                GitLabDiagnostic::try_from_diagnostic(
-                    pgls_diagnostic,
-                    path.to_string(),
-                    fingerprint,
-                )
+                GitLabDiagnostic::new(pgls_diagnostic, path, fingerprint)
             })
             .collect();
         let serialized = serde_json::to_string_pretty(&gitlab_diagnostics)?;
@@ -153,25 +148,23 @@ pub(crate) struct GitLabDiagnostic<'a> {
 }
 
 impl<'a> GitLabDiagnostic<'a> {
-    pub(crate) fn try_from_diagnostic(
-        diagnostic: &'a Error,
-        path: String,
-        fingerprint: u64,
-    ) -> Option<Self> {
+    pub(crate) fn new(diagnostic: &'a Error, path: String, fingerprint: u64) -> Self {
         let location = diagnostic.location();
-        let span = location.span?;
-        let source_code = location.source_code?;
         let description = PrintDescription(diagnostic).to_string();
-        let begin = match SourceFile::new(source_code).location(span.start()) {
-            Ok(start) => start.line_number.get(),
-            Err(_) => return None,
-        };
+        // GitLab requires a line, so a diagnostic without one is at the start of the file.
+        let begin = location
+            .span
+            .zip(location.source_code)
+            .and_then(|(span, source_code)| {
+                SourceFile::new(source_code).location(span.start()).ok()
+            })
+            .map_or(1, |start| start.line_number.get());
         let check_name = diagnostic
             .category()
             .map(|category| category.name())
             .unwrap_or_default();
 
-        Some(GitLabDiagnostic {
+        GitLabDiagnostic {
             severity: match diagnostic.severity() {
                 Severity::Hint => "info",
                 Severity::Information => "minor",
@@ -186,7 +179,7 @@ impl<'a> GitLabDiagnostic<'a> {
                 path,
                 lines: GitLabLines { begin },
             },
-        })
+        }
     }
 }
 

@@ -2,6 +2,7 @@ use crate::{LinterDiagnostic, LinterRule, LinterRuleContext};
 use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
+use pgls_query::NodeEnum;
 
 declare_lint_rule! {
     /// Running additional statements while holding an ACCESS EXCLUSIVE lock blocks all table access.
@@ -17,6 +18,9 @@ declare_lint_rule! {
     ///
     /// To minimize blocking, run the ALTER TABLE in its own transaction and execute
     /// other operations in separate transactions.
+    ///
+    /// Statements that only control the transaction or a setting, like COMMIT, SAVEPOINT or SET,
+    /// take no time and are not reported.
     ///
     /// ## Examples
     ///
@@ -52,7 +56,11 @@ impl LinterRule for RunningStatementWhileHoldingAccessExclusive {
 
         // Check if we're currently holding an ACCESS EXCLUSIVE lock
         let tx_state = ctx.session();
-        if tx_state.is_holding_access_exclusive() {
+        let takes_no_time = matches!(
+            ctx.stmt(),
+            NodeEnum::TransactionStmt(_) | NodeEnum::VariableSetStmt(_)
+        );
+        if !takes_no_time && tx_state.is_holding_access_exclusive() {
             diagnostics.push(
                 LinterDiagnostic::new(
                     rule_category!(),

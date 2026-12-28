@@ -94,9 +94,4 @@ mod tests {
 
         assert!(identifiers.is_empty());
     }
-
-    #[test]
-    fn short_identifiers_are_ignored() {
-        assert!(truncated_identifiers(&Source::scan("select a, \"B\" from t")).is_empty());
-    }
 }

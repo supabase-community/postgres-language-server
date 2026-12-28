@@ -391,6 +391,9 @@ export interface PullFileFormattingParams {
 export interface PullFormattingResult {
   diagnostics: Diagnostic[];
   formatted: string;
+  /**
+   * The content that was formatted. Empty, like `formatted`, if the settings ignore the file and it isn't open: `formatted` only replaces a content that is this one.
+   */
   original: string;
   statements: StatementFormatResult[];
 }
@@ -411,9 +414,13 @@ export interface PullDatabaseDiagnosticsParams {
 }
 export interface CheckDatabaseConnectionParams {
   /**
-   * The file whose database is checked: the one of the settings that apply to it. Without a path, the databases of the root settings and of every nested configuration file are.
+   * The file whose database is checked: the one of the settings that apply to it. Without a path and `paths`, the databases of the root settings and of every nested configuration file are.
    */
   path?: PgLSPath;
+  /**
+   * More files whose databases are checked, each database once. An empty list adds none. With more than 10,000 paths, every database of the project is checked.
+   */
+  paths?: PgLSPath[];
   /**
    * The project whose databases are checked.
    */
@@ -424,6 +431,10 @@ export interface CheckDatabaseConnectionResult {
    * Why the configured databases cannot be used, one message per database that can't.
    */
   errors: string[];
+  /**
+   * Why the databases that rejected the login did, and how to try again: one message for each, to show to the user. `errors` has them too.
+   */
+  rejected_logins?: string[];
   /**
    * In how many milliseconds the first of the databases that can't be used is tried again, if they are backed off. A check before then finds them unusable without connecting.
    */
@@ -528,6 +539,7 @@ export interface FixFileParams {
  * Which fixes `fix_file` applies.
  */
 export type FixFileMode = "SafeFixes" | "SafeAndUnsafeFixes";
+export type Nullable_FixFileResult = FixFileResult | null;
 export interface FixFileResult {
   /**
    * The content of the file with the fixes applied.
@@ -2263,7 +2275,7 @@ export interface Workspace {
     params: CheckDatabaseConnectionParams,
   ): Promise<CheckDatabaseConnectionResult>;
   pullCodeActions(params: CodeActionsParams): Promise<CodeActionsResult>;
-  fixFile(params: FixFileParams): Promise<FixFileResult>;
+  fixFile(params: FixFileParams): Promise<Nullable_FixFileResult>;
   getCompletions(params: GetCompletionsParams): Promise<CompletionsResult>;
   onHover(params: OnHoverParams): Promise<OnHoverResult>;
   goToDefinition(params: GoToDefinitionParams): Promise<GoToDefinitionResult>;

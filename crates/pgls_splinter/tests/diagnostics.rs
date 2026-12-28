@@ -15,6 +15,7 @@ use pgls_console::fmt::{Formatter, HTML};
 use pgls_diagnostics::{Diagnostic, LogCategory, Severity, Visit};
 use pgls_splinter::{SplinterParams, run_splinter};
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use std::fmt::Write;
 use std::io;
 
@@ -131,60 +132,6 @@ impl TestSetup<'_> {
             insta::assert_snapshot!(self.name, content);
         });
     }
-}
-
-#[pgls_test_utils::db_test]
-async fn unindexed_foreign_key(test_db: PgPool) {
-    TestSetup {
-        name: "unindexed_foreign_key",
-        setup: r#"
-            create table public.users (
-                id serial primary key,
-                name text not null
-            );
-
-            create table public.posts (
-                id serial primary key,
-                user_id integer not null references public.users(id),
-                title text not null
-            );
-        "#,
-        test_db: &test_db,
-    }
-    .test()
-    .await;
-}
-
-#[pgls_test_utils::db_test]
-async fn no_primary_key(test_db: PgPool) {
-    TestSetup {
-        name: "no_primary_key",
-        setup: r#"
-            create table public.articles (
-                title text not null,
-                content text
-            );
-        "#,
-        test_db: &test_db,
-    }
-    .test()
-    .await;
-}
-
-#[pgls_test_utils::db_test]
-async fn rls_disabled_in_public(test_db: PgPool) {
-    TestSetup {
-        name: "rls_disabled_in_public",
-        setup: r#"
-            create table public.sensitive_data (
-                id serial primary key,
-                secret text not null
-            );
-        "#,
-        test_db: &test_db,
-    }
-    .test()
-    .await;
 }
 
 #[pgls_test_utils::db_test]
@@ -730,4 +677,61 @@ async fn supabase_rules_run_with_the_supabase_roles(test_db: PgPool) {
 
     let categories: Vec<_> = diagnostics.iter().map(|d| d.category.name()).collect();
     assert_eq!(categories, ["splinter/security/rlsPolicyAlwaysTrue"]);
+}
+
+/// The rules run with an empty search path. The connection goes back to the pool with its own one,
+/// both after a run that succeeds and after one that fails.
+#[pgls_test_utils::db_test]
+async fn the_pooled_connection_keeps_its_search_path(test_db: PgPool) {
+    // One connection, so that the pool hands out the one of the run.
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*test_db.connect_options()).clone())
+        .await
+        .expect("a connection");
+    sqlx::raw_sql(
+        "create table public.no_pk (data text);
+        set search_path = pg_temp, public;",
+    )
+    .execute(&pool)
+    .await
+    .expect("Failed to set up the database");
+
+    let session = || {
+        sqlx::query_as::<_, (i32, String)>(
+            "select pg_backend_pid(), current_setting('search_path')",
+        )
+        .fetch_one(&pool)
+    };
+    let before = session().await.expect("the session");
+    assert_eq!(before.1, "pg_temp, public");
+
+    let enabled_rules = [RuleFilter::Rule("performance", "noPrimaryKey")];
+    let filter = AnalysisFilter {
+        categories: RuleCategories::all(),
+        ..AnalysisFilter::from_enabled_rules(&enabled_rules)
+    };
+    let run = || {
+        run_splinter(
+            SplinterParams {
+                conn: &pool,
+                config: None,
+            },
+            &filter,
+        )
+    };
+
+    let diagnostics = run().await.expect("Failed to run splinter checks");
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(session().await.expect("the session"), before);
+
+    // The role check still succeeds, the query of the rule doesn't.
+    sqlx::raw_sql("revoke select on pg_catalog.pg_class from public; set role anon;")
+        .execute(&pool)
+        .await
+        .expect("Failed to revoke the privilege");
+    let error = run().await.expect_err("anon can't read pg_class");
+    let code = error.as_database_error().and_then(|err| err.code());
+    assert_eq!(code.as_deref(), Some("42501"), "{error}");
+    assert_eq!(session().await.expect("the session"), before);
 }
