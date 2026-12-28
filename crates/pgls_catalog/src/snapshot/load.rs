@@ -357,6 +357,16 @@ pub(super) enum Marking {
     Since(CatalogMark),
 }
 
+/// Whether the queries of a load may start, see [`Marking::Take`].
+enum Phase {
+    /// The first connection takes the mark.
+    Unmarked,
+    /// The mark is being taken, and these connections wait for it.
+    Taking(Vec<LoadConnection>),
+    /// With the mark, if the load has one.
+    Loading(Option<CatalogMark>),
+}
+
 async fn connect(pool: &PgPool) -> Step {
     Step::Connected(pool.acquire().await.map(|connection| LoadConnection {
         connection,
@@ -501,14 +511,11 @@ pub(super) async fn load(
     let mut running = 0_usize;
     let mut snapshot = Snapshot::default();
     let mut connect_error = None;
-    let (mut to_mark, mut taken) = match marking {
-        Marking::None => (false, None),
-        Marking::Take => (true, None),
-        Marking::Since(mark) => (false, Some(mark)),
+    let mut phase = match marking {
+        Marking::None => Phase::Loading(None),
+        Marking::Take => Phase::Unmarked,
+        Marking::Since(mark) => Phase::Loading(Some(mark)),
     };
-    // Whether the mark is being taken, and the connections that wait for it.
-    let mut marking = false;
-    let mut waiting = Vec::new();
     let mut servers = Vec::new();
     loop {
         let step = match silence_max {
@@ -526,35 +533,34 @@ pub(super) async fn load(
         let Some(step) = step else {
             break;
         };
-        let connection = match step {
+        // The connections that take the next batches.
+        let ready = match step {
             Step::Connected(Ok(connection)) => {
                 for _ in other_workers.by_ref() {
                     steps.push(Box::pin(connect(pool)));
                 }
-                if std::mem::take(&mut to_mark) {
-                    marking = true;
-                    running += 1;
-                    steps.push(Box::pin(mark(connection)));
-                    continue;
+                match &mut phase {
+                    Phase::Unmarked => {
+                        phase = Phase::Taking(Vec::new());
+                        running += 1;
+                        steps.push(Box::pin(mark(connection)));
+                        continue;
+                    }
+                    Phase::Taking(waiting) => {
+                        waiting.push(connection);
+                        continue;
+                    }
+                    Phase::Loading(_) => vec![connection],
                 }
-                if marking {
-                    waiting.push(connection);
-                    continue;
-                }
-                connection
             }
             Step::Marked(connection, mark) => {
-                taken = mark;
-                marking = false;
                 running -= 1;
-                let with_server = taken.is_some();
-                for connection in waiting.drain(..) {
-                    if let Some(batch) = queue.next() {
-                        running += 1;
-                        steps.push(Box::pin(run(connection, batch, with_server, &received)));
-                    }
+                let mut ready = vec![connection];
+                if let Phase::Taking(waiting) = std::mem::replace(&mut phase, Phase::Loading(mark))
+                {
+                    ready.extend(waiting);
                 }
-                connection
+                ready
             }
             Step::Connected(Err(error)) => {
                 tracing::debug!("Loading the snapshot with a connection less: {error}");
@@ -568,13 +574,22 @@ pub(super) async fn load(
                 }
                 servers.extend(server);
                 running -= 1;
-                connection
+                vec![connection]
             }
         };
-        if let Some(batch) = queue.next() {
-            running += 1;
-            steps.push(Box::pin(run(connection, batch, taken.is_some(), &received)));
-        } else if running == 0 {
+        let with_server = matches!(phase, Phase::Loading(Some(_)));
+        let mut idle = None;
+        for connection in ready {
+            if let Some(batch) = queue.next() {
+                running += 1;
+                steps.push(Box::pin(run(connection, batch, with_server, &received)));
+            } else {
+                idle = Some(connection);
+            }
+        }
+        if running == 0
+            && let Some(connection) = idle
+        {
             // The workers that still wait for a connection aren't needed anymore.
             drop(steps);
             match silence_max {
@@ -585,7 +600,11 @@ pub(super) async fn load(
                 None => connection.keep().await,
             }
             snapshot.typing_metadata = true;
-            return Ok((snapshot, taken.map(|mark| mark.if_on_one_server(&servers))));
+            let mark = match phase {
+                Phase::Loading(mark) => mark.map(|mark| mark.if_on_one_server(&servers)),
+                Phase::Unmarked | Phase::Taking(_) => None,
+            };
+            return Ok((snapshot, mark));
         }
     }
     // The first worker failed to connect: one that connects goes on until the queue is empty.
