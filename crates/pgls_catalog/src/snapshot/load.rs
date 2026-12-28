@@ -1065,6 +1065,14 @@ mod tests {
             }
         }
         assert_eq!(batched.policies.len(), 2);
+        // All databases share the roles too, which other tests create, named like their databases.
+        let is_of_a_test = |role: &String| role.starts_with("_sqlx_test_");
+        for roles in [&mut batched.roles, &mut single.roles] {
+            roles.retain(|role| !is_of_a_test(&role.name));
+            for role in roles {
+                role.has_member.retain(|member| !is_of_a_test(member));
+            }
+        }
         // All databases share `pg_database`, whose rows other tests change meanwhile.
         for table in batched.tables.iter_mut().chain(&mut single.tables) {
             (table.live_rows_estimate, table.dead_rows_estimate) = (0, 0);
