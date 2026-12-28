@@ -816,7 +816,8 @@ fn test_unreachable_database_diagnostics_keep_static_results_and_back_off() {
             connection_string: Some(format!(
                 "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
             )),
-            conn_timeout_secs: Some(1),
+            // Windows takes about 2 seconds to report a refused connection.
+            conn_timeout_secs: Some(30),
             ..Default::default()
         }),
         ..Default::default()
