@@ -1461,9 +1461,7 @@ async fn correctly_ignores_files() {
         workspace.execute_statement(crate::features::code_actions::ExecuteStatementParams {
             project_key,
             path: path.clone(),
-            statement_id: StatementId::Root {
-                content: Arc::from(content),
-            },
+            statement_id: StatementId::new(content),
         });
 
     assert!(execute_statement_result.is_ok_and(|res| res == ExecuteStatementResult::default()));
