@@ -36,6 +36,7 @@ impl CompletionFilter<'_> {
             Some(())
         } else {
             self.completable_context(ctx)?;
+            self.check_qualifier(ctx)?;
 
             self.check_specific_node_type(ctx)
                 // we want to rely on treesitter more, so checking the clause is a fallback
@@ -151,6 +152,43 @@ impl CompletionFilter<'_> {
         }
 
         Some(())
+    }
+
+    /// Right before a dot, a schema qualifies the name of a relation, and a schema, a table or a
+    /// variable that of a value. A function or a column can't, and once the statement has
+    /// relations, neither can a table that isn't one of them.
+    fn check_qualifier(&self, ctx: &TreesitterContext) -> Option<()> {
+        if !ctx.completes_qualifier() {
+            return Some(());
+        }
+        let names_relation = ctx.wrapping_node_kind == Some(WrappingNode::Relation)
+            || matches!(
+                ctx.wrapping_clause_type,
+                Some(
+                    WrappingClause::AlterTable
+                        | WrappingClause::DropTable
+                        | WrappingClause::CreatePolicy
+                        | WrappingClause::AlterPolicy
+                        | WrappingClause::DropPolicy
+                        | WrappingClause::GrantStatement
+                        | WrappingClause::RevokeStatement
+                )
+            );
+        let qualifies = match self.data {
+            CompletionRelevanceData::Function(_) | CompletionRelevanceData::Column(_) => false,
+            CompletionRelevanceData::Table(table) => {
+                let is_mentioned = |schema: Option<String>| {
+                    ctx.get_mentioned_relations(&schema)
+                        .is_some_and(|tables| tables.contains(&table.name))
+                };
+                !names_relation
+                    && (!ctx.has_any_mentioned_relations()
+                        || is_mentioned(None)
+                        || is_mentioned(Some(table.schema.clone())))
+            }
+            _ => true,
+        };
+        qualifies.then_some(())
     }
 
     fn check_specific_node_type(&self, ctx: &TreesitterContext) -> Option<()> {

@@ -169,6 +169,9 @@ pub struct TreesitterContext<'a> {
     /// The byte offset of the cursor as requested. `position` is moved onto the node before the
     /// cursor when the cursor is between nodes or at the end of the text.
     cursor: usize,
+    /// Whether the cursor is right after a word to complete and before another token, see
+    /// [`Self::to_complete`].
+    completes_word: bool,
     /// See [`TreeSitterContextParams::server_version_num`].
     server_version_num: Option<i64>,
 
@@ -222,13 +225,49 @@ pub struct TreesitterContext<'a> {
     node_under_cursor_prev_sibling_kind: Option<&'a str>,
 }
 
+/// The parts of a reference like `schema.table.column`: head, middle and name.
+type ReferenceParts<'a> = (
+    Option<tree_sitter::Node<'a>>,
+    Option<tree_sitter::Node<'a>>,
+    tree_sitter::Node<'a>,
+);
+
+/// Whether `position` is right after an unquoted name or keyword and at the start of a token that
+/// is punctuation, as in `au|.users` or `tags|[1]`. Punctuation within a token, as in a string, a
+/// number or a comment, isn't one.
+fn is_word_before_token(tree: &tree_sitter::Tree, text: &str, position: usize) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let (Some(before), Some(after)) = (text.get(..position), text.get(position..)) else {
+        return false;
+    };
+    let word = before.rsplit(|c| !is_word(c)).next().unwrap_or_default();
+    word.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && after.starts_with(|c: char| c.is_ascii_punctuation() && !is_word(c))
+        && helper::goto_node_at_position(tree, position)
+            .is_some_and(|token| token.start_byte() == position)
+}
+
 impl<'a> TreesitterContext<'a> {
     pub fn new(params: TreeSitterContextParams<'a>) -> Self {
+        Self::build(params, false)
+    }
+
+    /// The context to complete the word at the cursor. Other than with [`Self::new`], that is
+    /// also the word right before a dot or another token, `au` in `from au|.users`: it is the
+    /// node under the cursor, and what follows it doesn't qualify it.
+    pub fn to_complete(params: TreeSitterContextParams<'a>) -> Self {
+        let completes_word =
+            is_word_before_token(params.tree, params.text, usize::from(params.position));
+        Self::build(params, completes_word)
+    }
+
+    fn build(params: TreeSitterContextParams<'a>, completes_word: bool) -> Self {
         let mut ctx = Self {
             tree: params.tree,
             text: params.text,
             position: usize::from(params.position),
             cursor: usize::from(params.position),
+            completes_word,
             server_version_num: params.server_version_num,
             node_under_cursor: params.tree.root_node(),
             identifier_qualifiers: (None, None),
@@ -400,6 +439,12 @@ impl<'a> TreesitterContext<'a> {
             .map(|txt| txt.into())
     }
 
+    /// Whether the word to complete is followed by a dot, so that it qualifies a name, as in
+    /// `au|.users`. See [`Self::to_complete`].
+    pub fn completes_qualifier(&self) -> bool {
+        self.completes_word && self.text.as_bytes().get(self.cursor) == Some(&b'.')
+    }
+
     /// Whether the node under the cursor is a closed quoted identifier and the cursor follows its
     /// closing quote, as in `select "na"| from t`.
     pub fn cursor_after_closing_quote(&self) -> bool {
@@ -441,6 +486,7 @@ impl<'a> TreesitterContext<'a> {
             .as_bytes()
             .get(self.position)
             .is_some_and(|b| b.is_ascii_whitespace() || b";),(:=".contains(b))
+            || self.completes_word
         {
             self.position = cmp::min(
                 self.position.saturating_sub(1),
@@ -491,6 +537,7 @@ impl<'a> TreesitterContext<'a> {
                 "object_reference" | "column_reference" => {
                     if let Some((head, middle, _)) =
                         parts_of_reference_query(current_node, self.text)
+                            .map(|parts| self.parts_to_cursor(parts))
                     {
                         self.identifier_qualifiers = (
                             head.and_then(|h| self.get_ts_node_content(&h)),
@@ -501,6 +548,7 @@ impl<'a> TreesitterContext<'a> {
 
                 "table_reference" | "type_reference" | "function_reference" => {
                     if let Some((_, middle, _)) = parts_of_reference_query(current_node, self.text)
+                        .map(|parts| self.parts_to_cursor(parts))
                     {
                         self.identifier_qualifiers =
                             (None, middle.and_then(|m| self.get_ts_node_content(&m)));
@@ -562,6 +610,19 @@ impl<'a> TreesitterContext<'a> {
                 return;
             }
             parent_node = current_node;
+        }
+    }
+
+    /// The parts of a reference up to the word to complete: `users` in `auth.users|.id` has the
+    /// qualifier `auth`, and `id` is no part of the name.
+    fn parts_to_cursor(&self, parts: ReferenceParts<'a>) -> ReferenceParts<'a> {
+        let at_cursor = |node: &tree_sitter::Node| node.end_byte() == self.cursor;
+        match parts {
+            (Some(head), _, _) if self.completes_word && at_cursor(&head) => (None, None, head),
+            (head, Some(middle), _) if self.completes_word && at_cursor(&middle) => {
+                (None, head, middle)
+            }
+            parts => parts,
         }
     }
 
@@ -956,6 +1017,46 @@ mod tests {
         drop(tree);
         assert!(keywords.iter().any(|kw| kw == "from"), "{keywords:?}");
         assert!(keywords.iter().all(|kw| !kw.starts_with("keyword_")));
+    }
+
+    /// To complete a word, it is under the cursor whatever follows it, and only what is before it
+    /// qualifies it.
+    #[test]
+    fn completes_the_word_before_punctuation() {
+        type Qualifiers = (Option<&'static str>, Option<&'static str>);
+        let cases: [(&str, &str, Qualifiers); 12] = [
+            ("select * from au|.users", "au", (None, None)),
+            ("select a|.b.c from a.b", "a", (None, None)),
+            ("select a.b|.c from a.b", "b", (None, Some("a"))),
+            ("select a.b.c|+1 from a.b", "c", (Some("a"), Some("b"))),
+            ("select é|.id from é", "é", (None, None)),
+            ("select tags|[1] from t", "tags", (None, None)),
+            ("select t.tags|[1] from t", "tags", (None, Some("t"))),
+            ("select a|->'b' from t", "a", (None, None)),
+            ("select a|, b from t", "a", (None, None)),
+            // Not at the end of a word, or not before a token.
+            ("select u.|* from u", "*", (None, None)),
+            ("select au.|users from au", "users", (None, Some("au"))),
+            ("select 'a|.b' from t", "'a.b'", (None, None)),
+        ];
+        for (sql, expected, (head, tail)) in cases {
+            let cursor = sql.find('|').expect("a cursor");
+            let text = sql.replacen('|', "", 1);
+            let tree = get_tree(&text);
+            let ctx = TreesitterContext::to_complete(TreeSitterContextParams {
+                position: u32::try_from(cursor).expect("short").into(),
+                text: &text,
+                tree: &tree,
+                server_version_num: None,
+            });
+            assert_eq!(
+                ctx.get_node_under_cursor_content().as_deref(),
+                Some(expected),
+                "{sql}"
+            );
+            assert_eq!(ctx.head_qualifier_sanitized().as_deref(), head, "{sql}");
+            assert_eq!(ctx.tail_qualifier_sanitized().as_deref(), tail, "{sql}");
+        }
     }
 
     #[test]
