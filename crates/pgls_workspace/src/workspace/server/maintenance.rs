@@ -124,15 +124,14 @@ impl WorkspaceServer {
     /// requests. A look also times out behind the lock of a migration, on a database that works.
     fn look_error(error: WorkspaceError) -> WorkspaceError {
         match error {
-            WorkspaceError::DatabaseConnectionError(error) if error.is_rejected_login() => {
-                WorkspaceError::DatabaseConnectionError(error)
+            WorkspaceError::DatabaseConnectionError(error) if !error.is_rejected_login() => {
+                WorkspaceError::DatabaseConnectionError(DatabaseConnectionError {
+                    connection_failure: false,
+                    refused: false,
+                    ..error
+                })
             }
-            error => WorkspaceError::DatabaseConnectionError(DatabaseConnectionError {
-                message: error.to_string(),
-                code: None,
-                connection_failure: false,
-                refused: false,
-            }),
+            error => error,
         }
     }
 
