@@ -737,6 +737,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Error Information">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#deeply-nested-statements" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Deeply nested statements
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
     </ul>
@@ -1448,6 +1465,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Error Information">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#deeply-nested-statements" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Deeply nested statements
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
     </ul>
@@ -1502,6 +1536,8 @@
 <li>Source location when available (though <code>libpg_query</code> does not always provide precise positions)</li>
 <li>Error severity (always "Error" for syntax issues)</li>
 </ul>
+<h3 id="deeply-nested-statements">Deeply nested statements<a class="headerlink" href="#deeply-nested-statements" title="Permanent link">&para;</a></h3>
+<p>A statement that Postgres' parser accepts but that is nested too deeply for the language server to read, like about 50 operands joined with <code>||</code>, 45 joins or 95 <code>UNION ALL</code> branches, is not a syntax error. It is reported as an information that it isn't checked, and <code>format</code> leaves it as written. Neither changes the exit code, and <code>--skip-errors</code> doesn't skip its file.</p>
 <p>For <code>PL/pgSQL</code> validation beyond syntax, see <a href="../plpgsql/">PL/pgSQL Support</a>.</p>
 
 
