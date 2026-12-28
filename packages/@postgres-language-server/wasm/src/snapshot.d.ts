@@ -94,10 +94,6 @@ export interface Function {
    */
   behavior: Behavior;
   /**
-   * The body of the function – the `declare [..] begin [..] end [..]` block.` Not set for internal functions.
-   */
-  body?: string;
-  /**
    * The full definition of the function. Includes the full `CREATE OR REPLACE...` shenanigans. Not set for internal functions.
    */
   definition?: string;
@@ -105,10 +101,6 @@ export interface Function {
    * The Id (`oid`).
    */
   id: number;
-  /**
-   * Comma-separated list of argument types, in the form required to identify a function in an ALTER FUNCTION statement. For example, `"text, smallint"`. `None` if the function doesn't take any arguments.
-   */
-  identity_argument_types?: string;
   /**
    * Number of trailing input arguments with defaults.
    */

@@ -43,7 +43,7 @@ select test from copytest2 order by test collate "C";
 
 truncate copytest2;
 
-copy copytest2 (test) from stdout;
+copy copytest2 (test) from stdin;
 
 select test from copytest2;
 
@@ -53,7 +53,7 @@ create temporary table copytest3 (
   "col with "" quote" int
 );
 
-copy copytest3 from stdout with (format 'csv', header);
+copy copytest3 from stdin with (format 'csv', header);
 
 copy copytest3 to stdout with (format 'csv', header);
 
@@ -62,23 +62,23 @@ create temporary table copytest4 (
   "colname with tab: 	" text
 );
 
-copy copytest4 from stdout with (header);
+copy copytest4 from stdin with (header);
 
 copy copytest4 to stdout with (header);
 
 create temporary table copytest5 (c1 int);
 
-copy copytest5 from stdout with (format 'csv', header 2);
+copy copytest5 from stdin with (format 'csv', header 2);
 
 truncate copytest5;
 
-copy copytest5 from stdout with (format 'csv', header 4);
+copy copytest5 from stdin with (format 'csv', header 4);
 
 select count(*) from copytest5;
 
 truncate copytest5;
 
-copy copytest5 from stdout with (format 'csv', header 5);
+copy copytest5 from stdin with (format 'csv', header 5);
 
 select count(*) from copytest5;
 
@@ -172,7 +172,7 @@ create index on parted_copytest (b);
 
 drop trigger part_ins_trig on parted_copytest_a2;
 
-copy parted_copytest from stdout;
+copy parted_copytest from stdin;
 
 select * from parted_copytest where b = 1;
 
@@ -223,13 +223,13 @@ on tab_progress_reporting
 for each statement
 execute function notice_after_tab_progress_reporting();
 
-copy tab_progress_reporting from stdout;
+copy tab_progress_reporting from stdin;
 
 truncate tab_progress_reporting;
 
 copy tab_progress_reporting from 'filename' where salary < 2000;
 
-copy tab_progress_reporting from stdout with (on_error 'ignore');
+copy tab_progress_reporting from stdin with (on_error 'ignore');
 
 drop trigger check_after_tab_progress_reporting on tab_progress_reporting;
 
@@ -251,16 +251,16 @@ alter table header_copytest
 
 copy header_copytest to stdout;
 
-copy header_copytest from stdout;
+copy header_copytest from stdin;
 
-copy header_copytest from stdout;
+copy header_copytest from stdin;
 
 select * from header_copytest order by a;
 
 alter table header_copytest
   drop column b;
 
-copy header_copytest (c, a) from stdout;
+copy header_copytest (c, a) from stdin;
 
 select * from header_copytest order by a;
 
@@ -271,11 +271,11 @@ create temporary table oversized_column_default (
   col2 varchar(5)
 );
 
-copy oversized_column_default from stdout;
+copy oversized_column_default from stdin;
 
-copy oversized_column_default (col2) from stdout;
+copy oversized_column_default (col2) from stdin;
 
-copy oversized_column_default from stdout with (default '');
+copy oversized_column_default from stdin with (default '');
 
 drop table oversized_column_default;
 
@@ -312,7 +312,7 @@ create server copytest_server foreign data wrapper copytest_wrapper;
 
 create foreign table copytest_foreign_table (a int) server copytest_server;
 
-copy copytest_foreign_table from stdout with (freeze);
+copy copytest_foreign_table from stdin with (freeze);
 
 create materialized view copytest_mv as select 1 as id with no data;
 

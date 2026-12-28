@@ -516,10 +516,10 @@ mod tests {
 
         let mut index = NodeEnum::IndexElem(Box::new(IndexElem {
             opclassopts: vec![node(NodeEnum::DefElem(Box::new(DefElem {
-                arg: Some(Box::new(node(NodeEnum::TypeName(TypeName {
+                arg: Some(Box::new(node(NodeEnum::TypeName(Box::new(TypeName {
                     names: vec![node(NodeEnum::String(String { sval: "x".into() }))],
                     ..Default::default()
-                })))),
+                }))))),
                 location: 7,
                 ..Default::default()
             })))],

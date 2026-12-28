@@ -1,86 +1,10 @@
+use super::{CompletionRelevanceData, keyword_parser::KeywordParser};
+use crate::providers::helper::word_at_cursor;
 use pgls_catalog::ProcKind;
 use pgls_treesitter::{
     context::{TreesitterContext, WrappingClause, WrappingNode},
     goto_node_at_position, goto_previous_leaf, previous_sibling_completed,
 };
-use std::ops::Range;
-
-use tree_sitter::{InputEdit, Point, Tree};
-
-use super::CompletionRelevanceData;
-use crate::providers::helper::word_at_cursor;
-
-/// Parses SQL with `keyword` in place of the bytes in `range`, using incremental parsing.
-///
-/// Temporarily edits `shared_tree` to hint tree-sitter about the change location,
-/// then undoes the edit so the tree can be reused for subsequent keywords.
-fn parse_with_replaced_keyword(
-    shared_tree: &mut Tree,
-    text: &str,
-    keyword: &str,
-    range: Range<usize>,
-) -> Option<Tree> {
-    let start_byte = range.start;
-    let start_position = point_at(text, start_byte);
-    let old_end_byte = range.end;
-    let old_end_position = point_at(text, old_end_byte);
-
-    let new_end_byte = start_byte + keyword.len();
-    let new_end_position = Point {
-        row: start_position.row,
-        column: start_position.column + keyword.len(),
-    };
-
-    shared_tree.edit(&InputEdit {
-        new_end_byte,
-        new_end_position,
-        old_end_byte,
-        old_end_position,
-        start_byte,
-        start_position,
-    });
-
-    let mut parser = tree_sitter::Parser::new();
-
-    let replaced_sql = format!(
-        "{}{}{}",
-        &text[..start_byte],
-        keyword,
-        &text[old_end_byte..]
-    );
-
-    // No tree means a cancelled parse; the edit is undone either way.
-    let tree = parser
-        .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
-        .ok()
-        .and_then(|()| parser.parse(replaced_sql, Some(shared_tree)));
-
-    // undo edit so shared_tree can be reused
-    shared_tree.edit(&InputEdit {
-        new_end_byte: old_end_byte,
-        new_end_position: old_end_position,
-        old_end_byte: new_end_byte,
-        old_end_position: new_end_position,
-        start_byte,
-        start_position,
-    });
-
-    tree
-}
-
-/// The row and the byte column of `byte` in `text`. Rows end at `\n` only, as in tree-sitter.
-fn point_at(text: &str, byte: usize) -> Point {
-    let before = text.as_bytes().get(..byte).unwrap_or_default();
-    let line_start = before
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map_or(0, |i| i + 1);
-
-    Point {
-        row: before.iter().filter(|b| **b == b'\n').count(),
-        column: byte - line_start,
-    }
-}
 
 #[derive(Debug)]
 pub(crate) struct CompletionFilter<'a> {
@@ -97,11 +21,11 @@ impl CompletionFilter<'_> {
     pub(crate) fn is_relevant(
         &self,
         ctx: &TreesitterContext,
-        shared_tree: &mut Tree,
+        keyword_parser: &mut KeywordParser,
     ) -> Option<()> {
         if let CompletionRelevanceData::Keyword(kw) = self.data {
             self.check_keyword_requires_prefix(ctx, kw)?;
-            self.valid_keyword(ctx, shared_tree)?;
+            self.valid_keyword(ctx, keyword_parser)?;
             Some(())
         } else if let CompletionRelevanceData::NamedArgument(_)
         | CompletionRelevanceData::PlpgsqlKeyword(_)
@@ -732,8 +656,7 @@ impl CompletionFilter<'_> {
     /// Validates whether a keyword would produce valid SQL at the current cursor position.
     ///
     /// Uses speculative parsing: injects the keyword into the SQL text at the cursor position,
-    /// re-parses, and checks if the result is grammatically valid. The `shared_tree` is
-    /// temporarily edited to enable tree-sitter's incremental parsing optimization.
+    /// re-parses, and checks if the result is grammatically valid, see [`KeywordParser`].
     ///
     /// # Validation rules
     ///
@@ -751,20 +674,19 @@ impl CompletionFilter<'_> {
     ///      - fully replaces the previous unfinished clause
     ///
     ///    See `GRAMMAR_GUIDELINES.md` for how `@end` field markers track clause completion.
-    fn valid_keyword(&self, ctx: &TreesitterContext, shared_tree: &mut Tree) -> Option<()> {
+    fn valid_keyword(
+        &self,
+        ctx: &TreesitterContext,
+        keyword_parser: &mut KeywordParser,
+    ) -> Option<()> {
         let keyword = if let CompletionRelevanceData::Keyword(kw) = self.data {
             kw
         } else {
             return Some(());
         };
 
-        let word = word_at_cursor(ctx);
-        let start_byte = word.start;
-        let tree = parse_with_replaced_keyword(shared_tree, ctx.text, keyword.name, word)?;
-
-        if tree.root_node().has_error() {
-            return None;
-        }
+        let start_byte = keyword_parser.start();
+        let tree = keyword_parser.parse(keyword.name)?;
 
         // The grammar reads some keywords as names in some places, like `usage` in
         // `grant usage to bob`. There, the keyword is a name and no keyword completion.

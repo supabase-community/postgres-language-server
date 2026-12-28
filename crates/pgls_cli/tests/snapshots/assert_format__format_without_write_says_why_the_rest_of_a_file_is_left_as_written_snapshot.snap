@@ -1,0 +1,19 @@
+---
+source: crates/pgls_cli/tests/assert_format.rs
+expression: "run_format(&[REST_LEFT_AS_WRITTEN_PATH])"
+---
+status: success
+stdout:
+Processed 1 file in <duration>.
+Found 1 info.
+stderr:
+tests/fixtures/format/rest_left_as_written.sql:3:1 format ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  i The rest of the file is left as written: no `\.` line ends the data of the COPY, so psql reads the rest of the file as data.
+  
+    1 │ select 1;
+    2 │ 
+  > 3 │ copy t from stdin;
+      │ ^^^^^^^^^^^^^^^^^^
+    4 │ 
+    5 │ select   2;

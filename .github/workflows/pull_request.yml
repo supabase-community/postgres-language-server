@@ -79,6 +79,7 @@ jobs:
       workflows: ${{ github.event_name != 'pull_request' || steps.filter.outputs.workflows == 'true' }}
       docs: ${{ github.event_name != 'pull_request' || steps.filter.outputs.docs == 'true' }}
       formatter: ${{ github.event_name != 'pull_request' || steps.filter.outputs.formatter == 'true' }}
+      musl: ${{ github.event_name == 'pull_request' && steps.filter.outputs.musl == 'true' }}
       scaling: ${{ steps.scaling.outputs.args }}
       platforms: ${{ steps.platforms.outputs.platforms }}
       full: ${{ steps.platforms.outputs.full }}
@@ -141,6 +142,14 @@ jobs:
               - "crates/pgls_query/**"
               - "crates/pgls_postgres_regress/**"
               - "Cargo.lock"
+              - ".github/workflows/pull_request.yml"
+            musl:
+              - "crates/pgls_cli/Cargo.toml"
+              - "crates/pgls_cli/src/main.rs"
+              - "Cargo.toml"
+              - "Cargo.lock"
+              - "rust-toolchain.toml"
+              - ".github/workflows/release.yml"
               - ".github/workflows/pull_request.yml"
             rust:
               - "crates/**/*.rs"
@@ -468,6 +477,53 @@ jobs:
           read -ra args <<<"$ARGS"
           cargo test --release "${args[@]}" --no-fail-fast -- linear_time --nocapture --test-threads 1
 
+  # The musl binary has an allocator of its own (`pgls_cli`'s `main.rs`) that also replaces `malloc` for the C code, and
+  # no other job builds it. Builds it like release.yml and runs it in Alpine. Only for changes to what defines it: the
+  # allocator, the dependencies, the toolchain and the release.
+  musl:
+    name: Musl Binary
+    needs: changes
+    if: needs.changes.outputs.musl == 'true'
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 15
+    env:
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install toolchain
+        uses: moonrepo/setup-rust@v1
+        with:
+          cache: false
+          targets: x86_64-unknown-linux-musl
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - name: Setup tree-sitter
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.25.9
+      - name: Build
+        run: cargo build -p pgls_cli --release --target "$TARGET"
+        env:
+          RUSTFLAGS: "-C strip=symbols -C codegen-units=1"
+      # jemalloc prints its options at exit: the last check fails if it isn't the allocator, or lost its setting.
+      - name: Run in Alpine
+        run: |
+          mkdir smoke
+          cp "target/$TARGET/release/postgres-language-server" smoke/pgls
+          echo 'alter table users drop column name;' > smoke/test.sql
+          docker run --rm --network none -v "$PWD/smoke:/smoke" -w /smoke alpine:3.22 sh -euxc '
+            ./pgls check test.sql 2>&1 | tee check.log
+            grep -q banDropColumn check.log
+            ./pgls format --write test.sql
+            MALLOC_CONF=stats_print:true ./pgls check test.sql 2>&1 | grep "opt.narenas: 1$"
+          '
+
   # The fuzz targets are a workspace of their own (fuzz/), so the other jobs don't build them. Nightly
   # runs them (nightly.yml); here they only have to build and pass clippy.
   fuzz-targets:
@@ -584,12 +640,19 @@ jobs:
       # With the workspace crates, which .github/actions/source-mtimes keeps fresh.
       - name: Cache Rust build
         if: runner.os != 'Linux'
+        id: rust-cache
         uses: Swatinem/rust-cache@v2.9.3
         with:
           shared-key: test-${{ runner.os }}
           cache-workspace-crates: true
           cache-directories: ~/.cache/pgls-source-blobs
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # When the key changes, rust-cache restores the last cache and saves its builds of the past week again next to the
+      # new ones, so the cache and the time every pull request takes to restore it grow with every change.
+      - name: Build main's new cache from empty
+        if: runner.os != 'Linux' && github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: rm -rf target
       - name: Restore the source mtimes
         if: runner.os != 'Linux'
         uses: ./.github/actions/source-mtimes
@@ -627,9 +690,18 @@ jobs:
       # A snapshot that changed is written next to the old one as `.snap.new` and kept as an
       # artifact, so that a snapshot of a Postgres major the developer doesn't run can be updated
       # from it, like `plpgsql_function_rules_<major>`.
+      # The packages listed here never open a database, so only the jobs with Postgres 15 test them. `db_test` expands
+      # to `::sqlx`, which none of them depends on (`pgls_postgres_regress` only for its `record` feature, which is
+      # off): a database test in one doesn't compile until sqlx is added to it, and then the package leaves this list.
+      # Not with `--exclude`, which can change the features the other packages are built with.
       - name: Run tests
         id: tests
-        run: cargo nextest run --workspace --profile ci -E 'not binary_id(pgls_analyser::rules_tests)'
+        run: >-
+          cargo nextest run --workspace --profile ci
+          -E 'not binary_id(pgls_analyser::rules_tests)${{ matrix.postgres != 15 && '
+          and not (package(pgls_postgres_regress) | package(pgls_pretty_print) | package(pgls_query)
+          | package(pgls_query_ext) | package(pgls_statement_splitter) | package(pgls_treesitter)
+          | package(pgls_walk))' || '' }}'
         env:
           INSTA_UPDATE: new
 
@@ -740,6 +812,28 @@ jobs:
       - name: Run backend-jsonrpc test
         working-directory: packages/@postgres-language-server/backend-jsonrpc
         run: bun run test
+      # The tests run from src/, so they don't notice a file missing from the published package. Its versions are
+      # placeholders until the release, which `npm install` rejects, so this unpacks the tarball instead.
+      - name: Load the packed backend-jsonrpc in Node
+        run: |
+          node packages/@postgres-language-server/cli/scripts/check-packages.mjs packages/@postgres-language-server/{backend-jsonrpc,cli}
+          dir="$(mktemp -d)"
+          package="$dir/node_modules/@postgres-language-server/backend-jsonrpc"
+          mkdir -p "$package"
+          (cd packages/@postgres-language-server/backend-jsonrpc && npm pack --pack-destination "$dir")
+          tar -xzf "$dir"/*.tgz --strip-components=1 -C "$package"
+          cat > "$dir/check.mjs" <<'EOF'
+          import { createWorkspaceWithBinary } from "@postgres-language-server/backend-jsonrpc";
+          const workspace = await createWorkspaceWithBinary(process.argv[2]);
+          const project_key = await workspace.registerProjectFolder({ path: import.meta.dirname });
+          const path = { path: `${import.meta.dirname}/a.sql`, was_written: false };
+          await workspace.openFile({ project_key, path, content: "select 1;", version: 0 });
+          const content = await workspace.getFileContent({ project_key, path });
+          if (content !== "select 1;") throw new Error(`unexpected content: ${content}`);
+          workspace.destroy();
+          console.log("ok");
+          EOF
+          node "$dir/check.mjs" "$PWD/target/release/postgres-language-server"
       - name: Run cli test
         working-directory: packages/@postgres-language-server/cli
         env:

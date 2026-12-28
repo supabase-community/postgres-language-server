@@ -8,7 +8,7 @@ pub mod rules;
 
 use pgls_analyse::{AnalysisFilter, RegistryVisitor, RuleMeta};
 use pgls_catalog::{Extension, Snapshot};
-use rustc_hash::FxHashMap;
+use pgls_configuration::pglinter::Rules;
 use sqlx::PgPool;
 
 pub use diagnostics::{DatabaseObject, PglinterAdvices, PglinterDiagnostic};
@@ -24,20 +24,13 @@ mod pg_catalog {
     pub(crate) const PG_ATTRIBUTE: i64 = 1249; // columns (objid=table oid, objsubid=column number)
 }
 
-/// A violation row returned by pglinter.get_violations()
-#[derive(Debug, sqlx::FromRow)]
-struct ViolationRow {
-    rule_code: String,
-    classid: i64,
-    objid: i64,
-    objsubid: i32,
-}
-
 /// Parameters for running pglinter
 #[derive(Debug)]
 pub struct PglinterParams<'a> {
     pub conn: &'a PgPool,
     pub snapshot: &'a Snapshot,
+    /// The configured levels of the rules.
+    pub rules: Option<&'a Rules>,
 }
 
 /// Visitor that collects enabled pglinter rules based on filter
@@ -109,13 +102,17 @@ pub async fn run_pglinter(
         return Ok(results);
     }
 
-    // Get disabled rules from extension
-    let disabled_in_extension = extension::get_disabled_rules(params.conn).await?;
+    // Both queries run on one connection. The pool tests a connection with a round trip each time
+    // it hands one out, and opens another one while the last is still on its way back.
+    let mut connection = params.conn.acquire().await?;
+
+    let extension_rules = extension::fetch_rules(&mut connection).await?;
+    let disabled_in_extension = extension_rules.disabled();
 
     // Check for mismatches and collect runnable rules
     let mut runnable_rules = Vec::new();
     for rule_code in &enabled_rules {
-        if disabled_in_extension.contains(rule_code) {
+        if disabled_in_extension.contains(rule_code.as_str()) {
             results.push(PglinterDiagnostic::rule_disabled_in_extension(rule_code));
         } else {
             runnable_rules.push(rule_code.clone());
@@ -126,15 +123,12 @@ pub async fn run_pglinter(
         return Ok(results);
     }
 
-    // Get the rule messages, which pglinter has since v1.1.0
-    let rule_messages = if extension::check_rule_messages_table_exists(params.conn).await? {
-        extension::fetch_rule_messages(params.conn).await?
-    } else {
-        FxHashMap::default()
-    };
-
-    // Fetch all violations in one query
-    let violations = fetch_violations(params.conn).await?;
+    let (rule_messages, violations) = extension::fetch_messages_and_violations(
+        &mut connection,
+        extension_rules.has_rule_messages,
+    )
+    .await?;
+    drop(connection);
 
     // Process violations, filtering by enabled rules and resolving objects from cache
     for violation in violations {
@@ -155,23 +149,22 @@ pub async fn run_pglinter(
         let rule_message = rule_messages.get(&violation.rule_code);
 
         // Create a diagnostic for this violation
-        if let Some(diag) =
+        if let Some(mut diag) =
             PglinterDiagnostic::from_violation(&violation.rule_code, db_object, rule_message)
         {
+            // A configured level, e.g. `"howManyTableWithoutPrimaryKey": "error"`, replaces the
+            // one of the extension.
+            if let Some(severity) = params
+                .rules
+                .and_then(|rules| rules.get_configured_severity(diag.category))
+            {
+                diag.severity = severity;
+            }
             results.push(diag);
         }
     }
 
     Ok(results)
-}
-
-/// Fetch all violations from pglinter.get_violations()
-async fn fetch_violations(conn: &PgPool) -> Result<Vec<ViolationRow>, sqlx::Error> {
-    sqlx::query_as::<_, ViolationRow>(
-        "select rule_code, classid::bigint, objid::bigint, objsubid from pglinter.get_violations()",
-    )
-    .fetch_all(conn)
-    .await
 }
 
 /// Resolve a Postgres object from the database snapshot using its catalog OIDs

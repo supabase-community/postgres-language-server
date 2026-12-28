@@ -86,11 +86,11 @@ pub async fn run_splinter(
 
     // The role check runs in the transaction of the rules: on the pool it could open a second
     // connection, which fails for a role that is limited to one.
-    let mut tx = params.conn.begin().await?;
-
-    // Set search path as done in the original implementation
-    sqlx::query("set local search_path = ''")
-        .execute(&mut *tx)
+    // The search path is the one of the original implementation. sqlx sends the string as one simple
+    // query, so setting it adds no round trip to `begin`.
+    let mut tx = params
+        .conn
+        .begin_with("begin; set local search_path = ''")
         .await?;
 
     let has_supabase_roles = roles_exist(&mut tx, &SUPABASE_ROLES).await?;

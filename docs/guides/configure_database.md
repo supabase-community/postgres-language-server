@@ -81,11 +81,17 @@ If no entry matches, the connection uses the default password `postgres`, except
 
 ## Connection failures
 
-When a database is configured (`host` or `connectionString`, or `PGHOST` or `DATABASE_URL` in the environment), `postgres-language-server check` treats a failed connection or login as an error: it reports a `database/connection` diagnostic, still runs the checks that do not need the database, and exits with a non-zero code. This way a CI run cannot pass with the database-backed checks silently skipped. With `--staged` or `--changed`, `check` only connects if there is an SQL file to check, so without one it succeeds even if the database is unreachable or the `connectionString` is invalid.
+When a database is configured (`host` or `connectionString`, or `PGHOST` or `DATABASE_URL` in the environment), `postgres-language-server check` treats a failed connection or login as an error: it reports a `database/connection` diagnostic, still runs the checks that do not need the database, and exits with a non-zero code. This way a CI run cannot pass with the database-backed checks of a file silently skipped.
+
+`check` only connects to the databases that the checked files use. If every checked file is in a folder whose [nested configuration file](../configuration.md#nested-configurations-monorepos) sets another database, the database of the root configuration isn't tested, and `check` succeeds even if it is unreachable or its `connectionString` is invalid. With `--stdin-file-path`, the path decides which database is used. Folders with the same connection settings share one test.
+
+If there is no SQL file to check, `check` tests the databases of the root configuration and of every nested configuration file that applies to its paths. With `--staged` or `--changed` and no paths, it doesn't connect at all then.
 
 To check without a database, disable the connection with `--disable-db` or `"disableConnection": true` (see [Disabling Database Features](#disabling-database-features)).
 
-The language server keeps working without the database when the connection fails, and retries it in the background. A query that fails, such as an executed statement that divides by zero, does not count as a failed connection.
+The language server keeps working without the database when the connection fails, and retries it in the background: after 5 seconds, then less often, up to once a minute. A query that fails, such as an executed statement that divides by zero, does not count as a failed connection.
+
+If the server rejects the login, e.g. because the password is wrong, the editor shows the reason once and the language server waits 10 minutes before it tries again. Hosted databases block your address after a few failed logins, and then refuse the corrected password too. A changed connection setting is used at once. After you corrected the password file, or something on the server such as the role or a firewall rule, run the `pgls.invalidateSnapshot` command to try again without waiting.
 
 An invalid `connectionString` (or `DATABASE_URL`), such as one with a non-numeric port, disables the database connection instead of stopping the language server, which shows a warning. `postgres-language-server check` reports it as a `database/connection` error, like a failed connection.
 
