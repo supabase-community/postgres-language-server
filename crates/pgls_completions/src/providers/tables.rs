@@ -1,6 +1,8 @@
+use std::collections::HashSet;
+
 use pgls_catalog::{Snapshot, Table};
 use pgls_tokenizer::NamePosition;
-use pgls_treesitter::TreesitterContext;
+use pgls_treesitter::{DerivedRelationMatch, TreeSitterQueriesExecutor, TreesitterContext};
 
 use crate::{
     CompletionText,
@@ -13,8 +15,63 @@ use crate::{
 
 use super::helper::{Qualifier, with_schema_or_alias};
 
-pub(crate) fn complete_tables<'a>(snapshot: &'a Snapshot, builder: &mut CompletionBuilder<'a>) {
-    let available_tables = &snapshot.tables;
+/// The CTEs that the FROM item under the cursor can name, each as a table without a schema. Where
+/// several have the same name, the one of the innermost query. Empty if the cursor isn't on an
+/// unqualified name after FROM or JOIN.
+///
+/// Cost: a query over the tree of the statement, on such a name only.
+pub(crate) fn visible_ctes(ctx: &TreesitterContext) -> Vec<Table> {
+    let is_from_item = ["from", "update_from", "join"].iter().any(|clause| {
+        ctx.history_ends_with(&[clause, "relation", "table_reference", "any_identifier"])
+    });
+    if !is_from_item || ctx.has_any_qualifier() {
+        return Vec::new();
+    }
+
+    // The scope of a name isn't the innermost statement, but all around it.
+    let mut executor = TreeSitterQueriesExecutor::new(ctx.tree.root_node(), ctx.text);
+    executor.add_query_results::<DerivedRelationMatch>();
+    let mut ctes: Vec<Table> = executor
+        .get_iter(None)
+        .filter_map(|result| result.try_into().ok())
+        .filter(|relation: &&DerivedRelationMatch| relation.is_cte_visible_at(ctx.position))
+        .map(|cte| Table {
+            name: cte.get_name(ctx.text),
+            ..Default::default()
+        })
+        .collect();
+    // They are in the order of the text, so an inner WITH clause comes after the outer ones.
+    let mut seen = HashSet::new();
+    ctes.reverse();
+    ctes.retain(|cte| !cte.name.is_empty() && seen.insert(cte.name.clone()));
+    ctes
+}
+
+/// Offers the tables of the database, and `ctes`, see [`visible_ctes`].
+pub(crate) fn complete_tables<'a>(
+    snapshot: &'a Snapshot,
+    ctes: &'a [Table],
+    builder: &mut CompletionBuilder<'a>,
+) {
+    for cte in ctes {
+        let relevance = CompletionRelevanceData::Table(cte);
+        builder.add_item(PossibleCompletionItem {
+            label: cte.name.as_str().into(),
+            score: CompletionScore::from(relevance.clone()),
+            filter: CompletionFilter::from(relevance),
+            description: Description::new("CTE"),
+            kind: CompletionItemKind::Table,
+            detail: None,
+            completion_text: ItemText::Table(cte),
+        });
+    }
+
+    // A CTE hides the table that its name would be without it.
+    let hidden: HashSet<&str> = ctes.iter().map(|cte| cte.name.as_str()).collect();
+    let available_tables = snapshot
+        .tables
+        .iter()
+        .filter(|table| table.schema != "public" || !hidden.contains(table.name.as_str()));
 
     for table in available_tables {
         let relevance = CompletionRelevanceData::Table(table);
@@ -45,7 +102,10 @@ pub(super) fn get_completion_text(ctx: &TreesitterContext, table: &Table) -> Com
     let text = with_schema_or_alias(
         ctx,
         table.name.as_str(),
-        Some(Qualifier::Schema(table.schema.as_str())),
+        // A CTE has no schema.
+        Some(table.schema.as_str())
+            .filter(|schema| !schema.is_empty())
+            .map(Qualifier::Schema),
         NamePosition::ColId,
     );
 
@@ -647,5 +707,146 @@ mod tests {
             &pool,
         )
         .await;
+    }
+
+    /// The CTEs offered in FROM and JOIN are those that Postgres finds there: each candidate is put
+    /// into the statement, and the database says whether it's valid.
+    #[pgls_test_utils::db_test]
+    async fn completes_the_ctes_in_scope(pool: PgPool) {
+        let setup = r#"
+            create table t (x int);
+            create table grün (x int);
+        "#;
+        pool.execute(setup).await.unwrap();
+        let cursor = QueryWithCursorPosition::cursor_marker().to_string();
+
+        for sql in [
+            "with a1 as (select 1 x) select * from {}",
+            "with a1 as (select 1 x), a2 as (select 2 x) select * from t join {} on true",
+            "with a1 as (select 1 x), a2 as (select 2 x) select * from t left join {} j using (x)",
+            "with a1 as (select 1 x) select '😀', * from t, {}",
+            // Only the CTEs before it, and with RECURSIVE all.
+            "with a1 as (select 1 x), a2 as (select * from {}), a3 as (select 3 x) select 1",
+            "with recursive a1 as (select 1 x), a2 as (select * from {}), a3 as (select 3 x) select 1",
+            // Itself only after its UNION.
+            "with recursive a1 as (select 1 x union all select x from {}) select 1",
+            "with recursive a1 as (select x from {} union all select 1 x) select 1",
+            "with a1 as (select 1 x union all select x from {}) select 1",
+            // Queries in queries.
+            "with a1 as (select 1 x) select * from (with a2 as (select 2 x) select * from {}) s",
+            "select * from (with a2 as (select 2 x) select * from t) s, {}",
+            "with a1 as (select 1 x) select (select x from {} limit 1)",
+            "with a1 as (with a2 as (select 2 x) select * from {}), a3 as (select 3 x) select 1",
+            "with a1 as (with a2 as (select 2 x) select * from t) select * from {}",
+            "with a1 as (select 1 x) select 1 where exists (select 1 from {})",
+            // Only what returns rows.
+            "with a1 as (delete from t), a2 as (delete from t returning x) select * from {}",
+            "with a1 as (insert into t values (1)), a2 as (insert into t values (1) returning x) \
+             select * from {}",
+            "with a1 as (update t set x = 1), a2 as (update t set x = 1 returning x) \
+             select * from {}",
+            // Statements that aren't a SELECT.
+            "with a1 as (select 1 x) insert into t select x from {}",
+            "with a1 as (select 1 x) update t set x = 1 from {}",
+            "with a1 as (select 1 x) select x from t union select x from {}",
+        ] {
+            for name in ["a1", "a2", "a3"] {
+                if !sql.contains(&format!("{name} as")) {
+                    continue;
+                }
+                let valid = pool
+                    .execute(sqlx::AssertSqlSafe(format!(
+                        "explain {}",
+                        sql.replace("{}", name)
+                    )))
+                    .await
+                    .is_ok();
+                for typed in ["", "a"] {
+                    let query = sql.replace("{}", &format!("{typed}{cursor}"));
+                    let items = items_at(&query, &pool).await;
+                    let offered = items
+                        .iter()
+                        .find(|item| item.label == name && item.description == "CTE");
+                    assert_eq!(offered.is_some(), valid, "{name} in {sql}: {items:?}");
+                    if let Some(item) = offered {
+                        let edit = item.completion_text.as_ref().unwrap();
+                        let start = sql.find("{}").unwrap() as u32;
+                        assert_eq!(edit.text, name);
+                        assert_eq!(
+                            edit.range,
+                            TextRange::at(start.into(), pgls_text_size::TextSize::of(typed))
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A CTE is what its name means, also if a table has it. A name that needs quotes gets them.
+    #[pgls_test_utils::db_test]
+    async fn a_cte_hides_the_table_of_its_name(pool: PgPool) {
+        let setup = r#"
+            create schema app;
+            create table orders (id int);
+            create table app.orders (id int);
+        "#;
+        pool.execute(setup).await.unwrap();
+        let cursor = QueryWithCursorPosition::cursor_marker();
+        let offered = |items: Vec<CompletionItem>, name: &str| {
+            let mut offered: Vec<(String, String)> = items
+                .into_iter()
+                .filter(|item| item.label == name && item.kind == CompletionItemKind::Table)
+                .map(|item| (item.description, item.completion_text.unwrap().text))
+                .collect();
+            offered.sort();
+            offered
+        };
+        let pair = |description: &str, text: &str| (description.to_owned(), text.to_owned());
+
+        let items = items_at(
+            &format!("with orders as (select 1 x) select * from ord{cursor}"),
+            &pool,
+        )
+        .await;
+        assert_eq!(
+            offered(items, "orders"),
+            [pair("CTE", "orders"), pair("app", "app.orders")]
+        );
+        // Its schema tells the table from the CTE, and so does a place that takes no CTE.
+        for sql in [
+            format!("with orders as (select 1 x) select * from public.ord{cursor}"),
+            format!("with orders as (select 1 x) update ord{cursor} set id = 1"),
+            format!("with orders as (select 1 x) delete from ord{cursor}"),
+            format!("with orders as (select 1 x) insert into ord{cursor} values (1)"),
+        ] {
+            let items = items_at(&sql, &pool).await;
+            assert!(items.iter().all(|item| item.description != "CTE"), "{sql}");
+            assert!(
+                offered(items, "orders").contains(&pair("public", "orders")),
+                "{sql}"
+            );
+        }
+
+        let items = items_at(
+            &format!("with \"Größe 数😀\" as (select 1 x) select * from {cursor}"),
+            &pool,
+        )
+        .await;
+        assert_eq!(
+            offered(items, "Größe 数😀"),
+            [pair("CTE", "\"Größe 数😀\"")]
+        );
+        let items = items_at(
+            &format!("with \"Größe\" as (select 1 x) select * from \"Gr{cursor}"),
+            &pool,
+        )
+        .await;
+        assert_eq!(offered(items, "Größe"), [pair("CTE", "Größe\"")]);
+    }
+
+    /// The items at the cursor of `query`.
+    async fn items_at(query: &str, pool: &PgPool) -> Vec<CompletionItem> {
+        let (tree, snapshot) = get_test_deps(None, query.into(), pool).await;
+        complete(get_test_params(&tree, &snapshot, query.into()))
     }
 }
