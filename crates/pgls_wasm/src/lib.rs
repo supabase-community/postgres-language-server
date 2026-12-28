@@ -20,10 +20,13 @@
 //! const errors = workspace.parse("SELECT * FROM users;");
 //! ```
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use pgls_analyse::RuleCategories;
-use pgls_configuration::{Merge, PartialConfiguration, PartialFormatConfiguration};
+use pgls_configuration::{
+    FormatConfiguration, Merge, PartialConfiguration, PartialFormatConfiguration,
+};
 use pgls_diagnostics::Diagnostic as _;
 use pgls_fs::PgLSPath;
 use pgls_text_size::{TextRange, TextSize};
@@ -37,9 +40,10 @@ use pgls_workspace::features::format::PullFileFormattingParams;
 use pgls_workspace::features::goto_definition::GoToDefinitionParams;
 use pgls_workspace::features::on_hover::OnHoverParams;
 use pgls_workspace::features::references::FindReferencesParams;
+use pgls_workspace::settings::FormatterSettings;
 use pgls_workspace::workspace::{
-    ChangeFileParams, CloseFileParams, OpenFileParams, ProjectKey, RegisterProjectFolderParams,
-    UpdateSettingsParams,
+    ChangeFileParams, CloseFileParams, IsPathIgnoredParams, OpenFileParams, ProjectKey,
+    RegisterProjectFolderParams, UpdateSettingsParams,
 };
 use serde::{Deserialize, Serialize};
 
@@ -230,6 +234,11 @@ pub struct Workspace {
     /// The project that every file belongs to
     project_key: ProjectKey,
     fs: MemoryFs,
+    /// The files that are open in the inner workspace.
+    open: BTreeSet<String>,
+    /// The files whose last change the inner workspace doesn't have, because it skips the files
+    /// that the configuration ignores. Each is a file of `fs` or `open`.
+    skipped: BTreeSet<String>,
     /// The configuration set with [`Workspace::configure`]
     configuration: PartialConfiguration,
 }
@@ -257,6 +266,8 @@ impl Workspace {
             inner,
             project_key,
             fs: MemoryFs::new(),
+            open: BTreeSet::new(),
+            skipped: BTreeSet::new(),
             configuration: PartialConfiguration::default(),
         }
     }
@@ -305,6 +316,14 @@ impl Workspace {
             })
             .map_err(|e| WasmError::InvalidConfiguration(e.to_string()))?;
         self.configuration = configuration;
+        // The files it no longer ignores get the content they have now. Cost: O(skipped files),
+        // and opening the ones that aren't ignored any more, as inserting them would.
+        for path in std::mem::take(&mut self.skipped) {
+            match self.fs.read(&path) {
+                Ok(content) => self.sync_file(&path, content),
+                Err(_) => self.close_file(&path),
+            }
+        }
         Ok(())
     }
 
@@ -337,22 +356,36 @@ impl Workspace {
     pub fn insert_file(&mut self, path: &str, content: &str) {
         self.fs.insert(path, content);
 
-        // Also open in the inner workspace
-        let pgls_path = PgLSPath::new(PathBuf::from(path));
-        let _ = self.inner.open_file(OpenFileParams {
-            project_key: self.project_key,
-            path: pgls_path.clone(),
-            content: content.into(),
-            version: 0,
-        });
+        self.sync_file(path, content.to_string());
+    }
 
-        // Update the content
+    /// Gives the inner workspace the content of the file at `path`.
+    fn sync_file(&mut self, path: &str, content: String) {
+        if self.is_ignored(path) {
+            self.skipped.insert(path.to_string());
+            return;
+        }
+        self.skipped.remove(path);
+        self.open.insert(path.to_string());
+        // Opens the file if it isn't open. Opening an open file again would drop its caches, so
+        // that every edit would split, parse and analyse the whole file.
         let _ = self.inner.change_file(ChangeFileParams {
             project_key: self.project_key,
-            path: pgls_path,
-            content: content.into(),
+            path: PgLSPath::new(PathBuf::from(path)),
+            content,
             version: 1,
         });
+    }
+
+    /// Whether the inner workspace skips the file at `path`. Its change is applied once a
+    /// configuration doesn't ignore it, see [`Workspace::set_configuration`].
+    fn is_ignored(&self, path: &str) -> bool {
+        self.inner
+            .is_path_ignored(IsPathIgnoredParams {
+                project_key: self.project_key,
+                pgls_path: PgLSPath::new(PathBuf::from(path)),
+            })
+            .unwrap_or_default()
     }
 
     /// Remove a file from the workspace.
@@ -361,11 +394,24 @@ impl Workspace {
     /// * `path` - The virtual file path to remove
     pub fn remove_file(&mut self, path: &str) {
         self.fs.remove(path);
+        self.close_file(path);
+    }
 
-        let pgls_path = PgLSPath::new(PathBuf::from(path));
+    /// Closes the file at `path` in the inner workspace, if it is open there.
+    fn close_file(&mut self, path: &str) {
+        if !self.open.contains(path) {
+            self.skipped.remove(path);
+            return;
+        }
+        if self.is_ignored(path) {
+            self.skipped.insert(path.to_string());
+            return;
+        }
+        self.skipped.remove(path);
+        self.open.remove(path);
         let _ = self.inner.close_file(CloseFileParams {
             project_key: self.project_key,
-            path: pgls_path,
+            path: PgLSPath::new(PathBuf::from(path)),
         });
     }
 
@@ -509,31 +555,24 @@ impl Workspace {
         format.ignore = None;
         format.include = None;
 
-        self.inner
-            .update_settings(UpdateSettingsParams {
-                project_key: self.project_key,
-                configuration: PartialConfiguration {
-                    format: Some(format),
-                    ..Default::default()
-                },
-                vcs_base_path: None,
-                gitignore_matches: vec![],
-                workspace_directory: None,
-                // Only the formatter settings change, the others keep their values.
-                replace: false,
-            })
-            .map_err(|e| {
+        let formatter =
+            FormatterSettings::new(None, FormatConfiguration::from(format)).map_err(|e| {
                 WasmError::InvalidOptions(format!("Failed to apply format options: {e}"))
             })?;
 
+        // The options only apply to this call. Changing the settings of the workspace instead
+        // would drop the cached analyses of all files.
         let result = self
             .inner
-            .pull_file_formatting(PullFileFormattingParams {
-                generation: None,
-                project_key: self.project_key,
-                path,
-                range: None,
-            })
+            .format_file_with(
+                PullFileFormattingParams {
+                    generation: None,
+                    project_key: self.project_key,
+                    path,
+                    range: None,
+                },
+                &formatter,
+            )
             .map_err(|e| WasmError::Internal(format!("Format failed: {e}")))?;
 
         Ok(FormatResult {
@@ -983,6 +1022,56 @@ mod tests {
             safe_fixes(&workspace, "/dbmate.sql"),
             "-- migrate:up transaction:false\nreindex index concurrently my_index;\n"
         );
+    }
+
+    #[test]
+    fn test_workspace_edits_and_formatting_keep_the_caches() {
+        let mut workspace = Workspace::new();
+        let path = PgLSPath::new("/test.sql");
+        let stats = |workspace: &Workspace| workspace.inner.document_cache_stats(&path).unwrap();
+        let sql = "select 1;\nselect 2;\nselect 3;\n";
+        workspace.insert_file("/test.sql", sql);
+        workspace.lint("/test.sql").unwrap();
+        assert_eq!(stats(&workspace).parse_results, 3);
+
+        // An edit only drops what is cached for the statement it changes.
+        workspace.insert_file("/test.sql", &sql.replace('3', "34"));
+        assert_eq!(stats(&workspace).parse_results, 2);
+
+        // Formatting, also of another text, keeps the analysis.
+        workspace.lint("/test.sql").unwrap();
+        assert!(stats(&workspace).analysis);
+        let options = r#"{"keywordCase":"upper"}"#;
+        workspace.format("/test.sql", options).unwrap();
+        workspace.format_sql("select 4", options).unwrap();
+        // A read gives the document the current settings, which drops the analysis if they changed.
+        workspace.hover("/test.sql", 0).unwrap();
+        assert!(stats(&workspace).analysis);
+    }
+
+    /// The inner workspace skips the changes of ignored files. Their diagnostics used to be those
+    /// of the content before, or missing, until the next edit after they weren't ignored any more.
+    #[test]
+    fn test_workspace_files_changed_while_ignored() {
+        let mut workspace = Workspace::new();
+        let bad = "selec 1;";
+        workspace.insert_file("/edited.sql", bad);
+        workspace.insert_file("/removed.sql", bad);
+        workspace
+            .configure(r#"{"files":{"ignore":["*.sql"]}}"#)
+            .unwrap();
+        workspace.insert_file("/edited.sql", "select 1;");
+        workspace.insert_file("/new.sql", bad);
+        workspace.remove_file("/removed.sql");
+        assert!(workspace.lint("/new.sql").unwrap().is_empty());
+
+        workspace.configure("").unwrap();
+        assert!(workspace.lint("/edited.sql").unwrap().is_empty());
+        assert_eq!(workspace.lint("/new.sql").unwrap().len(), 1);
+        let removed = PgLSPath::new("/removed.sql");
+        assert!(workspace.inner.document_cache_stats(&removed).is_none());
+        assert!(workspace.skipped.is_empty());
+        assert_eq!(workspace.open.len(), 2);
     }
 
     #[test]
