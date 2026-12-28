@@ -1,7 +1,7 @@
 //! The daemon that `__print_socket`, `start` and `lsp-proxy` start.
 //!
-//! On Unix, its socket is in the cache folder of the test, so it is the test's own. On Windows, all
-//! daemons of a version share one pipe, so the tests take turns.
+//! Its socket is that of the folder of the test. On Windows, where all pipes are in one place, `stop`
+//! ends the daemons of every test, so the tests take turns.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -329,16 +329,17 @@ impl Editor {
     }
 }
 
-/// Creates the folder of the socket, and returns the path of the socket.
+/// The socket of a daemon that was started and killed. The file stays when its listener is gone.
 #[cfg(unix)]
-fn socket(sandbox: &Sandbox) -> PathBuf {
-    let folder = sandbox.cache.path().join(if cfg!(target_os = "macos") {
-        "Library/Caches/dev.supabase-community.pgls"
-    } else {
-        "pgls"
-    });
-    fs::create_dir_all(&folder).unwrap();
-    folder.join(format!("pgls-socket-{}", pgls_env::VERSION))
+fn socket_of_a_killed_daemon(sandbox: &Sandbox) -> PathBuf {
+    let output_path = sandbox.cache.path().join("output");
+    let mut command = sandbox.command("__print_socket");
+    command.stdout(fs::File::create(&output_path).unwrap());
+    assert!(sandbox.spawn(&mut command).0.wait().unwrap().success());
+    sandbox.kill_daemons();
+    let socket = PathBuf::from(fs::read_to_string(output_path).unwrap().trim_end());
+    assert!(socket.exists());
+    socket
 }
 
 #[test]
@@ -510,11 +511,9 @@ fn start_fails_when_the_daemon_cannot_listen() {
     // A link into a missing folder: connecting finds no socket, so a daemon is started, which can't
     // create its socket there, and exits. A folder in place of the socket doesn't do on macOS, where
     // connecting to it fails with `ENOTSOCK` before a daemon is started.
-    std::os::unix::fs::symlink(
-        sandbox.cache.path().join("missing/socket"),
-        socket(&sandbox),
-    )
-    .unwrap();
+    let socket = socket_of_a_killed_daemon(&sandbox);
+    fs::remove_file(&socket).unwrap();
+    std::os::unix::fs::symlink(sandbox.cache.path().join("missing/socket"), socket).unwrap();
 
     assert_start_fails(&sandbox, &mut sandbox.command("start"));
 
@@ -526,14 +525,11 @@ fn start_fails_when_the_daemon_cannot_listen() {
 #[test]
 fn start_replaces_the_socket_of_a_crashed_daemon() {
     let sandbox = Sandbox::new();
-    let socket = socket(&sandbox);
-    // The file stays when its listener is gone.
-    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
-    assert!(socket.exists());
+    socket_of_a_killed_daemon(&sandbox);
 
     assert!(sandbox.run("start"));
 
-    let pids = sandbox.daemon_pids();
+    let pids = sandbox.running_daemons();
     assert_eq!(pids.len(), 1, "daemons {pids:?}");
 }
 

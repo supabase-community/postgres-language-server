@@ -16,6 +16,8 @@ anyhow                   = { workspace = true }
 bpaf                     = { workspace = true, features = ["bright-color"] }
 crossbeam                = { workspace = true }
 dashmap                  = "5.5.3"
+getrandom                = "0.3.4"
+hmac                     = "0.13.0"
 oxc_resolver             = { workspace = true }
 path-absolutize          = { version = "3.1.1", optional = false, features = ["use_unix_paths_on_wasm"] }
 pgls_analyse             = { workspace = true }
@@ -39,6 +41,7 @@ quick-junit              = "0.5.0"
 rayon                    = { workspace = true }
 serde                    = { workspace = true, features = ["derive"] }
 serde_json               = { workspace = true }
+sha2                     = "0.11.3"
 sqlx                     = { workspace = true }
 tokio                    = { workspace = true, features = ["io-std", "io-util", "net", "time", "rt", "sync", "rt-multi-thread", "macros"] }
 tracing                  = { workspace = true }
@@ -78,6 +81,7 @@ sqlx                    = { workspace = true }
 tempfile                = "3.15.0"
 tokio                   = { workspace = true, features = ["test-util"] }
 toml                    = { workspace = true }
+url                     = "2.5.8"
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61.2", features = [

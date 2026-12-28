@@ -1,8 +1,8 @@
 //! This is the main binary
 
 use pgls_cli::{
-    CliDiagnostic, CliSession, PgLSCommand, WORKER_STACK_SIZE_BYTES, open_transport,
-    pg_l_s_command, setup_panic_handler, to_color_mode,
+    CliDiagnostic, CliSession, PgLSCommand, WORKER_STACK_SIZE_BYTES, is_any_daemon_running,
+    open_transport, pg_l_s_command, setup_panic_handler, to_color_mode,
 };
 use pgls_configuration::removed::RemovedFlag;
 use pgls_console::{ConsoleExt, EnvConsole, markup};
@@ -105,9 +105,12 @@ fn run_workspace(console: &mut EnvConsole, command: PgLSCommand) -> Result<(), C
     // existing server socket
     let workspace = if command.should_use_server() {
         let runtime = Runtime::new()?;
-        match open_transport(runtime)? {
+        match open_transport(runtime, command.config_path())? {
             Some(transport) => workspace::client(transport)?,
-            None => return Err(CliDiagnostic::server_not_running()),
+            None => {
+                let is_other_running = is_any_daemon_running(&Runtime::new()?)?;
+                return Err(CliDiagnostic::server_not_running(is_other_running));
+            }
         }
     } else {
         workspace::server()

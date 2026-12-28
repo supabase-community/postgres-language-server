@@ -2,6 +2,7 @@ use crate::changed::{get_changed_files, get_staged_files};
 use crate::cli_options::{CliOptions, CliReporter, ColorsArg, cli_options};
 use crate::execute::StdinPayload;
 use crate::reporter::Report;
+use crate::service::DaemonKey;
 use crate::{CliDiagnostic, LoggingLevel, VERSION};
 use bpaf::Bpaf;
 use pgls_configuration::{
@@ -259,6 +260,10 @@ pub enum PgLSCommand {
         )]
         log_kind: String,
 
+        /// The key of a daemon for one process, which isn't that of its environment and folder.
+        #[bpaf(long("own-key"), argument("KEY"), optional)]
+        own_key: Option<DaemonKey>,
+
         #[bpaf(long("stop-on-disconnect"), hide_usage)]
         stop_on_disconnect: bool,
         /// Allows to set a custom file path to the configuration file,
@@ -342,6 +347,12 @@ impl PgLSCommand {
             Some(cli_options) => cli_options.use_server,
             None => false,
         }
+    }
+
+    /// The path from `--config-path`, of a command that can use the server.
+    pub fn config_path(&self) -> Option<PathBuf> {
+        let path = self.cli_options()?.config_path.as_ref()?;
+        Some(PathBuf::from(path))
     }
 
     pub fn is_verbose(&self) -> bool {
