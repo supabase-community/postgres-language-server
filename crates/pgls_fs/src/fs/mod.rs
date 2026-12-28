@@ -271,6 +271,8 @@ fn skips_directory(
 #[derive(Debug, Default)]
 pub struct FoundFiles {
     pub files: Vec<PathBuf>,
+    /// The symbolic links the search came across, which it doesn't follow.
+    pub links: Vec<PathBuf>,
     /// Whether the search stopped at [FindFiles::max_depth] or [FindFiles::max_entries], so that
     /// it may have missed files.
     pub truncated: bool,
