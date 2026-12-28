@@ -608,6 +608,7 @@ fn a_statement_whose_empty_string_the_ast_loses_is_left_as_written() {
         "ALTER TYPE e RENAME VALUE '' TO 'a'",
         "ALTER SERVER s VERSION ''",
         "COMMENT ON TABLE t IS E''",
+        "SECURITY LABEL ON TABLE t IS ''",
     ] {
         let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
         let result = format_statement(FormatStatementParams::new(&ast, sql, &config));
@@ -627,4 +628,43 @@ fn a_statement_that_keeps_its_empty_strings_is_formatted() {
     );
     assert_eq!(format("SELECT '', E'', $a$$a$"), "select '', '', '';");
     assert_eq!(format("SELECT $$''$$"), "select '''''';");
+}
+
+/// `IS NULL` removes the label.
+#[test]
+fn a_security_label_that_is_null_stays_null() {
+    assert_eq!(
+        format("SECURITY LABEL FOR p ON TABLE t IS NULL"),
+        "security label for p on table t is null;"
+    );
+}
+
+/// Without its `ORDER BY`, an ordered-set aggregate is a normal one.
+#[test]
+fn the_order_by_of_an_aggregate_is_kept() {
+    for (args, expected) in [
+        ("*", "*"),
+        ("int, text", "int, text"),
+        ("ORDER BY numeric", "order by numeric"),
+        ("float8 ORDER BY anyelement", "float8 order by anyelement"),
+        (
+            "a int, b int ORDER BY c text, d text",
+            "a int, b int order by c text, d text",
+        ),
+        (
+            r#"VARIADIC "any" ORDER BY VARIADIC "any""#,
+            r#"variadic "any" order by variadic "any""#,
+        ),
+        (
+            r#"int, VARIADIC "any" ORDER BY VARIADIC "any""#,
+            r#"int, variadic "any" order by variadic "any""#,
+        ),
+    ] {
+        assert_eq!(
+            format(&format!(
+                "CREATE AGGREGATE a ({args}) (sfunc = f, stype = internal)"
+            )),
+            format!("create aggregate a ({expected}) (sfunc = f, stype = internal);")
+        );
+    }
 }
