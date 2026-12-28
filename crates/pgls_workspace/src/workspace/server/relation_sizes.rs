@@ -134,6 +134,12 @@ impl RelationSizeCache {
     fn take_failure(&self, key: &ConnectionKey) -> Option<Failure> {
         self.shared.lock().failures.remove(key)
     }
+
+    /// Drops the connection failures that no hover stepped yet, so that they don't hold back the
+    /// retry that the user asked for.
+    pub(super) fn forget_failures(&self) {
+        self.shared.lock().failures.clear();
+    }
 }
 
 impl Sizes {

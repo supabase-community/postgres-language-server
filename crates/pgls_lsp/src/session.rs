@@ -44,6 +44,10 @@ use tower_lsp_server::ls_types::{MessageType, Registration};
 use tower_lsp_server::ls_types::{Unregistration, WorkspaceFolder};
 use tracing::{debug, error, info, warn};
 
+/// The most rejected logins that the user is told about until they ask to try again. A project has
+/// a handful of databases; past this, the messages would only be noise.
+const NOTIFIED_REJECTED_LOGINS_MAX: usize = 32;
+
 /// How long the server waits before it reacts to a burst of events. The defaults suit editors;
 /// tests set them short.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +102,10 @@ pub(crate) struct Session {
 
     /// Whether the user was told about deprecated settings in the configuration.
     notified_deprecated_settings: AtomicBool,
+
+    /// The rejected logins that the user was told about, at most
+    /// [`NOTIFIED_REJECTED_LOGINS_MAX`], until they ask to try again.
+    notified_rejected_logins: Mutex<FxHashSet<String>>,
 
     /// File system to read files inside the workspace
     pub(crate) fs: DynRef<'static, dyn FileSystem>,
@@ -261,6 +269,7 @@ impl Session {
             config_path: None,
             notified_broken_configuration: AtomicBool::new(false),
             notified_deprecated_settings: AtomicBool::new(false),
+            notified_rejected_logins: Mutex::default(),
             environment,
             client_overrides: RwLock::default(),
             workspace_folders: RwLock::default(),
@@ -680,7 +689,37 @@ impl Session {
             .spawn_blocking(move || workspace.check_database_connection(params))
             .await
             .unwrap_or_else(|_| Err(WorkspaceError::runtime("the connection check panicked")));
+        let rejected_logins = checked
+            .as_ref()
+            .map(|connection| connection.rejected_logins.clone())
+            .unwrap_or_default();
         self.send(Event::probed(checked).into()).await;
+        for message in rejected_logins {
+            self.show_rejected_login(message).await;
+        }
+    }
+
+    /// Tells the user once that a login was rejected, although each probe reports it.
+    async fn show_rejected_login(&self, message: String) {
+        {
+            let mut notified = self.notified_rejected_logins.lock();
+            if notified.contains(&message) {
+                return;
+            }
+            if notified.len() >= NOTIFIED_REJECTED_LOGINS_MAX {
+                debug!("not showing more than {NOTIFIED_REJECTED_LOGINS_MAX} rejected logins");
+                return;
+            }
+            notified.insert(message.clone());
+        }
+        self.client
+            .show_message(MessageType::WARNING, message)
+            .await;
+    }
+
+    /// Shows the reason again if the login that the user asked for is rejected too.
+    pub(crate) fn forget_rejected_logins(&self) {
+        self.notified_rejected_logins.lock().clear();
     }
 
     /// Runs `work` on the runtime, as a job of [`Activity`].

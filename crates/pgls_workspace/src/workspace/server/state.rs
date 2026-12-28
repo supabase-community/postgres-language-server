@@ -79,6 +79,10 @@ pub(super) enum Effect {
     /// Close the pools of the connection of `key`: no settings use it, or it was idle.
     #[cfg(feature = "db")]
     DropConnection { key: ConnectionKey },
+    /// Drop the pools of the connection of `key` without closing them: the server rejected their
+    /// login. A statement that still runs on them keeps them, since its cancel needs a connection.
+    #[cfg(feature = "db")]
+    ForgetPools { key: ConnectionKey },
 }
 
 /// The documents, the settings and the catalogs of a workspace. Plain data, without locks, I/O

@@ -4088,6 +4088,108 @@ impl Drop for DatabaseProxy {
     }
 }
 
+/// The editor shows once why a login was rejected, however many documents and edits find that out,
+/// and once more if the retry that the user asked for is rejected too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_login_is_shown_once() -> Result<()> {
+    let database = pgls_test_utils::rejecting_server::RejectingServer::start(
+        "28P01",
+        "password authentication failed for user \"postgres\"",
+    )?;
+    let mut fs = MemoryFileSystem::default();
+    fs.insert(
+        Server::uri("postgres-language-server.jsonc")
+            .to_file_path()
+            .unwrap()
+            .into_owned(),
+        json!({ "db": { "host": "127.0.0.1", "port": database.port, "password": "hunter2" } })
+            .to_string(),
+    );
+    let (service, client) = ServerFactory::default()
+        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    // Reads all the time, as the server waits for the client to take a message. The server isn't
+    // idle during the wait, which counts as work, so the test waits for what it sends.
+    let messages = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let published = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = tokio::spawn({
+        let (messages, published) = (Arc::clone(&messages), Arc::clone(&published));
+        async move {
+            while let Some(notification) = receiver.next().await {
+                match notification {
+                    ServerNotification::ShowMessage(message) => {
+                        messages.lock().unwrap().push(message.message);
+                    }
+                    ServerNotification::PublishDiagnostics(_) => {
+                        published.fetch_add(1, Ordering::SeqCst);
+                    }
+                    ServerNotification::Refresh(_) => {}
+                }
+            }
+        }
+    });
+    // Waits until `done`, and then a moment for messages that shouldn't come.
+    let wait_until = async |done: &dyn Fn() -> bool| {
+        tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("the server didn't send what the test waits for")?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        anyhow::Ok(())
+    };
+    let shown = || messages.lock().unwrap().clone();
+
+    server.initialize().await?;
+    server.initialized().await?;
+    server.load_configuration().await?;
+    server.open_document("select 1;").await?;
+    wait_until(&|| !shown().is_empty()).await?;
+    let before = published.load(Ordering::SeqCst);
+    server
+        .open_named_document("select 2;", Server::uri("other.sql"), "sql")
+        .await?;
+    wait_until(&|| published.load(Ordering::SeqCst) > before).await?;
+
+    let first = shown();
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(first[0].contains("password authentication failed"));
+    assert!(first[0].contains("pgls.invalidateSnapshot"));
+    assert!(!first[0].contains("hunter2"));
+    let logins = database.passwords().len();
+
+    server
+        .request::<ExecuteCommandParams, Option<Value>>(
+            "workspace/executeCommand",
+            "_invalidate",
+            ExecuteCommandParams {
+                command: "pgls.invalidateSnapshot".to_string(),
+                arguments: vec![],
+                ..Default::default()
+            },
+        )
+        .await?;
+    wait_until(&|| shown().len() >= 3).await?;
+    assert!(database.passwords().len() > logins);
+    let mut again = shown().split_off(1);
+    again.sort_unstable();
+    assert_eq!(
+        again,
+        ["Snapshot invalidated".to_string(), first[0].clone()]
+    );
+
+    server.shutdown().await?;
+    listener.abort();
+    reader.abort();
+    Ok(())
+}
+
 /// Waits for the diagnostics of the given document version, and fails on an inlay hint or semantic
 /// token refresh before them.
 async fn wait_for_diagnostics_without_refresh(
