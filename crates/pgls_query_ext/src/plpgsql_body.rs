@@ -450,12 +450,19 @@ impl PlpgsqlBody {
 
     /// Why Postgres rejects the body too, at the token that libpg_query names, see
     /// [`Self::error_range`], or else over the body. `None` if it compiles, or libpg_query
-    /// rejects it only because it compiles without a catalog.
+    /// rejects it only because it compiles without a catalog. A body that compiles but is nested
+    /// too deeply to read has the information that says so, see [`SyntaxDiagnostic::is_too_deep`].
     ///
     /// Takes O(body), for a body that Postgres rejects.
     pub fn syntax_error(&self) -> Option<SyntaxDiagnostic> {
-        let PlpgsqlCompiled::Rejected(error) = &self.compiled else {
-            return None;
+        let error = match &self.compiled {
+            PlpgsqlCompiled::Rejected(error) => error,
+            PlpgsqlCompiled::RejectedWithoutCatalog(pgls_query::Error::TooDeep) => {
+                return Some(SyntaxDiagnostic::from(pgls_query::Error::TooDeep).span(self.range));
+            }
+            PlpgsqlCompiled::Function(_) | PlpgsqlCompiled::RejectedWithoutCatalog(_) => {
+                return None;
+            }
         };
         let range = self.error_range(error).unwrap_or(self.range);
         Some(SyntaxDiagnostic::new(error.to_string(), Some(range)))
