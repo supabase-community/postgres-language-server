@@ -13,6 +13,8 @@ When you run multiple ALTER TABLE statements on the same table, Postgres must sc
 
 Combining multiple ALTER TABLE operations into a single statement with comma-separated actions allows Postgres to scan and modify the table only once, improving performance and reducing the time locks are held.
 
+An ALTER TABLE that only runs VALIDATE CONSTRAINT doesn't count: it scans the table without blocking writes, which combining it with other actions would undo.
+
 ## Examples
 
 ### Invalid

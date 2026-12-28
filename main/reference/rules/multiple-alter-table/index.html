@@ -1400,6 +1400,8 @@ table operations that can be expensive, especially on large tables.</p>
 <p>Combining multiple ALTER TABLE operations into a single statement with comma-separated actions
 allows Postgres to scan and modify the table only once, improving performance and reducing
 the time locks are held.</p>
+<p>An ALTER TABLE that only runs VALIDATE CONSTRAINT doesn't count: it scans the table without
+blocking writes, which combining it with other actions would undo.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">authors</span><span class="w"> </span><span class="k">ALTER</span><span class="w"> </span><span class="k">COLUMN</span><span class="w"> </span><span class="n">name</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">;</span>
