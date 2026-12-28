@@ -2061,6 +2061,7 @@ dependencies = [
  "tracing-bunyan-formatter",
  "tracing-subscriber",
  "tracing-tree",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
