@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io;
 use std::net::IpAddr;
 use std::str::FromStr;
 #[cfg(feature = "testing")]
@@ -26,6 +27,14 @@ use super::runtime::WorkspaceRuntime;
 /// connection, so they would fail if a slow load used up the pool. The pool opens connections
 /// only as needed.
 pub(super) const POOL_CONNECTIONS_MAX: u32 = 2 * LOAD_CONNECTIONS_MAX;
+
+/// How long the database may send nothing while the catalog loads, before a new connection asks it
+/// whether it still works on the load. If it doesn't, or doesn't answer within the same time, the
+/// load counts as a connection failure: a VPN that drops or a laptop that sleeps leaves connections
+/// that neither answer nor fail. It's the time without a row on any connection, not the time of the
+/// load, so a slow link may take as long as it needs. Healthy loads were silent for less than half
+/// a second, also with 20,000 tables and on a link of 0.8 Mbit/s with round trips of 200 ms.
+const CATALOG_SILENCE_MAX: Duration = Duration::from_secs(30);
 
 /// The longest wait for the ping that tests an idle connection before its use. A connection that a
 /// NAT timeout, a VPN drop or a sleep of the laptop cut off never answers it. Two seconds are far
@@ -177,12 +186,48 @@ impl Database {
         Ok(Some(created))
     }
 
-    /// Loads the catalog of the database of `pools` on the runtime.
-    pub(super) fn load_catalog(&self, pools: &DatabasePools) -> Result<Snapshot, WorkspaceError> {
+    /// Loads the catalog of the database of `pools`, which are those of `settings`, on the
+    /// runtime. If the database goes silent for [`CATALOG_SILENCE_MAX`], its pools are dropped: their
+    /// idle connections are as dead as those of the load, so the next request opens new ones.
+    pub(super) fn load_catalog(
+        &self,
+        settings: &DatabaseSettings,
+        pools: &DatabasePools,
+    ) -> Result<Snapshot, WorkspaceError> {
+        self.load_catalog_unless_silent(settings, pools, CATALOG_SILENCE_MAX)
+    }
+
+    fn load_catalog_unless_silent(
+        &self,
+        settings: &DatabaseSettings,
+        pools: &DatabasePools,
+        silence_max: Duration,
+    ) -> Result<Snapshot, WorkspaceError> {
         let DatabasePools { pool, address, .. } = pools.clone();
-        self.runtime
-            .run(async move { address.unless_refused(Snapshot::load(&pool)).await })
-            .and_then(|loaded| loaded.map_err(WorkspaceError::from))
+        let loaded = self.runtime.run(async move {
+            address
+                .unless_refused(Snapshot::load_unless_silent(&pool, silence_max))
+                .await
+        })?;
+        if let Err(sqlx::Error::Io(error)) = &loaded
+            && error.kind() == io::ErrorKind::TimedOut
+        {
+            tracing::warn!("Dropping the connections of a schema snapshot: {error}");
+            self.drop_pools(&ConnectionKey::from(settings), pools);
+        }
+        loaded.map_err(WorkspaceError::from)
+    }
+
+    /// Closes `pools`, and drops them unless other pools took their place for `key` meanwhile.
+    fn drop_pools(&self, key: &ConnectionKey, pools: &DatabasePools) {
+        pools.close();
+        let mut cached = self.pools.write();
+        if cached
+            .get(key)
+            .is_some_and(|cached| cached.pools.pool.is_closed())
+        {
+            cached.remove(key);
+        }
     }
 
     /// Closes and drops the pools of the connection of `key`, including the one for executed
@@ -289,7 +334,14 @@ impl Database {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Instant};
+    use std::{
+        io::{Read, Write},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Instant,
+    };
 
     use pgls_configuration::database::PartialDatabaseConfiguration;
     use sqlx::Executor;
@@ -710,5 +762,121 @@ mod tests {
             ));
             assert!(waiting.join().unwrap().is_none());
         });
+    }
+
+    /// Copies `from` to `to` on a thread until `from` is closed, without the chunks for whose
+    /// length `arrives` returns false: the connection then stays open, but silent.
+    fn forward(
+        mut from: std::net::TcpStream,
+        mut to: std::net::TcpStream,
+        arrives: impl Fn(usize) -> bool + Send + 'static,
+    ) {
+        std::thread::spawn(move || {
+            let mut buffer = [0; 8 * 1024];
+            while let Ok(read @ 1..) = from.read(&mut buffer) {
+                if arrives(read) && to.write_all(&buffer[..read]).is_err() {
+                    break;
+                }
+            }
+            let _ = to.shutdown(std::net::Shutdown::Both);
+        });
+    }
+
+    /// The settings of `test_db` through a relay on this machine. `answers` decides for each
+    /// chunk of an answer whether it arrives, from the number of the connection and the bytes of
+    /// the chunk.
+    fn relayed_settings(
+        test_db: &PgPool,
+        answers: impl Fn(usize, usize) -> bool + Send + Sync + 'static,
+    ) -> DatabaseSettings {
+        let mut settings = test_db_settings(test_db, None);
+        let mut url = url::Url::parse(settings.connection_string.as_ref().unwrap()).unwrap();
+        let server = (
+            url.host_str().unwrap().to_string(),
+            url.port().unwrap_or(5432),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        url.set_host(Some("127.0.0.1")).unwrap();
+        url.set_port(Some(listener.local_addr().unwrap().port()))
+            .unwrap();
+        settings.connection_string = Some(url.to_string());
+
+        let answers = Arc::new(answers);
+        std::thread::spawn(move || {
+            for (number, client) in listener.incoming().map_while(Result::ok).enumerate() {
+                let Ok(server) = std::net::TcpStream::connect(&server) else {
+                    return;
+                };
+                let answers = answers.clone();
+                forward(
+                    client.try_clone().unwrap(),
+                    server.try_clone().unwrap(),
+                    |_| true,
+                );
+                forward(server, client, move |read| answers(number, read));
+            }
+        });
+        settings
+    }
+
+    /// The connections go silent in the middle of a load, as when a VPN drops, while the database
+    /// accepts new ones. The load fails like a refused connection rather than never, and the next
+    /// one opens new connections rather than using those that are dead.
+    #[pgls_test_utils::db_test]
+    async fn a_load_from_a_silent_database_fails_and_the_next_one_reconnects(test_db: PgPool) {
+        const SILENT_AFTER_BYTES: usize = 200 * 1024;
+        // The bytes answered, and the connections opened until they went silent.
+        let answered = AtomicUsize::new(0);
+        let opened = Arc::new(AtomicUsize::new(0));
+        let silent = Arc::new(AtomicUsize::new(0));
+        let (seen, muted) = (opened.clone(), silent.clone());
+        let settings = relayed_settings(&test_db, move |number, read| {
+            seen.fetch_max(number + 1, Ordering::SeqCst);
+            if answered.fetch_add(read, Ordering::SeqCst) < SILENT_AFTER_BYTES {
+                muted.store(seen.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            number >= muted.load(Ordering::SeqCst)
+                || answered.load(Ordering::SeqCst) < SILENT_AFTER_BYTES
+        });
+
+        let database = Database::default();
+        let pools = database.pools(&settings).unwrap().unwrap();
+        let loaded = database.load_catalog_unless_silent(&settings, &pools, Duration::from_secs(2));
+        let Err(WorkspaceError::DatabaseConnectionError(error)) = loaded else {
+            panic!("{loaded:?}");
+        };
+        assert!(error.connection_failure);
+        assert!(
+            error.message.ends_with("the database sent nothing for 2s"),
+            "{error:?}"
+        );
+        assert!(pools.pool.is_closed());
+        assert_eq!(database.pool_count(), 0);
+
+        let before = opened.load(Ordering::SeqCst);
+        let pools = database.pools(&settings).unwrap().unwrap();
+        let snapshot = database.load_catalog(&settings, &pools).unwrap();
+        assert!(!snapshot.types.is_empty());
+        assert!(opened.load(Ordering::SeqCst) > before);
+    }
+
+    /// A load on a slow link takes longer than the database may be silent, and isn't given up.
+    #[pgls_test_utils::db_test]
+    async fn a_slow_load_is_not_given_up(test_db: PgPool) {
+        let silence_max = Duration::from_secs(3);
+        // The link is shared by the connections.
+        let link = std::sync::Mutex::new(());
+        let settings = relayed_settings(&test_db, move |_, _| {
+            let _link = link.lock();
+            std::thread::sleep(Duration::from_millis(30));
+            true
+        });
+        let database = Database::default();
+        let pools = database.pools(&settings).unwrap().unwrap();
+        let start = Instant::now();
+        let loaded = database.load_catalog_unless_silent(&settings, &pools, silence_max);
+        assert!(loaded.is_ok(), "{loaded:?}");
+        assert!(start.elapsed() > silence_max, "{:?}", start.elapsed());
+        assert!(!pools.pool.is_closed());
     }
 }
