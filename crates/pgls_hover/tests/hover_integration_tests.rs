@@ -45,8 +45,9 @@ struct KnownSizes {
 impl KnownSizes {
     async fn of(asked: AskedSizes, test_db: &PgPool) -> Self {
         let mut known = Self::default();
+        let mut conn = test_db.acquire().await.unwrap();
         for table in asked.tables.into_inner() {
-            if let Some(bytes) = pgls_catalog::sizes::table_bytes(test_db, &table)
+            if let Some(bytes) = pgls_catalog::sizes::table_bytes(&mut conn, &table)
                 .await
                 .unwrap()
             {
@@ -54,7 +55,7 @@ impl KnownSizes {
             }
         }
         for schema in asked.schemas.into_inner() {
-            if let Some(size) = pgls_catalog::sizes::schema_size(test_db, &schema)
+            if let Some(size) = pgls_catalog::sizes::schema_size(&mut conn, &schema)
                 .await
                 .unwrap()
             {
@@ -1254,6 +1255,66 @@ async fn test_update_hover_value_qualifier(test_db: PgPool) {
     .await;
 }
 
+/// A whole item of ORDER BY, GROUP BY and PARTITION BY is the column that it resolves to. It can
+/// also be an output column of the query, which isn't a column of any table, whatever its name.
+#[pgls_test_utils::db_test]
+async fn hover_on_sort_and_group_keys(test_db: PgPool) {
+    let setup = r#"
+        create table orders (id int primary key, größe int, placed_at timestamptz);
+        create table customers (id int primary key, name text);
+        create view shipped as select 1 as total;
+    "#;
+    test_db.execute(setup).await.unwrap();
+    let cursor = QueryWithCursorPosition::cursor_marker();
+
+    for (name, query) in [
+        ("order_by", "select id from orders order by pla{}ced_at"),
+        (
+            "order_by_selected",
+            "select placed_at from orders order by pla{}ced_at",
+        ),
+        (
+            "group_by_selected",
+            "select placed_at from orders group by pla{}ced_at",
+        ),
+        (
+            "order_by_qualified",
+            "select o.id from orders o join customers c on true order by c.name, o.pla{}ced_at desc",
+        ),
+        (
+            "order_by_multibyte",
+            "select '😀' from orders order by grö{}ße",
+        ),
+        (
+            "group_by",
+            "select count(*) from orders o group by o.id, o.pla{}ced_at",
+        ),
+        (
+            "partition_by",
+            "select row_number() over (partition by pla{}ced_at) from orders",
+        ),
+        (
+            "window_order_by",
+            "select row_number() over (order by pla{}ced_at) from orders",
+        ),
+        (
+            "order_by_cte_column",
+            "with r as (select id as x from orders) select * from r order by {}x",
+        ),
+        (
+            "order_by_output_name",
+            "select id as total from orders order by to{}tal",
+        ),
+        (
+            "order_by_qualifier",
+            "select id from orders order by ord{}ers.id",
+        ),
+    ] {
+        let query = query.replace("{}", &cursor.to_string());
+        test_hover_at_cursor(&format!("sort_key_{name}"), query, None, &test_db).await;
+    }
+}
+
 #[pgls_test_utils::db_test]
 async fn test_column_hover_cte_column_list(test_db: PgPool) {
     let setup = r#"
@@ -1266,4 +1327,119 @@ async fn test_column_hover_cte_column_list(test_db: PgPool) {
     );
 
     test_hover_at_cursor("column_cte_column_list", query, Some(setup), &test_db).await;
+}
+
+/// What hovering over the cursor in `query` shows, by name only, with the explicit `search_path`.
+fn hover_by_name(snapshot: &Snapshot, query: &str, search_path: &[&str]) -> Vec<String> {
+    let (position, sql) = QueryWithCursorPosition::from(query).get_text_and_position();
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
+        .unwrap();
+    let tree = parser.parse(&sql, None).unwrap();
+    let search_path: Vec<String> = search_path.iter().map(|s| (*s).to_owned()).collect();
+    on_hover(OnHoverParams {
+        position: TextSize::new(position as u32),
+        snapshot,
+        stmt_sql: &sql,
+        ts_tree: &tree,
+        references: &[],
+        function: None,
+        catalog: None,
+        search_path: &search_path,
+        sizes: &AskedSizes::default(),
+    })
+    .unwrap_or_default()
+}
+
+/// The schemas of `blocks` in their order, from headlines like `` **`tenant_1.orders` ``, each
+/// once if it repeats.
+fn schemas_of(blocks: &[String]) -> Vec<&str> {
+    let mut schemas: Vec<&str> = blocks
+        .iter()
+        .filter_map(|block| block.strip_prefix("**`")?.split('.').next())
+        .collect();
+    schemas.dedup();
+    schemas
+}
+
+/// The search path always has `pg_catalog`, so its columns come before those of
+/// `information_schema`.
+#[pgls_test_utils::db_test]
+async fn shows_columns_of_the_catalog_first(test_db: PgPool) {
+    let snapshot = Snapshot::load(&test_db).await.unwrap();
+    let marker = QueryWithCursorPosition::cursor_marker();
+    let blocks = hover_by_name(&snapshot, &format!("select rel{marker}name"), &[]);
+    assert!(
+        blocks[0].starts_with("**`pg_catalog.pg_class.relname`"),
+        "{blocks:?}"
+    );
+}
+
+/// A table, column or function that every tenant's schema has shows the most relevant matches and
+/// the number of the others.
+#[pgls_test_utils::db_test]
+async fn limits_the_matches_of_an_ambiguous_name(test_db: PgPool) {
+    let marker = QueryWithCursorPosition::cursor_marker();
+    let add_tenant = |schema: String| {
+        format!(
+            "create schema if not exists {schema};
+            create table {schema}.orders (id int, note text);
+            create function {schema}.tally(a int) returns int language sql as 'select 1';
+            create function {schema}.tally(a text) returns int language sql as 'select 1';"
+        )
+    };
+    let queries = [
+        format!("select * from or{marker}ders"),
+        format!("select no{marker}te from orders"),
+        format!("select ta{marker}lly(1)"),
+    ];
+
+    let tenants = (0..10).map(|n| add_tenant(format!("tenant_{n}")));
+    test_db
+        .execute(sqlx::AssertSqlSafe(tenants.collect::<String>()))
+        .await
+        .unwrap();
+    let snapshot = Snapshot::load(&test_db).await.unwrap();
+    for query in &queries {
+        let blocks = hover_by_name(&snapshot, query, &["tenant_7"]);
+        assert_eq!(schemas_of(&blocks).len(), 10, "{query}");
+        assert!(!blocks.iter().any(|block| block.starts_with("...")));
+        // Up to the limit, the search path doesn't change the order.
+        assert_eq!(blocks, hover_by_name(&snapshot, query, &[]), "{query}");
+    }
+
+    let tenants = (10..20).map(|n| add_tenant(format!("tenant_{n}")));
+    test_db
+        .execute(sqlx::AssertSqlSafe(tenants.collect::<String>()))
+        .await
+        .unwrap();
+    let snapshot = Snapshot::load(&test_db).await.unwrap();
+    for (query, hidden) in queries.iter().zip([10, 10, 20]) {
+        let blocks = hover_by_name(&snapshot, query, &["tenant_7", "tenant_1[89]"]);
+        let mut schemas = schemas_of(&blocks);
+        // The schemas that a pattern matches are in the order of the snapshot.
+        schemas[1..3].sort_unstable();
+        assert_eq!(
+            schemas,
+            [
+                "tenant_7",
+                "tenant_18",
+                "tenant_19",
+                "tenant_0",
+                "tenant_1",
+                "tenant_10",
+                "tenant_11",
+                "tenant_12",
+                "tenant_13",
+                "tenant_14",
+            ],
+            "{query}"
+        );
+        assert_eq!(
+            blocks.last().map(String::as_str),
+            Some(format!("... +{hidden} more with this name").as_str()),
+            "{query}"
+        );
+    }
 }

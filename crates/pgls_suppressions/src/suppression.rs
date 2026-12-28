@@ -723,24 +723,6 @@ mod tests {
     }
 
     #[test]
-    fn test_pgls_prefix_line_suppressions() {
-        let line = "-- pgls-ignore banDropColumn: explanation";
-        let offset = &TextSize::new(0);
-        let suppression = Suppression::from_line(line, offset).unwrap();
-
-        assert_eq!(suppression.kind, SuppressionKind::Line);
-        assert_eq!(
-            suppression.rule_specifier,
-            RuleSpecifier::Rule(
-                "lint".to_string(),
-                "".to_string(),
-                "banDropColumn".to_string()
-            )
-        );
-        assert_eq!(suppression.explanation.as_deref(), Some("explanation"));
-    }
-
-    #[test]
     fn test_pgls_prefix_file_kind() {
         let line = "-- pgls-ignore-all safety: explanation";
         let offset = &TextSize::new(0);

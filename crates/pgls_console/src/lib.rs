@@ -49,8 +49,8 @@ pub trait Console: Send + Sync + RefUnwindSafe {
         None
     }
 
-    /// Prints `bytes` that [render_line] rendered with the colors of [Console::byte_colors] as
-    /// they are.
+    /// Prints `bytes` as they are: what [render_line] rendered with the colors of
+    /// [Console::byte_colors], or code that must not change.
     fn write_bytes(&mut self, level: LogLevel, bytes: &[u8]);
 }
 
@@ -288,8 +288,7 @@ impl Console for BufferConsole {
         });
     }
     fn write_bytes(&mut self, level: LogLevel, bytes: &[u8]) {
-        // Only reached if `byte_colors` returns `Some`, which it doesn't: the bytes are kept as
-        // text so that a test still sees them.
+        // Kept as text so that a test still sees them.
         self.out_buffer.push(Message {
             level,
             content: MarkupBuf(vec![markup::MarkupNodeBuf {

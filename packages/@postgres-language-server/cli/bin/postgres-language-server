@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 const { platform, arch, env } = process;
 const { execSync } = require("child_process");
+const { constants } = require("os");
 
 const PLATFORMS = {
   win32: {
@@ -66,7 +67,9 @@ if (binPath) {
     throw result.error;
   }
 
-  process.exitCode = result.status;
+  // A binary killed by a signal, e.g. for lack of memory, has no status. Exit like a shell does
+  // then, since Node takes a missing exit code for success.
+  process.exitCode = result.status ?? 128 + (constants.signals[result.signal] ?? 0);
 } else {
   console.error(
     "The Postgres Language Server CLI package doesn't ship with prebuilt binaries for your platform yet. Please file an issue in the main repository."

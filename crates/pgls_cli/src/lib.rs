@@ -35,7 +35,7 @@ mod panic;
 mod reporter;
 mod service;
 
-pub(crate) use pgls_workspace::WORKER_STACK_SIZE_BYTES;
+pub use pgls_workspace::WORKER_STACK_SIZE_BYTES;
 
 /// A multi-threaded tokio runtime whose threads have a stack of [`WORKER_STACK_SIZE_BYTES`]. It
 /// runs the language server's handlers and their `spawn_blocking` threads.

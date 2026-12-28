@@ -1,0 +1,20 @@
+---
+source: crates/pgls_hover/tests/hover_integration_tests.rs
+expression: snapshot
+---
+# Input
+```sql
+select id from orders order by placed_at
+                                  ↑ hovered here
+```
+
+# Hover Results
+**`public.orders.placed_at`**  
+```plain  
+timestamptz - nullable
+  
+```  
+---    
+```plain  
+  
+```
