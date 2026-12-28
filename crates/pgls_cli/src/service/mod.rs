@@ -10,6 +10,7 @@ use std::{
     io,
     ops::Deref,
     panic::RefUnwindSafe,
+    path::PathBuf,
     process::ExitStatus,
     str::{FromStr, from_utf8},
     sync::Arc,
@@ -38,15 +39,19 @@ use tokio::{
     time::sleep,
 };
 
+mod launch;
+mod secret;
+pub(crate) use self::launch::{DaemonKey, Launch};
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use self::windows::{ensure_daemon, open_socket, print_socket, run_daemon};
+pub(crate) use self::windows::{daemon_keys, ensure_daemon, open_socket, print_socket, run_daemon};
 
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub(crate) use self::unix::{ensure_daemon, open_socket, print_socket, run_daemon};
+pub(crate) use self::unix::{daemon_keys, ensure_daemon, open_socket, print_socket, run_daemon};
 
 /// How long to wait for a daemon that was just started to accept connections. It usually takes
 /// 20 ms, but seconds on a machine that is short of CPU or reads the binary from a cold disk. Giving
@@ -84,10 +89,45 @@ fn daemon_not_ready(error: &io::Error) -> io::Error {
     )
 }
 
-/// Tries to open a connection to a running daemon instance, returning a
-/// [WorkspaceTransport] instance if the socket is currently active
-pub fn open_transport(runtime: Runtime) -> io::Result<Option<impl WorkspaceTransport>> {
-    match runtime.block_on(open_socket()) {
+/// How many daemons, running or ended, are looked at: far more than a user has projects open, and
+/// few enough to connect to each.
+const DAEMONS_MAX: usize = 1_000;
+
+/// The name of the socket or pipe of the daemon of this version that has `key`.
+fn socket_file_name(key: &DaemonKey) -> String {
+    format!("{}-{key}", socket_file_prefix(pgls_env::VERSION))
+}
+
+/// What the names of the daemons of `version` have in common. Short, because the length of the path
+/// of a socket is limited.
+fn socket_file_prefix(version: &str) -> String {
+    format!("pgls-{version}")
+}
+
+/// Tries to open a connection to the running daemon of the context of this process and
+/// `config_path`, returning a [WorkspaceTransport] instance if there is one
+pub fn open_transport(
+    runtime: Runtime,
+    config_path: Option<PathBuf>,
+) -> io::Result<Option<impl WorkspaceTransport + use<>>> {
+    open_transport_of(runtime, Launch::shared(config_path)?.key())
+}
+
+/// Whether a daemon of the user runs, in any context.
+pub fn is_any_daemon_running(runtime: &Runtime) -> io::Result<bool> {
+    let keys = daemon_keys()?;
+    Ok(keys
+        .iter()
+        .any(|key| matches!(runtime.block_on(open_socket(key)), Ok(Some(_)))))
+}
+
+/// Tries to open a connection to the running daemon of `key`, returning a [WorkspaceTransport]
+/// instance if the socket is currently active
+pub(crate) fn open_transport_of(
+    runtime: Runtime,
+    key: &DaemonKey,
+) -> io::Result<Option<impl WorkspaceTransport + use<>>> {
+    match runtime.block_on(open_socket(key)) {
         Ok(Some((read, write))) => Ok(Some(SocketTransport::open_with_timeout(
             runtime,
             read,

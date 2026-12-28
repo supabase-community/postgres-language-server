@@ -1,18 +1,21 @@
 use std::{
     convert::Infallible,
-    env,
+    fs,
     io::{self, ErrorKind},
     mem::swap,
     os::windows::{io::AsRawHandle, process::CommandExt},
-    path::PathBuf,
     pin::Pin,
-    process::{Child, Command, Stdio},
+    process::Child,
     sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
 
-use super::{DAEMON_START_DURATION_MAX, daemon_exited, daemon_not_ready, poll_interval};
+use super::launch::{DaemonKey, Launch};
+use super::{
+    DAEMON_START_DURATION_MAX, DAEMONS_MAX, daemon_exited, daemon_not_ready, poll_interval,
+    socket_file_name, socket_file_prefix,
+};
 use crate::commands::LogOptions;
 use pgls_lsp::{ServerConnection, ServerFactory};
 use tokio::{
@@ -23,10 +26,35 @@ use tokio::{
 use tracing::{Instrument, debug, warn};
 use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
 
-/// Returns the name of the global named pipe used to communicate with the
-/// server daemon
-fn get_pipe_name() -> String {
-    format!(r"\\.\pipe\pgls-service-{}", pgls_env::VERSION)
+/// The folder of all named pipes of the machine
+const PIPES: &str = r"\\.\pipe\";
+
+/// Returns the name of the named pipe used to communicate with the server
+/// daemon of `key`
+fn get_pipe_name(key: &DaemonKey) -> String {
+    format!("{PIPES}{}", socket_file_name(key))
+}
+
+/// The keys of the pipes of this version, also those of other users
+pub(crate) fn daemon_keys() -> io::Result<Vec<DaemonKey>> {
+    let mut keys = Vec::new();
+    for entry in fs::read_dir(PIPES)? {
+        let name = entry?.file_name();
+        let key = name.to_str().and_then(|name| {
+            let (prefix, key) = name.rsplit_once('-')?;
+            (prefix == socket_file_prefix(pgls_env::VERSION)).then(|| key.parse().ok())?
+        });
+        let Some(key) = key else { continue };
+        if keys.len() == DAEMONS_MAX {
+            warn!("More than {DAEMONS_MAX} pipes of daemons");
+            break;
+        }
+        // Each instance of a pipe can be an entry.
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    Ok(keys)
 }
 
 /// Error code from the Win32 API
@@ -36,7 +64,7 @@ const ERROR_PIPE_BUSY: i32 = 231;
 /// as a client took the last one, so it is only busy for longer if the daemon is stuck.
 const PIPE_BUSY_DURATION_MAX: Duration = Duration::from_secs(30);
 
-/// Try to connect to the global pipe and wait for the connection to become ready
+/// Try to connect to the pipe and wait for the connection to become ready
 async fn try_connect(pipe_name: &str) -> io::Result<NamedPipeClient> {
     let start = time::Instant::now();
     loop {
@@ -83,30 +111,11 @@ fn keep_standard_handles() {
 
 /// Spawn the daemon server process in the background
 fn spawn_daemon(
+    launch: &Launch,
     stop_on_disconnect: bool,
-    config_path: Option<PathBuf>,
     log_options: Option<&LogOptions>,
 ) -> io::Result<Child> {
-    let binary = env::current_exe()?;
-
-    let mut cmd = Command::new(binary);
-    cmd.arg("__run_server");
-
-    if stop_on_disconnect {
-        cmd.arg("--stop-on-disconnect");
-    }
-
-    if let Some(config_path) = config_path {
-        cmd.arg(format!("--config-path={}", config_path.display()));
-    }
-    if let Some(log_options) = log_options {
-        cmd.args(log_options.args());
-    }
-    // The daemon outlives the command that starts it, so it doesn't hold the command's input and
-    // output: a reader of the output would wait for the daemon to stop. It logs to files.
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let mut cmd = launch.command(stop_on_disconnect, log_options)?;
     cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
     keep_standard_handles();
 
@@ -115,8 +124,10 @@ fn spawn_daemon(
 
 /// Open a connection to the daemon server process, returning [None] if the
 /// server is not running
-pub(crate) async fn open_socket() -> io::Result<Option<(ClientReadHalf, ClientWriteHalf)>> {
-    match try_connect(&get_pipe_name()).await {
+pub(crate) async fn open_socket(
+    key: &DaemonKey,
+) -> io::Result<Option<(ClientReadHalf, ClientWriteHalf)>> {
+    match try_connect(&get_pipe_name(key)).await {
         Ok(socket) => {
             let inner = Arc::new(socket);
             Ok(Some((
@@ -227,43 +238,44 @@ async fn wait_for_daemon(daemon: &mut Child, pipe_name: &str) -> io::Result<()> 
 /// Returns false if the daemon process was already running or true if it had
 /// to be started
 pub(crate) async fn ensure_daemon(
+    launch: &Launch,
     stop_on_disconnect: bool,
-    config_path: Option<PathBuf>,
     log_options: Option<&LogOptions>,
 ) -> io::Result<bool> {
-    if open_socket().await?.is_some() {
+    if open_socket(launch.key()).await?.is_some() {
         return Ok(false);
     }
 
-    let mut daemon = spawn_daemon(stop_on_disconnect, config_path, log_options)?;
-    wait_for_daemon(&mut daemon, &get_pipe_name()).await?;
+    let mut daemon = spawn_daemon(launch, stop_on_disconnect, log_options)?;
+    wait_for_daemon(&mut daemon, &get_pipe_name(launch.key())).await?;
     Ok(true)
 }
 
 /// Ensure the server daemon is running and ready to receive connections and
-/// print the global pipe name in the standard output
-pub(crate) async fn print_socket() -> io::Result<()> {
-    ensure_daemon(true, None, None).await?;
-    println!("{}", get_pipe_name());
+/// print the name of its pipe in the standard output
+pub(crate) async fn print_socket(launch: &Launch) -> io::Result<()> {
+    ensure_daemon(launch, true, None).await?;
+    println!("{}", get_pipe_name(launch.key()));
     Ok(())
 }
 
-/// Start listening on the global pipe and accepting connections with the
+/// Start listening on the pipe of `launch` and accepting connections with the
 /// provided [ServerFactory]
-pub(crate) async fn run_daemon(
-    factory: ServerFactory,
-    config_path: Option<PathBuf>,
-) -> io::Result<Infallible> {
+pub(crate) async fn run_daemon(launch: &Launch, factory: ServerFactory) -> io::Result<Infallible> {
+    let pipe_name = get_pipe_name(launch.key());
     let mut prev_server = ServerOptions::new()
         .first_pipe_instance(true)
-        .create(get_pipe_name())?;
+        .create(&pipe_name)?;
 
     loop {
         prev_server.connect().await?;
-        let mut next_server = ServerOptions::new().create(get_pipe_name())?;
+        let mut next_server = ServerOptions::new().create(&pipe_name)?;
         swap(&mut prev_server, &mut next_server);
 
-        let connection = factory.create(config_path.clone());
+        // Closes the connection of a client that comes too late: it connects again, to a new daemon.
+        let Some(connection) = factory.try_create(launch.config_path()) else {
+            continue;
+        };
         let span = tracing::trace_span!("run_server");
         tokio::spawn(run_server(connection, next_server).instrument(span.or_current()));
     }
@@ -344,6 +356,7 @@ impl AsyncWrite for ServerWriteHalf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Command, Stdio};
 
     /// A process that runs until the test ends, in place of a daemon.
     struct RunningProcess(Child);

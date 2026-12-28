@@ -1,7 +1,7 @@
 //! The daemon that `__print_socket`, `start` and `lsp-proxy` start.
 //!
-//! On Unix, its socket is in the cache folder of the test, so it is the test's own. On Windows, all
-//! daemons of a version share one pipe, so the tests take turns.
+//! Its socket is that of the folder of the test. On Windows, where all pipes are in one place, `stop`
+//! ends the daemons of every test, so the tests take turns.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -231,7 +231,7 @@ impl Sandbox {
             let _ = std::io::copy(&mut stdout, &mut std::io::sink());
         });
         Editor {
-            _process: process,
+            process,
             _stdin: stdin,
             reply,
         }
@@ -314,7 +314,7 @@ impl Drop for Sandbox {
 }
 
 struct Editor {
-    _process: Process,
+    process: Process,
     _stdin: std::process::ChildStdin,
     reply: Receiver<Option<Duration>>,
 }
@@ -329,16 +329,17 @@ impl Editor {
     }
 }
 
-/// Creates the folder of the socket, and returns the path of the socket.
+/// The socket of a daemon that was started and killed. The file stays when its listener is gone.
 #[cfg(unix)]
-fn socket(sandbox: &Sandbox) -> PathBuf {
-    let folder = sandbox.cache.path().join(if cfg!(target_os = "macos") {
-        "Library/Caches/dev.supabase-community.pgls"
-    } else {
-        "pgls"
-    });
-    fs::create_dir_all(&folder).unwrap();
-    folder.join(format!("pgls-socket-{}", pgls_env::VERSION))
+fn socket_of_a_killed_daemon(sandbox: &Sandbox) -> PathBuf {
+    let output_path = sandbox.cache.path().join("output");
+    let mut command = sandbox.command("__print_socket");
+    command.stdout(fs::File::create(&output_path).unwrap());
+    assert!(sandbox.spawn(&mut command).0.wait().unwrap().success());
+    sandbox.kill_daemons();
+    let socket = PathBuf::from(fs::read_to_string(output_path).unwrap().trim_end());
+    assert!(socket.exists());
+    socket
 }
 
 #[test]
@@ -387,6 +388,54 @@ fn measures_the_start() {
         "from starting `lsp-proxy` without a daemon to the reply to `initialize`: median {:?} of {durations:?}",
         durations[durations.len() / 2]
     );
+}
+
+/// How many times the reload test replaces the editor. More with `PGLS_RELOAD_ROUNDS`.
+fn reload_rounds() -> u64 {
+    std::env::var("PGLS_RELOAD_ROUNDS").map_or(20, |rounds| rounds.parse().unwrap())
+}
+
+/// A new editor starts shortly before the old one ends. The daemon may stop just then, as its last
+/// client leaves.
+#[test]
+fn an_editor_can_be_replaced_quickly() {
+    let sandbox = Sandbox::new();
+    let mut editor = sandbox.open_editor();
+    editor.wait_for_reply();
+    for round in 0..reload_rounds() {
+        let gap = Duration::from_millis([0, 1, 2, 4, 8, 15, 30, 50][(round % 8) as usize]);
+        let next = sandbox.open_editor();
+        thread::sleep(gap);
+        drop(editor);
+        let reply = next.reply.recv_timeout(WAIT_DURATION_MAX);
+        assert!(
+            matches!(reply, Ok(Some(_))),
+            "round {round}, {gap:?}: {reply:?}"
+        );
+        // The daemon that answered goes on: it doesn't end with the old editor.
+        thread::sleep(Duration::from_millis(20));
+        editor = next;
+        assert!(
+            editor.process.0.try_wait().unwrap().is_none(),
+            "round {round}, {gap:?}: the server ended after its answer"
+        );
+    }
+}
+
+/// So that the editor can start the server again.
+#[test]
+fn an_editor_ends_with_its_daemon() {
+    let sandbox = Sandbox::new();
+    let mut editor = sandbox.open_editor();
+    editor.wait_for_reply();
+
+    assert!(sandbox.run("stop"));
+
+    let start = Instant::now();
+    while editor.process.0.try_wait().unwrap().is_none() {
+        assert!(start.elapsed() < WAIT_DURATION_MAX, "it still runs");
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -462,11 +511,9 @@ fn start_fails_when_the_daemon_cannot_listen() {
     // A link into a missing folder: connecting finds no socket, so a daemon is started, which can't
     // create its socket there, and exits. A folder in place of the socket doesn't do on macOS, where
     // connecting to it fails with `ENOTSOCK` before a daemon is started.
-    std::os::unix::fs::symlink(
-        sandbox.cache.path().join("missing/socket"),
-        socket(&sandbox),
-    )
-    .unwrap();
+    let socket = socket_of_a_killed_daemon(&sandbox);
+    fs::remove_file(&socket).unwrap();
+    std::os::unix::fs::symlink(sandbox.cache.path().join("missing/socket"), socket).unwrap();
 
     assert_start_fails(&sandbox, &mut sandbox.command("start"));
 
@@ -478,14 +525,11 @@ fn start_fails_when_the_daemon_cannot_listen() {
 #[test]
 fn start_replaces_the_socket_of_a_crashed_daemon() {
     let sandbox = Sandbox::new();
-    let socket = socket(&sandbox);
-    // The file stays when its listener is gone.
-    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
-    assert!(socket.exists());
+    socket_of_a_killed_daemon(&sandbox);
 
     assert!(sandbox.run("start"));
 
-    let pids = sandbox.daemon_pids();
+    let pids = sandbox.running_daemons();
     assert_eq!(pids.len(), 1, "daemons {pids:?}");
 }
 
