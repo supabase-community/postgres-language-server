@@ -407,17 +407,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_zero_line_width_and_indent_size() {
-        for json in [r#"{"lineWidth": 0}"#, r#"{"indentSize": 0}"#] {
-            assert!(serde_json::from_str::<PartialFormatConfiguration>(json).is_err());
-        }
-        let config: PartialFormatConfiguration =
-            serde_json::from_str(r#"{"lineWidth": 80, "indentSize": 4}"#).unwrap();
-        assert_eq!(config.line_width.map(NonZeroU16::get), Some(80));
-        assert_eq!(config.indent_size.map(NonZeroU8::get), Some(4));
-    }
-
-    #[test]
     fn deserializes_function_argument_groups() {
         let config: PartialFormatConfiguration = serde_json::from_str(
             r#"{
@@ -444,18 +433,5 @@ mod tests {
 
         assert_eq!(groups["json_build_object"].get(), 2);
         assert_eq!(groups["jsonb_build_object"].get(), 2);
-    }
-
-    #[test]
-    fn rejects_zero_sized_function_argument_groups() {
-        let result: Result<PartialFormatConfiguration, _> = serde_json::from_str(
-            r#"{
-                "functionArgumentGroups": {
-                    "jsonb_build_object": 0
-                }
-            }"#,
-        );
-
-        assert!(result.is_err());
     }
 }

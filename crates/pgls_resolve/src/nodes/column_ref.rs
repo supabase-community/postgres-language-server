@@ -1,5 +1,4 @@
-use pgls_query::NameParts;
-use pgls_query::protobuf::ColumnRef;
+use pgls_query::{NameParts, Node, NodeEnum, protobuf::ColumnRef};
 
 use super::Resolver;
 use crate::{
@@ -322,6 +321,49 @@ fn column_reference(
         source,
         column,
     })
+}
+
+/// Records the reference of `item`, a bare name in ORDER BY or DISTINCT ON, if it is the name of
+/// an output column that is a column of FROM under its own name: `id` in
+/// `select u.id from users u order by id`. The lookup finds such a name among the output columns,
+/// which are of no relation. If several entries of `targets`, the select list, have the name,
+/// nothing is recorded.
+pub(super) fn record_selected_column(r: &mut Resolver, item: &ColumnRef, targets: &[Node]) {
+    if !r.collects_references() {
+        return;
+    }
+    let [field] = item.fields.as_slice() else {
+        return;
+    };
+    let Some(name) = field.string_value() else {
+        return;
+    };
+    let mut selected = targets.iter().filter_map(|target| {
+        let Some(NodeEnum::ResTarget(target)) = target.node.as_ref() else {
+            return None;
+        };
+        let column = match target.val.as_deref()?.node.as_ref()? {
+            NodeEnum::ColumnRef(column) => Some(column),
+            _ => None,
+        };
+        let own_name = column.and_then(|column| column.fields.last()?.string_value());
+        match target.name.as_str() {
+            "" => (own_name == Some(name)).then_some(column),
+            alias => (alias == name).then_some(column.filter(|_| own_name == Some(name))),
+        }
+    });
+    let (Some(Some(column)), None) = (selected.next(), selected.next()) else {
+        return;
+    };
+    let source = match column.fields.as_slice() {
+        [_] => find_column_item(r.levels(), name),
+        [qualifier, _] => qualifier
+            .string_value()
+            .and_then(|qualifier| find_item(r.levels(), qualifier)),
+        _ => None,
+    };
+    let reference = column_reference(r, source, name, item.location);
+    record(r, reference);
 }
 
 impl Resolver<'_> {

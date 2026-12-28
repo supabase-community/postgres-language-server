@@ -1,12 +1,14 @@
 use std::collections::HashMap;
+use std::io;
+use std::net::IpAddr;
 use std::str::FromStr;
 #[cfg(feature = "testing")]
 use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::RwLock;
-use pgls_catalog::Snapshot;
-use sqlx::{PgPool, Postgres, pool::PoolOptions, postgres::PgConnectOptions};
+use pgls_catalog::{LOAD_CONNECTIONS_MAX, Snapshot};
+use sqlx::{Connection, PgPool, Postgres, pool::PoolOptions, postgres::PgConnectOptions};
 
 use crate::{
     WorkspaceError,
@@ -16,7 +18,35 @@ use crate::{
 use super::catalogs::POOL_IDLE_TIMEOUT;
 use super::connection_key::ConnectionKey;
 use super::pgpass::{PassfileTarget, password_from_passfile};
+use super::refusal::DatabaseAddress;
 use super::runtime::WorkspaceRuntime;
+
+/// The most connections of the pool for the language server's own queries: those of a snapshot
+/// load, and as many again for what runs meanwhile, i.e. the sizes that hovers look up, database
+/// lints and cancels of executed statements. The acquire timeout also bounds the wait for a free
+/// connection, so they would fail if a slow load used up the pool. The pool opens connections
+/// only as needed.
+pub(super) const POOL_CONNECTIONS_MAX: u32 = 2 * LOAD_CONNECTIONS_MAX;
+
+/// How long the database may send nothing while the catalog loads, before a new connection asks it
+/// whether it still works on the load. If it doesn't, or doesn't answer within the same time, the
+/// load counts as a connection failure: a VPN that drops or a laptop that sleeps leaves connections
+/// that neither answer nor fail. It's the time without a row on any connection, not the time of the
+/// load, so a slow link may take as long as it needs. Healthy loads were silent for less than half
+/// a second, also with 20,000 tables and on a link of 0.8 Mbit/s with round trips of 200 ms.
+const CATALOG_SILENCE_MAX: Duration = Duration::from_secs(30);
+
+/// The longest wait for the ping that tests an idle connection before its use. A connection that a
+/// NAT timeout, a VPN drop or a sleep of the laptop cut off never answers it. Two seconds are far
+/// more than a round trip takes, also over a slow link, and leave most of the default connection
+/// timeout of ten to open a new connection.
+const IDLE_PING_TIMEOUT_MAX: Duration = Duration::from_secs(2);
+
+/// How long the ping of an idle connection may take if acquiring one may take `acquire_timeout`: at
+/// most half of it, so that a short one leaves time to open a new connection as well.
+fn idle_ping_timeout(acquire_timeout: Duration) -> Duration {
+    IDLE_PING_TIMEOUT_MAX.min(acquire_timeout / 2)
+}
 
 /// The connection pools of one database.
 #[derive(Clone)]
@@ -29,6 +59,10 @@ pub(crate) struct DatabasePools {
     /// prepared statements, and each user of a connection resets its session with `discard all`
     /// before returning it.
     pub(crate) statement_pool: PgPool,
+    /// Where both pools connect to. What may open a connection of a pool runs in
+    /// [`DatabaseAddress::unless_refused`], so that it doesn't wait for a database that isn't
+    /// running.
+    pub(crate) address: DatabaseAddress,
 }
 
 impl DatabasePools {
@@ -106,21 +140,40 @@ impl Database {
         }
 
         let timeout = settings.conn_timeout_secs;
+        let ping_timeout = idle_ping_timeout(timeout);
         let pool_options = || {
             PoolOptions::<Postgres>::new()
                 .acquire_timeout(timeout)
                 .acquire_slow_threshold(Duration::from_secs(2))
                 .idle_timeout(POOL_IDLE_TIMEOUT)
+                // sqlx's own ping has no limit, so on a silent connection it uses up the acquire
+                // timeout.
+                .test_before_acquire(false)
+                .before_acquire(move |connection, _| {
+                    Box::pin(async move {
+                        // On an error, sqlx drops the connection and opens a new one. On
+                        // `Ok(false)`, it would first send a goodbye on the silent connection.
+                        tokio::time::timeout(ping_timeout, connection.ping())
+                            .await
+                            .map_err(|_| sqlx::Error::Io(std::io::ErrorKind::TimedOut.into()))??;
+                        Ok(true)
+                    })
+                })
         };
         let _runtime = self.runtime.enter()?;
         let created = DatabasePools {
-            // The acquire timeout also bounds the wait for a free connection, so the snapshot load
-            // gets a connection for each of its queries.
+            address: DatabaseAddress::new(&options, Self::hostaddr(settings)),
             pool: pool_options()
-                .max_connections(Snapshot::QUERIES)
-                .connect_lazy_with(options.clone()),
+                .max_connections(POOL_CONNECTIONS_MAX)
+                // PgBouncer refuses a login with this parameter by default.
+                .connect_lazy_with(options.clone().extra_float_digits(None)),
             // Without cached prepared statements, `discard all` can reset the whole session after
             // a statement.
+            //
+            // sqlx's `extra_float_digits` stays on purpose, so that a PgBouncer with default
+            // settings refuses the login. In transaction mode, the timeout, the statement and the
+            // reset can each run on another server connection, so the timeout and the cancels
+            // would hit the queries of other clients.
             statement_pool: pool_options().connect_lazy_with(options.statement_cache_capacity(0)),
         };
         pools.insert(
@@ -133,12 +186,48 @@ impl Database {
         Ok(Some(created))
     }
 
-    /// Loads the catalog of the database of `pools` on the runtime.
-    pub(super) fn load_catalog(&self, pools: &DatabasePools) -> Result<Snapshot, WorkspaceError> {
-        let pool = pools.pool.clone();
-        self.runtime
-            .run(async move { Snapshot::load(&pool).await })
-            .and_then(|loaded| loaded.map_err(WorkspaceError::from))
+    /// Loads the catalog of the database of `pools`, which are those of `settings`, on the
+    /// runtime. If the database goes silent for [`CATALOG_SILENCE_MAX`], its pools are dropped: their
+    /// idle connections are as dead as those of the load, so the next request opens new ones.
+    pub(super) fn load_catalog(
+        &self,
+        settings: &DatabaseSettings,
+        pools: &DatabasePools,
+    ) -> Result<Snapshot, WorkspaceError> {
+        self.load_catalog_unless_silent(settings, pools, CATALOG_SILENCE_MAX)
+    }
+
+    fn load_catalog_unless_silent(
+        &self,
+        settings: &DatabaseSettings,
+        pools: &DatabasePools,
+        silence_max: Duration,
+    ) -> Result<Snapshot, WorkspaceError> {
+        let DatabasePools { pool, address, .. } = pools.clone();
+        let loaded = self.runtime.run(async move {
+            address
+                .unless_refused(Snapshot::load_unless_silent(&pool, silence_max))
+                .await
+        })?;
+        if let Err(sqlx::Error::Io(error)) = &loaded
+            && error.kind() == io::ErrorKind::TimedOut
+        {
+            tracing::warn!("Dropping the connections of a schema snapshot: {error}");
+            self.drop_pools(&ConnectionKey::from(settings), pools);
+        }
+        loaded.map_err(WorkspaceError::from)
+    }
+
+    /// Closes `pools`, and drops them unless other pools took their place for `key` meanwhile.
+    fn drop_pools(&self, key: &ConnectionKey, pools: &DatabasePools) {
+        pools.close();
+        let mut cached = self.pools.write();
+        if cached
+            .get(key)
+            .is_some_and(|cached| cached.pools.pool.is_closed())
+        {
+            cached.remove(key);
+        }
     }
 
     /// Closes and drops the pools of the connection of `key`, including the one for executed
@@ -153,6 +242,13 @@ impl Database {
                 key.database
             );
         }
+    }
+
+    /// Drops the pools of the connection of `key` without closing them, so that the next request
+    /// creates new ones. Their idle connections close once the last clone is dropped, e.g. of a
+    /// statement that still runs and may be cancelled.
+    pub(super) fn forget_pools(&self, key: &ConnectionKey) {
+        self.pools.write().remove(key);
     }
 
     /// The number of connections with pools.
@@ -198,6 +294,24 @@ impl Database {
             .database(&settings.database))
     }
 
+    /// The IP address that sqlx connects to instead of the host: `hostaddr` of the connection
+    /// string, or else `PGHOSTADDR`.
+    fn hostaddr(settings: &DatabaseSettings) -> Option<IpAddr> {
+        let url = settings
+            .connection_string
+            .as_ref()
+            .and_then(|uri| url::Url::parse(uri).ok());
+        let parameter = url.and_then(|url| {
+            url.query_pairs()
+                .filter(|(key, _)| key == "hostaddr")
+                .last()
+                .map(|(_, value)| value.into_owned())
+        });
+        parameter
+            .or_else(|| std::env::var("PGHOSTADDR").ok())
+            .and_then(|hostaddr| hostaddr.parse().ok())
+    }
+
     /// sqlx looks up the password file for a connection string too, but unlike libpq it does not
     /// unescape the password and falls back to `~/.pgpass` when `PGPASSFILE` has no entry.
     /// Prefer the libpq lookup when the connection string and `PGPASSWORD` have no password.
@@ -227,7 +341,14 @@ impl Database {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Instant};
+    use std::{
+        io::{Read, Write},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Instant,
+    };
 
     use pgls_configuration::database::PartialDatabaseConfiguration;
     use sqlx::Executor;
@@ -235,6 +356,7 @@ mod tests {
     use super::super::{
         WorkspaceServer,
         backoff::BackoffDurations,
+        relation_sizes::tests::{Proxy, Slow},
         state::{Effect, Event},
     };
     use super::*;
@@ -284,6 +406,44 @@ mod tests {
         assert_eq!(database.pool_count(), 1);
     }
 
+    /// A database that isn't running fails the load right away, not after the connection timeout,
+    /// and the error says so. `hostaddr` takes the place of the host.
+    #[test]
+    fn a_load_from_a_refusing_database_fails_at_once() {
+        let refusing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = refusing.local_addr().unwrap().port();
+        drop(refusing);
+        let timeout = Duration::from_secs(60);
+        let uri = format!("postgres://postgres@db.invalid:{port}/postgres?hostaddr=127.0.0.1");
+        for settings in [
+            DatabaseSettings {
+                host: "127.0.0.1".to_string(),
+                port,
+                conn_timeout_secs: timeout,
+                ..settings()
+            },
+            DatabaseSettings {
+                connection_string: Some(uri),
+                conn_timeout_secs: timeout,
+                ..settings()
+            },
+        ] {
+            let start = Instant::now();
+            let result = WorkspaceServer::new().catalog(&settings, START);
+            assert!(start.elapsed() < timeout / 2, "{:?}", start.elapsed());
+            let Some(Err(WorkspaceError::DatabaseConnectionError(error))) = result else {
+                panic!("{result:?}");
+            };
+            assert!(error.connection_failure);
+            assert!(
+                error
+                    .message
+                    .ends_with(&format!("127.0.0.1:{port} refused the connection")),
+                "{error:?}"
+            );
+        }
+    }
+
     /// Both pools of a dropped connection are closed, also the one for executed statements, even
     /// though a clone of them is still alive.
     #[test]
@@ -305,39 +465,132 @@ mod tests {
         assert!(!used_pools.statement_pool.is_closed());
     }
 
-    /// The queries of a snapshot load that take longer than the connection timeout don't wait
-    /// for each other's connections until they time out.
+    /// Behind a PgBouncer with default settings, the language server's own queries run, but
+    /// executed statements get no connection.
     #[pgls_test_utils::db_test]
-    async fn snapshot_queries_do_not_wait_for_a_connection(test_db: PgPool) {
+    async fn pgbouncer_refuses_only_the_statement_pool(test_db: PgPool) {
+        let options = test_db.connect_options();
+        let port =
+            pgls_test_utils::pgbouncer::spawn(options.get_host(), options.get_port()).unwrap();
         let database = Database::default();
-        let pool = database
+        let pools = database
             .pools(&DatabaseSettings {
-                database: test_db
-                    .connect_options()
-                    .get_database()
-                    .unwrap()
-                    .to_string(),
-                conn_timeout_secs: Duration::from_secs(1),
+                host: "127.0.0.1".to_string(),
+                port,
+                database: options.get_database().unwrap().to_string(),
                 ..settings()
             })
             .unwrap()
-            .unwrap()
-            .pool;
+            .unwrap();
 
-        // Open the connections one after the other first. The test runs on a single thread, where
-        // the client's side of the password exchange of 14 connects at once can take longer than
-        // the timeout on a loaded machine, though each connect alone takes a fraction of it.
+        pools.pool.execute("select 1").await.unwrap();
+        let error = pools.statement_pool.acquire().await.unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().message(),
+            "unsupported startup parameter: extra_float_digits"
+        );
+    }
+
+    /// A load whose queries take longer than the connection timeout succeeds, and leaves
+    /// connections for what else runs meanwhile.
+    #[pgls_test_utils::db_test]
+    async fn a_slow_load_leaves_connections_for_other_queries(test_db: PgPool) {
+        // Enough to log in on a loaded machine.
+        let timeout = Duration::from_secs(2);
+        let settings = DatabaseSettings {
+            conn_timeout_secs: timeout,
+            ..test_db_settings(&test_db, None)
+        };
+        let database = Database::default();
+        let pool = database.pools(&settings).unwrap().unwrap().pool;
+
+        let mut lock = test_db.begin().await.unwrap();
+        // Queries of the load read it, but unlike catalogs with a syscache, logins don't.
+        lock.execute("lock table pg_catalog.pg_description in access exclusive mode")
+            .await
+            .unwrap();
+        let other_queries = async {
+            while pool.size() < LOAD_CONNECTIONS_MAX {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let mut connections = Vec::new();
+            for _ in LOAD_CONNECTIONS_MAX..POOL_CONNECTIONS_MAX {
+                connections.push(pool.acquire().await.unwrap());
+            }
+            tokio::time::sleep(timeout + Duration::from_millis(500)).await;
+            lock.commit().await.unwrap();
+        };
+        let (loaded, ()) = futures::future::join(Snapshot::load(&pool), other_queries).await;
+        loaded.unwrap();
+    }
+
+    /// Opens `count` connections of `pool` and returns them to it.
+    async fn open_idle_connections(pool: &PgPool, count: usize) {
         let mut connections = Vec::new();
-        for _ in 0..Snapshot::QUERIES {
+        for _ in 0..count {
             connections.push(pool.acquire().await.unwrap());
         }
-        drop(connections);
+        for connection in &mut connections {
+            connection.return_to_pool().await;
+        }
+        assert_eq!(pool.num_idle(), count);
+    }
 
-        futures::future::try_join_all(
-            (0..Snapshot::QUERIES).map(|_| sqlx::query("select pg_sleep(1.5)").execute(&pool)),
-        )
-        .await
-        .unwrap();
+    /// An acquire that finds a silent idle connection opens a new one after the limit of the ping,
+    /// from both pools. With a second silent connection, the next acquire waits that long as well.
+    #[pgls_test_utils::db_test]
+    async fn silent_idle_connections_are_replaced(test_db: PgPool) {
+        let timeout = DatabaseSettings::default().conn_timeout_secs;
+        let limit = idle_ping_timeout(timeout);
+        let proxy = Proxy::new(&test_db, Slow::Nothing, timeout);
+        let database = Database::default();
+        let pools = database.pools(&proxy.settings).unwrap().unwrap();
+        for (pool, silent) in [(&pools.pool, 2), (&pools.statement_pool, 1)] {
+            open_idle_connections(pool, silent).await;
+            proxy.silence();
+            let logins = proxy.logins();
+            let mut acquired = Vec::new();
+            for replaced in 1..=silent {
+                let start = Instant::now();
+                let mut connection = pool.acquire().await.unwrap();
+                let waited = start.elapsed();
+                assert!(waited >= limit && waited < 2 * limit, "{waited:?}");
+                connection.execute("select 1").await.unwrap();
+                acquired.push(connection);
+                assert_eq!(proxy.logins(), logins + replaced);
+            }
+        }
+    }
+
+    /// The ping leaves time for the login with a short connection timeout as well. One second for each,
+    /// so that a busy machine is fast enough.
+    #[pgls_test_utils::db_test]
+    async fn silent_connections_are_replaced_within_a_short_timeout(test_db: PgPool) {
+        let proxy = Proxy::new(&test_db, Slow::Nothing, IDLE_PING_TIMEOUT_MAX);
+        let database = Database::default();
+        let pools = database.pools(&proxy.settings).unwrap().unwrap();
+        for pool in [&pools.pool, &pools.statement_pool] {
+            open_idle_connections(pool, 1).await;
+            proxy.silence();
+            pool.execute("select 1").await.unwrap();
+        }
+        assert_eq!(proxy.logins(), 4);
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn healthy_idle_connections_are_reused(test_db: PgPool) {
+        let timeout = DatabaseSettings::default().conn_timeout_secs;
+        let proxy = Proxy::new(&test_db, Slow::Nothing, timeout);
+        let database = Database::default();
+        let pools = database.pools(&proxy.settings).unwrap().unwrap();
+        for pool in [&pools.pool, &pools.statement_pool] {
+            for _ in 0..3 {
+                let mut connection = pool.acquire().await.unwrap();
+                connection.execute("select 1").await.unwrap();
+                connection.return_to_pool().await;
+            }
+        }
+        assert_eq!(proxy.logins(), 2);
     }
 
     /// The `options` of a connection string whose connections run as `test_login`, a role of the
@@ -516,5 +769,121 @@ mod tests {
             ));
             assert!(waiting.join().unwrap().is_none());
         });
+    }
+
+    /// Copies `from` to `to` on a thread until `from` is closed, without the chunks for whose
+    /// length `arrives` returns false: the connection then stays open, but silent.
+    fn forward(
+        mut from: std::net::TcpStream,
+        mut to: std::net::TcpStream,
+        arrives: impl Fn(usize) -> bool + Send + 'static,
+    ) {
+        std::thread::spawn(move || {
+            let mut buffer = [0; 8 * 1024];
+            while let Ok(read @ 1..) = from.read(&mut buffer) {
+                if arrives(read) && to.write_all(&buffer[..read]).is_err() {
+                    break;
+                }
+            }
+            let _ = to.shutdown(std::net::Shutdown::Both);
+        });
+    }
+
+    /// The settings of `test_db` through a relay on this machine. `answers` decides for each
+    /// chunk of an answer whether it arrives, from the number of the connection and the bytes of
+    /// the chunk.
+    fn relayed_settings(
+        test_db: &PgPool,
+        answers: impl Fn(usize, usize) -> bool + Send + Sync + 'static,
+    ) -> DatabaseSettings {
+        let mut settings = test_db_settings(test_db, None);
+        let mut url = url::Url::parse(settings.connection_string.as_ref().unwrap()).unwrap();
+        let server = (
+            url.host_str().unwrap().to_string(),
+            url.port().unwrap_or(5432),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        url.set_host(Some("127.0.0.1")).unwrap();
+        url.set_port(Some(listener.local_addr().unwrap().port()))
+            .unwrap();
+        settings.connection_string = Some(url.to_string());
+
+        let answers = Arc::new(answers);
+        std::thread::spawn(move || {
+            for (number, client) in listener.incoming().map_while(Result::ok).enumerate() {
+                let Ok(server) = std::net::TcpStream::connect(&server) else {
+                    return;
+                };
+                let answers = answers.clone();
+                forward(
+                    client.try_clone().unwrap(),
+                    server.try_clone().unwrap(),
+                    |_| true,
+                );
+                forward(server, client, move |read| answers(number, read));
+            }
+        });
+        settings
+    }
+
+    /// The connections go silent in the middle of a load, as when a VPN drops, while the database
+    /// accepts new ones. The load fails like a refused connection rather than never, and the next
+    /// one opens new connections rather than using those that are dead.
+    #[pgls_test_utils::db_test]
+    async fn a_load_from_a_silent_database_fails_and_the_next_one_reconnects(test_db: PgPool) {
+        const SILENT_AFTER_BYTES: usize = 200 * 1024;
+        // The bytes answered, and the connections opened until they went silent.
+        let answered = AtomicUsize::new(0);
+        let opened = Arc::new(AtomicUsize::new(0));
+        let silent = Arc::new(AtomicUsize::new(0));
+        let (seen, muted) = (opened.clone(), silent.clone());
+        let settings = relayed_settings(&test_db, move |number, read| {
+            seen.fetch_max(number + 1, Ordering::SeqCst);
+            if answered.fetch_add(read, Ordering::SeqCst) < SILENT_AFTER_BYTES {
+                muted.store(seen.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            number >= muted.load(Ordering::SeqCst)
+                || answered.load(Ordering::SeqCst) < SILENT_AFTER_BYTES
+        });
+
+        let database = Database::default();
+        let pools = database.pools(&settings).unwrap().unwrap();
+        let loaded = database.load_catalog_unless_silent(&settings, &pools, Duration::from_secs(2));
+        let Err(WorkspaceError::DatabaseConnectionError(error)) = loaded else {
+            panic!("{loaded:?}");
+        };
+        assert!(error.connection_failure);
+        assert!(
+            error.message.ends_with("the database sent nothing for 2s"),
+            "{error:?}"
+        );
+        assert!(pools.pool.is_closed());
+        assert_eq!(database.pool_count(), 0);
+
+        let before = opened.load(Ordering::SeqCst);
+        let pools = database.pools(&settings).unwrap().unwrap();
+        let snapshot = database.load_catalog(&settings, &pools).unwrap();
+        assert!(!snapshot.types.is_empty());
+        assert!(opened.load(Ordering::SeqCst) > before);
+    }
+
+    /// A load on a slow link takes longer than the database may be silent, and isn't given up.
+    #[pgls_test_utils::db_test]
+    async fn a_slow_load_is_not_given_up(test_db: PgPool) {
+        let silence_max = Duration::from_secs(3);
+        // The link is shared by the connections.
+        let link = std::sync::Mutex::new(());
+        let settings = relayed_settings(&test_db, move |_, _| {
+            let _link = link.lock();
+            std::thread::sleep(Duration::from_millis(30));
+            true
+        });
+        let database = Database::default();
+        let pools = database.pools(&settings).unwrap().unwrap();
+        let start = Instant::now();
+        let loaded = database.load_catalog_unless_silent(&settings, &pools, silence_max);
+        assert!(loaded.is_ok(), "{loaded:?}");
+        assert!(start.elapsed() > silence_max, "{:?}", start.elapsed());
+        assert!(!pools.pool.is_closed());
     }
 }

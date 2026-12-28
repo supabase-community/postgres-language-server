@@ -92,8 +92,8 @@ runs:
       uses: jdx/mr-boxington-action@v1
       with:
         backend: local
-        # The version of flake.lock, which the jobs that build in the Nix shell run instead.
-        version: 2.4.0
+        # The version of flake.nix (`mbxVersion`), which the jobs that build in the Nix shell run instead.
+        version: 2.6.0
         empty-volume-fallback: "false"
 
     # The action leaves `cargo` alone; the shim on the PATH runs every `cargo` of the job, `just`'s included, through

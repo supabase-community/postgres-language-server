@@ -35,7 +35,7 @@ mod panic;
 mod reporter;
 mod service;
 
-pub(crate) use pgls_workspace::WORKER_STACK_SIZE_BYTES;
+pub use pgls_workspace::WORKER_STACK_SIZE_BYTES;
 
 /// A multi-threaded tokio runtime whose threads have a stack of [`WORKER_STACK_SIZE_BYTES`]. It
 /// runs the language server's handlers and their `spawn_blocking` threads.
@@ -112,6 +112,7 @@ impl<'app> CliSession<'app> {
                 &cli_options,
                 CheckArgs {
                     configuration,
+                    has_paths: !paths.is_empty(),
                     targets: Targets::new(paths, stdin_file_path, staged, changed, since)?,
                     fix,
                     unsafe_,

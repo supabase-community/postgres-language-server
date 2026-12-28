@@ -177,36 +177,3 @@ fn all_location_fields_are_normalized() {
         );
     }
 }
-
-#[test]
-fn no_obsolete_handlers() {
-    let types_with_location = extract_types_with_location();
-    let handled_types = extract_handled_types();
-
-    // Check for handlers that reference types that don't exist or don't have location
-    let types_with_location: HashSet<_> = types_with_location
-        .iter()
-        .map(|t| t.to_lowercase())
-        .collect();
-    let mut obsolete: Vec<_> = handled_types
-        .iter()
-        .filter(|t| !types_with_location.contains(*t))
-        .collect();
-
-    obsolete.sort();
-
-    if !obsolete.is_empty() {
-        println!(
-            "\nNote: The following handlers in clear_location reference types \
-             that don't have a `location` field (they may have other fields being normalized):\n\
-             {}\n\
-             This is fine if the handler normalizes other fields, but worth reviewing.\n",
-            obsolete
-                .iter()
-                .map(|t| format!("  - {t}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-    }
-    // This is just informational, not a failure
-}

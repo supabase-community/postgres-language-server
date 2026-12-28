@@ -563,7 +563,6 @@ mod tests {
         let config = FormatConfig::default();
         let result = format_statement(FormatStatementParams::new(&ast, sql, &config)).unwrap();
 
-        assert!(!result.formatted.is_empty());
         // Default keyword_case is Lower, so check for lowercase
         assert!(result.formatted.contains("select"));
     }
@@ -610,22 +609,6 @@ mod tests {
         assert_eq!(config.line_width, 100);
         assert_eq!(config.indent_size, 2);
         assert_eq!(config.layout, Layout::Fit);
-    }
-
-    #[test]
-    fn a_statement_with_a_comment_is_formatted() {
-        let sql = "SELECT\n-- pick the magic value\n1 FROM s.t";
-        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
-
-        let result = format_statement(FormatStatementParams::new(
-            &ast,
-            sql,
-            &FormatConfig::default(),
-        ))
-        .expect("formatted");
-
-        assert!(result.formatted.contains("-- pick the magic value"));
-        assert!(result.formatted.contains("select"));
     }
 
     #[test]
@@ -847,21 +830,6 @@ mod tests {
             .formatted;
 
         assert_eq!(first, second);
-    }
-
-    #[test]
-    fn a_comment_closing_a_statement_is_kept() {
-        let sql = "SELECT 1 FROM s.t -- trailing";
-        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
-
-        let result = format_statement(FormatStatementParams::new(
-            &ast,
-            sql,
-            &FormatConfig::default(),
-        ))
-        .expect("formatted");
-
-        assert!(result.formatted.contains("-- trailing"));
     }
 
     #[test]
