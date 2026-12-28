@@ -37,7 +37,7 @@ export function loadWasm(): Promise<PGLSModule> {
 async function instantiate(): Promise<PGLSModule> {
   // Dynamic import of the Emscripten-generated module
   // @ts-expect-error - Generated JS file without type declarations
-  const createPGLS = (await import("../wasm/pgls.js")).default as (
+  const createPGLS = (await import("./pgls.js")).default as (
     options?: object,
   ) => Promise<PGLSModule>;
 
@@ -47,14 +47,7 @@ async function instantiate(): Promise<PGLSModule> {
   if (isNode()) {
     // In Node.js/Bun, read the WASM file directly
     const { readFileSync } = await import("node:fs");
-    const { fileURLToPath } = await import("node:url");
-    const { dirname, join } = await import("node:path");
-
-    const __filename = fileURLToPath(import.meta.url);
-    const __dirname = dirname(__filename);
-    const wasmPath = join(__dirname, "..", "wasm", "pgls.wasm");
-
-    moduleOptions.wasmBinary = readFileSync(wasmPath);
+    moduleOptions.wasmBinary = readFileSync(new URL("./pgls.wasm", import.meta.url));
   } else {
     // In browser, use locateFile to help find the .wasm file
     moduleOptions.locateFile = (path: string) => {

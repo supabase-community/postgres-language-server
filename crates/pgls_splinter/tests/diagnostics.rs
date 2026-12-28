@@ -5,7 +5,7 @@
     reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
 )]
 
-use pgls_analyse::AnalysisFilter;
+use pgls_analyse::{AnalysisFilter, RuleCategories, RuleFilter};
 use pgls_configuration::StringSet;
 use pgls_configuration::rules::RuleConfiguration;
 use pgls_configuration::splinter::{
@@ -15,6 +15,7 @@ use pgls_console::fmt::{Formatter, HTML};
 use pgls_diagnostics::{Diagnostic, LogCategory, Severity, Visit};
 use pgls_splinter::{SplinterParams, run_splinter};
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use std::fmt::Write;
 use std::io;
 
@@ -75,7 +76,6 @@ impl TestSetup<'_> {
         let diagnostics = run_splinter(
             SplinterParams {
                 conn: self.test_db,
-                snapshot: None,
                 config: None,
             },
             &filter,
@@ -132,60 +132,6 @@ impl TestSetup<'_> {
             insta::assert_snapshot!(self.name, content);
         });
     }
-}
-
-#[pgls_test_utils::db_test]
-async fn unindexed_foreign_key(test_db: PgPool) {
-    TestSetup {
-        name: "unindexed_foreign_key",
-        setup: r#"
-            create table public.users (
-                id serial primary key,
-                name text not null
-            );
-
-            create table public.posts (
-                id serial primary key,
-                user_id integer not null references public.users(id),
-                title text not null
-            );
-        "#,
-        test_db: &test_db,
-    }
-    .test()
-    .await;
-}
-
-#[pgls_test_utils::db_test]
-async fn no_primary_key(test_db: PgPool) {
-    TestSetup {
-        name: "no_primary_key",
-        setup: r#"
-            create table public.articles (
-                title text not null,
-                content text
-            );
-        "#,
-        test_db: &test_db,
-    }
-    .test()
-    .await;
-}
-
-#[pgls_test_utils::db_test]
-async fn rls_disabled_in_public(test_db: PgPool) {
-    TestSetup {
-        name: "rls_disabled_in_public",
-        setup: r#"
-            create table public.sensitive_data (
-                id serial primary key,
-                secret text not null
-            );
-        "#,
-        test_db: &test_db,
-    }
-    .test()
-    .await;
 }
 
 #[pgls_test_utils::db_test]
@@ -253,24 +199,21 @@ async fn multiple_issues(test_db: PgPool) {
 }
 
 #[pgls_test_utils::db_test]
-async fn missing_roles_runs_generic_checks_only(test_db: PgPool) {
-    // Without Supabase roles, generic rules should still run
-    // but Supabase-specific rules should be skipped
+async fn generic_rules_run(test_db: PgPool) {
     let filter = AnalysisFilter::default();
     let diagnostics = run_splinter(
         SplinterParams {
             conn: &test_db,
-            snapshot: None,
             config: None,
         },
         &filter,
     )
     .await
-    .expect("Should not error when Supabase roles are missing");
+    .expect("Should not error on a clean database");
 
     assert!(
         diagnostics.is_empty(),
-        "Expected empty diagnostics for a clean database without Supabase roles, but got {} diagnostics",
+        "Expected empty diagnostics for a clean database, but got {} diagnostics",
         diagnostics.len()
     );
 
@@ -284,7 +227,6 @@ async fn missing_roles_runs_generic_checks_only(test_db: PgPool) {
     let diagnostics_with_issue = run_splinter(
         SplinterParams {
             conn: &test_db,
-            snapshot: None,
             config: None,
         },
         &filter,
@@ -294,7 +236,7 @@ async fn missing_roles_runs_generic_checks_only(test_db: PgPool) {
 
     assert!(
         !diagnostics_with_issue.is_empty(),
-        "Expected to detect generic issues (no primary key) even without Supabase roles"
+        "Expected to detect generic issues (no primary key)"
     );
 }
 
@@ -317,7 +259,6 @@ async fn ignore_filtering_filters_matching_objects(test_db: PgPool) {
     let diagnostics_without_ignore = run_splinter(
         SplinterParams {
             conn: &test_db,
-            snapshot: None,
             config: None,
         },
         &filter,
@@ -372,7 +313,6 @@ async fn ignore_filtering_filters_matching_objects(test_db: PgPool) {
     let diagnostics_with_ignore = run_splinter(
         SplinterParams {
             conn: &test_db,
-            snapshot: None,
             config: Some(&splinter_config),
         },
         &filter,
@@ -454,7 +394,6 @@ async fn ignore_filtering_with_schema_wildcard(test_db: PgPool) {
     let diagnostics = run_splinter(
         SplinterParams {
             conn: &test_db,
-            snapshot: None,
             config: Some(&splinter_config),
         },
         &filter,
@@ -513,7 +452,6 @@ async fn global_ignore_filters_all_rules(test_db: PgPool) {
     let diagnostics = run_splinter(
         SplinterParams {
             conn: &test_db,
-            snapshot: None,
             config: Some(&splinter_config),
         },
         &filter,
@@ -594,7 +532,6 @@ async fn global_ignore_combined_with_per_rule_ignore(test_db: PgPool) {
     let diagnostics = run_splinter(
         SplinterParams {
             conn: &test_db,
-            snapshot: None,
             config: Some(&splinter_config),
         },
         &filter,
@@ -665,7 +602,6 @@ async fn configured_level_sets_the_severity(test_db: PgPool) {
     let unconfigured = run_splinter(
         SplinterParams {
             conn: &test_db,
-            snapshot: None,
             config: None,
         },
         &filter,
@@ -677,7 +613,6 @@ async fn configured_level_sets_the_severity(test_db: PgPool) {
     let configured = run_splinter(
         SplinterParams {
             conn: &test_db,
-            snapshot: None,
             config: Some(&splinter_config),
         },
         &filter,
@@ -711,4 +646,92 @@ async fn extension_members_are_not_reported(test_db: PgPool) {
     }
     .test()
     .await;
+}
+
+/// The migrations of the test database create the Supabase roles, so the rules that require them
+/// run.
+#[pgls_test_utils::db_test]
+async fn supabase_rules_run_with_the_supabase_roles(test_db: PgPool) {
+    sqlx::raw_sql(
+        "create table public.notes (id int primary key);
+        alter table public.notes enable row level security;
+        create policy open_update on public.notes for update using (true);",
+    )
+    .execute(&test_db)
+    .await
+    .expect("Failed to set up the database");
+
+    let enabled_rules = [RuleFilter::Rule("security", "rlsPolicyAlwaysTrue")];
+    let diagnostics = run_splinter(
+        SplinterParams {
+            conn: &test_db,
+            config: None,
+        },
+        &AnalysisFilter {
+            categories: RuleCategories::all(),
+            ..AnalysisFilter::from_enabled_rules(&enabled_rules)
+        },
+    )
+    .await
+    .expect("Failed to run splinter checks");
+
+    let categories: Vec<_> = diagnostics.iter().map(|d| d.category.name()).collect();
+    assert_eq!(categories, ["splinter/security/rlsPolicyAlwaysTrue"]);
+}
+
+/// The rules run with an empty search path. The connection goes back to the pool with its own one,
+/// both after a run that succeeds and after one that fails.
+#[pgls_test_utils::db_test]
+async fn the_pooled_connection_keeps_its_search_path(test_db: PgPool) {
+    // One connection, so that the pool hands out the one of the run.
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*test_db.connect_options()).clone())
+        .await
+        .expect("a connection");
+    sqlx::raw_sql(
+        "create table public.no_pk (data text);
+        set search_path = pg_temp, public;",
+    )
+    .execute(&pool)
+    .await
+    .expect("Failed to set up the database");
+
+    let session = || {
+        sqlx::query_as::<_, (i32, String)>(
+            "select pg_backend_pid(), current_setting('search_path')",
+        )
+        .fetch_one(&pool)
+    };
+    let before = session().await.expect("the session");
+    assert_eq!(before.1, "pg_temp, public");
+
+    let enabled_rules = [RuleFilter::Rule("performance", "noPrimaryKey")];
+    let filter = AnalysisFilter {
+        categories: RuleCategories::all(),
+        ..AnalysisFilter::from_enabled_rules(&enabled_rules)
+    };
+    let run = || {
+        run_splinter(
+            SplinterParams {
+                conn: &pool,
+                config: None,
+            },
+            &filter,
+        )
+    };
+
+    let diagnostics = run().await.expect("Failed to run splinter checks");
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(session().await.expect("the session"), before);
+
+    // The role check still succeeds, the query of the rule doesn't.
+    sqlx::raw_sql("revoke select on pg_catalog.pg_class from public; set role anon;")
+        .execute(&pool)
+        .await
+        .expect("Failed to revoke the privilege");
+    let error = run().await.expect_err("anon can't read pg_class");
+    let code = error.as_database_error().and_then(|err| err.code());
+    assert_eq!(code.as_deref(), Some("42501"), "{error}");
+    assert_eq!(session().await.expect("the session"), before);
 }

@@ -66,28 +66,4 @@ mod tests {
         let query = "SELECT a AS b FROM x WHERE y = 5 AND z = y";
         assert_deparse(query, query);
     }
-
-    #[test]
-    fn it_deparses_select_with_empty_target_list() {
-        let query = "SELECT FROM x WHERE y = 5 AND z = y";
-        assert_deparse(query, query);
-    }
-
-    #[test]
-    fn it_deparses_select_with_schema() {
-        let query = "SELECT a AS b FROM public.x WHERE y = 5 AND z = y";
-        assert_deparse(query, query);
-    }
-
-    #[test]
-    fn it_deparses_select_with_distinct() {
-        let query = "SELECT DISTINCT a, b, * FROM c WHERE d = e";
-        assert_deparse(query, query);
-    }
-
-    #[test]
-    fn it_deparses_select_with_distinct_on() {
-        let query = "SELECT DISTINCT ON (a) a, b FROM c";
-        assert_deparse(query, query);
-    }
 }

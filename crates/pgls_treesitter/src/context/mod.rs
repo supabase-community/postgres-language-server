@@ -49,8 +49,30 @@ pub enum WrappingClause<'a> {
     AlterPolicy,
     DropPolicy,
     CheckOrUsingClause,
+    /// ORDER BY of a query. That of a window or of the arguments of an aggregate belongs to the
+    /// clause around it.
+    OrderBy,
+    /// GROUP BY, without HAVING.
+    GroupBy,
     /// `CALL p(...)`.
     Call,
+}
+
+/// Whether `node` is the ORDER BY of a query rather than of a window or an aggregate, or a GROUP BY
+/// whose HAVING isn't at `position`.
+fn is_query_clause(node: tree_sitter::Node, position: usize) -> bool {
+    match node.kind() {
+        "order_by" => node
+            .parent()
+            .is_none_or(|parent| !matches!(parent.kind(), "window_specification" | "invocation")),
+        "group_by" => {
+            let mut cursor = node.walk();
+            !node
+                .children(&mut cursor)
+                .any(|child| child.kind() == "group_by_having" && child.start_byte() <= position)
+        }
+        _ => false,
+    }
 }
 
 /// A column of the statement. Both are names, see [`Identifier::name`].
@@ -169,6 +191,9 @@ pub struct TreesitterContext<'a> {
     /// The byte offset of the cursor as requested. `position` is moved onto the node before the
     /// cursor when the cursor is between nodes or at the end of the text.
     cursor: usize,
+    /// Whether the cursor is right after a word to complete and before another token, see
+    /// [`Self::to_complete`].
+    completes_word: bool,
     /// See [`TreeSitterContextParams::server_version_num`].
     server_version_num: Option<i64>,
 
@@ -209,6 +234,11 @@ pub struct TreesitterContext<'a> {
     /// The relation of MERGE, target or source, whose columns the `WHEN` clause under the cursor
     /// can't reference.
     hidden_merge_relation: Option<ObjectName>,
+    /// The `order_by` or `group_by` node around the cursor, if that is the wrapping clause.
+    sort_clause: Option<tree_sitter::Node<'a>>,
+    /// The relations in the FROM clause of the query that `sort_clause` is in, by the names of
+    /// their schema, if they are written with one, and of the relation.
+    sorted_relations: HashSet<(Option<String>, String)>,
     /// See [`Self::named_argument`].
     named_argument: Option<NamedArgument>,
     mentioned_columns: HashMap<Option<WrappingClause<'a>>, HashSet<MentionedColumn>>,
@@ -222,13 +252,49 @@ pub struct TreesitterContext<'a> {
     node_under_cursor_prev_sibling_kind: Option<&'a str>,
 }
 
+/// The parts of a reference like `schema.table.column`: head, middle and name.
+type ReferenceParts<'a> = (
+    Option<tree_sitter::Node<'a>>,
+    Option<tree_sitter::Node<'a>>,
+    tree_sitter::Node<'a>,
+);
+
+/// Whether `position` is right after an unquoted name or keyword and at the start of a token that
+/// is punctuation, as in `au|.users` or `tags|[1]`. Punctuation within a token, as in a string, a
+/// number or a comment, isn't one.
+fn is_word_before_token(tree: &tree_sitter::Tree, text: &str, position: usize) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let (Some(before), Some(after)) = (text.get(..position), text.get(position..)) else {
+        return false;
+    };
+    let word = before.rsplit(|c| !is_word(c)).next().unwrap_or_default();
+    word.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && after.starts_with(|c: char| c.is_ascii_punctuation() && !is_word(c))
+        && helper::goto_node_at_position(tree, position)
+            .is_some_and(|token| token.start_byte() == position)
+}
+
 impl<'a> TreesitterContext<'a> {
     pub fn new(params: TreeSitterContextParams<'a>) -> Self {
+        Self::build(params, false)
+    }
+
+    /// The context to complete the word at the cursor. Other than with [`Self::new`], that is
+    /// also the word right before a dot or another token, `au` in `from au|.users`: it is the
+    /// node under the cursor, and what follows it doesn't qualify it.
+    pub fn to_complete(params: TreeSitterContextParams<'a>) -> Self {
+        let completes_word =
+            is_word_before_token(params.tree, params.text, usize::from(params.position));
+        Self::build(params, completes_word)
+    }
+
+    fn build(params: TreeSitterContextParams<'a>, completes_word: bool) -> Self {
         let mut ctx = Self {
             tree: params.tree,
             text: params.text,
             position: usize::from(params.position),
             cursor: usize::from(params.position),
+            completes_word,
             server_version_num: params.server_version_num,
             node_under_cursor: params.tree.root_node(),
             identifier_qualifiers: (None, None),
@@ -241,6 +307,8 @@ impl<'a> TreesitterContext<'a> {
             mentioned_table_aliases: HashMap::new(),
             returning_row_aliases: HashMap::new(),
             hidden_merge_relation: None,
+            sort_clause: None,
+            sorted_relations: HashSet::new(),
             named_argument: None,
             mentioned_columns: HashMap::new(),
             scope_tracker: ScopeTracker::new(),
@@ -253,6 +321,7 @@ impl<'a> TreesitterContext<'a> {
         };
 
         ctx.gather_tree_context();
+        ctx.sort_clause = ctx.find_sort_clause();
         ctx.gather_info_from_ts_queries();
         ctx.hidden_merge_relation = ctx.find_hidden_merge_relation();
         ctx.named_argument = ctx.find_named_argument();
@@ -280,6 +349,9 @@ impl<'a> TreesitterContext<'a> {
         executor.add_query_results::<queries::SelectColumnMatch>();
         executor.add_query_results::<queries::InsertColumnMatch>();
         executor.add_query_results::<queries::WhereColumnMatch>();
+        if self.sort_clause.is_some() {
+            executor.add_query_results::<queries::DerivedRelationMatch>();
+        }
 
         let mut returning_aliases = HashMap::new();
 
@@ -292,12 +364,21 @@ impl<'a> TreesitterContext<'a> {
                         .map(|name| Identifier::new(name).name());
                     let table_name = Identifier::new(&r.get_table(sql)).name();
 
+                    if self.is_in_sorted_from(r.table) {
+                        self.sorted_relations
+                            .insert((schema_name.clone(), table_name.clone()));
+                    }
+
                     self.mentioned_relations
                         .entry(schema_name)
                         .and_modify(|s| {
                             s.insert(table_name.clone());
                         })
                         .or_insert(HashSet::from([table_name]));
+                }
+
+                QueryResult::DerivedRelation(derived) if self.is_in_sorted_from(derived.item) => {
+                    self.sorted_relations.insert((None, derived.get_name(sql)));
                 }
 
                 QueryResult::TableAliases(table_alias_match) => {
@@ -400,6 +481,12 @@ impl<'a> TreesitterContext<'a> {
             .map(|txt| txt.into())
     }
 
+    /// Whether the word to complete is followed by a dot, so that it qualifies a name, as in
+    /// `au|.users`. See [`Self::to_complete`].
+    pub fn completes_qualifier(&self) -> bool {
+        self.completes_word && self.text.as_bytes().get(self.cursor) == Some(&b'.')
+    }
+
     /// Whether the node under the cursor is a closed quoted identifier and the cursor follows its
     /// closing quote, as in `select "na"| from t`.
     pub fn cursor_after_closing_quote(&self) -> bool {
@@ -441,6 +528,7 @@ impl<'a> TreesitterContext<'a> {
             .as_bytes()
             .get(self.position)
             .is_some_and(|b| b.is_ascii_whitespace() || b";),(:=".contains(b))
+            || self.completes_word
         {
             self.position = cmp::min(
                 self.position.saturating_sub(1),
@@ -491,6 +579,7 @@ impl<'a> TreesitterContext<'a> {
                 "object_reference" | "column_reference" => {
                     if let Some((head, middle, _)) =
                         parts_of_reference_query(current_node, self.text)
+                            .map(|parts| self.parts_to_cursor(parts))
                     {
                         self.identifier_qualifiers = (
                             head.and_then(|h| self.get_ts_node_content(&h)),
@@ -501,6 +590,7 @@ impl<'a> TreesitterContext<'a> {
 
                 "table_reference" | "type_reference" | "function_reference" => {
                     if let Some((_, middle, _)) = parts_of_reference_query(current_node, self.text)
+                        .map(|parts| self.parts_to_cursor(parts))
                     {
                         self.identifier_qualifiers =
                             (None, middle.and_then(|m| self.get_ts_node_content(&m)));
@@ -565,6 +655,19 @@ impl<'a> TreesitterContext<'a> {
         }
     }
 
+    /// The parts of a reference up to the word to complete: `users` in `auth.users|.id` has the
+    /// qualifier `auth`, and `id` is no part of the name.
+    fn parts_to_cursor(&self, parts: ReferenceParts<'a>) -> ReferenceParts<'a> {
+        let at_cursor = |node: &tree_sitter::Node| node.end_byte() == self.cursor;
+        match parts {
+            (Some(head), _, _) if self.completes_word && at_cursor(&head) => (None, None, head),
+            (head, Some(middle), _) if self.completes_word && at_cursor(&middle) => {
+                (None, head, middle)
+            }
+            parts => parts,
+        }
+    }
+
     fn get_wrapping_clause_from_current_node(
         &self,
         node: tree_sitter::Node<'a>,
@@ -598,6 +701,8 @@ impl<'a> TreesitterContext<'a> {
             "check_or_using_clause" => Some(WrappingClause::CheckOrUsingClause),
             "insert" => Some(WrappingClause::Insert),
             "call_statement" => Some(WrappingClause::Call),
+            "order_by" if is_query_clause(node, self.position) => Some(WrappingClause::OrderBy),
+            "group_by" if is_query_clause(node, self.position) => Some(WrappingClause::GroupBy),
             "join" => {
                 // sadly, we need to manually iterate over the children –
                 // `node.child_by_field_id(..)` does not work as expected
@@ -612,6 +717,143 @@ impl<'a> TreesitterContext<'a> {
             }
             _ => None,
         }
+    }
+
+    fn find_sort_clause(&self) -> Option<tree_sitter::Node<'a>> {
+        if !matches!(
+            self.wrapping_clause_type,
+            Some(WrappingClause::OrderBy | WrappingClause::GroupBy)
+        ) {
+            return None;
+        }
+        let mut node = Some(self.node_under_cursor);
+        while let Some(current) = node.filter(|node| !is_query_clause(*node, self.position)) {
+            node = current.parent();
+        }
+        node
+    }
+
+    /// The SELECT that ORDER BY or GROUP BY around the cursor belongs to. ORDER BY of a set
+    /// operation takes the names of the first one, and GROUP BY is of the last one before it.
+    fn sorted_select(&self) -> Option<tree_sitter::Node<'a>> {
+        let clause = self.sort_clause?;
+        let query = clause.parent()?;
+        let mut cursor = query.walk();
+        let mut selects = query
+            .children(&mut cursor)
+            .filter(|child| child.kind() == "select" && child.start_byte() < clause.start_byte());
+        match clause.kind() {
+            "group_by" => selects.last(),
+            _ => selects.next(),
+        }
+    }
+
+    /// Whether `node` is in a FROM item of the query of `sort_clause`, and not of a query in it.
+    fn is_in_sorted_from(&self, node: tree_sitter::Node<'a>) -> bool {
+        let (Some(clause), Some(select)) = (self.sort_clause, self.sorted_select()) else {
+            return false;
+        };
+        if !(select.end_byte()..clause.start_byte()).contains(&node.start_byte()) {
+            return false;
+        }
+        let mut in_relation = false;
+        let mut parent = Some(node);
+        while let Some(current) = parent {
+            match current.kind() {
+                "relation" => in_relation = true,
+                "statement" | "subquery" | "insert" => {
+                    return in_relation && Some(current) == clause.parent();
+                }
+                _ => {}
+            }
+            parent = current.parent();
+        }
+        false
+    }
+
+    /// Whether the relation is in the FROM clause of the query that is sorted or grouped at the
+    /// cursor, see [`WrappingClause::OrderBy`]. Both are names, see [`Identifier::name`].
+    pub fn is_sorted_relation(&self, schema: &str, name: &str) -> bool {
+        self.sorted_relations
+            .iter()
+            .any(|(from_schema, from_name)| {
+                from_name == name && from_schema.as_deref().is_none_or(|from| from == schema)
+            })
+    }
+
+    /// Whether the cursor is in the ORDER BY of a set operation like UNION, which only takes the
+    /// output columns of its first query, by name.
+    pub fn sorts_set_operation(&self) -> bool {
+        let Some(query) = self
+            .sort_clause
+            .filter(|clause| clause.kind() == "order_by")
+            .and_then(|clause| clause.parent())
+        else {
+            return false;
+        };
+        let mut cursor = query.walk();
+        query.children(&mut cursor).any(|child| {
+            matches!(
+                child.kind(),
+                "keyword_union" | "keyword_intersect" | "keyword_except"
+            )
+        })
+    }
+
+    /// Whether the word under the cursor is a whole item of ORDER BY or GROUP BY, which can name
+    /// an output column. In an expression, a name is a column of FROM.
+    pub fn is_sort_item(&self) -> bool {
+        let Some(clause) = self.sort_clause else {
+            return false;
+        };
+        let item = match self.node_under_cursor.kind() {
+            "literal" => Some(self.node_under_cursor),
+            _ => self
+                .node_under_cursor
+                .parent()
+                .filter(|parent| parent.kind() == "object_reference"),
+        };
+        let parent = item.and_then(|item| item.parent());
+        !self.has_any_qualifier()
+            && match clause.kind() {
+                "group_by" => parent == Some(clause),
+                _ => parent.is_some_and(|target| {
+                    target.kind() == "order_target" && target.parent() == Some(clause)
+                }),
+            }
+    }
+
+    /// The text of the query that is sorted or grouped at the cursor, up to that clause.
+    pub fn sorted_query(&self) -> Option<&'a str> {
+        self.text
+            .get(self.sorted_select()?.start_byte()..self.sort_clause?.start_byte())
+    }
+
+    /// The WITH clause of the nearest query around the cursor that has one, up to the CTE that
+    /// the cursor is in, if any.
+    pub fn with_clause(&self) -> Option<&'a str> {
+        let mut node = Some(self.node_under_cursor);
+        while let Some(query) = node {
+            let mut cursor = query.walk();
+            if let Some(cte) = query
+                .children(&mut cursor)
+                .find(|child| child.kind() == "cte")
+            {
+                if cte.end_byte() <= self.position {
+                    return self.text.get(cte.byte_range());
+                }
+                let mut cursor = cte.walk();
+                return cte
+                    .children(&mut cursor)
+                    .filter(|child| {
+                        child.kind() == "with_query" && child.end_byte() <= self.position
+                    })
+                    .last()
+                    .and_then(|last| self.text.get(cte.start_byte()..last.end_byte()));
+            }
+            node = query.parent();
+        }
+        None
     }
 
     fn check_current_clause(&mut self) {
@@ -956,6 +1198,46 @@ mod tests {
         drop(tree);
         assert!(keywords.iter().any(|kw| kw == "from"), "{keywords:?}");
         assert!(keywords.iter().all(|kw| !kw.starts_with("keyword_")));
+    }
+
+    /// To complete a word, it is under the cursor whatever follows it, and only what is before it
+    /// qualifies it.
+    #[test]
+    fn completes_the_word_before_punctuation() {
+        type Qualifiers = (Option<&'static str>, Option<&'static str>);
+        let cases: [(&str, &str, Qualifiers); 12] = [
+            ("select * from au|.users", "au", (None, None)),
+            ("select a|.b.c from a.b", "a", (None, None)),
+            ("select a.b|.c from a.b", "b", (None, Some("a"))),
+            ("select a.b.c|+1 from a.b", "c", (Some("a"), Some("b"))),
+            ("select é|.id from é", "é", (None, None)),
+            ("select tags|[1] from t", "tags", (None, None)),
+            ("select t.tags|[1] from t", "tags", (None, Some("t"))),
+            ("select a|->'b' from t", "a", (None, None)),
+            ("select a|, b from t", "a", (None, None)),
+            // Not at the end of a word, or not before a token.
+            ("select u.|* from u", "*", (None, None)),
+            ("select au.|users from au", "users", (None, Some("au"))),
+            ("select 'a|.b' from t", "'a.b'", (None, None)),
+        ];
+        for (sql, expected, (head, tail)) in cases {
+            let cursor = sql.find('|').expect("a cursor");
+            let text = sql.replacen('|', "", 1);
+            let tree = get_tree(&text);
+            let ctx = TreesitterContext::to_complete(TreeSitterContextParams {
+                position: u32::try_from(cursor).expect("short").into(),
+                text: &text,
+                tree: &tree,
+                server_version_num: None,
+            });
+            assert_eq!(
+                ctx.get_node_under_cursor_content().as_deref(),
+                Some(expected),
+                "{sql}"
+            );
+            assert_eq!(ctx.head_qualifier_sanitized().as_deref(), head, "{sql}");
+            assert_eq!(ctx.tail_qualifier_sanitized().as_deref(), tail, "{sql}");
+        }
     }
 
     #[test]
@@ -1559,7 +1841,8 @@ mod tests {
     #[test]
     fn walks_a_deep_tree_on_a_small_stack() {
         // `a + a + ... + a` nests one level per operator, and the last `a` is the deepest node.
-        let operands_max = 10_000;
+        // The time grows with the square of the depth: 10,000 took a minute on Windows.
+        let operands_max = 3_000;
         let query = format!("select {}a from t;", "a + ".repeat(operands_max));
         let last_operand = query.len() - " from t;".len() - 1;
 

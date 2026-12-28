@@ -5,10 +5,10 @@ use pgls_diagnostics::Category;
 use std::str::FromStr;
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     num::NonZeroU64,
     ops::Deref,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -37,6 +37,7 @@ use pgls_configuration::{
 use pgls_fs::{PgLSPath, normalize_path};
 use pgls_matcher::Matcher;
 use pgls_migrations::MigrationsDir;
+use rustc_hash::FxHashMap;
 
 use crate::workspace::server::analyser::{LinterRuleSet, LinterRuleSets};
 #[cfg(feature = "db")]
@@ -55,8 +56,8 @@ pub struct ProjectData {
     /// The settings of the project, usually inferred from the configuration file at or above its
     /// root.
     settings: Settings,
-    /// The settings of the configuration files below the root, by their folder, deepest first.
-    nested: Vec<(PathBuf, Settings)>,
+    /// The settings of the configuration files below the root, deepest first.
+    nested: NestedSettings,
     /// The root path with symlinks resolved, if it is a symlink or below one.
     real_path: Option<PathBuf>,
 }
@@ -92,12 +93,69 @@ impl ProjectData {
     /// configuration file that contains it, or else the root settings.
     fn settings_for(&self, path: &Path) -> PathSettings<'_> {
         let path = self.resolve(path);
-        let settings = self
-            .nested
-            .iter()
-            .find(|(directory, _)| path.starts_with(directory))
-            .map_or(&self.settings, |(_, settings)| settings);
+        let settings = self.nested.nearest(&path).unwrap_or(&self.settings);
         PathSettings { settings, path }
+    }
+}
+
+/// The settings of the configuration files below the root of a project, by their folder. The
+/// entries only change through [NestedSettings::insert], which keeps the index in step with them.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct NestedSettings {
+    /// In the order in which they were inserted.
+    entries: Vec<(PathBuf, Settings)>,
+    /// The position in `entries` of each folder.
+    by_folder: FxHashMap<PathBuf, usize>,
+}
+
+impl NestedSettings {
+    /// Adds the settings of `folder`, unless it has some already. `folder` is below the root of
+    /// the project, so it is never the empty path, which contains every path without being one
+    /// of its [Path::ancestors].
+    pub(crate) fn insert(&mut self, folder: PathBuf, settings: Settings) {
+        debug_assert!(!folder.as_os_str().is_empty());
+        if let Entry::Vacant(entry) = self.by_folder.entry(folder) {
+            let folder = entry.key().clone();
+            entry.insert(self.entries.len());
+            self.entries.push((folder, settings));
+        }
+    }
+
+    pub(crate) fn contains(&self, folder: &Path) -> bool {
+        self.by_folder.contains_key(folder)
+    }
+
+    /// The settings of the deepest folder that is `path` or contains it, as
+    /// [Path::starts_with] compares them. Cost: one lookup per component of `path`, however many
+    /// folders there are.
+    pub(crate) fn nearest(&self, path: &Path) -> Option<&Settings> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        // On Windows, a path also starts with its prefix alone, `C:` or `\\?\C:`, but its
+        // ancestors end at the root of the prefix, `C:\`. The search for configuration files
+        // never finds one in a bare prefix, but a client can send one for a project without a
+        // folder.
+        let prefix = path
+            .components()
+            .next()
+            .filter(|component| matches!(component, Component::Prefix(_)))
+            .map(|prefix| Path::new(prefix.as_os_str()));
+        let index = path
+            .ancestors()
+            .chain(prefix)
+            .find_map(|folder| self.by_folder.get(folder))?;
+        self.entries.get(*index).map(|(_, settings)| settings)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&Path, &Settings)> {
+        self.entries
+            .iter()
+            .map(|(folder, settings)| (folder.as_path(), settings))
+    }
+
+    pub(crate) fn into_entries(self) -> Vec<(PathBuf, Settings)> {
+        self.entries
     }
 }
 
@@ -146,7 +204,7 @@ impl WorkspaceSettings {
         self.data.insert(ProjectData {
             path,
             settings: Settings::default(),
-            nested: Vec::new(),
+            nested: NestedSettings::default(),
             real_path: None,
         })
     }
@@ -219,12 +277,8 @@ impl WorkspaceSettings {
     /// The root settings and the nested settings of a project, with the folders they apply to.
     pub fn get_all_settings(&self, key: ProjectKey) -> impl Iterator<Item = (&Path, &Settings)> {
         self.data.get(key).into_iter().flat_map(|project| {
-            std::iter::once((project.path.as_path(), &project.settings)).chain(
-                project
-                    .nested
-                    .iter()
-                    .map(|(folder, settings)| (folder.as_path(), settings)),
-            )
+            std::iter::once((project.path.as_path(), &project.settings))
+                .chain(project.nested.iter())
         })
     }
 
@@ -237,7 +291,10 @@ impl WorkspaceSettings {
                 .then_with(|| a.cmp(b))
         });
         if let Some(project) = self.data.get_mut(key) {
-            project.nested = nested;
+            project.nested = NestedSettings::default();
+            for (folder, settings) in nested {
+                project.nested.insert(folder, settings);
+            }
         }
     }
 }
@@ -827,6 +884,9 @@ pub struct DatabaseSettings {
     /// database.
     pub statement_timeout: Option<Duration>,
     pub allow_statement_executions: bool,
+    /// The server that `db.allowStatementExecutionsAgainst` is matched against: the `host`, unless
+    /// `hostaddr` or a socket takes its place.
+    pub statement_execution_host: String,
     /// The patterns of `db.allowStatementExecutionsAgainst` that are not valid globs.
     pub invalid_statement_execution_patterns: Vec<String>,
     /// Why `db.connectionString` is invalid. The connection is disabled then.
@@ -848,7 +908,7 @@ impl DatabaseSettings {
             return None;
         }
 
-        let host = &self.host;
+        let host = &self.statement_execution_host;
         let port = self.port;
         let database = &self.database;
         // A pattern can't name the port of an IPv6 address, see `pattern_names_port`.
@@ -896,6 +956,7 @@ impl std::fmt::Debug for DatabaseSettings {
                 "allow_statement_executions",
                 &self.allow_statement_executions,
             )
+            .field("statement_execution_host", &self.statement_execution_host)
             .field(
                 "invalid_statement_execution_patterns",
                 &self.invalid_statement_execution_patterns,
@@ -926,6 +987,7 @@ impl Default for DatabaseSettings {
             conn_timeout_secs: Duration::from_secs(10),
             statement_timeout: Some(Duration::from_secs(60)),
             allow_statement_executions: false,
+            statement_execution_host: "127.0.0.1".to_string(),
             invalid_statement_execution_patterns: Vec::new(),
             connection_string_error: None,
             schema_file: None,
@@ -965,16 +1027,22 @@ impl From<PartialDatabaseConfiguration> for DatabaseSettings {
         // invalid one disables the connection instead of failing the whole configuration.
         let mut connection_string_error: Option<String> = None;
         #[cfg(feature = "db")]
+        let mut socket = None;
+        #[cfg(feature = "db")]
         if let Some(uri) = connection_string.as_ref() {
             match parse_connection_string(uri) {
                 Ok(opts) => {
                     // we only extract the values we need for statement execution checks and connection key
                     host = opts.get_host().to_string();
+                    socket = opts.get_socket().cloned();
                     port = opts.get_port();
                     username = opts.get_username().to_string();
-                    if let Some(db) = opts.get_database() {
-                        database = db.to_string();
-                    }
+                    // Postgres connects to the database named like the user by default, and
+                    // `db.database` has no effect on a connection string.
+                    database = opts
+                        .get_database()
+                        .unwrap_or(opts.get_username())
+                        .to_string();
                 }
                 Err(error) if !disable_connection => {
                     warn!("{error} The database connection is disabled.");
@@ -990,11 +1058,24 @@ impl From<PartialDatabaseConfiguration> for DatabaseSettings {
             && !disable_connection
             && connection_string_error.is_none();
 
+        #[cfg(feature = "db")]
+        let statement_execution_host = if let Some(directory) = socket {
+            directory.to_string_lossy().into_owned()
+        } else if let Some(address) = connection_hostaddr(connection_string.as_deref())
+            && !host.starts_with('/')
+        {
+            address.to_string()
+        } else {
+            host.clone()
+        };
+        #[cfg(not(feature = "db"))]
+        let statement_execution_host = host.clone();
+
         // An invalid pattern is ignored rather than failing the whole configuration; the reason a
         // statement cannot be executed names it. A pattern that names a port only matches that
         // port, any other pattern matches every port.
-        let target = format!("{host}/{database}");
-        let target_with_port = format!("{host}:{port}/{database}");
+        let target = format!("{statement_execution_host}/{database}");
+        let target_with_port = format!("{statement_execution_host}:{port}/{database}");
         let mut allow_statement_executions = false;
         let mut invalid_statement_execution_patterns = Vec::new();
         for pattern in value
@@ -1045,6 +1126,7 @@ impl From<PartialDatabaseConfiguration> for DatabaseSettings {
             },
 
             allow_statement_executions,
+            statement_execution_host,
             invalid_statement_execution_patterns,
             connection_string_error,
             schema_file: None,
@@ -1198,6 +1280,22 @@ fn parse_connection_string(uri: &str) -> Result<PgConnectOptions, String> {
     })
 }
 
+/// The IP address that sqlx connects to instead of the host: `hostaddr` of the connection string,
+/// or else `PGHOSTADDR`. sqlx doesn't expose it. A socket takes precedence over it.
+#[cfg(feature = "db")]
+pub(crate) fn connection_hostaddr(connection_string: Option<&str>) -> Option<std::net::IpAddr> {
+    let url = connection_string.and_then(|uri| url::Url::parse(uri).ok());
+    let parameter = url.and_then(|url| {
+        url.query_pairs()
+            .filter(|(key, _)| key == "hostaddr")
+            .last()
+            .map(|(_, value)| value.into_owned())
+    });
+    parameter
+        .or_else(|| std::env::var("PGHOSTADDR").ok())
+        .and_then(|hostaddr| hostaddr.parse().ok())
+}
+
 /// Why the `db.connectionString` of `configuration` is invalid, if it is. The database connection
 /// is disabled while it is.
 pub fn connection_string_error(configuration: &PartialDatabaseConfiguration) -> Option<String> {
@@ -1266,7 +1364,7 @@ pub fn migrations_problems(configuration: &PartialConfiguration) -> Vec<String> 
         return Vec::new();
     };
     let tool = migrations.migration_tool();
-    // `0`, the default, ignores nothing.
+    // `0` ignores at most a first migration `0000`, so it is fine for every tool.
     migrations
         .after
         .as_ref()
@@ -1293,7 +1391,7 @@ fn to_migration_settings(
         path: working_directory.map(|working_directory| {
             MigrationsDir::new(working_directory.join(conf.migrations_dir))
         }),
-        after: Some(conf.after),
+        after: conf.after,
         lint_down: conf.lint_down,
     }
 }
@@ -1387,8 +1485,11 @@ mod tests {
     use pgls_configuration::StringSet;
     use pgls_configuration::database::PartialDatabaseConfiguration;
 
+    use proptest::prelude::*;
+
     use super::{
-        DatabaseSettings, Settings, SplinterSettings, WorkspaceSettings, migrations_problems,
+        DatabaseSettings, NestedSettings, Settings, SplinterSettings, WorkspaceSettings,
+        migrations_problems,
     };
     use crate::workspace::ProjectKey;
 
@@ -1470,6 +1571,197 @@ mod tests {
         assert!(!linter_enabled(&settings, key, "/elsewhere/a.sql"));
     }
 
+    /// A component of a path, with those that compare in a special way.
+    fn component() -> impl Strategy<Value = std::ffi::OsString> {
+        let names = [
+            "db",
+            "db",
+            "db1",
+            "DB",
+            "a.sql",
+            ".",
+            "..",
+            "",
+            "ü",
+            "C:",
+            "a\\b",
+            "untitled:Untitled-1",
+        ];
+        let names = names.map(std::ffi::OsString::from).to_vec();
+        #[cfg(unix)]
+        let names = {
+            use std::os::unix::ffi::OsStringExt;
+            let mut names = names;
+            names.push(std::ffi::OsString::from_vec(b"\xff".to_vec()));
+            names.push(std::ffi::OsString::from_vec(b"\xfe".to_vec()));
+            names
+        };
+        proptest::sample::select(names)
+    }
+
+    /// Up to five components after one of `starts`, with repeated and trailing separators.
+    ///
+    /// Leaves out two spellings that the standard library compares as equal on Windows but hashes
+    /// differently: `C:./db` for `C:db`, and `\\?\C:/db` for `\\?\C:\db`. The search for
+    /// configuration files yields neither: it appends the names of folders to the root, and a
+    /// verbatim root comes from Windows, with `\`.
+    fn path_after(starts: &'static [&'static str]) -> impl Strategy<Value = PathBuf> {
+        (
+            proptest::sample::select(starts),
+            proptest::collection::vec(component(), 0..6),
+        )
+            .prop_map(|(start, components)| {
+                let is_verbatim = start.starts_with(r"\\?\");
+                let separator = if is_verbatim { r"\" } else { "/" };
+                let mut path = std::ffi::OsString::from(start);
+                for (index, component) in components.into_iter().enumerate() {
+                    if index > 0 || !start.is_empty() {
+                        path.push(separator);
+                    }
+                    path.push(component);
+                }
+                PathBuf::from(path)
+            })
+    }
+
+    const ROOTS: &[&str] = &[
+        "/repo",
+        "/repo/db",
+        "/",
+        "",
+        r"C:\repo",
+        r"\\?\C:\repo",
+        r"C:\",
+        r"\\?\C:\",
+        r"\\server\share",
+    ];
+    const STARTS: &[&str] = &[
+        "/repo",
+        "/repo/",
+        "/repo/db",
+        "/private/repo",
+        "/elsewhere",
+        "/",
+        "",
+        "untitled:Untitled-1",
+        r"C:\repo",
+        r"c:\repo",
+        r"C:\Repo",
+        r"\\?\C:\repo",
+        r"\\server\share",
+        // The prefixes alone, which other paths start with without having them as ancestor.
+        "C:",
+        r"\\?\C:",
+        r"\\?\UNC\server\share",
+        r"\\?\UNC\server\share\repo",
+        r"\\.\COM1",
+    ];
+
+    /// Settings that `number_of` recognises.
+    fn numbered(number: usize) -> Settings {
+        let mut settings = Settings::default();
+        settings.db.conn_timeout_secs = std::time::Duration::from_secs(number as u64);
+        settings
+    }
+
+    fn number_of(settings: &Settings) -> u64 {
+        settings.db.conn_timeout_secs.as_secs()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2_000))]
+
+        /// The index finds what a scan of every folder with `starts_with` finds, also after the
+        /// configuration files are replaced, removed and added again.
+        #[test]
+        fn nested_settings_match_a_scan_of_every_folder(
+            root in proptest::sample::select(ROOTS),
+            real_path in proptest::option::of(Just(PathBuf::from("/private/repo"))),
+            reloads in proptest::collection::vec(
+                proptest::collection::vec(
+                    prop_oneof![path_after(&[""]), path_after(STARTS)], 0..12),
+                1..4,
+            ),
+            paths in proptest::collection::vec(path_after(STARTS), 1..12),
+        ) {
+            let root = Path::new(root);
+            let mut settings = WorkspaceSettings::default();
+            let key = settings.insert_project(root);
+            settings.set_real_path(key, real_path);
+            *settings.get_settings_mut(key).unwrap() = numbered(1_000);
+
+            for folders in reloads {
+                // Like `update_nested_settings`: below the root, each folder once, shallowest
+                // first.
+                let mut folders: Vec<PathBuf> = folders
+                    .into_iter()
+                    .map(|folder| root.join(folder))
+                    .filter(|folder| folder != root && folder.starts_with(root))
+                    .collect();
+                folders.sort_by_key(|folder| (folder.components().count(), folder.clone()));
+
+                let mut nested = NestedSettings::default();
+                let mut scanned: Vec<(PathBuf, Settings)> = Vec::new();
+                for (number, folder) in folders.into_iter().enumerate() {
+                    let applied = scanned.iter().any(|(applied, _)| applied == &folder);
+                    prop_assert_eq!(nested.contains(&folder), applied);
+                    let above = scanned.iter().rev().find(|(above, _)| folder.starts_with(above));
+                    prop_assert_eq!(
+                        nested.nearest(&folder).map(number_of),
+                        above.map(|(_, settings)| number_of(settings))
+                    );
+                    if !applied {
+                        nested.insert(folder.clone(), numbered(number));
+                        scanned.push((folder, numbered(number)));
+                    }
+                }
+                settings.set_nested_settings(key, nested.into_entries());
+
+                scanned.sort_by(|(a, _), (b, _)| {
+                    (b.components().count().cmp(&a.components().count())).then_with(|| a.cmp(b))
+                });
+                let order: Vec<_> = settings.get_all_settings(key).skip(1)
+                    .map(|(folder, settings)| (folder.to_path_buf(), number_of(settings)))
+                    .collect();
+                let expected: Vec<_> = scanned.iter()
+                    .map(|(folder, settings)| (folder.clone(), number_of(settings)))
+                    .collect();
+                prop_assert_eq!(order, expected);
+
+                let folders = scanned.iter().map(|(folder, _)| folder.join("a.sql"));
+                for path in paths.iter().cloned().chain(folders) {
+                    let found = settings.get_settings_for_path(key, &path).unwrap();
+                    let scan = scanned.iter().find(|(folder, _)| found.path().starts_with(folder));
+                    prop_assert_eq!(
+                        number_of(&found),
+                        scan.map_or(1_000, |(_, settings)| number_of(settings)),
+                        "{:?} resolved to {:?}", path, found.path()
+                    );
+                }
+            }
+        }
+    }
+
+    /// A folder that is only the prefix of a Windows path contains the paths below its root.
+    #[cfg(windows)]
+    #[test]
+    fn a_bare_prefix_contains_the_paths_below_its_root() {
+        for (folder, path) in [
+            ("C:", r"c:\repo\a.sql"),
+            (r"\\?\C:", r"\\?\C:\repo\a.sql"),
+            (r"\\server\share", r"\\server\share\a.sql"),
+            (r"\\?\UNC\server\share", r"\\?\UNC\server\share\a.sql"),
+        ] {
+            let mut settings = WorkspaceSettings::default();
+            let key = settings.insert_project("");
+            settings.set_nested_settings(key, vec![(PathBuf::from(folder), with_linter(false))]);
+            assert!(
+                !linter_enabled(&settings, key, path),
+                "{folder} contains {path}"
+            );
+        }
+    }
+
     #[test]
     fn a_relative_path_is_relative_to_the_root_of_the_project() {
         let mut settings = WorkspaceSettings::default();
@@ -1509,22 +1801,6 @@ mod tests {
                 .get_settings_for_path(key, Path::new("/repo/db/a.sql"))
                 .is_none()
         );
-    }
-
-    #[test]
-    fn should_identify_allowed_statement_executions() {
-        let partial_config = PartialDatabaseConfiguration {
-            allow_statement_executions_against: Some(StringSet::from_iter(vec![String::from(
-                "localhost/*",
-            )])),
-            host: Some("localhost".into()),
-            database: Some("test-db".into()),
-            ..Default::default()
-        };
-
-        let config = DatabaseSettings::from(partial_config);
-
-        assert!(config.allow_statement_executions)
     }
 
     #[test]
@@ -1627,6 +1903,33 @@ mod tests {
         let config = DatabaseSettings::from(partial_config);
 
         assert!(!config.allow_statement_executions)
+    }
+
+    /// Without a database, the connection goes to the one named like the user, whatever
+    /// `db.database` says.
+    #[cfg(feature = "db")]
+    #[test]
+    fn connection_string_without_a_database_is_matched_with_the_user() {
+        // sqlx takes the database from the environment first.
+        if std::env::var_os("PGDATABASE").is_some() {
+            eprintln!("skipped: PGDATABASE is set");
+            return;
+        }
+        let settings = |pattern: &str, database: Option<&str>| {
+            DatabaseSettings::from(PartialDatabaseConfiguration {
+                connection_string: Some("postgres://prod@localhost:5432/".to_string()),
+                database: database.map(str::to_string),
+                allow_statement_executions_against: Some(StringSet::from_iter(vec![
+                    pattern.to_string(),
+                ])),
+                ..Default::default()
+            })
+        };
+
+        assert_eq!(settings("*", None).database, "prod");
+        assert!(!settings("localhost/postgres", None).allow_statement_executions);
+        assert!(!settings("localhost/dev", Some("dev")).allow_statement_executions);
+        assert!(settings("localhost/prod", None).allow_statement_executions);
     }
 
     #[cfg(feature = "db")]
@@ -1748,6 +2051,38 @@ mod tests {
         assert!(!allows(
             "postgres://postgres:postgres@localhost:15432/postgres"
         ));
+    }
+
+    /// `hostaddr` and a socket take the place of the host, so a pattern for the host doesn't allow
+    /// them.
+    #[cfg(feature = "db")]
+    #[test]
+    fn statement_executions_are_matched_with_the_server_connected_to() {
+        let settings = |connection_string: &str, pattern: &str| {
+            DatabaseSettings::from(PartialDatabaseConfiguration {
+                connection_string: Some(connection_string.to_string()),
+                allow_statement_executions_against: Some(StringSet::from_iter([
+                    pattern.to_string()
+                ])),
+                ..Default::default()
+            })
+        };
+
+        let address = "postgres://postgres@localhost:5432/app?hostaddr=10.0.0.5";
+        assert!(!settings(address, "localhost/*").allow_statement_executions);
+        assert!(settings(address, "10.0.0.5/*").allow_statement_executions);
+        assert!(settings(address, "10.0.0.5:5432/app").allow_statement_executions);
+        assert!(
+            settings(address, "localhost/*")
+                .statement_execution_disabled_reason()
+                .is_some_and(|reason| reason.contains("`10.0.0.5:5432/app`"))
+        );
+
+        // sqlx prefers the socket.
+        let socket = "postgres://postgres@localhost:5432/app?hostaddr=10.0.0.5&host=/run/prod";
+        assert!(!settings(socket, "localhost/*").allow_statement_executions);
+        assert!(!settings(socket, "10.0.0.5/*").allow_statement_executions);
+        assert!(settings(socket, "/run/prod/app").allow_statement_executions);
     }
 
     #[test]

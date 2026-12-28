@@ -5,6 +5,8 @@ extern crate self as pgls_test_utils;
 
 pub mod db;
 pub mod exhaustive;
+pub mod pgbouncer;
+pub mod rejecting_server;
 pub mod scaling;
 
 pub use pgls_test_macros::db_test;

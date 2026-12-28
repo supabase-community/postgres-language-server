@@ -3,11 +3,13 @@
 //! catalog and session at each statement.
 
 mod file_context;
+mod file_statements;
 mod plpgsql;
 mod statement;
 mod walk;
 
-pub use file_context::{AnalysedFileContext, CollectReferences, Lookahead, ResolveOptions};
+pub use file_context::{AnalysedFileContext, CollectReferences, ResolveOptions};
+pub use file_statements::{Lookahead, LookedFor};
 pub use pgls_migrations::{Direction, Unit};
 pub use statement::{AnalysableStatement, UnparsableStatement};
 pub use walk::{

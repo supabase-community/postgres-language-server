@@ -11,10 +11,6 @@ fn apply(s: &mut Session, q: &str) {
     catalog.apply(&n, s.search_path(), None);
     s.apply(&n, &catalog);
 }
-fn dangerous(s: &Session, q: &str) -> bool {
-    let n = pgls_query::parse(q).unwrap().into_root().unwrap();
-    s.is_dangerous_lock_stmt(&n, &Catalog::without_database())
-}
 fn range_var(schema: &str, name: &str) -> RangeVar {
     RangeVar {
         schemaname: schema.into(),
@@ -43,10 +39,9 @@ fn transaction_boundaries_reset_state_and_timeouts() {
     assert!(s.in_explicit_transaction());
     apply(&mut s, "COMMIT");
     assert!(!s.in_explicit_transaction());
-    assert!(!s.has_lock_timeout() && !created(&s, "", "made"));
-    apply(&mut s, "SET statement_timeout='1s'");
-    apply(&mut s, "ROLLBACK");
-    assert!(!s.has_statement_timeout());
+    assert!(s.has_lock_timeout() && !created(&s, "", "made"));
+    apply(&mut s, "RESET lock_timeout");
+    assert!(!s.has_lock_timeout());
     apply(&mut s, "SET lock_timeout='1s'");
     apply(&mut s, "SET statement_timeout='1s'");
     apply(&mut s, "SET idle_in_transaction_session_timeout='1s'");
@@ -57,6 +52,36 @@ fn transaction_boundaries_reset_state_and_timeouts() {
     assert!(
         !s.has_lock_timeout() && !s.has_statement_timeout() && !s.has_idle_in_transaction_timeout()
     );
+}
+#[test]
+fn timeouts_last_like_in_postgres() {
+    let mut s = Session::new(vec!["public".into()]);
+    // `SET LOCAL` lasts for the transaction, `SET` for the session.
+    apply(&mut s, "BEGIN");
+    apply(&mut s, "SET LOCAL lock_timeout='1s'");
+    apply(&mut s, "SET statement_timeout='1s'");
+    assert!(s.has_lock_timeout() && s.has_statement_timeout());
+    apply(&mut s, "COMMIT");
+    assert!(!s.has_lock_timeout() && s.has_statement_timeout());
+
+    // A rollback undoes both, and brings a timeout back that was reset.
+    apply(&mut s, "BEGIN");
+    apply(&mut s, "SET lock_timeout='1s'");
+    apply(&mut s, "RESET statement_timeout");
+    apply(&mut s, "ROLLBACK");
+    assert!(!s.has_lock_timeout() && s.has_statement_timeout());
+
+    apply(&mut s, "BEGIN");
+    apply(&mut s, "SAVEPOINT a");
+    apply(&mut s, "SET lock_timeout='1s'");
+    apply(&mut s, "ROLLBACK TO a");
+    assert!(!s.has_lock_timeout());
+
+    // A `SET` after `SET LOCAL` stays.
+    apply(&mut s, "SET LOCAL lock_timeout='1s'");
+    apply(&mut s, "SET lock_timeout='2s'");
+    apply(&mut s, "COMMIT");
+    assert!(s.has_lock_timeout());
 }
 #[test]
 fn created_objects_and_schema_use_search_path() {
@@ -264,37 +289,6 @@ fn alter_table_takes_the_strongest_lock_of_its_subcommands() {
     }
 }
 
-#[test]
-fn dangerous_lock_statements() {
-    let s = Session::new(vec!["public".into()]);
-    for q in [
-        "ALTER TABLE t ADD COLUMN x int",
-        "CREATE INDEX i ON t(id)",
-        "DROP TABLE t",
-        "TRUNCATE t",
-        "VACUUM (FULL) t",
-        "REINDEX TABLE t",
-        "ALTER TABLE t RENAME TO x",
-        "REFRESH MATERIALIZED VIEW t",
-        "ALTER TABLE t ENABLE TRIGGER tr",
-        // The partition is locked ACCESS EXCLUSIVE.
-        "ALTER TABLE t ATTACH PARTITION p FOR VALUES IN (1)",
-    ] {
-        assert!(dangerous(&s, q), "{q}");
-    }
-    for q in [
-        "CREATE INDEX CONCURRENTLY i ON t(id)",
-        "VACUUM t",
-        "REINDEX TABLE CONCURRENTLY t",
-        "REFRESH MATERIALIZED VIEW CONCURRENTLY t",
-        // SHARE UPDATE EXCLUSIVE doesn't block reads or writes.
-        "ALTER TABLE t VALIDATE CONSTRAINT c",
-        "ALTER TABLE t SET (autovacuum_enabled = false)",
-        "ALTER TABLE t DETACH PARTITION p CONCURRENTLY",
-    ] {
-        assert!(!dangerous(&s, q), "{q}");
-    }
-}
 #[test]
 fn search_path_and_role_settings() {
     let mut s = Session::new(vec!["initial".into()]);

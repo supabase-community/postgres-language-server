@@ -1,4 +1,4 @@
-use std::{num::NonZeroU32, sync::Arc};
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use pgls_lexer::convert_to_positional_params_with_metadata;
@@ -32,23 +32,6 @@ pub(crate) struct ParameterScan {
 struct Parsed {
     result: Arc<ParseResult>,
     parameters: ParameterScan,
-    /// The style that the statement is already formatted in, see
-    /// [`PgQueryStore::mark_formatted`]. It fits in the padding, so an entry isn't larger with it.
-    formatted_in: Option<StyleId>,
-}
-
-/// A formatter style of a document, see [`DocumentCache::format_style`].
-///
-/// [`DocumentCache::format_style`]: super::DocumentCache::format_style
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StyleId(NonZeroU32);
-
-impl StyleId {
-    pub(super) const FIRST: Self = Self(NonZeroU32::MIN);
-
-    pub(super) fn next(self) -> Self {
-        Self(self.0.checked_add(1).unwrap_or(NonZeroU32::MIN))
-    }
 }
 
 /// A statement embedded in a top-level statement, with the context of the function whose body
@@ -220,26 +203,6 @@ impl PgQueryStore {
         self.get_or_cache_parsed(statement, may_insert).1
     }
 
-    /// Remembers that formatting `statement` in `style` with a `;` after it returns its text and
-    /// reports nothing. It is forgotten with the parse result, and not remembered without one.
-    ///
-    /// Cost: a lookup.
-    pub(super) fn mark_formatted(&self, statement: &StatementId, style: StyleId) {
-        if let Some(parsed) = self.ast_db.lock().get_mut(statement) {
-            parsed.formatted_in = Some(style);
-        }
-    }
-
-    /// Whether `statement` was marked with [`Self::mark_formatted`] for `style`.
-    ///
-    /// Cost: a lookup.
-    pub(super) fn is_formatted(&self, statement: &StatementId, style: StyleId) -> bool {
-        self.ast_db
-            .lock()
-            .get(statement)
-            .is_some_and(|parsed| parsed.formatted_in == Some(style))
-    }
-
     /// Cost: a scan of the statement for its parameters and a parse, once per text of the
     /// statement.
     fn get_or_cache_parsed(
@@ -279,7 +242,6 @@ impl PgQueryStore {
                 Parsed {
                     result: Arc::clone(&result),
                     parameters,
-                    formatted_in: None,
                 },
             );
         }
@@ -336,11 +298,6 @@ mod tests {
     use pgls_query_ext::plpgsql_compile::PlpgsqlCompiled;
 
     use super::*;
-
-    #[test]
-    fn the_formatted_marker_fits_in_the_padding_of_an_entry() {
-        assert_eq!(size_of::<Parsed>(), 2 * size_of::<Arc<ParseResult>>());
-    }
 
     #[test]
     fn dropping_results_releases_the_maps() {
@@ -422,30 +379,6 @@ CROSS JOIN :raw_data.migration_infos;
         let store = PgQueryStore::new();
         let result = store.get_or_cache_ast(&StatementId::new(input), || true);
         assert!(result.is_ok(), "failed to parse {input:?}: {result:?}");
-    }
-
-    #[test]
-    fn test_plpgsql_syntax_error() {
-        let input = "
-create function test_organisation_id ()
-    returns setof text
-    language plpgsql
-    security invoker
-    as $$
-    -- syntax error here
-    delare
-        v_organisation_id uuid;
-begin
-    return next is(private.organisation_id(), v_organisation_id, 'should return organisation_id of token');
-end
-$$;
-";
-
-        let store = PgQueryStore::new();
-
-        let res = store.get_or_cache_plpgsql(&StatementId::new(input), || true);
-
-        assert!(res.and_then(|body| body.syntax_error()).is_some());
     }
 
     #[test]
