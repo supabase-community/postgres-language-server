@@ -6,6 +6,22 @@ What an editor extension needs beyond the Language Server Protocol: how to start
 
 Run `postgres-language-server lsp-proxy` as the language server for SQL files. It speaks the Language Server Protocol over stdin and stdout and starts two processes: a daemon that does the work, and a proxy that forwards the editor's requests to it.
 
+### One daemon per project
+
+Editors share a daemon only if they were started in the same context, so an editor never uses the database of another project. An editor gets a daemon of its own if one of these differs:
+
+- the environment variables that decide about the connection: `DATABASE_URL`, every variable that starts with `PG` (except the server's own, which start with `PGLS_`), and `HOSTALIASES`, `LOCALDOMAIN` and `RES_OPTIONS`
+- the home and user configuration folders
+- the working directory
+- the configuration path, from `--config-path` or `PGLS_CONFIG_PATH`
+- the version of the language server
+
+Each daemon started by `lsp-proxy` stops when its last editor closes. A daemon keeps the environment it started with: after you change a variable, restart the language server from an environment that has the new value.
+
+The name of the daemon's socket contains a hash of these values, made with a random secret in the cache folder that only you can read, so it doesn't reveal a password. If the secret can't be used, `lsp-proxy` says why on stderr and starts a daemon that no other editor shares.
+
+On Linux and macOS, the sockets are in the cache folder, or in a private folder in `/tmp` if their paths would be too long there.
+
 ### Using the daemon from the CLI
 
 CLI commands can also run through a daemon. Start one with:
@@ -14,7 +30,7 @@ CLI commands can also run through a daemon. Start one with:
 postgres-language-server start
 ```
 
-Then pass `--use-server` to each command:
+Then pass `--use-server` to each command, from the same working directory and with the same environment and configuration path. A command never uses a daemon from another context, but fails:
 
 ```
 postgres-language-server check --use-server --stdin-file-path=dummy.sql
@@ -22,13 +38,13 @@ postgres-language-server check --use-server --stdin-file-path=dummy.sql
 
 > [!WARNING]
 >
-> If you start the daemon, you're also responsible for stopping it with the `stop` command, so that no processes are left behind.
+> If you start the daemon, you're also responsible for stopping it with the `stop` command, so that no processes are left behind. `stop` ends all your daemons of the same version, whatever their context, also those that editors use.
 
 Commands through the daemon are slower than the CLI on its own, so use it for single files.
 
 ### Daemon logs
 
-The daemon saves logs in your file system. Logs are stored in a folder called `pgls-logs`. The path of this folder changes based on your operating system:
+The daemon saves logs in your file system. All daemons write to the same folder by default. Logs are stored in a folder called `pgls-logs`. The path of this folder changes based on your operating system:
 
 - Linux: `~/.cache/pgls`
 - Windows: `C:\Users\<UserName>\AppData\Local\supabase-community\pgls\cache`

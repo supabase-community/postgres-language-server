@@ -1252,6 +1252,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#one-daemon-per-project" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        One daemon per project
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#using-the-daemon-from-the-cli" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1424,6 +1435,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#one-daemon-per-project" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        One daemon per project
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#using-the-daemon-from-the-cli" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1495,20 +1517,32 @@
 <p>What an editor extension needs beyond the Language Server Protocol: how to start the server, the requests it adds, and the results of its commands.</p>
 <h2 id="starting-the-server">Starting the server<a class="headerlink" href="#starting-the-server" title="Permanent link">&para;</a></h2>
 <p>Run <code>postgres-language-server lsp-proxy</code> as the language server for SQL files. It speaks the Language Server Protocol over stdin and stdout and starts two processes: a daemon that does the work, and a proxy that forwards the editor's requests to it.</p>
+<h3 id="one-daemon-per-project">One daemon per project<a class="headerlink" href="#one-daemon-per-project" title="Permanent link">&para;</a></h3>
+<p>Editors share a daemon only if they were started in the same context, so an editor never uses the database of another project. An editor gets a daemon of its own if one of these differs:</p>
+<ul>
+<li>the environment variables that decide about the connection: <code>DATABASE_URL</code>, every variable that starts with <code>PG</code> (except the server's own, which start with <code>PGLS_</code>), and <code>HOSTALIASES</code>, <code>LOCALDOMAIN</code> and <code>RES_OPTIONS</code></li>
+<li>the home and user configuration folders</li>
+<li>the working directory</li>
+<li>the configuration path, from <code>--config-path</code> or <code>PGLS_CONFIG_PATH</code></li>
+<li>the version of the language server</li>
+</ul>
+<p>Each daemon started by <code>lsp-proxy</code> stops when its last editor closes. A daemon keeps the environment it started with: after you change a variable, restart the language server from an environment that has the new value.</p>
+<p>The name of the daemon's socket contains a hash of these values, made with a random secret in the cache folder that only you can read, so it doesn't reveal a password. If the secret can't be used, <code>lsp-proxy</code> says why on stderr and starts a daemon that no other editor shares.</p>
+<p>On Linux and macOS, the sockets are in the cache folder, or in a private folder in <code>/tmp</code> if their paths would be too long there.</p>
 <h3 id="using-the-daemon-from-the-cli">Using the daemon from the CLI<a class="headerlink" href="#using-the-daemon-from-the-cli" title="Permanent link">&para;</a></h3>
 <p>CLI commands can also run through a daemon. Start one with:</p>
 <div class="highlight"><pre><span></span><code>postgres-language-server<span class="w"> </span>start
 </code></pre></div>
-<p>Then pass <code>--use-server</code> to each command:</p>
+<p>Then pass <code>--use-server</code> to each command, from the same working directory and with the same environment and configuration path. A command never uses a daemon from another context, but fails:</p>
 <div class="highlight"><pre><span></span><code>postgres-language-server<span class="w"> </span>check<span class="w"> </span>--use-server<span class="w"> </span>--stdin-file-path<span class="o">=</span>dummy.sql
 </code></pre></div>
 <div class="admonition warning">
 <p class="admonition-title">Warning</p>
-<p>If you start the daemon, you're also responsible for stopping it with the <code>stop</code> command, so that no processes are left behind.</p>
+<p>If you start the daemon, you're also responsible for stopping it with the <code>stop</code> command, so that no processes are left behind. <code>stop</code> ends all your daemons of the same version, whatever their context, also those that editors use.</p>
 </div>
 <p>Commands through the daemon are slower than the CLI on its own, so use it for single files.</p>
 <h3 id="daemon-logs">Daemon logs<a class="headerlink" href="#daemon-logs" title="Permanent link">&para;</a></h3>
-<p>The daemon saves logs in your file system. Logs are stored in a folder called <code>pgls-logs</code>. The path of this folder changes based on your operating system:</p>
+<p>The daemon saves logs in your file system. All daemons write to the same folder by default. Logs are stored in a folder called <code>pgls-logs</code>. The path of this folder changes based on your operating system:</p>
 <ul>
 <li>Linux: <code>~/.cache/pgls</code></li>
 <li>Windows: <code>C:\Users\&lt;UserName&gt;\AppData\Local\supabase-community\pgls\cache</code></li>
