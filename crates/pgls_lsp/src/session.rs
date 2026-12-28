@@ -1,6 +1,7 @@
 use crate::activity::{Activity, Job};
 use crate::adapters::negotiated_encoding;
 use crate::documents::Document;
+use crate::file_stamps::{FILES_MAX, FileStamps};
 use crate::session_state::{Analyse, Effect, Event, SessionState, Write};
 use crate::utils::apply_document_changes;
 use anyhow::Result;
@@ -43,6 +44,10 @@ use tower_lsp_server::ls_types::{
 use tower_lsp_server::ls_types::{MessageType, Registration};
 use tower_lsp_server::ls_types::{Unregistration, WorkspaceFolder};
 use tracing::{debug, error, info, warn};
+
+/// The most rejected logins that the user is told about until they ask to try again. A project has
+/// a handful of databases; past this, the messages would only be noise.
+const NOTIFIED_REJECTED_LOGINS_MAX: usize = 32;
 
 /// How long the server waits before it reacts to a burst of events. The defaults suit editors;
 /// tests set them short.
@@ -99,13 +104,17 @@ pub(crate) struct Session {
     /// Whether the user was told about deprecated settings in the configuration.
     notified_deprecated_settings: AtomicBool,
 
+    /// The rejected logins that the user was told about, at most
+    /// [`NOTIFIED_REJECTED_LOGINS_MAX`], until they ask to try again.
+    notified_rejected_logins: Mutex<FxHashSet<String>>,
+
     /// File system to read files inside the workspace
     pub(crate) fs: DynRef<'static, dyn FileSystem>,
 
     /// Sends to the task that owns the [`SessionState`], see [`Session::send`].
-    core: mpsc::Sender<(CoreMessage, Job)>,
+    core: mpsc::UnboundedSender<(CoreMessage, Job)>,
     /// The receiver of `core`, until the task starts.
-    core_receiver: Mutex<Option<mpsc::Receiver<(CoreMessage, Job)>>>,
+    core_receiver: Mutex<Option<mpsc::UnboundedReceiver<(CoreMessage, Job)>>>,
 
     pub(crate) cancellation: Arc<Notify>,
 
@@ -141,6 +150,18 @@ pub(crate) struct Session {
 
     /// Whether a reload for changed configuration files is scheduled and hasn't started yet.
     reload_scheduled: AtomicBool,
+
+    /// The configuration files when they were looked at last, if the client can't watch files, see
+    /// [`Session::check_configuration_files`]. `None` until the configuration was loaded.
+    file_stamps: Mutex<Option<FileStamps>>,
+
+    /// The folders of the documents opened or saved since the last check of the configuration
+    /// files started. A check is scheduled or waits exactly while there is one.
+    unchecked_folders: Mutex<FxHashSet<PathBuf>>,
+
+    /// Whether the client sent a change of a watched file, so that it watches them although it
+    /// can't register watchers, e.g. because the user configured them in the editor.
+    client_watches_files: AtomicBool,
 
     /// Serialises a whole configuration transition: storing the layer, reloading the settings and
     /// refreshing the diagnostics of all open documents.
@@ -247,7 +268,7 @@ impl Session {
         environment: Option<PartialDatabaseConfiguration>,
         debounce: DebounceDurations,
     ) -> Self {
-        let (core, core_receiver) = mpsc::channel(EVENTS_QUEUED_MAX);
+        let (core, core_receiver) = mpsc::unbounded_channel();
         Self {
             key,
             client,
@@ -261,6 +282,7 @@ impl Session {
             config_path: None,
             notified_broken_configuration: AtomicBool::new(false),
             notified_deprecated_settings: AtomicBool::new(false),
+            notified_rejected_logins: Mutex::default(),
             environment,
             client_overrides: RwLock::default(),
             workspace_folders: RwLock::default(),
@@ -269,6 +291,9 @@ impl Session {
             root_files: parking_lot::RwLock::default(),
             configuration_files: parking_lot::RwLock::default(),
             reload_scheduled: AtomicBool::new(false),
+            file_stamps: Mutex::default(),
+            unchecked_folders: Mutex::default(),
+            client_watches_files: AtomicBool::new(false),
             configuration_transition: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             running_transitions: std::sync::atomic::AtomicUsize::new(0),
@@ -386,6 +411,17 @@ impl Session {
             })
             .collect();
 
+        let files = self.single_configuration_files();
+        watchers.extend(files.iter().filter_map(|file| {
+            let file_name = file.file_name()?.to_str()?;
+            Some(watcher(file.parent()?, &escape_glob(Path::new(file_name))))
+        }));
+        watchers
+    }
+
+    /// The files the configuration comes from besides those in the workspace folders: the loaded
+    /// ones and those they extend, the explicit configuration file and the user configuration.
+    fn single_configuration_files(&self) -> Vec<PathBuf> {
         let mut files: Vec<PathBuf> =
             self.configuration_files
                 .read()
@@ -408,11 +444,114 @@ impl Session {
                 .collect();
         files.sort();
         files.dedup();
-        watchers.extend(files.iter().filter_map(|file| {
-            let file_name = file.file_name()?.to_str()?;
-            Some(watcher(file.parent()?, &escape_glob(Path::new(file_name))))
-        }));
-        watchers
+        files
+    }
+
+    /// Whether the client tells the server about changed files.
+    fn client_watches_files(&self) -> bool {
+        self.client_watches_files.load(Ordering::Relaxed)
+            || self
+                .client_capabilities()
+                .and_then(|capabilities| capabilities.workspace.as_ref())
+                .and_then(|workspace| workspace.did_change_watched_files)
+                .and_then(|watched_files| watched_files.dynamic_registration)
+                == Some(true)
+    }
+
+    /// The client sent a change of a watched file.
+    pub(crate) fn set_client_watches_files(&self) {
+        self.client_watches_files.store(true, Ordering::Relaxed);
+    }
+
+    /// Reloads the configuration if one of its files changed, for a client that can't watch
+    /// files, after it opened or saved the document `uri`: also the configuration file itself, if
+    /// the client sends those. The configuration files in the folders above the document are
+    /// looked for too, so a new one is found.
+    ///
+    /// It returns at once. The files are looked at on the blocking thread pool, by one check at a
+    /// time, and another one waits at most: on a slow network file system, a burst of saves costs
+    /// two checks.
+    pub(crate) fn check_configuration_files(self: &Arc<Self>, uri: &Uri) {
+        if self.client_watches_files() {
+            return;
+        }
+        let path = document_path(uri);
+        let Some(folder) = path.parent() else {
+            return;
+        };
+        {
+            let mut folders = self.unchecked_folders.lock();
+            let scheduled = !folders.is_empty();
+            if folders.len() < FILES_MAX {
+                folders.insert(folder.to_path_buf());
+            } else {
+                debug!(
+                    "not looking for configuration files above {}: {FILES_MAX} folders wait",
+                    folder.display()
+                );
+            }
+            if scheduled {
+                return;
+            }
+        }
+        let session = Arc::clone(self);
+        self.spawn(async move {
+            // The files of a load in progress are remembered at its end.
+            let _transition = session.configuration_transition.lock().await;
+            let folders = std::mem::take(&mut *session.unchecked_folders.lock());
+            let checked = Arc::clone(&session);
+            let changed =
+                session.spawn_blocking(move || checked.has_changed_configuration_files(&folders));
+            if changed.await.unwrap_or(false) {
+                session.schedule_configuration_reload();
+            }
+        });
+    }
+
+    /// Whether a configuration file changed since the last check: one of the
+    /// [`Self::single_configuration_files`], a nested one that was loaded, or one in or above
+    /// `folders`, up to their workspace folder. Takes a `stat` per file.
+    fn has_changed_configuration_files(&self, folders: &FxHashSet<PathBuf>) -> bool {
+        let single = self.single_configuration_files();
+        let mut candidates = single.clone();
+        // A configuration file chosen by the user applies to everything.
+        if self.config_path.is_none() {
+            let projects = self.projects.read();
+            for folder in folders {
+                let Some((project, _)) = projects
+                    .iter()
+                    .find(|(project, _)| folder.starts_with(project))
+                else {
+                    continue;
+                };
+                candidates.extend(
+                    folder
+                        .ancestors()
+                        .take_while(|ancestor| ancestor.starts_with(project))
+                        .flat_map(configuration_files_in),
+                );
+            }
+        }
+        // Only a check takes it for long, and those run one at a time.
+        let changed = match self.file_stamps.lock().as_mut() {
+            Some(stamps) => stamps.changed(candidates),
+            None => return false,
+        };
+        changed
+            .iter()
+            .any(|path| single.contains(path) || self.is_configuration_change(path))
+    }
+
+    /// Remembers the configuration files after a load, `nested` besides the
+    /// [`Self::single_configuration_files`], for [`Self::check_configuration_files`].
+    fn remember_configuration_files(&self, nested: impl Iterator<Item = PathBuf>) {
+        if !self.client_watches_files() {
+            let files = self.single_configuration_files().into_iter().chain(nested);
+            self.file_stamps
+                .lock()
+                .get_or_insert_default()
+                .remember(files);
+        }
     }
 
     /// Whether a change of the file at `path` changes the configuration: a configuration file at
@@ -456,7 +595,7 @@ impl Session {
             session.reload_scheduled.store(false, Ordering::Release);
             session.reload_workspace_settings().await;
             session.setup_capabilities().await;
-            session.send(Event::Refresh.into()).await;
+            session.send(Event::Refresh.into());
         });
     }
 
@@ -518,14 +657,12 @@ impl Session {
     }
 
     /// Sends `message` to the task that owns the [`SessionState`], and starts the task with the
-    /// first message. The task handles the messages in the order they are sent. A handler sends
-    /// its message before anything else: the transport starts the handlers in the order the
-    /// client sent the messages, and tokio's bounded channel hands out its places in the order
-    /// they are asked for, so the task sees them in the client's order.
+    /// first message. The task handles the messages in the order they are sent.
     ///
-    /// While the channel is full, the sender waits, and with it the transport, which then stops
-    /// reading the client's messages.
-    pub(crate) async fn send(self: &Arc<Self>, message: CoreMessage) {
+    /// It doesn't wait, so that nothing can come between: the handlers of the client's messages
+    /// start in the order the messages arrive ([`crate::server::InOrder`]) and send theirs before
+    /// they wait for anything. See [`EVENTS_QUEUED_MAX`] for what limits the queue.
+    pub(crate) fn send(self: &Arc<Self>, message: CoreMessage) {
         if let Some(receiver) = self.core_receiver.lock().take() {
             // The client's messages come after `initialize`, which negotiates the encoding.
             let core = CoreTask {
@@ -535,13 +672,16 @@ impl Session {
             };
             tokio::spawn(core.run(Arc::downgrade(self), receiver));
         }
-        let job = self.activity.job();
-        if self.core.capacity() == 0 {
-            debug!("{EVENTS_QUEUED_MAX} events are queued, waiting for the session to handle one");
-        }
-        if self.core.send((message, job)).await.is_err() {
+        if self.core.send((message, self.activity.job())).is_err() {
             error!("the task of the session's documents stopped");
         }
+    }
+
+    /// Sends `message`, a notification of the client about `uri`, and waits until the task handled
+    /// it, which limits the queue, see [`EVENTS_QUEUED_MAX`].
+    pub(crate) async fn handle(self: &Arc<Self>, message: CoreMessage, uri: &Uri) {
+        self.send(message);
+        self.snapshot(uri).await;
     }
 
     /// The current state of the document `uri`, if it is open, after every message sent before.
@@ -550,8 +690,7 @@ impl Session {
         self.send(CoreMessage::Snapshot {
             uri: uri.clone(),
             reply,
-        })
-        .await;
+        });
         answer.await.ok().flatten()
     }
 
@@ -568,7 +707,7 @@ impl Session {
         let write: FileWrite = Box::new(move |workspace| {
             let _ = reply.send(workspace.and_then(write));
         });
-        self.send(CoreMessage::Write { path, write }).await;
+        self.send(CoreMessage::Write { path, write });
         answer
             .await
             .unwrap_or_else(|_| Err(WorkspaceError::runtime("the write of the file panicked")))
@@ -650,7 +789,7 @@ impl Session {
             diagnostics,
             without_database,
         };
-        self.send(analysed.into()).await;
+        self.send(analysed.into());
     }
 
     /// Sends the diagnostics of `uri` to the client.
@@ -664,7 +803,7 @@ impl Session {
             .publish_diagnostics(uri, diagnostics, version)
             .await;
         self.activity.diagnostics_published();
-        self.send(Event::Sent.into()).await;
+        self.send(Event::Sent.into());
     }
 
     /// Checks whether the database of `uri` is reachable, see [`Effect::Probe`].
@@ -680,7 +819,37 @@ impl Session {
             .spawn_blocking(move || workspace.check_database_connection(params))
             .await
             .unwrap_or_else(|_| Err(WorkspaceError::runtime("the connection check panicked")));
-        self.send(Event::probed(checked).into()).await;
+        let rejected_logins = checked
+            .as_ref()
+            .map(|connection| connection.rejected_logins.clone())
+            .unwrap_or_default();
+        self.send(Event::probed(checked).into());
+        for message in rejected_logins {
+            self.show_rejected_login(message).await;
+        }
+    }
+
+    /// Tells the user once that a login was rejected, although each probe reports it.
+    async fn show_rejected_login(&self, message: String) {
+        {
+            let mut notified = self.notified_rejected_logins.lock();
+            if notified.contains(&message) {
+                return;
+            }
+            if notified.len() >= NOTIFIED_REJECTED_LOGINS_MAX {
+                debug!("not showing more than {NOTIFIED_REJECTED_LOGINS_MAX} rejected logins");
+                return;
+            }
+            notified.insert(message.clone());
+        }
+        self.client
+            .show_message(MessageType::WARNING, message)
+            .await;
+    }
+
+    /// Shows the reason again if the login that the user asked for is rejected too.
+    pub(crate) fn forget_rejected_logins(&self) {
+        self.notified_rejected_logins.lock().clear();
     }
 
     /// Runs `work` on the runtime, as a job of [`Activity`].
@@ -711,11 +880,7 @@ impl Session {
     /// back.
     pub(crate) fn answered_without_database(&self, uri: &Uri) {
         let event = Event::AnsweredWithoutDatabase { uri: uri.clone() }.into();
-        if self
-            .core
-            .blocking_send((event, self.activity.job()))
-            .is_err()
-        {
+        if self.core.send((event, self.activity.job())).is_err() {
             error!("the task of the session's documents stopped");
         }
     }
@@ -901,6 +1066,7 @@ impl Session {
             // A broken file can't tell what it extends, so keep watching what it did before.
             self.configuration_files.write().extend(previous_files);
         }
+        self.remember_configuration_files(std::iter::empty());
         self.set_configuration_status(status);
     }
 
@@ -1078,6 +1244,12 @@ impl Session {
                 .log_message(MessageType::WARNING, incomplete.to_string())
                 .await;
         }
+        self.remember_configuration_files(
+            nested
+                .configurations
+                .iter()
+                .flat_map(|nested| configuration_files_in(&nested.directory)),
+        );
         let mut status = ConfigurationStatus::Loaded;
         for NestedConfiguration {
             directory,
@@ -1122,7 +1294,7 @@ impl Session {
         #[cfg(test)]
         tokio::task::yield_now().await;
         self.load_workspace_settings().await;
-        self.send(Event::Refresh.into()).await;
+        self.send(Event::Refresh.into());
         self.configuration_status()
     }
 
@@ -1202,11 +1374,14 @@ impl Session {
     }
 }
 
-/// How many messages the task of the [`SessionState`] queues at most, see [`Session::send`]. A full
-/// queue makes the handlers wait instead of dropping a message, which pushes back on the
-/// transport and so on the client. An editor sends a few messages per keystroke, so 1024 is far
-/// more than a burst queues, and it bounds the text the queued changes hold.
-const EVENTS_QUEUED_MAX: usize = 1024;
+/// The most messages that wait for the task of the [`SessionState`], see [`Session::send`].
+///
+/// The sender can't wait for a place, so what limits the queue is who sends. A handler of a client's
+/// message sends at most two and is done once the task handled them ([`Session::handle`]), and
+/// tower-lsp stops reading at 100 handlers that wait for a place among those that run
+/// ([`crate::server::MESSAGES_CONCURRENT_MAX`]). That's about 270. A run, a publish and a probe send
+/// one each when they are done. More than this means that a sender doesn't wait, and is logged.
+pub(crate) const EVENTS_QUEUED_MAX: usize = 512;
 
 /// A message to the task that owns the [`SessionState`].
 pub(crate) enum CoreMessage {
@@ -1255,7 +1430,7 @@ impl CoreTask {
     async fn run(
         mut self,
         session: Weak<Session>,
-        mut receiver: mpsc::Receiver<(CoreMessage, Job)>,
+        mut receiver: mpsc::UnboundedReceiver<(CoreMessage, Job)>,
     ) {
         let mut effects = Vec::new();
         loop {
@@ -1264,6 +1439,11 @@ impl CoreTask {
                 Some(deadline) => tokio::time::timeout_at(deadline, receiver.recv()).await,
                 None => Ok(receiver.recv().await),
             };
+            let queued = receiver.len();
+            debug_assert!(queued <= EVENTS_QUEUED_MAX, "{queued} messages are queued");
+            if queued > EVENTS_QUEUED_MAX {
+                error!("{queued} messages wait for the session, more than {EVENTS_QUEUED_MAX}");
+            }
             let (message, _job) = match received {
                 Ok(Some((message, job))) => (message, Some(job)),
                 Ok(None) => return,
@@ -1347,6 +1527,13 @@ impl CoreTask {
             Effect::RefreshEditorFeatures => session.refresh_editor_features(),
         }
     }
+}
+
+/// The paths of the configuration files that `folder` can have.
+fn configuration_files_in(folder: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    ConfigName::file_names()
+        .map(|name| folder.join(name))
+        .into_iter()
 }
 
 /// A path as a glob pattern that matches only it: with `/` as the separator, and the characters

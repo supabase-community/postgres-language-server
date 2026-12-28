@@ -6,6 +6,11 @@ failure-output = "immediate-final"
 # Report a test that runs longer than a minute, and stop it after ten.
 slow-timeout = { period = "60s", terminate-after = 10 }
 
+# Shows how long the daemon takes to start on each platform, also when the tests pass.
+[[profile.ci.overrides]]
+filter         = 'binary(daemon) & test(/measures_the_start|a_slow_start/)'
+success-output = "immediate"
+
 # `corpus` and `corpus_sources` check out the same sources. The lock in the test binary keeps them
 # apart only within one process, and nextest runs each test in a process of its own.
 [test-groups]
@@ -15,8 +20,17 @@ corpus = { max-threads = 1 }
 filter     = 'binary(corpus)'
 test-group = 'corpus'
 
+# On Windows, the tests that measure how their time grows run before the others, one at a time: it can't time a thread
+# closely enough, so they read the wall clock (`CpuTime` in crates/pgls_test_utils/src/scaling.rs) and fail when a test
+# next to them slows them down. All of them together take less than half a minute.
+[[profile.ci.overrides]]
+filter           = 'test(/linear/)'
+platform         = 'cfg(windows)'
+priority         = 100
+threads-required = 'num-test-threads'
+
 # The tests that take 20 s or more somewhere start first, so a run that is short of threads doesn't end waiting for
 # one that started late. Not the tests that measure how their time grows: they need the cores the others would take.
 [[profile.ci.overrides]]
 filter   = 'binary(postgres_regress) | binary(simulation) | binary(edit_churn) | binary(incremental_lint) | binary(memory_bounds) | test(/every_field_is_set|quotes_names_that_need_it/)'
-priority = 100
+priority = 90

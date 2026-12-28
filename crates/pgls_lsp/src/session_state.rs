@@ -40,10 +40,12 @@ use crate::utils;
 
 /// The most probes of a document in a row after a backoff that find its database unreachable, see
 /// [`Slot::retry`]. The workspace's backoffs start at 5 seconds and double up to a minute, so the
-/// retries cover about five minutes (5 + 10 + 20 + 40 + 4 × 60 seconds). The workspace backs off
-/// each database, so the probes of the documents of one database make one connection attempt per
-/// backoff together. A database that stays down longer is checked again on the next edit, save,
-/// settings reload or request, as without the retries.
+/// retries of a database that is down cover about five minutes (5 + 10 + 20 + 40 + 4 × 60
+/// seconds). After a rejected login the workspace waits 10 minutes each time, so they cover 80
+/// minutes, with one attempt in each 10. The workspace backs off each database, so the probes of
+/// the documents of one database make one connection attempt per backoff together. A database that
+/// stays down longer is checked again on the next edit, save, settings reload or request, as
+/// without the retries.
 const PROBE_RETRIES_MAX: u32 = 8;
 
 /// The most documents whose probe waits for the one in flight, see [`SessionState::waiting`]. A

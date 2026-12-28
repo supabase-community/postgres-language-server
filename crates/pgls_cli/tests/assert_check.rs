@@ -787,6 +787,38 @@ fn check_skip_errors_skips_files_with_syntax_errors() {
     assert!(output.contains("Invalid statement"), "{output}");
 }
 
+/// A statement that is nested too deeply to be read is reported as not checked, which neither
+/// fails the run nor makes `--skip-errors` skip the file.
+#[test]
+fn check_succeeds_on_deeply_nested_statements() {
+    let content = format!(
+        "select a{} from t;\nalter table users drop column name;\n",
+        " || a".repeat(60)
+    );
+    let root = write_tree(&[
+        (
+            "postgres-language-server.jsonc",
+            r#"{ "db": { "disableConnection": true } }"#,
+        ),
+        ("deep.sql", content.as_str()),
+    ]);
+    for args in [
+        &["deep.sql"][..],
+        &["--error-on-warnings", "--skip=lint", "deep.sql"],
+        &["--skip-errors", "deep.sql"],
+    ] {
+        let (success, output) = check_in(root.path(), args, &[]);
+        assert!(success, "{args:?}: {output}");
+        assert!(output.contains("nested too deeply"), "{args:?}: {output}");
+        assert!(!output.contains("Skipped file"), "{args:?}: {output}");
+        assert_eq!(
+            output.contains("lint/banDropColumn"),
+            !args.contains(&"--skip=lint"),
+            "{args:?}: {output}"
+        );
+    }
+}
+
 #[test]
 fn check_reads_the_sql_around_template_directives() {
     let query = "alter table users drop column name;\nselect * from %s.users where id = %d and name like '%%a';\n";
@@ -1201,6 +1233,177 @@ fn check_only_loads_the_configuration_files_of_its_paths() {
             output.contains("::error title=lint/banDropColumn"),
             "the configuration of db1 doesn't apply to {path}:\n{output}"
         );
+    }
+}
+
+/// A traversal checks the SQL files of the project that aren't ignored, once each, and skips the
+/// other files silently, also if they are given as arguments.
+#[cfg(unix)]
+#[test]
+fn check_finds_the_sql_files_among_others() {
+    const DROP: &str = "alter table users drop column name;\n";
+    let outside = write_tree(&[("h.sql", DROP), ("i.ts", DROP)]);
+    let root = write_tree(&[
+        (
+            "postgres-language-server.jsonc",
+            r#"{ "db": { "disableConnection": true }, "files": { "ignore": ["ignored", "ignored.sql", "links/ignored_link"] } }"#,
+        ),
+        (
+            "nested/postgres-language-server.jsonc",
+            r#"{ "db": { "disableConnection": true }, "linter": { "rules": { "banDropColumn": "error" } } }"#,
+        ),
+        ("a.sql", DROP),
+        ("b.pg", DROP),
+        ("c.ts", DROP),
+        ("no_extension", DROP),
+        ("ignored.sql", DROP),
+        ("ignored/d.sql", DROP),
+        ("folder.ts/e.sql", DROP),
+        ("nested/f.sql", DROP),
+        ("nested/g.ts", DROP),
+        ("links/.gitkeep", ""),
+    ]);
+    // The temporary folder is behind a symbolic link on macOS. The cycle has to lead back to the
+    // path of the working directory, or the traversal takes it for another folder.
+    let root_path = root.path().canonicalize().unwrap();
+    for (target, link) in [
+        (outside.path().to_path_buf(), "folder"),
+        (root_path.join("folder.ts"), "ignored_link"),
+        (root_path.clone(), "cycle"),
+        (root_path.join("missing.ts"), "broken.ts"),
+    ] {
+        std::os::unix::fs::symlink(target, root_path.join("links").join(link)).unwrap();
+    }
+
+    let (_, output) = check_in(&root_path, &["--reporter", "github"], &[]);
+    let level_of = |path: &Path| {
+        let file = format!("file={},", path.display());
+        output
+            .lines()
+            .filter(|line| line.contains("title=lint/banDropColumn") && line.contains(&file))
+            .map(|line| line.split(' ').next().unwrap())
+            .collect::<Vec<_>>()
+    };
+    for file in ["a.sql", "b.pg", "folder.ts/e.sql"] {
+        let level = level_of(&root_path.join(file));
+        assert_eq!(level, ["::warning"], "{file}: {output}");
+    }
+    assert_eq!(level_of(&root_path.join("nested/f.sql")), ["::error"]);
+    let findings = output.matches("title=lint/banDropColumn").count();
+    assert_eq!(findings, 4, "{output}");
+
+    let (_, output) = check_in(&root_path, &[], &[]);
+    assert!(output.contains("broken.ts"), "{output}");
+
+    let args = ["--reporter", "github", "a.sql", "c.ts", "no_extension"];
+    let (_, output) = check_in(&root_path, &args, &[]);
+    let findings = output.matches("title=lint/banDropColumn").count();
+    assert_eq!(findings, 1, "{output}");
+}
+
+/// Links that lead back into the project check each file once, with the settings of its nearest
+/// configuration file. `linked_trees.rs` checks this on random trees.
+#[cfg(unix)]
+#[test]
+fn check_finds_a_file_once_however_links_lead_to_it() {
+    const DROP: &str = "alter table users drop column name;\n";
+    const ROOT: &str = r#"{ "db": { "disableConnection": true } }"#;
+    let guard = write_tree(&[
+        ("project/postgres-language-server.jsonc", ROOT),
+        (
+            "project/nested/postgres-language-server.jsonc",
+            r#"{ "linter": { "rules": { "banDropColumn": "error" } } }"#,
+        ),
+        ("project/a.sql", DROP),
+        ("project/nested/deep/b.sql", DROP),
+        ("project/sub/c.sql", DROP),
+    ]);
+    let project = guard.path().join("project");
+    let alias = guard.path().join("alias");
+    let link = |target: &Path, path: &str| {
+        std::os::unix::fs::symlink(target, project.join(path)).unwrap();
+    };
+    link(&project, "../alias");
+    link(&alias, "sub/alias");
+    link(Path::new(".."), "nested/up");
+
+    let findings = |args: &[&str]| {
+        let args = [&["--reporter", "github"], args].concat();
+        let (_, output) = check_in(&project, &args, &[]);
+        let mut findings: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("title=lint/banDropColumn"))
+            .map(|line| {
+                let file = line.split(['/', ',']).find(|part| part.ends_with(".sql"));
+                format!("{} {}", file.unwrap(), line.split(' ').next().unwrap())
+            })
+            .collect();
+        findings.sort();
+        findings
+    };
+    let expected = ["a.sql ::warning", "b.sql ::error", "c.sql ::warning"];
+    // `sub` leads to the other files, whose configuration file is outside of it.
+    for args in [".", "sub"] {
+        assert_eq!(findings(&[args]), expected, "{args}");
+    }
+    assert_eq!(findings(&["sub/alias/nested/deep"]), expected[1..2]);
+
+    // Following a link doesn't take long if thousands lead to the same folder.
+    std::fs::create_dir(project.join("links")).unwrap();
+    for index in 0..3_000 {
+        link(&alias, &format!("links/{index}"));
+    }
+    assert_eq!(findings(&["."]), expected);
+}
+
+/// A link that the user names is reported by the path that they wrote, which the annotations of the
+/// GitHub reporter need.
+#[cfg(unix)]
+#[test]
+fn check_reports_a_named_link_by_its_path() {
+    let root = write_tree(&[
+        (
+            "postgres-language-server.jsonc",
+            r#"{ "db": { "disableConnection": true } }"#,
+        ),
+        ("a/b.sql", "alter table users drop column name;\n"),
+    ]);
+    std::os::unix::fs::symlink("a/b.sql", root.path().join("link.sql")).unwrap();
+    std::os::unix::fs::symlink("a", root.path().join("folder")).unwrap();
+
+    for (args, file) in [
+        (&["link.sql"][..], "link.sql"),
+        (&["./link.sql"], "./link.sql"),
+        (&["folder"], "folder/b.sql"),
+        // A file is checked once, by its own path.
+        (&["folder", "link.sql", "a"], "a/b.sql"),
+    ] {
+        let args = [&["--reporter", "github", "--only=banDropColumn"], args].concat();
+        let (_, output) = check_in(root.path(), &args, &[]);
+        assert_eq!(output.matches("file=").count(), 1, "{output}");
+        assert!(output.contains(&format!("file={file},")), "{output}");
+    }
+}
+
+/// A file that the configuration ignores is checked if the user names a link to it that isn't
+/// ignored, instead of succeeding without a finding.
+#[cfg(unix)]
+#[test]
+fn check_reports_an_ignored_file_that_a_named_link_leads_to() {
+    let root = write_tree(&[
+        (
+            "postgres-language-server.jsonc",
+            r#"{ "db": { "disableConnection": true }, "files": { "ignore": ["ignored"] } }"#,
+        ),
+        ("ignored/a.sql", "selec 1;\n"),
+    ]);
+    std::os::unix::fs::symlink("ignored/a.sql", root.path().join("link.sql")).unwrap();
+    std::os::unix::fs::symlink("ignored", root.path().join("folder")).unwrap();
+
+    for args in [&["link.sql"][..], &["folder"], &[".", "link.sql"]] {
+        let (success, output) = check_in(root.path(), args, &[]);
+        assert!(!success, "{args:?}: {output}");
+        assert!(output.contains("Invalid statement"), "{args:?}: {output}");
     }
 }
 
@@ -2265,6 +2468,42 @@ fn check_stdin_applies_fixes() {
         output.contains("stdout:\nreindex index concurrently my_index;\n"),
         "{output}"
     );
+}
+
+/// `check` and `format` print the code from stdin as it is if the settings skip its file. An editor
+/// replaces its buffer with the output.
+#[test]
+fn stdin_of_a_skipped_file_is_printed_as_it_is() {
+    const CODE: &str = "reindex   index my_index;\n";
+    for configuration in [
+        r#""files": { "ignore": ["a.sql"] }"#,
+        r#""files": { "include": ["b.sql"] }"#,
+        r#""files": { "maxSize": 5 }"#,
+        r#""linter": { "enabled": false }, "format": { "enabled": false }"#,
+        r#""linter": { "ignore": ["a.sql"] }, "format": { "ignore": ["a.sql"] }"#,
+    ] {
+        let configuration =
+            format!(r#"{{ "db": {{ "disableConnection": true }}, {configuration} }}"#);
+        let root = write_tree(&[("postgres-language-server.jsonc", &configuration)]);
+        for args in [
+            &["check"][..],
+            &["check", "--fix"],
+            &["check", "--fix", "--unsafe"],
+            &["check", "--fix", "--skip-errors"],
+            &["format"],
+            &["format", "--skip-errors"],
+        ] {
+            let output = cargo_bin_cmd!("postgres-language-server")
+                .current_dir(root.path())
+                .args(args)
+                .args(["--log-level", "none", "--stdin-file-path", "a.sql"])
+                .write_stdin(CODE)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(stdout, CODE, "{args:?} with {configuration}: {output:?}");
+        }
+    }
 }
 
 /// The traversal skips the folders of version control, dependencies and build output, like the

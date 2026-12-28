@@ -89,7 +89,9 @@ If there is no SQL file to check, `check` tests the databases of the root config
 
 To check without a database, disable the connection with `--disable-db` or `"disableConnection": true` (see [Disabling Database Features](#disabling-database-features)).
 
-The language server keeps working without the database when the connection fails, and retries it in the background. A query that fails, such as an executed statement that divides by zero, does not count as a failed connection.
+The language server keeps working without the database when the connection fails, and retries it in the background: after 5 seconds, then less often, up to once a minute. A query that fails, such as an executed statement that divides by zero, does not count as a failed connection.
+
+If the server rejects the login, e.g. because the password is wrong, the editor shows the reason once and the language server waits 10 minutes before it tries again. Hosted databases block your address after a few failed logins, and then refuse the corrected password too. A changed connection setting is used at once. After you corrected the password file, or something on the server such as the role or a firewall rule, run the `pgls.invalidateSnapshot` command to try again without waiting.
 
 An invalid `connectionString` (or `DATABASE_URL`), such as one with a non-numeric port, disables the database connection instead of stopping the language server, which shows a warning. `postgres-language-server check` reports it as a `database/connection` error, like a failed connection.
 
@@ -112,7 +114,7 @@ GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO postgres_language_server;
 ```
 
 ### Statement Execution Control
-Code actions that execute the statement under the cursor are disabled by default. To enable them, list glob patterns in `allowStatementExecutionsAgainst`. Each pattern is matched against `host:port/database` of the connection (taken from the connection string when one is set), and statements can only be executed when one of them matches:
+Code actions that execute the statement under the cursor are disabled by default. To enable them, list glob patterns in `allowStatementExecutionsAgainst`. Each pattern is matched against `host:port/database` of the connection (taken from the connection string when one is set; `hostaddr`, `PGHOSTADDR` or a socket directory takes the place of the host), and statements can only be executed when one of them matches:
 
 ```json
 {

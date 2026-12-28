@@ -256,10 +256,10 @@ fn fixed_file(
         skip: vec![],
         generation: doc.generation,
     })?;
-    if fixed.fixes_applied == 0 || fixed.code == content {
-        return Ok(None);
-    }
-    Ok(Some((content, fixed.code)))
+    // `None` for an ignored file, which has no fixes.
+    Ok(fixed
+        .filter(|fixed| fixed.fixes_applied > 0 && fixed.code != content)
+        .map(|fixed| (content, fixed.code)))
 }
 
 /// The action that turns `content`, the text of the document, into `fixed`.
@@ -396,7 +396,7 @@ pub(crate) async fn execute_command(
              * Updating all diagnostics: the changes caused by the statement execution
              * might affect many files.
              */
-            session.send(Event::Refresh.into()).await;
+            session.send(Event::Refresh.into());
 
             let message_type = if result.error.is_some() {
                 MessageType::ERROR
@@ -425,13 +425,14 @@ pub(crate) async fn execute_command(
             Ok(Some(value))
         }
         "pgls.invalidateSnapshot" => {
+            session.forget_rejected_logins();
             session
                 .workspace
                 .invalidate_snapshot(InvalidateSnapshotParams {
                     scope: SnapshotScope::All,
                 })?;
             // Everything that depends on the schema is out of date.
-            session.send(Event::Refresh.into()).await;
+            session.send(Event::Refresh.into());
 
             session
                 .client

@@ -2,7 +2,7 @@ use pgls_query::protobuf::AlterFunctionStmt;
 
 use crate::Behavior;
 use crate::catalog::Catalog;
-use crate::lookup::Origin;
+use crate::lookup::{Lookup, Origin};
 
 /// `ALTER FUNCTION`. Models the volatility change of [`AlterFunction`]; the other options don't
 /// change what the catalog knows about a function.
@@ -20,7 +20,7 @@ pub(super) fn apply_alter_function_stmt(
         return;
     };
     // If the overload can't be identified, its function set becomes unknown.
-    if let Some(function) = c.take_function(object, search_path) {
+    if let Lookup::Found(function) = c.take_function(object, search_path) {
         let mut function = std::sync::Arc::unwrap_or_clone(function);
         function.volatility = Some(volatility);
         function.origin = Origin::File;

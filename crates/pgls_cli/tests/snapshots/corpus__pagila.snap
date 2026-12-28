@@ -22,7 +22,7 @@ check:
   lint/requireRelationSchema: 18
   lint/requireTableSchema: 5
   lint/requireTypeSchema: 176
-  lint/runningStatementWhileHoldingAccessExclusive: 353
+  lint/runningStatementWhileHoldingAccessExclusive: 351
 format:
   plpgsql body left as written: 3
   would reformat: 511

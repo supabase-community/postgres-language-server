@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::io;
 use std::str::FromStr;
 #[cfg(feature = "testing")]
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use sqlx::{Connection, PgPool, Postgres, pool::PoolOptions, postgres::PgConnectO
 
 use crate::{
     WorkspaceError,
-    settings::{DEFAULT_DATABASE_PASSWORD, DatabaseSettings},
+    settings::{DEFAULT_DATABASE_PASSWORD, DatabaseSettings, connection_hostaddr},
 };
 
 use super::catalogs::POOL_IDLE_TIMEOUT;
@@ -26,6 +26,14 @@ use super::runtime::WorkspaceRuntime;
 /// connection, so they would fail if a slow load used up the pool. The pool opens connections
 /// only as needed.
 pub(super) const POOL_CONNECTIONS_MAX: u32 = 2 * LOAD_CONNECTIONS_MAX;
+
+/// How long the database may send nothing while the catalog loads, before a new connection asks it
+/// whether it still works on the load. If it doesn't, or doesn't answer within the same time, the
+/// load counts as a connection failure: a VPN that drops or a laptop that sleeps leaves connections
+/// that neither answer nor fail. It's the time without a row on any connection, not the time of the
+/// load, so a slow link may take as long as it needs. Healthy loads were silent for less than half
+/// a second, also with 20,000 tables and on a link of 0.8 Mbit/s with round trips of 200 ms.
+const CATALOG_SILENCE_MAX: Duration = Duration::from_secs(30);
 
 /// The longest wait for the ping that tests an idle connection before its use. A connection that a
 /// NAT timeout, a VPN drop or a sleep of the laptop cut off never answers it. Two seconds are far
@@ -67,19 +75,13 @@ impl DatabasePools {
     }
 }
 
-/// The pools of a connection, with the fingerprint of the settings they were created with.
-struct CachedPools {
-    pools: DatabasePools,
-    fingerprint: u64,
-}
-
 /// The part of the shell that talks to the databases: the connection pools, the runtime that
 /// the queries run on, and the credentials. It decides nothing: the core says which connections
 /// a request may use and when their pools are dropped (see [`super::state::Effect`]), and this
 /// does it.
 #[derive(Default)]
 pub(super) struct Database {
-    pools: RwLock<HashMap<ConnectionKey, CachedPools>>,
+    pools: RwLock<HashMap<ConnectionKey, DatabasePools>>,
 
     /// Where the database queries run.
     pub(super) runtime: WorkspaceRuntime,
@@ -106,11 +108,8 @@ impl Database {
             return Ok(None);
         }
         let key = ConnectionKey::from(settings);
-        let fingerprint = ConnectionKey::fingerprint(settings);
-        if let Some(cached) = self.pools.read().get(&key)
-            && cached.fingerprint == fingerprint
-        {
-            return Ok(Some(cached.pools.clone()));
+        if let Some(cached) = self.pools.read().get(&key) {
+            return Ok(Some(cached.clone()));
         }
 
         let options = match Self::connect_options(settings) {
@@ -122,12 +121,9 @@ impl Database {
         };
 
         let mut pools = self.pools.write();
-        // Another request may have created them meanwhile. Pools with stale connection
-        // parameters are replaced.
-        if let Some(cached) = pools.get(&key)
-            && cached.fingerprint == fingerprint
-        {
-            return Ok(Some(cached.pools.clone()));
+        // Another request may have created them meanwhile.
+        if let Some(cached) = pools.get(&key) {
+            return Ok(Some(cached.clone()));
         }
 
         let timeout = settings.conn_timeout_secs;
@@ -153,7 +149,10 @@ impl Database {
         };
         let _runtime = self.runtime.enter()?;
         let created = DatabasePools {
-            address: DatabaseAddress::new(&options, Self::hostaddr(settings)),
+            address: DatabaseAddress::new(
+                &options,
+                connection_hostaddr(settings.connection_string.as_deref()),
+            ),
             pool: pool_options()
                 .max_connections(POOL_CONNECTIONS_MAX)
                 // PgBouncer refuses a login with this parameter by default.
@@ -167,29 +166,59 @@ impl Database {
             // would hit the queries of other clients.
             statement_pool: pool_options().connect_lazy_with(options.statement_cache_capacity(0)),
         };
-        pools.insert(
-            key,
-            CachedPools {
-                pools: created.clone(),
-                fingerprint,
-            },
-        );
+        pools.insert(key, created.clone());
         Ok(Some(created))
     }
 
-    /// Loads the catalog of the database of `pools` on the runtime.
-    pub(super) fn load_catalog(&self, pools: &DatabasePools) -> Result<Snapshot, WorkspaceError> {
+    /// Loads the catalog of the database of `pools`, which are those of `settings`, on the
+    /// runtime. If the database goes silent for [`CATALOG_SILENCE_MAX`], its pools are dropped: their
+    /// idle connections are as dead as those of the load, so the next request opens new ones.
+    pub(super) fn load_catalog(
+        &self,
+        settings: &DatabaseSettings,
+        pools: &DatabasePools,
+    ) -> Result<Snapshot, WorkspaceError> {
+        self.load_catalog_unless_silent(settings, pools, CATALOG_SILENCE_MAX)
+    }
+
+    fn load_catalog_unless_silent(
+        &self,
+        settings: &DatabaseSettings,
+        pools: &DatabasePools,
+        silence_max: Duration,
+    ) -> Result<Snapshot, WorkspaceError> {
         let DatabasePools { pool, address, .. } = pools.clone();
-        self.runtime
-            .run(async move { address.unless_refused(Snapshot::load(&pool)).await })
-            .and_then(|loaded| loaded.map_err(WorkspaceError::from))
+        let loaded = self.runtime.run(async move {
+            address
+                .unless_refused(Snapshot::load_unless_silent(&pool, silence_max))
+                .await
+        })?;
+        if let Err(sqlx::Error::Io(error)) = &loaded
+            && error.kind() == io::ErrorKind::TimedOut
+        {
+            tracing::warn!("Dropping the connections of a schema snapshot: {error}");
+            self.drop_pools(&ConnectionKey::from(settings), pools);
+        }
+        loaded.map_err(WorkspaceError::from)
+    }
+
+    /// Closes `pools`, and drops them unless other pools took their place for `key` meanwhile.
+    fn drop_pools(&self, key: &ConnectionKey, pools: &DatabasePools) {
+        pools.close();
+        let mut cached = self.pools.write();
+        if cached
+            .get(key)
+            .is_some_and(|cached| cached.pool.is_closed())
+        {
+            cached.remove(key);
+        }
     }
 
     /// Closes and drops the pools of the connection of `key`, including the one for executed
     /// statements. Closing doesn't wait for anything.
     pub(super) fn drop_connection(&self, key: &ConnectionKey) {
         if let Some(cached) = self.pools.write().remove(key) {
-            cached.pools.close();
+            cached.close();
             tracing::debug!(
                 "Closed the pools of {}:{}/{}",
                 key.host,
@@ -197,6 +226,13 @@ impl Database {
                 key.database
             );
         }
+    }
+
+    /// Drops the pools of the connection of `key` without closing them, so that the next request
+    /// creates new ones. Their idle connections close once the last clone is dropped, e.g. of a
+    /// statement that still runs and may be cancelled.
+    pub(super) fn forget_pools(&self, key: &ConnectionKey) {
+        self.pools.write().remove(key);
     }
 
     /// The number of connections with pools.
@@ -208,11 +244,7 @@ impl Database {
     /// The pools of every database.
     #[cfg(test)]
     pub(crate) fn cached_pools(&self) -> Vec<DatabasePools> {
-        self.pools
-            .read()
-            .values()
-            .map(|cached| cached.pools.clone())
-            .collect()
+        self.pools.read().values().cloned().collect()
     }
 
     /// The options to connect to the database of `settings`: those of its connection string, or
@@ -240,24 +272,6 @@ impl Database {
             .username(&settings.username)
             .password(&password)
             .database(&settings.database))
-    }
-
-    /// The IP address that sqlx connects to instead of the host: `hostaddr` of the connection
-    /// string, or else `PGHOSTADDR`.
-    fn hostaddr(settings: &DatabaseSettings) -> Option<IpAddr> {
-        let url = settings
-            .connection_string
-            .as_ref()
-            .and_then(|uri| url::Url::parse(uri).ok());
-        let parameter = url.and_then(|url| {
-            url.query_pairs()
-                .filter(|(key, _)| key == "hostaddr")
-                .last()
-                .map(|(_, value)| value.into_owned())
-        });
-        parameter
-            .or_else(|| std::env::var("PGHOSTADDR").ok())
-            .and_then(|hostaddr| hostaddr.parse().ok())
     }
 
     /// sqlx looks up the password file for a connection string too, but unlike libpq it does not
@@ -289,18 +303,26 @@ impl Database {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Instant};
+    use std::{
+        io::{Read, Write},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Instant,
+    };
 
-    use pgls_configuration::database::PartialDatabaseConfiguration;
+    use pgls_configuration::{PartialConfiguration, database::PartialDatabaseConfiguration};
     use sqlx::Executor;
 
     use super::super::{
         WorkspaceServer,
         backoff::BackoffDurations,
         relation_sizes::tests::{Proxy, Slow},
-        state::{Effect, Event},
+        state::{Effect, Event, WorkspaceState},
     };
     use super::*;
+    use crate::workspace::{RegisterProjectFolderParams, UpdateSettingsParams, Workspace};
 
     const START: Duration = Duration::ZERO;
 
@@ -335,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn changed_settings_replace_the_pools() {
+    fn changed_settings_have_their_own_pools() {
         let database = Database::default();
         let mut settings = settings();
         let first = database.pools(&settings).unwrap().unwrap();
@@ -344,7 +366,8 @@ mod tests {
         settings.password = Some("changed-password".to_string());
         let second = database.pools(&settings).unwrap().unwrap();
         assert!(!second.pool.is_closed());
-        assert_eq!(database.pool_count(), 1);
+        // Until the core drops the connection of the settings from before.
+        assert_eq!(database.pool_count(), 2);
     }
 
     /// A database that isn't running fails the load right away, not after the connection timeout,
@@ -383,6 +406,77 @@ mod tests {
                 "{error:?}"
             );
         }
+    }
+
+    /// A changed `hostaddr` leads to another server: the schema of the one from before isn't used
+    /// for it, although host, port, user and database stay the same.
+    #[test]
+    fn a_changed_hostaddr_does_not_use_the_schema_of_the_old_server() {
+        let refusing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = refusing.local_addr().unwrap().port();
+        drop(refusing);
+        let workspace = WorkspaceServer::new();
+        let project_key = workspace
+            .register_project_folder(RegisterProjectFolderParams {
+                path: None,
+                real_path: None,
+            })
+            .unwrap();
+        let configure = |hostaddr: &str| {
+            let uri = format!("postgres://postgres@db.invalid:{port}/app?hostaddr={hostaddr}");
+            workspace
+                .update_settings(UpdateSettingsParams {
+                    project_key,
+                    configuration: PartialConfiguration {
+                        db: Some(PartialDatabaseConfiguration {
+                            connection_string: Some(uri),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    gitignore_matches: vec![],
+                    vcs_base_path: None,
+                    workspace_directory: None,
+                    replace: true,
+                })
+                .unwrap();
+            let settings = workspace.settings();
+            settings.get_settings(project_key).unwrap().db.clone()
+        };
+
+        let old = configure("192.0.2.1");
+        install_catalog(&mut workspace.state.lock(), &old);
+        assert!(matches!(workspace.catalog(&old, START), Some(Ok(_))));
+
+        let new = configure("127.0.0.1");
+        let result = workspace.catalog(&new, START);
+        assert!(
+            matches!(
+                &result,
+                Some(Err(WorkspaceError::DatabaseConnectionError(error))) if error.connection_failure
+            ),
+            "the new server refuses connections: {result:?}"
+        );
+    }
+
+    /// Makes the core load an empty catalog for the database of `settings`.
+    fn install_catalog(state: &mut WorkspaceState, settings: &DatabaseSettings) {
+        let key = ConnectionKey::from(settings);
+        let mut effects = Vec::new();
+        let connect = Event::Connect {
+            key: key.clone(),
+            catalog: true,
+        };
+        state.step(START, connect, &mut effects);
+        let [Effect::LoadCatalog { load, .. }] = effects[..] else {
+            panic!("{effects:?}");
+        };
+        let loaded = Event::CatalogLoaded {
+            key,
+            load,
+            result: Ok(Arc::new(Snapshot::default())),
+        };
+        state.step(START, loaded, &mut Vec::new());
     }
 
     /// Both pools of a dropped connection are closed, also the one for executed statements, even
@@ -592,10 +686,6 @@ mod tests {
         assert!(permission_denied(workspace.catalog(&restricted, START)));
 
         let unrestricted = test_db_settings(&test_db, None);
-        assert_eq!(
-            ConnectionKey::from(&restricted),
-            ConnectionKey::from(&unrestricted)
-        );
         assert!(matches!(
             workspace.catalog(&unrestricted, START),
             Some(Ok(_))
@@ -651,23 +741,7 @@ mod tests {
             let mut state = workspace.state.lock();
             state.use_database(&slow);
             state.use_database(&cached);
-            let key = ConnectionKey::from(&cached);
-            let mut effects = Vec::new();
-            let connect = Event::Connect {
-                key: key.clone(),
-                fingerprint: ConnectionKey::fingerprint(&cached),
-                catalog: true,
-            };
-            state.step(START, connect, &mut effects);
-            let [Effect::LoadCatalog { load, .. }] = effects[..] else {
-                panic!("{effects:?}");
-            };
-            let loaded = Event::CatalogLoaded {
-                key,
-                load,
-                result: Ok(Arc::new(Snapshot::default())),
-            };
-            state.step(START, loaded, &mut Vec::new());
+            install_catalog(&mut state, &cached);
         }
 
         std::thread::scope(|scope| {
@@ -710,5 +784,121 @@ mod tests {
             ));
             assert!(waiting.join().unwrap().is_none());
         });
+    }
+
+    /// Copies `from` to `to` on a thread until `from` is closed, without the chunks for whose
+    /// length `arrives` returns false: the connection then stays open, but silent.
+    fn forward(
+        mut from: std::net::TcpStream,
+        mut to: std::net::TcpStream,
+        arrives: impl Fn(usize) -> bool + Send + 'static,
+    ) {
+        std::thread::spawn(move || {
+            let mut buffer = [0; 8 * 1024];
+            while let Ok(read @ 1..) = from.read(&mut buffer) {
+                if arrives(read) && to.write_all(&buffer[..read]).is_err() {
+                    break;
+                }
+            }
+            let _ = to.shutdown(std::net::Shutdown::Both);
+        });
+    }
+
+    /// The settings of `test_db` through a relay on this machine. `answers` decides for each
+    /// chunk of an answer whether it arrives, from the number of the connection and the bytes of
+    /// the chunk.
+    fn relayed_settings(
+        test_db: &PgPool,
+        answers: impl Fn(usize, usize) -> bool + Send + Sync + 'static,
+    ) -> DatabaseSettings {
+        let mut settings = test_db_settings(test_db, None);
+        let mut url = url::Url::parse(settings.connection_string.as_ref().unwrap()).unwrap();
+        let server = (
+            url.host_str().unwrap().to_string(),
+            url.port().unwrap_or(5432),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        url.set_host(Some("127.0.0.1")).unwrap();
+        url.set_port(Some(listener.local_addr().unwrap().port()))
+            .unwrap();
+        settings.connection_string = Some(url.to_string());
+
+        let answers = Arc::new(answers);
+        std::thread::spawn(move || {
+            for (number, client) in listener.incoming().map_while(Result::ok).enumerate() {
+                let Ok(server) = std::net::TcpStream::connect(&server) else {
+                    return;
+                };
+                let answers = answers.clone();
+                forward(
+                    client.try_clone().unwrap(),
+                    server.try_clone().unwrap(),
+                    |_| true,
+                );
+                forward(server, client, move |read| answers(number, read));
+            }
+        });
+        settings
+    }
+
+    /// The connections go silent in the middle of a load, as when a VPN drops, while the database
+    /// accepts new ones. The load fails like a refused connection rather than never, and the next
+    /// one opens new connections rather than using those that are dead.
+    #[pgls_test_utils::db_test]
+    async fn a_load_from_a_silent_database_fails_and_the_next_one_reconnects(test_db: PgPool) {
+        const SILENT_AFTER_BYTES: usize = 200 * 1024;
+        // The bytes answered, and the connections opened until they went silent.
+        let answered = AtomicUsize::new(0);
+        let opened = Arc::new(AtomicUsize::new(0));
+        let silent = Arc::new(AtomicUsize::new(0));
+        let (seen, muted) = (opened.clone(), silent.clone());
+        let settings = relayed_settings(&test_db, move |number, read| {
+            seen.fetch_max(number + 1, Ordering::SeqCst);
+            if answered.fetch_add(read, Ordering::SeqCst) < SILENT_AFTER_BYTES {
+                muted.store(seen.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            number >= muted.load(Ordering::SeqCst)
+                || answered.load(Ordering::SeqCst) < SILENT_AFTER_BYTES
+        });
+
+        let database = Database::default();
+        let pools = database.pools(&settings).unwrap().unwrap();
+        let loaded = database.load_catalog_unless_silent(&settings, &pools, Duration::from_secs(2));
+        let Err(WorkspaceError::DatabaseConnectionError(error)) = loaded else {
+            panic!("{loaded:?}");
+        };
+        assert!(error.connection_failure);
+        assert!(
+            error.message.ends_with("the database sent nothing for 2s"),
+            "{error:?}"
+        );
+        assert!(pools.pool.is_closed());
+        assert_eq!(database.pool_count(), 0);
+
+        let before = opened.load(Ordering::SeqCst);
+        let pools = database.pools(&settings).unwrap().unwrap();
+        let snapshot = database.load_catalog(&settings, &pools).unwrap();
+        assert!(!snapshot.types.is_empty());
+        assert!(opened.load(Ordering::SeqCst) > before);
+    }
+
+    /// A load on a slow link takes longer than the database may be silent, and isn't given up.
+    #[pgls_test_utils::db_test]
+    async fn a_slow_load_is_not_given_up(test_db: PgPool) {
+        let silence_max = Duration::from_secs(3);
+        // The link is shared by the connections.
+        let link = std::sync::Mutex::new(());
+        let settings = relayed_settings(&test_db, move |_, _| {
+            let _link = link.lock();
+            std::thread::sleep(Duration::from_millis(30));
+            true
+        });
+        let database = Database::default();
+        let pools = database.pools(&settings).unwrap().unwrap();
+        let start = Instant::now();
+        let loaded = database.load_catalog_unless_silent(&settings, &pools, silence_max);
+        assert!(loaded.is_ok(), "{loaded:?}");
+        assert!(start.elapsed() > silence_max, "{:?}", start.elapsed());
+        assert!(!pools.pool.is_closed());
     }
 }

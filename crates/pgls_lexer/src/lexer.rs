@@ -449,6 +449,13 @@ impl<'a> Lexer<'a> {
             .any(|word| word.eq_ignore_ascii_case(b"begin"))
     }
 
+    /// Whether psql reads COPY data from the lines after `meta_command`, a `\copy … from stdin`.
+    pub fn reads_copy_data(meta_command: &'a str) -> bool {
+        let mut lexer = Self::file(meta_command);
+        lexer.track_copy(&TokenKind::MetaCommand, meta_command);
+        lexer.state.copy_data_next
+    }
+
     /// Whether `line`, with its line break, is the line `\.` that ends COPY data.
     pub fn ends_copy_data(line: &str) -> bool {
         matches!(line, "\\.\n" | "\\.\r\n" | "\\.")

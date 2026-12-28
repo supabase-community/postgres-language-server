@@ -80,9 +80,8 @@ type SizeKey = (ConnectionKey, Of);
 /// When a size was looked up, and what the lookup found.
 type LookedUp = (Duration, Option<Size>);
 
-/// A connection failure of a lookup with the settings of `fingerprint`, at `at`.
+/// A connection failure of a lookup, at `at`.
 struct Failure {
-    fingerprint: u64,
     at: Duration,
     error: sqlx::Error,
 }
@@ -99,12 +98,7 @@ impl RelationSizeCache {
     /// Registers the lookup of `key` for a hover that came in at `now`, unless it runs already or
     /// [`RELATION_SIZE_LOOKUPS_MAX`] others of the connection do. The receiver disconnects when
     /// the lookup ends. O(running lookups), two for each database.
-    fn start(
-        &self,
-        key: &SizeKey,
-        fingerprint: u64,
-        now: Duration,
-    ) -> Option<(Lookup, mpsc::Receiver<()>)> {
+    fn start(&self, key: &SizeKey, now: Duration) -> Option<(Lookup, mpsc::Receiver<()>)> {
         let mut shared = self.shared.lock();
         if shared.running.contains(key) {
             return None;
@@ -122,7 +116,6 @@ impl RelationSizeCache {
         let lookup = Lookup {
             shared: Arc::clone(&self.shared),
             key: key.clone(),
-            fingerprint,
             now,
             started: Instant::now(),
             _ended: ended,
@@ -133,6 +126,12 @@ impl RelationSizeCache {
     /// Takes the connection failure that a lookup on the connection of `key` left.
     fn take_failure(&self, key: &ConnectionKey) -> Option<Failure> {
         self.shared.lock().failures.remove(key)
+    }
+
+    /// Drops the connection failures that no hover stepped yet, so that they don't hold back the
+    /// retry that the user asked for.
+    pub(super) fn forget_failures(&self) {
+        self.shared.lock().failures.clear();
     }
 }
 
@@ -163,7 +162,6 @@ impl Sizes {
 struct Lookup {
     shared: Arc<Mutex<Sizes>>,
     key: SizeKey,
-    fingerprint: u64,
     /// When the hover came in, in the time of the workspace, and on the clock.
     now: Duration,
     started: Instant,
@@ -198,11 +196,7 @@ impl Lookup {
         shared
             .failures
             .retain(|_, failure| at.saturating_sub(failure.at) < RELATION_SIZE_TTL);
-        let failure = Failure {
-            fingerprint: self.fingerprint,
-            at,
-            error,
-        };
+        let failure = Failure { at, error };
         shared.failures.insert(self.key.0.clone(), failure);
     }
 
@@ -326,8 +320,7 @@ impl DatabaseSizes<'_> {
                     Ok(pools) => pools?,
                     Err(error) => return Some(Err(error)),
                 };
-                let fingerprint = ConnectionKey::fingerprint(self.settings);
-                let (lookup, ended) = cache.start(&key, fingerprint, self.now)?;
+                let (lookup, ended) = cache.start(&key, self.now)?;
                 let limit = self.settings.conn_timeout_secs;
                 let lookup = lookup.run(pools.pool, pools.address, object, limit);
                 if let Err(error) = database.runtime.spawn(lookup) {
@@ -363,7 +356,6 @@ impl DatabaseSizes<'_> {
             &mut self.workspace.state.lock(),
             failure.at,
             key.clone(),
-            failure.fingerprint,
             &result,
         );
     }
@@ -440,7 +432,7 @@ pub(super) mod tests {
     #[test]
     fn lookups_are_bounded_for_each_database() {
         let cache = RelationSizeCache::default();
-        let start = |key: &SizeKey| cache.start(key, 0, Duration::ZERO);
+        let start = |key: &SizeKey| cache.start(key, Duration::ZERO);
         let first = start(&key(1)).unwrap();
         assert!(start(&key(1)).is_none(), "one for each object");
         let _second = start(&key(2)).unwrap();
@@ -514,7 +506,7 @@ pub(super) mod tests {
                             return;
                         }
                         let login = logins.fetch_add(1, Ordering::SeqCst);
-                        let is_silent = || login < silent.load(Ordering::SeqCst);
+                        let is_silent = move || login < silent.load(Ordering::SeqCst);
                         open.fetch_add(1, Ordering::SeqCst);
                         let _ = Self::forward(&client, &first[..read], &server, slow, is_silent);
                         open.fetch_sub(1, Ordering::SeqCst);
@@ -530,7 +522,7 @@ pub(super) mod tests {
             first: &[u8],
             server: &(String, u16),
             slow: Slow,
-            is_silent: impl Fn() -> bool,
+            is_silent: impl Fn() -> bool + Clone + Send + 'static,
         ) -> std::io::Result<()> {
             if let Slow::Login(delay) = slow {
                 thread::sleep(delay);
@@ -541,9 +533,18 @@ pub(super) mod tests {
                 server.write_all(first)?;
             }
             let (mut answers, mut to_client) = (server.try_clone()?, client.try_clone()?);
+            let holds_answers = is_silent.clone();
             thread::spawn(move || {
-                let _ = std::io::copy(&mut answers, &mut to_client);
-                let _ = to_client.shutdown(Shutdown::Both);
+                let mut buffer = [0; 16 * 1024];
+                while let Ok(read @ 1..) = answers.read(&mut buffer) {
+                    if !holds_answers() && to_client.write_all(&buffer[..read]).is_err() {
+                        break;
+                    }
+                }
+                // Nor does the client hear that the server closed it.
+                if !holds_answers() {
+                    let _ = to_client.shutdown(Shutdown::Both);
+                }
             });
             let mut buffer = [0; 16 * 1024];
             loop {
@@ -654,6 +655,32 @@ pub(super) mod tests {
         wait_until(|| idle_connections(&workspace) == 1);
         assert!(proxy.hover(&workspace, &tables[1]).0.is_some());
         assert_eq!(proxy.logins(), 1);
+    }
+
+    /// A hover whose size can't be looked up, because the database is gone since the schema was
+    /// loaded, doesn't take the schema away: the next edit and completion would go without it until
+    /// the backoff ends. The backoff still keeps the next hover from connecting.
+    #[pgls_test_utils::db_test]
+    async fn a_hover_without_the_database_keeps_the_loaded_schema(test_db: PgPool) {
+        let tables = tables(&test_db, 2).await;
+        let proxy = Proxy::new(&test_db, Slow::Nothing, Duration::from_secs(3));
+        let workspace = proxy.workspace();
+        let loaded = || {
+            let catalog = workspace.catalog(&proxy.settings, workspace.now());
+            catalog.is_some_and(|catalog| catalog.is_ok())
+        };
+        assert!(loaded());
+
+        // From now on, nothing answers.
+        proxy.silent.store(usize::MAX, Ordering::SeqCst);
+        proxy.hover(&workspace, &tables[0]);
+        wait_until(|| running(&workspace) == 0);
+        proxy.hover(&workspace, &tables[0]);
+        assert!(proxy.backed_off(&workspace));
+        assert!(loaded());
+        let logins = proxy.logins();
+        assert_eq!(proxy.hover(&workspace, &tables[1]).0, None);
+        assert_eq!(proxy.logins(), logins);
     }
 
     /// Of ten hovers over a database that hangs, two start a lookup and wait. Both end at the

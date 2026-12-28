@@ -1,9 +1,27 @@
-//! Loads a [`Snapshot`] over a few connections that take its queries from one queue.
+//! Loads a [`Snapshot`] over a few connections that take batches of its queries from one queue, and
+//! gives up on a database that went silent.
+//!
+//! A batch is one message of the simple query protocol, so it takes one round trip. sqlx's typed
+//! queries take two each, to prepare and to execute, which is most of the load on a slow network.
+//! Their typed decoding stays: each [`SnapshotItem::load`] decodes the rows of its own query from
+//! the results of the batch, see [`Rows`]. The only difference is that Postgres sends the values
+//! as text.
 
-use futures_util::future::BoxFuture;
-use futures_util::stream::{FuturesUnordered, StreamExt};
+use std::fmt;
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use futures_util::TryStreamExt;
+use futures_util::future::{self, BoxFuture};
+use futures_util::stream::{self, BoxStream, FuturesUnordered, StreamExt};
 use sqlx::pool::PoolConnection;
-use sqlx::{PgConnection, PgPool, Postgres};
+use sqlx::postgres::{PgQueryResult, PgRow, PgStatement, PgTypeInfo};
+use sqlx::query::Map;
+use sqlx::{
+    AssertSqlSafe, Connection, Describe, Either, Execute, Executor, IntoArguments, PgConnection,
+    PgPool, Postgres, SqlStr,
+};
 
 use super::{
     Column, Extension, Function, Index, Policy, PostgresCast, PostgresOperator, PostgresType, Role,
@@ -12,53 +30,265 @@ use super::{
 
 /// The most connections that [`Snapshot::load`] uses at once. Small hosted databases allow 15 to
 /// 25 connections, which the load shares with the application and other editors, so it can't have
-/// one for each of its queries. Four finish the queries in a few rounds, and opening a connection
-/// takes about as many round trips as two queries, so more of them gain little.
+/// one for each of its queries. Opening a connection takes about six round trips and a batch of
+/// queries one, so more connections gain little.
 pub const LOAD_CONNECTIONS_MAX: u32 = 4;
 
 /// Puts the result of a query into the snapshot.
-type Store = Box<dyn FnOnce(&mut Snapshot) + Send>;
+type Store = Box<dyn FnOnce(&mut Snapshot) -> Result<(), sqlx::Error> + Send>;
 
-/// Runs a query of the snapshot. Boxing the future pins down the lifetime of the borrowed
-/// connection, which the compiler otherwise can't prove to be `Send`.
-type LoadQuery = fn(&mut PgConnection) -> BoxFuture<'_, Result<Store, sqlx::Error>>;
+/// How often a load looks whether rows arrived, in parts of the longest silence. It notices a
+/// silent database at most one part late.
+const SILENCE_CHECKS: u32 = 20;
 
-macro_rules! store_in {
-    ($field:ident, $item:ty) => {
-        |connection| {
-            Box::pin(async move {
-                let items = <$item>::load(connection).await?;
-                Ok(Box::new(move |snapshot: &mut Snapshot| snapshot.$field = items) as Store)
-            })
+/// How many characters of a query identify it in `pg_stat_activity`, which may cut it after 99
+/// bytes (the least `track_activity_query_size`). A batch has the text of its first query there.
+const QUERY_PREFIX_LEN: usize = 90;
+
+/// Whether the server works on a query of a load: it computes, reads, or waits for a lock. One
+/// that waits for its client (`ClientWrite`) has rows for a connection that is gone.
+const IS_COMPUTING: &str = "
+    select exists (
+        select from pg_catalog.pg_stat_activity
+        where datname = current_database()
+          and pid <> pg_backend_pid()
+          and state = 'active'
+          and wait_event_type is distinct from 'Client'
+          and left(query, $1) = any($2)
+    )";
+
+/// The results of a batch, which arrive in the order of its queries. Each [`SnapshotItem::load`]
+/// takes those of its query with [`Self::fetch_all`]. Counts the rows that arrive.
+pub(crate) struct Rows<'a> {
+    source: Source<'a>,
+    received: Option<&'a AtomicU64>,
+}
+
+enum Source<'a> {
+    Batch {
+        /// The queries whose results weren't taken yet.
+        queries: std::slice::Iter<'static, LoadQuery>,
+        results: BoxStream<'a, Result<Either<PgQueryResult, PgRow>, sqlx::Error>>,
+    },
+    /// Runs each query on its own with sqlx's prepared statements, to compare the results.
+    #[cfg(test)]
+    Connection(&'a mut PgConnection),
+}
+
+impl<'a> Rows<'a> {
+    /// Sends `queries` as one message.
+    fn of_batch(
+        connection: &'a mut PgConnection,
+        queries: &'static [LoadQuery],
+        received: &'a AtomicU64,
+    ) -> Self {
+        // A newline ends a comment, which may be the last thing in a query.
+        let batch = queries
+            .iter()
+            .map(|query| query.sql.trim_end().trim_end_matches(';'))
+            .collect::<Vec<_>>()
+            .join("\n;\n");
+        Self {
+            source: Source::Batch {
+                queries: queries.iter(),
+                results: sqlx::raw_sql(AssertSqlSafe(batch)).fetch_many(connection),
+            },
+            received: Some(received),
+        }
+    }
+
+    /// The rows of a query outside of a load.
+    #[cfg(test)]
+    pub(super) fn of(connection: &'a mut PgConnection) -> Self {
+        Self {
+            source: Source::Connection(connection),
+            received: None,
+        }
+    }
+
+    pub(super) async fn fetch_all<'q, F, O, A>(
+        &mut self,
+        query: Map<'q, Postgres, F, A>,
+    ) -> Result<Vec<O>, sqlx::Error>
+    where
+        F: FnMut(PgRow) -> Result<O, sqlx::Error> + Send,
+        O: Send + Unpin,
+        A: 'q + Send + IntoArguments<Postgres>,
+    {
+        let received = self.received;
+        let mut rows = query.fetch(self);
+        let mut fetched = Vec::new();
+        while let Some(row) = rows.try_next().await? {
+            if let Some(received) = received {
+                received.fetch_add(1, Ordering::Relaxed);
+            }
+            fetched.push(row);
+        }
+        Ok(fetched)
+    }
+
+    /// Reads the end of the batch, after the results of every query were taken, so that the
+    /// connection can be used again.
+    async fn finish(self) -> Result<(), sqlx::Error> {
+        match self.source {
+            Source::Batch {
+                mut queries,
+                mut results,
+            } => {
+                if queries.next().is_some() || results.try_next().await?.is_some() {
+                    return Err(sqlx::Error::Protocol(
+                        "a batch of the snapshot has results that nothing took".into(),
+                    ));
+                }
+                Ok(())
+            }
+            #[cfg(test)]
+            Source::Connection(_) => Ok(()),
+        }
+    }
+}
+
+impl fmt::Debug for Rows<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rows").finish_non_exhaustive()
+    }
+}
+
+/// Answers a query with its results in the batch, which was sent already.
+impl<'c> Executor<'c> for &'c mut Rows<'_> {
+    type Database = Postgres;
+
+    fn fetch_many<'e, 'q, E>(
+        self,
+        query: E,
+    ) -> BoxStream<'e, Result<Either<PgQueryResult, PgRow>, sqlx::Error>>
+    where
+        'c: 'e,
+        'q: 'e,
+        E: 'q + Execute<'q, Postgres>,
+    {
+        let (queries, results) = match &mut self.source {
+            Source::Batch { queries, results } => (queries, results),
+            #[cfg(test)]
+            Source::Connection(connection) => return connection.fetch_many(query),
+        };
+        let expected = queries.next().map(|query| query.sql);
+        if expected != Some(query.sql().as_str()) {
+            let error = "a query of the snapshot isn't the next one of its batch";
+            return stream::once(future::ready(Err(sqlx::Error::Protocol(error.into())))).boxed();
+        }
+        // Up to the result that ends the rows of this query.
+        stream::try_unfold(Some(results), |results| async move {
+            let Some(results) = results else {
+                return Ok(None);
+            };
+            match results.try_next().await? {
+                Some(Either::Right(row)) => Ok(Some((Either::Right(row), Some(results)))),
+                Some(Either::Left(done)) => Ok(Some((Either::Left(done), None))),
+                None => Err(sqlx::Error::Protocol(
+                    "a batch of the snapshot ended before its last query".into(),
+                )),
+            }
+        })
+        .boxed()
+    }
+
+    fn fetch_optional<'e, 'q, E>(
+        self,
+        query: E,
+    ) -> BoxFuture<'e, Result<Option<PgRow>, sqlx::Error>>
+    where
+        'c: 'e,
+        'q: 'e,
+        E: 'q + Execute<'q, Postgres>,
+    {
+        // To the end of the results, where the next query's start.
+        let rows = Executor::fetch_all(self, query);
+        Box::pin(async move { Ok(rows.await?.into_iter().next()) })
+    }
+
+    fn prepare_with<'e>(
+        self,
+        _: SqlStr,
+        _: &'e [PgTypeInfo],
+    ) -> BoxFuture<'e, Result<PgStatement, sqlx::Error>>
+    where
+        'c: 'e,
+    {
+        Box::pin(future::ready(Err(not_in_a_batch())))
+    }
+
+    fn describe<'e>(self, _: SqlStr) -> BoxFuture<'e, Result<Describe<Postgres>, sqlx::Error>>
+    where
+        'c: 'e,
+    {
+        Box::pin(future::ready(Err(not_in_a_batch())))
+    }
+}
+
+fn not_in_a_batch() -> sqlx::Error {
+    sqlx::Error::Protocol("the queries of a batch aren't prepared".into())
+}
+
+/// A query of the snapshot.
+struct LoadQuery {
+    sql: &'static str,
+    /// Takes its rows from the batch. Boxing the future pins down the lifetime of the borrowed
+    /// results, which the compiler otherwise can't prove to be `Send`.
+    load: for<'a> fn(&'a mut Rows<'_>) -> BoxFuture<'a, Result<Store, sqlx::Error>>,
+}
+
+/// The query in `queries/$name.sql`, whose rows go to the field `$name` of the snapshot.
+macro_rules! load_query {
+    ($name:ident, $item:ty) => {
+        load_query!(stringify!($name), $item, |snapshot, items| {
+            snapshot.$name = items;
+            Ok(())
+        })
+    };
+    ($file:expr, $item:ty, |$snapshot:ident, $items:ident| $store:block) => {
+        LoadQuery {
+            sql: include_str!(concat!("queries/", $file, ".sql")),
+            load: |rows| {
+                Box::pin(async move {
+                    let $items = <$item>::load(rows).await?;
+                    Ok(Box::new(move |$snapshot: &mut Snapshot| $store) as Store)
+                })
+            },
         }
     };
 }
 
-/// The queries of a snapshot, in the order in which they start.
-const LOAD_QUERIES: [LoadQuery; 14] = [
-    store_in!(schemas, Schema),
-    store_in!(tables, Table),
-    store_in!(functions, Function),
-    store_in!(types, PostgresType),
-    |connection| {
-        Box::pin(async move {
-            let versions = Version::load(connection).await?;
-            let version = versions
+/// The queries of a snapshot, in the batches that the connections take. The slowest batch decides
+/// how long the load takes, so each has one of the four slowest queries: those for the columns,
+/// types and indexes of a large schema, and for the functions, which are the slowest of a small one.
+const LOAD_BATCHES: [&[LoadQuery]; LOAD_CONNECTIONS_MAX as usize] = [
+    &[load_query!(columns, Column)],
+    &[
+        load_query!(types, PostgresType),
+        load_query!("versions", Version, |snapshot, versions| {
+            snapshot.version = versions
                 .into_iter()
                 .next()
                 .ok_or(sqlx::Error::RowNotFound)?;
-            Ok(Box::new(move |snapshot: &mut Snapshot| snapshot.version = version) as Store)
-        })
-    },
-    store_in!(columns, Column),
-    store_in!(policies, Policy),
-    store_in!(triggers, Trigger),
-    store_in!(roles, Role),
-    store_in!(extensions, Extension),
-    store_in!(indexes, Index),
-    store_in!(sequences, Sequence),
-    store_in!(casts, PostgresCast),
-    store_in!(operators, PostgresOperator),
+            Ok(())
+        }),
+        load_query!(extensions, Extension),
+        load_query!(roles, Role),
+        load_query!(casts, PostgresCast),
+        load_query!(operators, PostgresOperator),
+    ],
+    &[
+        load_query!(indexes, Index),
+        load_query!(tables, Table),
+        load_query!(policies, Policy),
+        load_query!(triggers, Trigger),
+        load_query!(sequences, Sequence),
+    ],
+    &[
+        load_query!(functions, Function),
+        load_query!(schemas, Schema),
+    ],
 ];
 
 /// A connection of the load. Dropping it closes it, also in the middle of a query when the load
@@ -89,7 +319,7 @@ impl Drop for LoadConnection {
 /// What a worker did last.
 enum Step {
     Connected(Result<LoadConnection, sqlx::Error>),
-    Queried(LoadConnection, Result<Store, sqlx::Error>),
+    Queried(LoadConnection, Result<Vec<Store>, sqlx::Error>),
 }
 
 async fn connect(pool: &PgPool) -> Step {
@@ -99,34 +329,130 @@ async fn connect(pool: &PgPool) -> Step {
     }))
 }
 
-async fn run(mut connection: LoadConnection, query: LoadQuery) -> Step {
-    let result = query(&mut connection.connection).await;
+async fn run(
+    mut connection: LoadConnection,
+    batch: &'static [LoadQuery],
+    received: &AtomicU64,
+) -> Step {
+    let result = load_batch(&mut connection.connection, batch, received).await;
     Step::Queried(connection, result)
+}
+
+async fn load_batch(
+    connection: &mut PgConnection,
+    batch: &'static [LoadQuery],
+    received: &AtomicU64,
+) -> Result<Vec<Store>, sqlx::Error> {
+    let mut rows = Rows::of_batch(connection, batch, received);
+    let mut stores = Vec::with_capacity(batch.len());
+    for query in batch {
+        stores.push((query.load)(&mut rows).await?);
+    }
+    rows.finish().await?;
+    Ok(stores)
+}
+
+/// Returns once `received` didn't change for `max`.
+async fn silence(received: &AtomicU64, max: Duration) {
+    let mut seen = received.load(Ordering::Relaxed);
+    let mut since = tokio::time::Instant::now();
+    while since.elapsed() < max {
+        tokio::time::sleep(max / SILENCE_CHECKS).await;
+        let now = received.load(Ordering::Relaxed);
+        if now != seen {
+            seen = now;
+            since = tokio::time::Instant::now();
+        }
+    }
+}
+
+/// Returns once the database sent nothing for `max` and doesn't work on a query of the load either.
+/// The silence alone doesn't tell a connection that is gone from a server that computes long
+/// before its first row, or waits for the lock of a migration. So a new connection asks the server,
+/// which it has to answer within `max`. While it works, it's asked again after each `max`.
+async fn until_gone(pool: &PgPool, received: &AtomicU64, max: Duration) {
+    loop {
+        silence(received, max).await;
+        let before = received.load(Ordering::Relaxed);
+        let computing = match tokio::time::timeout(max, is_computing(pool)).await {
+            Ok(Ok(computing)) => computing,
+            Ok(Err(error)) => {
+                tracing::debug!("Can't ask the silent database what it does: {error}");
+                false
+            }
+            Err(_) => false,
+        };
+        if !computing && received.load(Ordering::Relaxed) == before {
+            return;
+        }
+        tracing::debug!("The database sent nothing for {max:?}, but works on the snapshot");
+    }
+}
+
+/// Asks the server on a connection of its own, since those of the pool may be gone too.
+async fn is_computing(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    let prefixes: Vec<String> = LOAD_BATCHES
+        .iter()
+        .filter_map(|batch| batch.first())
+        .map(|query| query.sql.chars().take(QUERY_PREFIX_LEN).collect())
+        .collect();
+    let mut connection = PgConnection::connect_with(&pool.connect_options()).await?;
+    let computing = sqlx::query_scalar(IS_COMPUTING)
+        .bind(QUERY_PREFIX_LEN as i32)
+        .bind(prefixes)
+        .fetch_one(&mut connection)
+        .await?;
+    connection.close().await?;
+    Ok(computing)
 }
 
 /// Loads the snapshot with up to [`LOAD_CONNECTIONS_MAX`] workers, fewer if the pool is smaller.
 ///
-/// Each worker holds a connection of the pool and runs one query after the other on it, because
+/// Each worker holds a connection of the pool and runs one batch after the other on it, because
 /// sqlx tests a connection with a round trip whenever it returns to the pool and leaves it. When
-/// no query is left, the workers close their connections, so that others can use the slots, e.g.
+/// no batch is left, the workers close their connections, so that others can use the slots, e.g.
 /// the next in line at a session pooler. Only the last one leaves its connection to the pool.
 ///
 /// The other workers log in once the first one has, which starts its queries meanwhile. Rejected
 /// logins get a client banned, e.g. by Supabase after about three, so a wrong password must cost
 /// one and not one per worker. If the first worker can't connect, the load fails with its error. If
-/// another can't, the rest runs all the queries. A query that fails, also because its connection
+/// another can't, the rest runs all the batches. A query that fails, also because its connection
 /// died, fails the load at once.
-pub(super) async fn load(pool: &PgPool) -> Result<Snapshot, sqlx::Error> {
+///
+/// With `silence_max`, the load also fails once no query received a row for that long, unless the
+/// server says that it works on one, see [`until_gone`]. The queries
+/// share the bandwidth, so one of them may get nothing for long while the others do. The time in
+/// which no query runs, as every worker waits for its connection, has the timeout of the pool.
+pub(super) async fn load(
+    pool: &PgPool,
+    silence_max: Option<Duration>,
+) -> Result<Snapshot, sqlx::Error> {
+    let received = AtomicU64::new(0);
     let workers_max = LOAD_CONNECTIONS_MAX.min(pool.options().get_max_connections());
     let mut steps: FuturesUnordered<BoxFuture<'_, Step>> = FuturesUnordered::new();
     steps.push(Box::pin(connect(pool)));
     let mut other_workers = 1..workers_max;
 
-    let mut queue = LOAD_QUERIES.into_iter();
+    let mut queue = LOAD_BATCHES.into_iter();
     let mut running = 0_usize;
     let mut snapshot = Snapshot::default();
     let mut connect_error = None;
-    while let Some(step) = steps.next().await {
+    loop {
+        let step = match silence_max {
+            Some(max) if running > 0 => tokio::select! {
+                step = steps.next() => step,
+                () = until_gone(pool, &received, max) => {
+                    return Err(sqlx::Error::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("the database sent nothing for {max:?}"),
+                    )));
+                }
+            },
+            _ => steps.next().await,
+        };
+        let Some(step) = step else {
+            break;
+        };
         let connection = match step {
             Step::Connected(Ok(connection)) => {
                 for _ in other_workers.by_ref() {
@@ -140,18 +466,26 @@ pub(super) async fn load(pool: &PgPool) -> Result<Snapshot, sqlx::Error> {
                 continue;
             }
             Step::Queried(connection, result) => {
-                result?(&mut snapshot);
+                for store in result? {
+                    store(&mut snapshot)?;
+                }
                 running -= 1;
                 connection
             }
         };
-        if let Some(query) = queue.next() {
+        if let Some(batch) = queue.next() {
             running += 1;
-            steps.push(Box::pin(run(connection, query)));
+            steps.push(Box::pin(run(connection, batch, &received)));
         } else if running == 0 {
             // The workers that still wait for a connection aren't needed anymore.
             drop(steps);
-            connection.keep().await;
+            match silence_max {
+                // Dropping it if it went silent now closes it.
+                Some(max) => {
+                    let _ = tokio::time::timeout(max, connection.keep()).await;
+                }
+                None => connection.keep().await,
+            }
             snapshot.typing_metadata = true;
             return Ok(snapshot);
         }
@@ -167,11 +501,15 @@ mod tests {
 
     use futures_util::future::{join, join3};
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
-    use sqlx::{AssertSqlSafe, Executor, PgPool, Postgres, Transaction};
+    use sqlx::{
+        AssertSqlSafe, Column as _, Executor, PgPool, Postgres, Row, Statement, Transaction,
+        TypeInfo,
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     use super::{LOAD_CONNECTIONS_MAX, Snapshot};
+    use crate::{Catalog, Lookup};
 
     /// How long a load may take that has to end, on a loaded machine.
     const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -343,6 +681,36 @@ mod tests {
         pool.close().await;
     }
 
+    /// The queries of schemas and tables leave out what the role has no privileges on.
+    #[pgls_test_utils::db_test]
+    async fn schemas_without_privileges_are_unknown_and_not_missing(test_db: PgPool) {
+        test_db
+            .execute(
+                "create schema with_table; create table with_table.t (id int);
+                create schema with_function;
+                create function with_function.f() returns int language sql as 'select 1';
+                create schema with_sequence; create sequence with_sequence.s;",
+            )
+            .await
+            .unwrap();
+        let (role, options) = limited_role(&test_db, LOAD_CONNECTIONS_MAX).await;
+        let pool = client(options, &role);
+        let snapshot = Snapshot::load(&pool).await.unwrap();
+        pool.close().await;
+        wait_for_connections(&test_db, &role, 0).await;
+        drop_role(&test_db, &role).await;
+
+        let catalog = Catalog::from_snapshot(snapshot);
+        let snapshot = catalog.snapshot().unwrap();
+        for schema in ["with_table", "with_function", "with_sequence"] {
+            assert_eq!(catalog.schema(schema), Lookup::Unknown, "{schema}");
+            // Completions and hover read the list of the snapshot.
+            assert!(snapshot.find_schema(schema).is_none(), "{schema}");
+        }
+        assert_eq!(catalog.schema("public"), Lookup::Found(()));
+        assert_eq!(catalog.schema("missing"), Lookup::Missing);
+    }
+
     /// Two loads of one client and one of another share the connections that their role may open.
     #[pgls_test_utils::db_test]
     async fn loads_at_once_share_the_connections(test_db: PgPool) {
@@ -361,6 +729,228 @@ mod tests {
         second.close().await;
         wait_for_connections(&test_db, &role, 0).await;
         drop_role(&test_db, &role).await;
+    }
+
+    /// A server that sends nothing because it works, here because it waits for the lock of a
+    /// migration, isn't taken for one that is gone.
+    #[pgls_test_utils::db_test]
+    async fn a_silent_server_that_works_is_waited_for(test_db: PgPool) {
+        let silence_max = Duration::from_millis(500);
+        let pool = client(options(&test_db), &unique_name(&test_db));
+        let locked = lock(&test_db, "pg_description").await;
+        let unlock = async {
+            tokio::time::sleep(6 * silence_max).await;
+            locked.commit().await.unwrap();
+        };
+        let start = std::time::Instant::now();
+        let load = tokio::time::timeout(
+            LOAD_TIMEOUT,
+            Snapshot::load_unless_silent(&pool, silence_max),
+        );
+        let (loaded, ()) = join(load, unlock).await;
+        assert!(!loaded.expect("the load hangs").unwrap().schemas.is_empty());
+        assert!(start.elapsed() > 5 * silence_max, "it didn't wait");
+        pool.close().await;
+    }
+
+    /// The server recognises a load by the first characters of its batches.
+    #[pgls_test_utils::db_test]
+    async fn the_server_recognises_every_batch_of_a_load(test_db: PgPool) {
+        let mut texts: Vec<_> = super::LOAD_BATCHES.map(|batch| batch[0].sql).to_vec();
+        texts.sort_unstable();
+        texts.dedup();
+        assert_eq!(texts.len(), super::LOAD_BATCHES.len());
+        for text in texts {
+            assert!(text.is_char_boundary(super::QUERY_PREFIX_LEN), "{text}");
+            assert!(text[..super::QUERY_PREFIX_LEN].is_ascii(), "{text}");
+        }
+        assert!(!super::is_computing(&test_db).await.unwrap());
+    }
+
+    /// The types of the columns that the snapshot queries return, each with values that Postgres
+    /// writes in a special way as text, or that are at the limits of the type.
+    const COLUMN_TYPES: [(&str, &[&str]); 11] = [
+        ("BOOL", &["true", "false"]),
+        // Only `relkind` and `prokind`, which are letters. sqlx can't read a backslash as text.
+        ("\"CHAR\"", &["'r'", "'I'", "' '", "''"]),
+        ("INT2", &["0", "-1", "-32768", "32767"]),
+        ("INT4", &["0", "-1", "-2147483648", "2147483647"]),
+        (
+            "INT8",
+            &[
+                "0",
+                "-1",
+                "-9223372036854775808",
+                "9223372036854775807",
+                "4294967295",
+            ],
+        ),
+        (
+            "NAME",
+            &[
+                "''",
+                "'a b'",
+                "'\"Q\",{}'",
+                "'NULL'",
+                "'\u{e4}\u{4e16}\u{1f418}'",
+            ],
+        ),
+        ("CHAR", &["'r'", "'\u{e4}'", "' '"]),
+        (
+            "TEXT",
+            &[
+                "''",
+                "' '",
+                "'NULL'",
+                "E'a\\nb\\r\\t\\\\'",
+                "'{\"a\",\\}'",
+                "'\u{e4}\u{4e16}\u{1f418}'",
+                "repeat('long \"', 100000)",
+            ],
+        ),
+        (
+            "TEXT[]",
+            &[
+                "'{}'",
+                "'{\"\"}'",
+                "'{a,b}'",
+                "array['NULL', 'null', ' ', '', 'a,b', '{}', '\"', E'\\\\', E'\\n', '\u{e4}\u{1f418}']",
+            ],
+        ),
+        (
+            "NAME[]",
+            &["'{}'", "array['NULL', 'a,b', '\"', E'\\\\', ' ', '\u{e4}']"],
+        ),
+        (
+            "JSONB",
+            &[
+                "'null'",
+                "'[]'",
+                r#"'{"a": [null, true, -1.50, 1e30, "\"\\\n\u00e4,{}"], "": {}}'"#,
+                "'9223372036854775807'",
+            ],
+        ),
+    ];
+
+    /// The value as the type of the snapshot's fields for a column of the type `name`.
+    fn decoded(row: &sqlx::postgres::PgRow, name: &str) -> String {
+        fn of<'r, T>(row: &'r sqlx::postgres::PgRow) -> String
+        where
+            T: sqlx::Decode<'r, Postgres> + sqlx::Type<Postgres> + std::fmt::Debug,
+        {
+            format!("{:?}", row.try_get_unchecked::<Option<T>, _>(0).unwrap())
+        }
+        match name {
+            "BOOL" => of::<bool>(row),
+            "\"CHAR\"" => of::<i8>(row),
+            "INT2" => of::<i16>(row),
+            "INT4" => of::<i32>(row),
+            "INT8" => of::<i64>(row),
+            "NAME" | "CHAR" | "TEXT" => of::<String>(row),
+            "TEXT[]" | "NAME[]" => of::<Vec<String>>(row),
+            "JSONB" => of::<serde_json::Value>(row),
+            _ => panic!("no field of the snapshot has the type {name}"),
+        }
+    }
+
+    /// A batch gets its values as text, a prepared statement as binary. Every value of every type
+    /// that a query of the snapshot returns decodes to the same.
+    #[pgls_test_utils::db_test]
+    async fn text_and_binary_values_decode_to_the_same(test_db: PgPool) {
+        let mut connection = test_db.acquire().await.unwrap();
+        for query in super::LOAD_BATCHES.into_iter().flatten() {
+            let sql = sqlx::SqlStr::from_static(query.sql);
+            for column in connection.prepare(sql).await.unwrap().columns() {
+                let name = column.type_info().name();
+                assert!(
+                    COLUMN_TYPES.iter().any(|(covered, _)| *covered == name),
+                    "add {name}, the type of {:?}, to COLUMN_TYPES",
+                    column.name()
+                );
+            }
+        }
+        for (name, values) in COLUMN_TYPES {
+            // `char` without a length is `char(1)`, and `"char"` another type.
+            let sql_type = if name == "\"CHAR\"" { "\"char\"" } else { name };
+            for value in values.iter().chain(&["null"]) {
+                let select = format!("select ({value})::{sql_type}");
+                let binary = sqlx::query(AssertSqlSafe(select.clone()))
+                    .fetch_one(&mut *connection)
+                    .await
+                    .unwrap();
+                let text = sqlx::raw_sql(AssertSqlSafe(select.clone()))
+                    .fetch_one(&mut *connection)
+                    .await
+                    .unwrap();
+                assert_eq!(binary.column(0).type_info().name(), name);
+                assert_eq!(decoded(&text, name), decoded(&binary, name), "{select}");
+            }
+        }
+    }
+
+    /// A batch gets its values as text, a prepared statement as binary: both decode to the same,
+    /// also names, comments and labels that Postgres quotes in the text of an array.
+    #[pgls_test_utils::db_test]
+    async fn a_batch_loads_what_its_queries_load(test_db: PgPool) {
+        test_db
+            .execute(
+                r#"
+                create schema "a,b";
+                comment on schema "a,b" is E'line\n"quoted", {braced} \\ back\\slash \u00e4';
+                grant usage on schema "a,b" to public, test_login;
+                create type "a,b"."NULL" as enum ('NULL', '', 'a,b', '"q"', '{}', E'\\');
+                create type "a,b".empty as ();
+                create table "a,b"."T" (
+                    id int8 generated always as identity primary key,
+                    "NULL" "a,b"."NULL"[] default '{NULL,"NULL"}',
+                    " " varchar(7) default '',
+                    "a""b" text generated always as ('x') stored,
+                    "c\d" numeric(5, 2)
+                ) partition by range (id);
+                create table "a,b".part partition of "a,b"."T" for values from (minvalue) to (0);
+                create index on "a,b"."T" ("NULL", " ", "a""b") include ("c\d");
+                create function "a,b".f("x,y" int default 1, variadic "NULL" text[] default '{}')
+                    returns table ("o,1" int, o2 text) language sql as $$select 1, E'\n{}'$$;
+                create function "a,b".t() returns trigger language plpgsql as $$begin return null; end$$;
+                create trigger "t,1" after update on "a,b"."T" referencing old table as "NULL"
+                    new table as "n,w" for each statement execute function "a,b".t();
+                alter table "a,b"."T" enable row level security;
+                create policy "p,1" on "a,b"."T" to test_login, test_nologin using (true);
+                create policy p2 on "a,b"."T" for select using (true);
+                comment on table "a,b"."T" is '';
+                comment on column "a,b"."T"." " is 'NULL';
+                "#,
+            )
+            .await
+            .unwrap();
+        let mut connection = test_db.acquire().await.unwrap();
+        let received = std::sync::atomic::AtomicU64::new(0);
+        let (mut batched, mut single) = (Snapshot::default(), Snapshot::default());
+        for batch in super::LOAD_BATCHES {
+            let stores = super::load_batch(&mut connection, batch, &received).await;
+            for store in stores.unwrap() {
+                store(&mut batched).unwrap();
+            }
+            for query in batch {
+                let store = (query.load)(&mut super::Rows::of(&mut connection)).await;
+                store.unwrap()(&mut single).unwrap();
+            }
+        }
+        assert_eq!(batched.policies.len(), 2);
+        let (batched, single) = (
+            serde_json::to_value(&batched).unwrap(),
+            serde_json::to_value(&single).unwrap(),
+        );
+        for (field, single) in single.as_object().unwrap() {
+            // How many connections the server has changes meanwhile.
+            if field != "version" {
+                assert_eq!(batched[field], *single, "{field}");
+            }
+        }
+        assert_eq!(
+            batched["version"]["version_num"],
+            single["version"]["version_num"]
+        );
     }
 
     #[pgls_test_utils::db_test]

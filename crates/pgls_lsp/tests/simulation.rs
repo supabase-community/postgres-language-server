@@ -15,6 +15,16 @@ const SESSIONS_DEFAULT: u32 = 64;
 /// few times, so they take longer.
 const DATABASE_SESSIONS_DEFAULT: u32 = 16;
 
+/// The number of sessions with a burst, without `BURST_SESSIONS`.
+const BURST_SESSIONS_DEFAULT: u64 = 48;
+
+/// Hundreds of edits and requests that arrive at once: every request sees the edits before it, and
+/// the server has the text of the client at the end.
+#[test]
+fn simulated_bursts() {
+    Simulation::run_bursts(BURST_SESSIONS_DEFAULT);
+}
+
 #[test]
 fn simulated_sessions() {
     Simulation::run_random(None, SESSIONS_DEFAULT);

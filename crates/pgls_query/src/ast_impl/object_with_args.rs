@@ -9,7 +9,7 @@ impl ObjectWithArgs {
     pub fn input_types(&self) -> Option<impl Iterator<Item = &TypeName> + Clone> {
         (!self.args_unspecified).then(|| {
             self.objargs.iter().filter_map(|arg| match &arg.node {
-                Some(NodeEnum::TypeName(ty)) => Some(ty),
+                Some(NodeEnum::TypeName(ty)) => Some(ty.as_ref()),
                 _ => None,
             })
         })
@@ -63,7 +63,7 @@ impl NodeEnum {
         function
             .into_iter()
             .chain(objects.iter().filter_map(|object| match &object.node {
-                Some(NodeEnum::ObjectWithArgs(object)) => Some(object),
+                Some(NodeEnum::ObjectWithArgs(object)) => Some(object.as_ref()),
                 _ => None,
             }))
     }
