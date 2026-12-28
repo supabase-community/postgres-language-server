@@ -192,6 +192,15 @@ impl WorkspaceState {
         self.catalogs.status(key, now)
     }
 
+    /// Whether the schema may have changed since the load `load` of `key` in flight started. Not if
+    /// no settings use the connection any more: the load is as current as another one would be.
+    ///
+    /// Cost: O(settings), a handful, once per load.
+    #[cfg(feature = "db")]
+    pub(super) fn is_overtaken(&self, key: &ConnectionKey, load: LoadId) -> bool {
+        self.catalogs.is_overtaken(key, load) && self.used_connections().contains(key)
+    }
+
     /// When a request at `now` may use the connection of `key` again, if it is backed off.
     #[cfg(feature = "db")]
     pub(super) fn retry_at(&self, key: &ConnectionKey, now: Duration) -> Option<Duration> {
@@ -278,6 +287,12 @@ impl WorkspaceState {
         }
         #[cfg(not(feature = "db"))]
         let _ = effects;
+    }
+
+    /// Whether some settings use the connection of `key`.
+    #[cfg(all(test, feature = "db"))]
+    pub(super) fn uses(&self, key: &ConnectionKey) -> bool {
+        self.used_connections().contains(key)
     }
 
     /// The connections that some settings use.

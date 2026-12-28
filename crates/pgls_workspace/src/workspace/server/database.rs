@@ -307,7 +307,7 @@ mod tests {
         io::{Read, Write},
         sync::{
             Arc,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::Instant,
     };
@@ -315,13 +315,20 @@ mod tests {
     use pgls_configuration::{PartialConfiguration, database::PartialDatabaseConfiguration};
     use sqlx::Executor;
 
+    #[cfg(feature = "testing")]
+    use super::super::{
+        CATALOG_LOADS_MAX, Clock,
+        simulated::{Recording, SimulatedDatabase},
+    };
     use super::super::{
         WorkspaceServer,
+        acquisition::Acquisition,
         backoff::BackoffDurations,
         relation_sizes::tests::{Proxy, Slow},
         state::{Effect, Event, WorkspaceState},
     };
     use super::*;
+    use crate::cancellation::with_cancellation;
     use crate::workspace::{RegisterProjectFolderParams, UpdateSettingsParams, Workspace};
 
     const START: Duration = Duration::ZERO;
@@ -784,6 +791,96 @@ mod tests {
             ));
             assert!(waiting.join().unwrap().is_none());
         });
+    }
+
+    /// A cancelled request stops waiting for the load of another one, which goes on.
+    #[test]
+    fn a_cancelled_request_does_not_wait_for_the_load_of_another() {
+        let timeout = Duration::from_secs(3);
+        let (hanging, slow) = hanging_database(timeout);
+        let workspace = WorkspaceServer::new();
+        workspace.state.lock().use_database(&slow);
+        let cancelled = Arc::new(AtomicBool::new(false));
+
+        std::thread::scope(|scope| {
+            let loading = scope.spawn(|| workspace.catalog(&slow, START));
+            let _connection = wait_for_a_connection(&hanging, timeout);
+            let waiting = scope.spawn(|| {
+                with_cancellation(Arc::clone(&cancelled), || {
+                    workspace.acquire_catalog(&slow, START)
+                })
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!waiting.is_finished());
+
+            cancelled.store(true, Ordering::Relaxed);
+            assert!(matches!(waiting.join().unwrap(), Acquisition::Loading));
+            assert!(!loading.is_finished());
+            assert!(matches!(loading.join().unwrap(), Some(Err(_))));
+        });
+    }
+
+    /// A workspace whose database has a table `t<n>` more after each of the first `changes` loads
+    /// started, which the workspace learns of before the load returns. With the number of loads.
+    #[cfg(feature = "testing")]
+    async fn changed_during_loads(
+        test_db: &PgPool,
+        changes: usize,
+    ) -> (Arc<WorkspaceServer>, Arc<AtomicUsize>, DatabaseSettings) {
+        let schemas: Vec<String> = (1..=changes)
+            .map(|table| format!("create table t{table} ()"))
+            .collect();
+        let schemas: Vec<Vec<&str>> = std::iter::once(Vec::new())
+            .chain(schemas.iter().map(|schema| vec![schema.as_str()]))
+            .collect();
+        let schemas: Vec<&[&str]> = schemas.iter().map(Vec::as_slice).collect();
+        let recording = Recording::record(test_db, &schemas, Vec::new()).await;
+        let database = Arc::new(SimulatedDatabase::new(
+            Arc::new(recording),
+            BackoffDurations::default(),
+            Clock::default(),
+        ));
+        let workspace = Arc::new(WorkspaceServer::simulated(Arc::clone(&database)));
+        let settings = settings();
+        workspace.state.lock().use_database(&settings);
+
+        let loads = Arc::new(AtomicUsize::new(0));
+        let (hooked, hooked_loads) = (Arc::downgrade(&workspace), Arc::clone(&loads));
+        let (simulated, name) = (Arc::downgrade(&database), settings.database.clone());
+        let key = ConnectionKey::from(&settings);
+        database.set_hook(move |_| {
+            let load = hooked_loads.fetch_add(1, Ordering::Relaxed) + 1;
+            if load <= changes {
+                simulated.upgrade().unwrap().set_schema(&name, load);
+                let workspace = hooked.upgrade().unwrap();
+                let event = Event::SchemaMayHaveChanged { key: key.clone() };
+                workspace.step(&mut workspace.state.lock(), START, event);
+            }
+        });
+        (workspace, loads, settings)
+    }
+
+    /// The request that loads the catalog doesn't answer from the schema before a change, e.g. by a
+    /// statement that was executed meanwhile: it loads the catalog again.
+    #[cfg(feature = "testing")]
+    #[pgls_test_utils::db_test]
+    async fn a_load_overtaken_by_a_schema_change_is_repeated(test_db: PgPool) {
+        let (workspace, loads, settings) = changed_during_loads(&test_db, 1).await;
+        let catalog = workspace.catalog(&settings, START).unwrap().unwrap();
+        assert!(catalog.tables.iter().any(|table| table.name == "t1"));
+        assert_eq!(loads.load(Ordering::Relaxed), 2);
+    }
+
+    /// A schema that changes during every load doesn't keep a request forever.
+    #[cfg(feature = "testing")]
+    #[pgls_test_utils::db_test]
+    async fn a_schema_that_keeps_changing_is_given_up(test_db: PgPool) {
+        let (workspace, loads, settings) = changed_during_loads(&test_db, CATALOG_LOADS_MAX).await;
+        let acquired = workspace.acquire_catalog(&settings, START);
+        assert!(matches!(acquired, Acquisition::Loading), "{acquired:?}");
+        assert_eq!(loads.load(Ordering::Relaxed), CATALOG_LOADS_MAX);
+        // The next request loads it.
+        assert!(matches!(workspace.catalog(&settings, START), Some(Ok(_))));
     }
 
     /// Copies `from` to `to` on a thread until `from` is closed, without the chunks for whose

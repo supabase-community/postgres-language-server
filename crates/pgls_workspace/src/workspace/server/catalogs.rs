@@ -335,6 +335,16 @@ impl Catalogs {
         }
     }
 
+    /// Whether a schema change or an invalidation overtook the load `load` of `key` in flight, so that
+    /// [`Self::loaded`] won't install its result.
+    #[cfg(feature = "db")]
+    pub(super) fn is_overtaken(&self, key: &ConnectionKey, load: LoadId) -> bool {
+        self.connections.get(key).is_some_and(|connection| {
+            connection.is_loading(load)
+                && matches!(connection.catalog, Catalog::Loading { invalidated, .. } if invalidated)
+        })
+    }
+
     /// An operation on the connection of `key` returned `result` at `now`: a connection failure holds back the next connection attempt, a success
     /// ends that. A query that fails, e.g. on a division by zero, says nothing about the
     /// connection.

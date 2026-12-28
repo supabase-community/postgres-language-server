@@ -17,7 +17,9 @@
 //! - W2: at most one catalog load of each connection is in flight. None starts while the
 //!   connection, or its catalog's queries, are backed off after a failure.
 //! - W3: the core's catalog was loaded by a load that started after the last schema change or
-//!   invalidation, and a request never reads one whose load started before the request did.
+//!   invalidation, and a request never reads one whose load started before the request did. Nor
+//!   does it use one that it loaded itself if a schema change overtook the load, unless no settings
+//!   use the connection any more.
 //! - W5, whenever no request has anything left to do: no request waits, no load is stuck in
 //!   `Loading`, a connection that no settings use has neither state in the core nor pools, and
 //!   pools that are kept have a deadline. Catalogs load on a request's first use (#1535), so a
@@ -639,6 +641,12 @@ impl World {
         };
         let key = self.keys[self.requests[r].connection.unwrap()].clone();
         let (result, connection_result) = outcome.results();
+        let is_overtaken = self.state.is_overtaken(&key, load);
+        assert!(
+            is_overtaken || changes == self.changes || !self.state.uses(&key),
+            "W3: a request uses a catalog whose load a schema change overtook"
+        );
+        let is_loaded_again = is_overtaken && result.is_ok();
         if let Ok(catalog) = &result {
             self.catalogs.push((Arc::clone(catalog), changes));
         }
@@ -659,8 +667,13 @@ impl World {
                 request.phase = Phase::Checking;
             }
         }
-        // The request that loaded it uses what it loaded, also if the core dropped it.
-        self.requests[r].phase = Phase::Done;
+        // The request that loaded it uses what it loaded, unless a schema change overtook the load.
+        // The shell limits how often it loads again, here the bounds limit the changes.
+        self.requests[r].phase = if is_loaded_again {
+            Phase::Checking
+        } else {
+            Phase::Done
+        };
     }
 
     /// W1: the open document `doc` has the current settings.
