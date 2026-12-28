@@ -3984,6 +3984,9 @@ async fn test_editor_features_refresh_and_settings(test_db: PgPool) -> Result<()
         .open_document("select name, make_point(1, 2) from people;\n")
         .await?;
 
+    // Until the schema is loaded, they are empty, and then the client is asked to request them again.
+    server.wait_until_idle(IDLE_TIMEOUT).await?;
+    wait_for_editor_feature_refresh(&mut receiver).await?;
     assert_eq!(inlay_hint_count(&mut server).await?, 2);
     assert_eq!(semantic_token_count(&mut server).await?, 3);
 
@@ -4778,6 +4781,61 @@ async fn server_of_database(
     server.initialized().await?;
     server.load_configuration().await?;
     Ok((server, receiver, reader))
+}
+
+/// Hints and tokens of a client that can be asked to request them again don't wait for the first
+/// load, here of a database that never answers. Without that support, the client would keep an empty
+/// answer, so they wait.
+#[tokio::test]
+async fn hints_and_tokens_only_wait_if_they_cannot_be_refreshed() -> Result<()> {
+    const TIMEOUT: Duration = Duration::from_secs(4);
+    for can_refresh in [true, false] {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let fs = configured(PartialDatabaseConfiguration {
+            host: Some("127.0.0.1".to_string()),
+            port: Some(silent.local_addr()?.port()),
+            conn_timeout_secs: Some(TIMEOUT.as_secs() as u16),
+            ..Default::default()
+        });
+        let (service, client) = ServerFactory::default()
+            .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+            .into_inner();
+        let (stream, sink) = client.split();
+        let mut server = Server::new(service);
+        let (sender, _receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+        let reader = tokio::spawn(Client::run(stream, sink, sender));
+        server
+            .initialize_with_capabilities(ClientCapabilities {
+                workspace: Some(lsp::WorkspaceClientCapabilities {
+                    inlay_hint: Some(lsp::InlayHintWorkspaceClientCapabilities {
+                        refresh_support: Some(can_refresh),
+                    }),
+                    semantic_tokens: Some(lsp::SemanticTokensWorkspaceClientCapabilities {
+                        refresh_support: Some(can_refresh),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await?;
+        server.initialized().await?;
+        server.load_configuration().await?;
+
+        server
+            .open_document("select name, make_point(1, 2) from people;\n")
+            .await?;
+        let start = std::time::Instant::now();
+        assert_eq!(inlay_hint_count(&mut server).await?, 0);
+        if can_refresh {
+            assert_eq!(semantic_token_count(&mut server).await?, 0);
+        }
+        let waited = start.elapsed();
+        assert_eq!(waited < TIMEOUT / 2, can_refresh, "waited {waited:?}");
+
+        server.shutdown().await?;
+        reader.abort();
+    }
+    Ok(())
 }
 
 /// The first load of the catalog refreshes a document at most once: a publish without the catalog

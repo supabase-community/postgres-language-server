@@ -23,4 +23,8 @@ pub(crate) struct Document {
     /// How many diagnostics the client was last sent for the document, or gets next, also for an
     /// earlier text: what it shows. Only the edits of a formatting depend on it, no step does.
     pub(crate) diagnostics_shown: usize,
+    /// Whether the client got complete diagnostics since the document was opened. Until then, hints
+    /// and tokens don't wait for a schema that isn't loaded either, see
+    /// [`Session::answers_later`](crate::session::Session::answers_later).
+    pub(crate) is_complete: bool,
 }

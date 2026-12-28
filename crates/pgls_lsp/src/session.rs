@@ -191,6 +191,12 @@ pub(crate) struct Session {
     pub(crate) activity: Activity,
 }
 
+/// The editor features that the client can be asked to request again.
+pub(crate) struct RefreshSupport {
+    pub(crate) inlay_hints: bool,
+    pub(crate) semantic_tokens: bool,
+}
+
 /// The parameters provided by the client in the "initialize" request
 struct InitializeParams {
     /// The capabilities provided by the client as part of [`ls_types::InitializeParams`]
@@ -874,10 +880,8 @@ impl Session {
         })
     }
 
-    /// Asks the client to request inlay hints and semantic tokens again, if it supports that.
-    /// Called whenever their results may have changed without an edit: the configuration was
-    /// reloaded, the schema changed, or the database became reachable.
-    pub(crate) fn refresh_editor_features(&self) {
+    /// Which editor features the client can be asked to request again.
+    pub(crate) fn refresh_support(&self) -> RefreshSupport {
         let workspace = self
             .client_capabilities()
             .and_then(|capabilities| capabilities.workspace.as_ref());
@@ -889,6 +893,34 @@ impl Session {
             .and_then(|workspace| workspace.semantic_tokens.as_ref())
             .and_then(|semantic_tokens| semantic_tokens.refresh_support)
             .unwrap_or(false);
+        RefreshSupport {
+            inlay_hints,
+            semantic_tokens,
+        }
+    }
+
+    /// Whether the hints or tokens of `doc` at `path` are answered later, because their schema isn't
+    /// loaded: the client is asked to request them again once it is, if it `can_refresh` them. Only
+    /// until the first complete diagnostics. After a change of the schema they would disappear and
+    /// come back.
+    pub(crate) fn answers_later(
+        &self,
+        doc: &Document,
+        project_key: ProjectKey,
+        path: &PgLSPath,
+        can_refresh: bool,
+    ) -> bool {
+        can_refresh && !doc.is_complete && !self.workspace.is_schema_ready(project_key, path)
+    }
+
+    /// Asks the client to request inlay hints and semantic tokens again, if it supports that.
+    /// Called whenever their results may have changed without an edit: the configuration was
+    /// reloaded, the schema changed, or the database became reachable.
+    pub(crate) fn refresh_editor_features(&self) {
+        let RefreshSupport {
+            inlay_hints,
+            semantic_tokens,
+        } = self.refresh_support();
         if !inlay_hints && !semantic_tokens {
             return;
         }

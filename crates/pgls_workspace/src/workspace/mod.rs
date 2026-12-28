@@ -350,6 +350,14 @@ macro_rules! workspace_trait {
             ) -> Result<PullDiagnosticsResult, WorkspaceError> {
                 self.pull_file_diagnostics(params)
             }
+
+            /// Whether a request about the file at `path` that needs the schema of its database
+            /// doesn't wait for the schema to load. If it would, the schema is loaded for a client of
+            /// [`Workspace::maintenance`], as for [`Workspace::pull_early_file_diagnostics`]: the
+            /// client can answer without, and again once the schema has another version.
+            fn is_schema_ready(&self, _project_key: ProjectKey, _path: &PgLSPath) -> bool {
+                true
+            }
         }
     };
 }
