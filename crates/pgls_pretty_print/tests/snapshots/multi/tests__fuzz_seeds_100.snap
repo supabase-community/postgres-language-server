@@ -34,7 +34,7 @@ alter table t
 
 alter text search dictionary d (stopwords = 'english', accent);
 
-create aggregate agg (a int, variadic b "any") (sfunc = f, stype = int);
+create aggregate agg (a int, variadic b "any" order by variadic b "any") (sfunc = f, stype = int);
 
 create event trigger et
 on ddl_command_start

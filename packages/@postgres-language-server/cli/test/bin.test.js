@@ -1,9 +1,12 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+// Starting Node and the binary took more than Bun's default of 5 seconds on a busy runner.
+setDefaultTimeout(30_000);
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const binPath = join(__dirname, "../bin/postgres-language-server");
@@ -59,6 +62,23 @@ describe("postgres-language-server bin", () => {
     });
 
     expect(result.code).not.toBe(0);
+  });
+
+  // Windows has no shell scripts and no signals.
+  it.skipIf(process.platform === "win32").each([
+    ["kill -ABRT $$", 134],
+    ["kill -KILL $$", 137],
+    ["exit 3", 3],
+    ["exit 0", 0],
+  ])("should exit like the binary after `%s`", (script, code) => {
+    const binary = join(mkdtempSync(join(tmpdir(), "pgls-bin-")), "binary");
+    writeFileSync(binary, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+
+    const result = spawnSync("node", [binPath, "check"], {
+      env: { ...process.env, PGLS_BINARY: binary },
+    });
+
+    expect(result.status).toBe(code);
   });
 });
 

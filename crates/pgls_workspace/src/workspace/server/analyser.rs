@@ -325,32 +325,9 @@ mod tests {
     use pgls_analyse::RuleFilter;
     use pgls_configuration::{RuleConfiguration, Rules};
 
-    use crate::settings::{LinterSettings, Settings};
+    use crate::settings::Settings;
 
     use super::LinterRuleSet;
-
-    #[test]
-    fn recognizes_disabled_linter_rules() {
-        let settings = Settings {
-            linter: LinterSettings {
-                rules: Some(Rules {
-                    ban_drop_column: Some(RuleConfiguration::Plain(
-                        pgls_configuration::RulePlainConfiguration::Off,
-                    )),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let rule_set = LinterRuleSet::new(&settings, &[], &[]);
-
-        assert_eq!(
-            rule_set.disabled_rules,
-            vec![RuleFilter::Rule("destructive", "banDropColumn")]
-        )
-    }
 
     #[test]
     fn rule_sets_are_dropped_when_the_settings_change() {

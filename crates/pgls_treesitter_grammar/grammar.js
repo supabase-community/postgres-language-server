@@ -1088,7 +1088,7 @@ module.exports = grammar({
           ),
         ),
         optional($.policy_to_role),
-        optional($.check_or_using_clause),
+        optional($._policy_expressions),
       ),
 
     alter_policy: ($) =>
@@ -1100,8 +1100,7 @@ module.exports = grammar({
             $.table_reference,
             choice(
               seq($.keyword_rename, $.keyword_to, $.any_identifier),
-              $.policy_to_role,
-              optional($.check_or_using_clause),
+              seq(optional($.policy_to_role), optional($._policy_expressions)),
             ),
           ),
         ),
@@ -1126,14 +1125,23 @@ module.exports = grammar({
         ),
       ),
 
-    check_or_using_clause: ($) =>
+    _policy_expressions: ($) =>
       choice(
-        seq($.keyword_using, wrapped_in_parenthesis($._expression)),
         seq(
-          $.keyword_with,
-          $.keyword_check,
-          wrapped_in_parenthesis($._expression),
+          alias($._policy_using, $.check_or_using_clause),
+          optional(alias($._policy_with_check, $.check_or_using_clause)),
         ),
+        alias($._policy_with_check, $.check_or_using_clause),
+      ),
+
+    _policy_using: ($) =>
+      seq($.keyword_using, wrapped_in_parenthesis($._expression)),
+
+    _policy_with_check: ($) =>
+      seq(
+        $.keyword_with,
+        $.keyword_check,
+        wrapped_in_parenthesis($._expression),
       ),
 
     reset_statement: ($) =>

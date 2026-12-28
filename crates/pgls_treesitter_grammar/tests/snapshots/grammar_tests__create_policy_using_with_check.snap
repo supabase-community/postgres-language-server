@@ -1,0 +1,35 @@
+---
+source: crates/pgls_treesitter_grammar/tests/grammar_tests.rs
+expression: writer
+---
+create policy p on t for update to public using (a) with check (b);
+-----------------------
+program [0..67] 'create policy p on t for update to public using (a) with check (b);'
+  statement [0..66] 'create policy p on t for update to public using (a) with check (b)'
+    create_policy [0..66] 'create policy p on t for update to public using (a) with check (b)'
+      keyword_create [0..6] 'create'
+      keyword_policy [7..13] 'policy'
+      any_identifier [14..15] 'p'
+      keyword_on [16..18] 'on'
+      table_reference [19..20] 't'
+        any_identifier [19..20] 't' (@table_reference_1of1)
+      keyword_for [21..24] 'for'
+      keyword_update [25..31] 'update'
+      policy_to_role [32..41] 'to public'
+        keyword_to [32..34] 'to'
+        role_specification [35..41] 'public'
+          keyword_public [35..41] 'public' (@end)
+      check_or_using_clause [42..51] 'using (a)'
+        keyword_using [42..47] 'using'
+        ( [48..49] '('
+        object_reference [49..50] 'a'
+          any_identifier [49..50] 'a' (@object_reference_1of1)
+        ) [50..51] ')' (@end)
+      check_or_using_clause [52..66] 'with check (b)'
+        keyword_with [52..56] 'with'
+        keyword_check [57..62] 'check'
+        ( [63..64] '('
+        object_reference [64..65] 'b'
+          any_identifier [64..65] 'b' (@object_reference_1of1)
+        ) [65..66] ')' (@end)
+  ; [66..67] ';'

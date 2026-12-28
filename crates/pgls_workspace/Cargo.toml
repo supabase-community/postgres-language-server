@@ -60,7 +60,7 @@ pgls_pglinter = { workspace = true, optional = true }
 pgls_resolve  = { workspace = true }
 pgls_splinter = { workspace = true, optional = true }
 sqlx          = { workspace = true, optional = true }
-tokio         = { workspace = true, features = ["rt", "rt-multi-thread"], optional = true }
+tokio         = { workspace = true, features = ["net", "rt", "rt-multi-thread"], optional = true }
 url           = { version = "2.5.8", optional = true }
 
 [features]

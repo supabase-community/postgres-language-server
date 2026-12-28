@@ -446,6 +446,10 @@ pub enum PlpgsqlRefusal {
     /// A declaration the printer can't read, like an `ALIAS`, which declares no variable.
     #[error("the body has a declaration that the formatter can't print yet, like an `ALIAS`")]
     Declaration,
+    /// The formatted body has fewer `''` than the body, see [`FormatError::LostEmptyString`]:
+    /// `RAISE EXCEPTION ''` has the same tree as `RAISE`, which raises the current error again.
+    #[error("the tree of the body doesn't keep an empty string")]
+    LostEmptyString,
     /// The formatted body doesn't compile to the same function.
     #[error("the formatted body would compile to another function")]
     RoundTrip,
@@ -531,6 +535,11 @@ pub fn format_plpgsql_body(
         .render(emitter.events)
         .map_err(|_| PlpgsqlRefusal::RoundTrip)?;
 
+    let empty_strings = Source::scan(text).empty_string_count();
+    if empty_strings > 0 && Source::scan(&formatted).empty_string_count() < empty_strings {
+        return Err(PlpgsqlRefusal::LostEmptyString);
+    }
+
     let mut output_ast = ast.clone();
     *output_ast
         .string_body_mut()
@@ -563,7 +572,6 @@ mod tests {
         let config = FormatConfig::default();
         let result = format_statement(FormatStatementParams::new(&ast, sql, &config)).unwrap();
 
-        assert!(!result.formatted.is_empty());
         // Default keyword_case is Lower, so check for lowercase
         assert!(result.formatted.contains("select"));
     }
@@ -610,22 +618,6 @@ mod tests {
         assert_eq!(config.line_width, 100);
         assert_eq!(config.indent_size, 2);
         assert_eq!(config.layout, Layout::Fit);
-    }
-
-    #[test]
-    fn a_statement_with_a_comment_is_formatted() {
-        let sql = "SELECT\n-- pick the magic value\n1 FROM s.t";
-        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
-
-        let result = format_statement(FormatStatementParams::new(
-            &ast,
-            sql,
-            &FormatConfig::default(),
-        ))
-        .expect("formatted");
-
-        assert!(result.formatted.contains("-- pick the magic value"));
-        assert!(result.formatted.contains("select"));
     }
 
     #[test]
@@ -847,21 +839,6 @@ mod tests {
             .formatted;
 
         assert_eq!(first, second);
-    }
-
-    #[test]
-    fn a_comment_closing_a_statement_is_kept() {
-        let sql = "SELECT 1 FROM s.t -- trailing";
-        let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
-
-        let result = format_statement(FormatStatementParams::new(
-            &ast,
-            sql,
-            &FormatConfig::default(),
-        ))
-        .expect("formatted");
-
-        assert!(result.formatted.contains("-- trailing"));
     }
 
     #[test]

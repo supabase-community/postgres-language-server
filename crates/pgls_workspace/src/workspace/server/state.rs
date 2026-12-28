@@ -14,7 +14,7 @@ use tracing::debug;
 use crate::diagnostics::DatabaseConnectionError;
 use crate::{
     WorkspaceError,
-    settings::{PathSettings, SchemaFiles, Settings, WorkspaceSettings},
+    settings::{NestedSettings, PathSettings, SchemaFiles, Settings, WorkspaceSettings},
     workspace::{
         NestedSettingsError, ProjectKey, SnapshotScope, UpdateNestedSettingsParams,
         UpdateNestedSettingsResult, UpdateSettingsParams,
@@ -35,14 +35,9 @@ use super::{
 
 /// What the shell learned, for [`WorkspaceState::step`].
 pub(super) enum Event {
-    /// A request uses the connection of `key` with the settings of `fingerprint` (see
-    /// [`ConnectionKey::fingerprint`]), and its catalog if `catalog`.
+    /// A request uses the connection of `key`, and its catalog if `catalog`.
     #[cfg(feature = "db")]
-    Connect {
-        key: ConnectionKey,
-        fingerprint: u64,
-        catalog: bool,
-    },
+    Connect { key: ConnectionKey, catalog: bool },
     /// The catalog load `load` of [`Effect::LoadCatalog`] returned.
     #[cfg(feature = "db")]
     CatalogLoaded {
@@ -50,11 +45,10 @@ pub(super) enum Event {
         load: LoadId,
         result: Result<Arc<Snapshot>, CatalogError>,
     },
-    /// An operation on the connection of `key` with the settings of `fingerprint` returned.
+    /// An operation on the connection of `key` returned.
     #[cfg(feature = "db")]
     ConnectionResult {
         key: ConnectionKey,
-        fingerprint: u64,
         result: Result<(), DatabaseConnectionError>,
     },
     /// A statement executed on the connection of `key` may have changed its schema.
@@ -79,6 +73,10 @@ pub(super) enum Effect {
     /// Close the pools of the connection of `key`: no settings use it, or it was idle.
     #[cfg(feature = "db")]
     DropConnection { key: ConnectionKey },
+    /// Drop the pools of the connection of `key` without closing them: the server rejected their
+    /// login. A statement that still runs on them keeps them, since its cancel needs a connection.
+    #[cfg(feature = "db")]
+    ForgetPools { key: ConnectionKey },
 }
 
 /// The documents, the settings and the catalogs of a workspace. Plain data, without locks, I/O
@@ -160,26 +158,15 @@ impl WorkspaceState {
         let _ = (now, effects);
         match event {
             #[cfg(feature = "db")]
-            Event::Connect {
-                key,
-                fingerprint,
-                catalog,
-            } => self
-                .catalogs
-                .connect(now, key, fingerprint, catalog, effects),
+            Event::Connect { key, catalog } => self.catalogs.connect(now, key, catalog, effects),
             #[cfg(feature = "db")]
             Event::CatalogLoaded { key, load, result } => {
                 self.catalogs.loaded(now, &key, load, result);
                 self.drop_unused_connections(effects);
             }
             #[cfg(feature = "db")]
-            Event::ConnectionResult {
-                key,
-                fingerprint,
-                result,
-            } => {
-                self.catalogs
-                    .connection_result(now, key, fingerprint, result, effects);
+            Event::ConnectionResult { key, result } => {
+                self.catalogs.connection_result(now, key, result, effects);
                 self.drop_unused_connections(effects);
             }
             #[cfg(feature = "db")]
@@ -418,7 +405,7 @@ impl WorkspaceState {
         });
 
         let mut result = UpdateNestedSettingsResult::default();
-        let mut nested: Vec<(PathBuf, Settings)> = Vec::new();
+        let mut nested = NestedSettings::default();
         let workspace = &self.settings;
         let project_path = workspace
             .get_project_path(params.project_key)
@@ -431,15 +418,11 @@ impl WorkspaceState {
             let directory = entry.directory;
             if directory == project_path.as_path()
                 || !directory.starts_with(project_path.as_path())
-                || nested.iter().any(|(applied, _)| applied == &directory)
+                || nested.contains(&directory)
             {
                 continue;
             }
-            let above = nested
-                .iter()
-                .rev()
-                .find(|(applied, _)| directory.starts_with(applied))
-                .map_or(root, |(_, settings)| settings);
+            let above = nested.nearest(&directory).unwrap_or(root);
             if above.files.is_ignored(&directory) {
                 continue;
             }
@@ -467,11 +450,11 @@ impl WorkspaceState {
                 settings = Settings::default();
             }
             result.applied.push(directory.clone());
-            nested.push((directory, settings));
+            nested.insert(directory, settings);
         }
 
         self.settings_mut()
-            .set_nested_settings(params.project_key, nested);
+            .set_nested_settings(params.project_key, nested.into_entries());
         self.drop_unused_connections(effects);
         Ok(result)
     }

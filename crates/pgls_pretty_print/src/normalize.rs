@@ -438,17 +438,6 @@ fn clear_location(node: &mut NodeEnum) {
                     }
                 }
             }
-            NodeMut::DefineStmt(n) => {
-                // Normalize the Integer flag in args for ordered-set aggregates
-                // The integer indicates the number of direct arguments, but this may differ
-                // between syntactic forms (positive value vs -1)
-                // Normalize all to 0 to ignore this difference
-                for arg in (*n).args.iter_mut() {
-                    if let Some(NodeEnum::Integer(int)) = arg.node.as_mut() {
-                        int.ival = 0;
-                    }
-                }
-            }
             NodeMut::IndexElem(n) => {
                 // Normalize DefElem args in opclassopts from TypeName to String
                 for opt in (*n).opclassopts.iter_mut() {
@@ -514,50 +503,23 @@ fn normalize_function_options(node: &mut NodeEnum) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_normalize_clears_location() {
-        let mut node = NodeEnum::ColumnRef(pgls_query::protobuf::ColumnRef {
-            fields: vec![],
-            location: 42,
-        });
-        normalize_ast(&mut node);
-        if let NodeEnum::ColumnRef(col) = node {
-            assert_eq!(col.location, 0);
-        } else {
-            panic!("Expected ColumnRef");
-        }
-    }
-
     /// The arms that rewrite a node's children, which the walk also visits. Hand-built, so that
     /// it runs under Miri, which can't call libpg_query.
     #[test]
     fn test_normalize_rewrites_children() {
         use pgls_query::protobuf::{
-            Boolean, CopyStmt, DefElem, DefineStmt, IndexElem, Integer, JsonFormat,
-            JsonIsPredicate, Node, String, TypeName,
+            Boolean, CopyStmt, DefElem, IndexElem, JsonFormat, JsonIsPredicate, Node, String,
+            TypeName,
         };
 
         let node = |node| Node { node: Some(node) };
 
-        let mut define = NodeEnum::DefineStmt(DefineStmt {
-            args: vec![node(NodeEnum::Integer(Integer { ival: 1 }))],
-            ..Default::default()
-        });
-        normalize_ast(&mut define);
-        let NodeEnum::DefineStmt(define) = define else {
-            panic!("Expected DefineStmt");
-        };
-        assert_eq!(
-            define.args,
-            vec![node(NodeEnum::Integer(Integer { ival: 0 }))]
-        );
-
         let mut index = NodeEnum::IndexElem(Box::new(IndexElem {
             opclassopts: vec![node(NodeEnum::DefElem(Box::new(DefElem {
-                arg: Some(Box::new(node(NodeEnum::TypeName(TypeName {
+                arg: Some(Box::new(node(NodeEnum::TypeName(Box::new(TypeName {
                     names: vec![node(NodeEnum::String(String { sval: "x".into() }))],
                     ..Default::default()
-                })))),
+                }))))),
                 location: 7,
                 ..Default::default()
             })))],

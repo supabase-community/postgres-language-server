@@ -243,12 +243,14 @@ impl CompletionScore<'_> {
                 WrappingClause::Returning => 0,
                 WrappingClause::Merge | WrappingClause::MergeWhen => 0,
                 WrappingClause::CheckOrUsingClause => 0,
+                WrappingClause::OrderBy | WrappingClause::GroupBy => 0,
                 _ => -50,
             },
             CompletionRelevanceData::Column(col) => match clause_type {
                 WrappingClause::Select if has_mentioned_tables => 10,
                 WrappingClause::Select if !has_mentioned_tables => 0,
                 WrappingClause::Where => 10,
+                WrappingClause::OrderBy | WrappingClause::GroupBy => 10,
                 // RETURNING has the target table.
                 WrappingClause::Returning => 10,
                 // MERGE has the target and the source.
@@ -272,6 +274,8 @@ impl CompletionScore<'_> {
                     | WrappingClause::Delete
                     | WrappingClause::Merge
                     | WrappingClause::MergeWhen
+                    | WrappingClause::OrderBy
+                    | WrappingClause::GroupBy
                     | WrappingClause::Join { .. } => 10,
                     _ => -15,
                 }
@@ -329,7 +333,10 @@ impl CompletionScore<'_> {
 
             "any_identifier" => match self.data {
                 CompletionRelevanceData::Table(table) => {
-                    if table.schema == "public" {
+                    // A CTE, which has no schema, was written to be used.
+                    if table.schema.is_empty() {
+                        self.score += 25;
+                    } else if table.schema == "public" {
                         self.score += 20;
                     }
                 }

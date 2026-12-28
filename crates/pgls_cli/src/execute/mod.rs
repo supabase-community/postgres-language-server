@@ -4,7 +4,8 @@ mod process_file;
 mod stdin;
 mod walk;
 
-pub(crate) use config::{ExecutionConfig, ExecutionMode};
+pub(crate) use config::{ConnectionCheck, ExecutionConfig, ExecutionMode};
+pub(crate) use stdin::absolute_stdin_path;
 
 use crate::reporter::Report;
 use crate::{CliDiagnostic, CliSession};

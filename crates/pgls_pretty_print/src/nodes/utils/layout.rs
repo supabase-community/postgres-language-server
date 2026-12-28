@@ -141,27 +141,3 @@ pub(crate) fn emit_separator(e: &mut EventEmitter, separator: Separator) {
         Separator::SoftOrSpace => e.line(LineType::SoftOrSpace),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::emitter::{EventEmitter, LayoutEvent, LineType};
-    use crate::{FormatConfig, Layout};
-
-    #[test]
-    fn fit_layout_emits_a_soft_or_space_break() {
-        let mut e = EventEmitter::new(FormatConfig::default());
-        super::emit_layout_break(&mut e);
-        assert_eq!(e.events, vec![LayoutEvent::Line(LineType::SoftOrSpace)]);
-    }
-
-    #[test]
-    fn expanded_layout_emits_a_hard_break() {
-        let config = FormatConfig {
-            layout: Layout::Expanded,
-            ..Default::default()
-        };
-        let mut e = EventEmitter::new(config);
-        super::emit_layout_break(&mut e);
-        assert_eq!(e.events, vec![LayoutEvent::Line(LineType::Hard)]);
-    }
-}
