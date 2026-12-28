@@ -174,7 +174,7 @@ impl<'app> CliSession<'app> {
                 config_path,
                 log_options,
                 ..
-            } => commands::daemon::lsp_proxy(config_path, &log_options),
+            } => commands::lsp_proxy::lsp_proxy(config_path, &log_options),
             PgLSCommand::RunServer {
                 stop_on_disconnect,
                 config_path,

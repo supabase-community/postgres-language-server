@@ -87,11 +87,12 @@ fn spawn_daemon(
 }
 
 /// Whether `error` of [try_connect] says that no daemon is running. The OS returns
-/// `ConnectionRefused` if the socket file exists but no server process is listening on it
+/// `ConnectionRefused` if the socket file exists but no server process is listening on it, and
+/// `ConnectionReset` if the daemon stopped before it accepted the connection
 fn is_not_running(error: &io::Error) -> bool {
     matches!(
         error.kind(),
-        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
     )
 }
 
@@ -228,7 +229,10 @@ pub(crate) async fn run_daemon(
 
     loop {
         let (stream, _) = listener.accept().await?;
-        let connection = factory.create(config_path.clone());
+        // Closes the connection of a client that comes too late: it connects again, to a new daemon.
+        let Some(connection) = factory.try_create(config_path.clone()) else {
+            continue;
+        };
         let span = tracing::trace_span!("run_server");
         info!("Accepted connection");
         tokio::spawn(run_server(connection, stream).instrument(span.or_current()));

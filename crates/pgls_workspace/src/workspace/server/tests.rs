@@ -3380,6 +3380,65 @@ select * from auth.users;
     );
 }
 
+/// The columns of the table that the search path at the statement finds come first, whether it is
+/// configured or set by a statement before it.
+#[pgls_test_utils::db_test]
+async fn completions_follow_the_search_path_at_the_statement(test_db: PgPool) {
+    let setup: String = (0..60)
+        .map(|n| format!("create schema t{n}; create table t{n}.orders (id int, note text);"))
+        .collect();
+    test_db.execute(sqlx::AssertSqlSafe(setup)).await.unwrap();
+
+    let database = test_db.connect_options().get_database().map(str::to_owned);
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            database,
+            search_path: Some(StringSet::from_iter(["t7".to_owned()])),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (workspace, project_key) =
+        get_test_workspace(Some(conf)).expect("Unable to create test workspace");
+    let path = PgLSPath::new("test.sql");
+    let content = "select  from orders;\nset search_path = t31;\nselect  from orders;\n";
+    workspace
+        .open_file(OpenFileParams {
+            project_key,
+            path: path.clone(),
+            content: content.into(),
+            version: 1,
+        })
+        .expect("Unable to open test file");
+
+    let first = content.find(" from").unwrap();
+    let second = content.rfind(" from").unwrap();
+    // The second request of a statement reads what the first one cached.
+    for (offset, table) in [
+        (first, "t7.orders"),
+        (second, "t31.orders"),
+        (second, "t31.orders"),
+        (first, "t7.orders"),
+    ] {
+        let items = workspace
+            .get_completions(crate::features::completions::GetCompletionsParams {
+                generation: None,
+                project_key,
+                path: path.clone(),
+                position: TextSize::new(offset as u32),
+            })
+            .expect("Unable to request completions")
+            .items;
+        let first: Vec<_> = items
+            .iter()
+            .take(2)
+            .map(|item| (item.label.as_str(), item.description.as_str()))
+            .collect();
+        assert_eq!(first, [("id", table), ("note", table)], "at {offset}");
+    }
+}
+
 #[pgls_test_utils::db_test]
 async fn completions_after_the_end_of_an_unterminated_statement(test_db: PgPool) {
     test_db
@@ -11426,6 +11485,92 @@ async fn test_cancelled_formatting_stops() {
     assert_eq!(result.formatted, result.original);
     assert!(result.statements.is_empty());
     assert_eq!(format().formatted, "select 1;\n".repeat(200));
+}
+
+/// Settings that change while a file is formatted, like when the configuration is loaded right after
+/// the file was opened, don't leave it as written: it is formatted with the new ones. An edit fails
+/// the request instead, whose edits would be of the previous text.
+#[tokio::test]
+async fn test_formatting_starts_again_with_new_settings() {
+    const STATEMENTS: usize = 5_000;
+    let content: String = (0..STATEMENTS)
+        .map(|n| format!("Select   {n};\n"))
+        .collect();
+    let configuration = |keyword_case: &str| -> PartialConfiguration {
+        serde_json::from_str(&format!(
+            r#"{{ "db": {{ "disableConnection": true }}, "format": {{ "enabled": true, "keywordCase": "{keyword_case}" }} }}"#
+        ))
+        .unwrap()
+    };
+    let formatted = |select: &str| -> String {
+        (0..STATEMENTS)
+            .map(|n| format!("{select} {n};\n"))
+            .collect()
+    };
+
+    for edit in [false, true] {
+        let (workspace, project_key) = get_test_workspace(Some(configuration("lower")))
+            .expect("Unable to create test workspace");
+        let path = PgLSPath::new("test.sql");
+        let generation = workspace
+            .open_file(OpenFileParams {
+                project_key,
+                path: path.clone(),
+                content: content.clone(),
+                version: 1,
+            })
+            .expect("Unable to open test file")
+            .generation;
+        let result = std::thread::scope(|scope| {
+            let formatting = scope.spawn(|| {
+                workspace.pull_file_formatting(PullFileFormattingParams {
+                    generation,
+                    project_key,
+                    path: path.clone(),
+                    range: None,
+                })
+            });
+            // The formatting parses each statement before it prints the first one.
+            let is_parsing = || {
+                workspace
+                    .document_cache_stats(&path)
+                    .is_some_and(|stats| stats.parse_results > 0)
+            };
+            while !is_parsing() && !formatting.is_finished() {
+                std::thread::yield_now();
+            }
+            if edit {
+                workspace
+                    .change_file(crate::workspace::ChangeFileParams {
+                        project_key,
+                        path: path.clone(),
+                        version: 2,
+                        content: format!("{content}select 1;\n"),
+                    })
+                    .expect("Unable to change test file");
+            } else {
+                workspace
+                    .update_settings(UpdateSettingsParams {
+                        project_key,
+                        configuration: configuration("upper"),
+                        vcs_base_path: None,
+                        gitignore_matches: vec![],
+                        workspace_directory: None,
+                        replace: false,
+                    })
+                    .expect("Unable to update settings");
+                // The next request on the file gives it the new settings.
+                drop(workspace.snapshot(project_key, &path));
+            }
+            formatting.join().expect("the formatting panicked")
+        });
+        if edit {
+            assert!(matches!(result, Err(WorkspaceError::DocumentChanged(_))));
+        } else {
+            let result = result.expect("Unable to pull formatting");
+            assert!(result.formatted == formatted("SELECT"));
+        }
+    }
 }
 
 /// A workspace without a database connection, with `configuration` on top of the defaults.
