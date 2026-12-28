@@ -6,6 +6,7 @@ use crate::{
     providers::ItemText,
     relevance::{
         filtering::CompletionFilter,
+        keyword_parser::KeywordParser,
         scoring::{CompletionScore, TypedInput},
     },
 };
@@ -71,16 +72,16 @@ pub(crate) struct CompletionBuilder<'a> {
     /// The items that passed their filter.
     items: Vec<PossibleCompletionItem<'a>>,
     ctx: &'a TreesitterContext<'a>,
-    /// The tree the filters of keywords parse with, see [`CompletionFilter::is_relevant`].
-    shared_tree: tree_sitter::Tree,
+    /// Parses the statement for the filters of keywords, see [`CompletionFilter::is_relevant`].
+    keyword_parser: KeywordParser<'a>,
 }
 
 impl<'a> CompletionBuilder<'a> {
-    pub(crate) fn new(ctx: &'a TreesitterContext) -> Self {
+    pub(crate) fn new(ctx: &'a TreesitterContext<'a>) -> Self {
         CompletionBuilder {
             items: vec![],
             ctx,
-            shared_tree: ctx.tree.clone(),
+            keyword_parser: KeywordParser::new(ctx),
         }
     }
 
@@ -96,7 +97,7 @@ impl<'a> CompletionBuilder<'a> {
     /// functions and columns of a catalog, and then adds it with [`Self::add_relevant_item`].
     pub(crate) fn is_relevant(&mut self, filter: &CompletionFilter<'a>) -> bool {
         filter
-            .is_relevant(self.ctx, &mut self.shared_tree)
+            .is_relevant(self.ctx, &mut self.keyword_parser)
             .is_some()
     }
 
