@@ -207,6 +207,12 @@ impl WorkspaceState {
         self.catalogs.retry_at(key, now)
     }
 
+    /// What the clients know of the schemas of the connections, see [`super::maintenance`].
+    #[cfg(feature = "db")]
+    pub(super) fn catalogs_mut(&mut self) -> &mut Catalogs {
+        &mut self.catalogs
+    }
+
     /// The catalog set from JSON.
     pub(super) fn schema_json(&self) -> Option<Arc<Snapshot>> {
         self.catalogs.json()

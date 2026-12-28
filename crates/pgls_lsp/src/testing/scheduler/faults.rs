@@ -38,6 +38,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use pgls_configuration::StringSet;
 use pgls_configuration::database::PartialDatabaseConfiguration;
 use pgls_configuration::typecheck::PartialTypecheckConfiguration;
 use pgls_configuration::{PartialConfiguration, PartialLinterConfiguration};
@@ -46,8 +47,8 @@ use pgls_text_size::{TextRange, TextSize};
 use pgls_workspace::Workspace;
 use pgls_workspace::WorkspaceError;
 use pgls_workspace::features::code_actions::ExecuteStatementParams;
-use pgls_workspace::features::diagnostics::CheckDatabaseConnectionParams;
 use pgls_workspace::features::inlay_hints::PullInlayHintsParams;
+use pgls_workspace::workspace::maintenance::{DatabaseId, Driver, Retry, SchemaState};
 use pgls_workspace::workspace::server::simulated::{
     CoreChecks, Fault, Recording, SimulatedDatabase,
 };
@@ -59,7 +60,7 @@ use pgls_workspace::workspace::{
 };
 use tower_lsp_server::ls_types::Uri;
 
-use super::{Choice, Event, Message, Request, Server, SplitMix64, Workspaces, World};
+use super::{Choice, Message, Request, Server, SplitMix64, Workspaces, World};
 use crate::session::document_path;
 use crate::testing::simulation::{SNIPPETS, STATEMENTS};
 
@@ -148,6 +149,7 @@ impl Settings {
                 // A request that waits for another one's catalog load gives up at once: the load
                 // returns only after the walk's choices during it, on the same thread.
                 conn_timeout_secs: Some(0),
+                allow_statement_executions_against: Some(StringSet::from_iter(["*".to_string()])),
                 ..Default::default()
             },
             None => PartialDatabaseConfiguration {
@@ -193,7 +195,7 @@ const EDIT_LENGTH_MAX: usize = 8;
 const INTERLEAVED_MAX: usize = 3;
 
 /// The most choices of a settle until nothing is left to do. A settle starts at most a run and
-/// a publish per document and two probes per refresh, so a few hundred suffice.
+/// a publish per document and a poll per change, so a few hundred suffice.
 const SETTLE_STEPS_MAX: usize = 10_000;
 
 /// What the client, the configuration, the databases and the clock do. The numbers are indices
@@ -232,7 +234,7 @@ pub(super) enum Act {
         fault: Fault,
     },
     Wait(usize),
-    /// Executes a statement of [`EXECUTIONS`] of a document, if it has it.
+    /// Executes a statement of [`EXECUTIONS`] of a document, or of the next one that has it.
     Execute {
         doc: usize,
         execution: usize,
@@ -336,6 +338,12 @@ pub(super) struct Faults {
     /// Incremented whenever the settings change, for the cache of fresh analyses.
     version: u64,
     checks: CoreChecks,
+    /// The session's connection to the live workspace's databases.
+    driver: Box<dyn Driver>,
+    /// Whether the live workspace called the driver's callback since the last poll.
+    woken: Arc<AtomicBool>,
+    /// The retries in flight.
+    retries: Vec<Retry>,
 }
 
 impl Faults {
@@ -396,6 +404,10 @@ impl Faults {
         )
     }
 
+    pub(super) fn recheck(&self, database: DatabaseId) {
+        self.driver.recheck(database);
+    }
+
     /// Checks the invariants of the live workspace's core after a step, see
     /// [`WorkspaceServer::check_core`].
     pub(super) fn check_core(&mut self, live: &WorkspaceServer) {
@@ -436,6 +448,10 @@ impl Workspaces {
         };
         let (live, live_folderless, live_keys) = workspace(&live_database);
         let (scratch, scratch_folderless, scratch_keys) = workspace(&scratch_database);
+        let woken = Arc::new(AtomicBool::new(false));
+        let is_woken = Arc::clone(&woken);
+        let on_change = move || is_woken.store(true, Ordering::Relaxed);
+        let driver = Arc::clone(&live).maintenance(Box::new(on_change)).unwrap();
         let mut workspaces = Self {
             uris: (0..documents)
                 .map(|doc| {
@@ -455,6 +471,9 @@ impl Workspaces {
                 second: true,
                 version: 0,
                 checks: CoreChecks::default(),
+                driver,
+                woken,
+                retries: Vec::new(),
             }),
             fresh: Default::default(),
             results: Vec::new(),
@@ -568,20 +587,6 @@ impl Workspaces {
         self.faults().version += 1;
     }
 
-    /// The probe of the database of `uri`, as the session's: whether it is reachable, and when
-    /// the workspace tries it again.
-    fn probe_with(live: &WorkspaceServer, fallback: ProjectKey, uri: &Uri) -> Event {
-        let project_key = Self::project_key(live, fallback, uri);
-        let path = Some(PgLSPath::new(document_path(uri)));
-        Event::probed(
-            live.check_database_connection(CheckDatabaseConnectionParams {
-                project_key,
-                path,
-                paths: None,
-            }),
-        )
-    }
-
     /// Reads the inlay hints of the whole document of `request`, pinned to its snapshot's
     /// generation, as the handler does. Whether it answered without the database.
     fn read_with(
@@ -643,11 +648,6 @@ impl Workspaces {
             .collect()
     }
 
-    pub(super) fn probe(&self, uri: &Uri) -> Event {
-        let (live, key) = self.live.as_ref().unwrap();
-        Self::probe_with(live, *key, uri)
-    }
-
     pub(super) fn read(&self, request: &Request) -> bool {
         let (live, key) = self.live.as_ref().unwrap();
         Self::read_with(live, *key, &self.uris[request.doc], request)
@@ -666,46 +666,25 @@ impl World {
         self.now = at;
     }
 
-    /// The probe in flight is answered: returns the document whose database it checks.
-    pub(super) fn start_probe(&mut self) -> Uri {
-        self.probing = false;
-        self.probe.take().unwrap()
+    /// Polls the driver of the live workspace, as the session's task does.
+    pub(super) fn poll_live(&mut self, faults: &mut Faults) -> Vec<SchemaState> {
+        faults.driver.set_interest(&self.interest);
+        let plan = faults.driver.poll();
+        self.poll_at = plan.wake_after.map(|wait| self.now + wait);
+        self.retries += plan.retries.len();
+        faults.retries.extend(plan.retries);
+        plan.schemas
     }
 
-    /// Steps the answer of the probe of `uri`, an [`Event::Probed`]. #1692: the probe checks
-    /// again only its own document, and only if something of it was checked without its database
-    /// since it was last checked again.
-    pub(super) fn probed_with(&mut self, uri: &Uri, probed: Event, workspaces: &mut Workspaces) {
-        let doc = workspaces.doc(uri);
-        let reachable = matches!(
-            probed,
-            Event::Probed {
-                reachable: true,
-                ..
-            }
-        );
-        self.probed = reachable;
-        self.unrefreshed[doc] |= !reachable;
-        for checked in self.step(probed, workspaces) {
-            assert!(
-                checked == doc && reachable && self.unrefreshed[doc],
-                "#1692: the probe of document {doc} checked document {checked} again"
-            );
-            self.unrefreshed[doc] = false;
-        }
-        self.check_refreshed(doc);
+    /// Takes the retry `index` in flight, to run it.
+    pub(super) fn start_retry(&mut self, index: usize, workspaces: &mut Workspaces) -> Retry {
+        self.retries -= 1;
+        workspaces.faults().retries.remove(index)
     }
 
     /// Whether `request` reads the workspace, which checks what it reads (I9, I10).
     pub(super) fn start_read(&self, request: &Request) -> bool {
         request.read(self.workspace[request.doc].as_ref()).is_some()
-    }
-
-    /// A request answered, without the database if `without_database`.
-    pub(super) fn read_with(&mut self, request: &Request, without_database: bool) {
-        if without_database {
-            self.send(Message::AnsweredWithoutDatabase { doc: request.doc });
-        }
     }
 
     /// The text of an open of `statements`, the first `count` of them.
@@ -777,32 +756,34 @@ impl World {
                 if let Some((uri, sql)) = self.start_execute(doc, execution, workspaces) {
                     let (live, key) = workspaces.live.as_ref().unwrap();
                     Workspaces::execute_with(live, *key, &uri, sql);
-                    self.send(Message::Refresh);
                 }
             }
             Act::Invalidate(scope) => {
                 let (live, _) = workspaces.live.as_ref().unwrap();
                 live.invalidate_snapshot(InvalidateSnapshotParams { scope })
                     .unwrap();
-                self.send(Message::Refresh);
             }
             Act::SchemaJson(set) => workspaces.schema_json(set),
             Act::Edit { .. } | Act::Save(_) | Act::Close(_) | Act::Request(_) => {}
         }
     }
 
-    /// The document and the statement of an [`Act::Execute`], if the document is open. The
-    /// workspace finds the statement if the document has it.
+    /// The document and the statement of an [`Act::Execute`]: the first open document from `doc` on
+    /// whose text has it, as few do.
     fn start_execute(
         &self,
         doc: usize,
         execution: usize,
         workspaces: &Workspaces,
     ) -> Option<(Uri, &'static str)> {
-        if !self.is_open(doc) {
-            return None;
-        }
         let (_, sql, _) = EXECUTIONS[execution % EXECUTIONS.len()];
+        let documents = self.client.len();
+        let doc = (doc..doc + documents)
+            .map(|doc| doc % documents)
+            .find(|&doc| {
+                let open = self.client[doc].open();
+                open.is_some_and(|document| document.text().0.contains(sql))
+            })?;
         Some((workspaces.uris[doc].clone(), sql))
     }
 
@@ -832,9 +813,12 @@ pub struct Walk {
 impl Walk {
     pub(super) fn new(documents: usize, picker: Picker) -> Arc<Self> {
         let workspaces = Workspaces::with_faults(documents);
-        let database = Arc::clone(&workspaces.faults.as_ref().unwrap().live);
+        let faults = workspaces.faults.as_ref().unwrap();
+        let database = Arc::clone(&faults.live);
+        let mut world = World::new(documents);
+        world.woken = Arc::clone(&faults.woken);
         let walk = Arc::new(Self {
-            world: Mutex::new(World::new(documents)),
+            world: Mutex::new(world),
             workspaces: Mutex::new(workspaces),
             picker: Mutex::new(picker),
             interleaving: AtomicBool::new(true),
@@ -874,17 +858,18 @@ impl Walk {
             Choice::Execute(index) => {
                 let analyse = self.world.lock().runs.remove(index).0;
                 let project_key = Workspaces::project_key(&workspace, fallback, &analyse.uri);
-                let result = analyse.execute(&*workspace, project_key);
+                let (found, schema) = analyse.execute(&*workspace, project_key);
                 let mut workspaces = self.workspaces.lock();
-                workspaces.results.push(result);
+                workspaces.results.push((found, schema, false));
                 let result = workspaces.results.len() - 1;
                 self.world.lock().runs.push((analyse, Some(result)));
             }
-            Choice::Probed => {
-                let uri = self.world.lock().start_probe();
-                let probed = Workspaces::probe_with(&workspace, fallback, &uri);
-                let mut world = self.world.lock();
-                world.probed_with(&uri, probed, &mut self.workspaces.lock());
+            Choice::Retry(index) => {
+                let retry = {
+                    let mut world = self.world.lock();
+                    world.start_retry(index, &mut self.workspaces.lock())
+                };
+                retry.run();
             }
             Choice::Read(index) => {
                 let request = {
@@ -895,7 +880,7 @@ impl Walk {
                 if let Some(request) = request {
                     let uri = self.workspaces.lock().uris[request.doc].clone();
                     let without = Workspaces::read_with(&workspace, fallback, &uri, &request);
-                    self.world.lock().read_with(&request, without);
+                    self.world.lock().answered(&request, without);
                 }
             }
             Choice::Act(Act::Execute { doc, execution }) => {
@@ -905,7 +890,6 @@ impl Walk {
                 };
                 if let Some((uri, sql)) = started {
                     Workspaces::execute_with(&workspace, fallback, &uri, sql);
-                    self.world.lock().send(Message::Refresh);
                 }
             }
             choice => {
@@ -1081,10 +1065,62 @@ mod tests {
         }
     }
 
+    /// Does the server's choices except the timer, until only that is left.
+    fn run_until_timer(walk: &Walk) {
+        for _ in 0..SETTLE_STEPS_MAX {
+            let choices = walk.world.lock().server_choices();
+            let Some(choice) = choices
+                .into_iter()
+                .find(|choice| !matches!(choice, Choice::AdvanceTo))
+            else {
+                return;
+            };
+            walk.apply(choice);
+        }
+        panic!("the server didn't settle within {SETTLE_STEPS_MAX} choices");
+    }
+
+    /// A statement executed in one document changes the schema: the other documents of its database
+    /// are checked again without a message of the client, those of another database aren't.
+    #[test]
+    fn an_executed_statement_checks_the_documents_of_its_database_again() {
+        let picker = Picker::Bytes {
+            bytes: Vec::new(),
+            at: 0,
+        };
+        // Documents 0 and 1 are in the first project, document 2 is in the second one, which has
+        // another database.
+        let walk = Walk::new(3, picker);
+        walk.interleaving.store(false, Ordering::Relaxed);
+        let statement = |sql: &str| {
+            let index = Faults::statements().iter().position(|s| s.trim() == sql);
+            index.unwrap() as u8
+        };
+        let create = statement("create table t (id int primary key, name text);");
+        let insert = statement("insert into t values ('x', 'y');");
+        for (doc, statement) in [create, insert, insert].into_iter().enumerate() {
+            walk.apply(Choice::Act(Act::Open {
+                doc,
+                statements: [statement; OPEN_STATEMENTS_MAX],
+                count: 1,
+            }));
+        }
+        run_until_timer(&walk);
+        assert_eq!(walk.world.lock().completed, [1, 1, 1]);
+
+        walk.apply(Choice::Act(Act::Execute {
+            doc: 0,
+            execution: 0,
+        }));
+        run_until_timer(&walk);
+        assert_eq!(walk.world.lock().completed, [2, 2, 1]);
+        // The new diagnostics are those of a fresh workspace with the table.
+        walk.settle();
+    }
+
     /// The databases of two folders of a project are down, and only one comes back: the document
     /// of that folder is checked again when the backoff ends, although the other database is
-    /// still down. A probe of every database of the project found the document's unreachable
-    /// for as long as any was.
+    /// still down.
     #[test]
     fn a_document_is_checked_again_while_another_database_is_down() {
         let picker = Picker::Bytes {
@@ -1095,21 +1131,8 @@ mod tests {
         let walk = Walk::new(2, picker);
         walk.interleaving.store(false, Ordering::Relaxed);
         let fault = |database, fault| walk.apply(Choice::Act(Act::Fault { database, fault }));
-        // Does the server's choices except the timer, until only that is left.
-        let run = || {
-            for _ in 0..SETTLE_STEPS_MAX {
-                let choices = walk.world.lock().server_choices();
-                let Some(choice) = choices
-                    .into_iter()
-                    .find(|choice| !matches!(choice, Choice::AdvanceTo))
-                else {
-                    return;
-                };
-                walk.apply(choice);
-            }
-            panic!("the server didn't settle within {SETTLE_STEPS_MAX} choices");
-        };
-        let ran_without = || walk.world.lock().ran_without.clone();
+        let run = || run_until_timer(&walk);
+        let completed = || walk.world.lock().completed.clone();
 
         // The root settings use the first database, the nested folder's the second.
         walk.apply(Choice::Act(Act::Nest(Some(1))));
@@ -1123,19 +1146,19 @@ mod tests {
             }));
         }
         run();
-        assert_eq!(ran_without(), [true, true]);
+        assert_eq!(completed(), [1, 1]);
 
         fault(0, Fault::None);
-        // The probes of both documents after the first backoff.
+        // The retries of both databases after the first backoff.
         walk.apply(Choice::AdvanceTo);
         run();
         assert_eq!(walk.world.lock().now, BACKOFF.initial);
-        assert_eq!(ran_without(), [false, true]);
+        assert_eq!(completed(), [2, 1]);
 
         // The other document is checked again too once its database is back.
         fault(1, Fault::None);
         walk.settle();
-        assert_eq!(ran_without(), [false, false]);
+        assert_eq!(completed(), [2, 2]);
     }
 
     /// Records what the simulated databases answer from the test database. Run it after changing

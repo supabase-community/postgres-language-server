@@ -4,7 +4,6 @@ use crate::{
     adapters::{get_cursor_position, to_lsp},
     documents::Document,
     session::{Session, SessionHandle},
-    session_state::Event,
 };
 use anyhow::{Result, anyhow};
 use pgls_analyse::Applicability;
@@ -392,12 +391,8 @@ pub(crate) async fn execute_command(
                 .await??;
             guard.disarm();
 
-            /*
-             * Updating all diagnostics: the changes caused by the statement execution
-             * might affect many files.
-             */
-            session.send(Event::Refresh.into());
-
+            // If the statement changed the schema, the workspace tells the session, which checks the
+            // documents that use it again, also if the client cancelled this request.
             let message_type = if result.error.is_some() {
                 MessageType::ERROR
             } else {
@@ -431,9 +426,6 @@ pub(crate) async fn execute_command(
                 .invalidate_snapshot(InvalidateSnapshotParams {
                     scope: SnapshotScope::All,
                 })?;
-            // Everything that depends on the schema is out of date.
-            session.send(Event::Refresh.into());
-
             session
                 .client
                 .show_message(MessageType::INFO, "Snapshot invalidated")

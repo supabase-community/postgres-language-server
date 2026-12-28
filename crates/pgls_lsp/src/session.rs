@@ -16,8 +16,8 @@ use pgls_workspace::configuration::{
     NestedConfiguration, NestedConfigurationSearch, VcsIntegration, apply_nested_configurations,
     configure_project, is_searched_for_configuration,
 };
-use pgls_workspace::features;
 use pgls_workspace::settings::FilesSettings;
+use pgls_workspace::workspace::maintenance::{DatabaseId, Driver};
 use pgls_workspace::workspace::{
     CloseFileParams, FindProjectParams, GetFileContentParams, ProjectKey,
     RegisterProjectFolderParams, UnregisterProjectFolderParams,
@@ -664,14 +664,35 @@ impl Session {
     /// they wait for anything. See [`EVENTS_QUEUED_MAX`] for what limits the queue.
     pub(crate) fn send(self: &Arc<Self>, message: CoreMessage) {
         if let Some(receiver) = self.core_receiver.lock().take() {
+            let (session, pending) = (Arc::downgrade(self), Arc::new(AtomicBool::new(false)));
+            let is_pending = Arc::clone(&pending);
+            // One message for all changes until the task handles it, which limits the queue.
+            let on_change = move || {
+                if let Some(session) = session.upgrade()
+                    && !is_pending.swap(true, Ordering::AcqRel)
+                {
+                    session.send_from_work(CoreMessage::Databases);
+                }
+            };
+            let driver = Arc::clone(&self.workspace).maintenance(Box::new(on_change));
             // The client's messages come after `initialize`, which negotiates the encoding.
             let core = CoreTask {
+                driver,
+                pending,
+                interest: Vec::new(),
+                poll_at: None,
                 state: SessionState::new(self.debounce, self.position_encoding()),
                 start: tokio::time::Instant::now(),
                 timer: None,
             };
             tokio::spawn(core.run(Arc::downgrade(self), receiver));
         }
+        self.send_from_work(message);
+    }
+
+    /// Like [`Self::send`], for work that only runs once the task started. It doesn't start it, so
+    /// it can be called outside of the runtime.
+    fn send_from_work(&self, message: CoreMessage) {
         if self.core.send((message, self.activity.job())).is_err() {
             error!("the task of the session's documents stopped");
         }
@@ -780,14 +801,14 @@ impl Session {
             .await
             .unwrap_or_else(|err| {
                 error!("A diagnostics run failed: {err}");
-                (None, false)
+                (None, None)
             });
-        let (diagnostics, without_database) = diagnostics;
+        let (diagnostics, schema) = diagnostics;
         let analysed = Event::Analysed {
             slot,
             run,
             diagnostics,
-            without_database,
+            schema,
         };
         self.send(analysed.into());
     }
@@ -806,30 +827,7 @@ impl Session {
         self.send(Event::Sent.into());
     }
 
-    /// Checks whether the database of `uri` is reachable, see [`Effect::Probe`].
-    async fn probe(self: Arc<Self>, uri: Uri) {
-        let workspace = Arc::clone(&self.workspace);
-        let path = PgLSPath::new(document_path(&uri));
-        let params = features::diagnostics::CheckDatabaseConnectionParams {
-            project_key: self.project_key(&path),
-            path: Some(path),
-            paths: None,
-        };
-        let checked = self
-            .spawn_blocking(move || workspace.check_database_connection(params))
-            .await
-            .unwrap_or_else(|_| Err(WorkspaceError::runtime("the connection check panicked")));
-        let rejected_logins = checked
-            .as_ref()
-            .map(|connection| connection.rejected_logins.clone())
-            .unwrap_or_default();
-        self.send(Event::probed(checked).into());
-        for message in rejected_logins {
-            self.show_rejected_login(message).await;
-        }
-    }
-
-    /// Tells the user once that a login was rejected, although each probe reports it.
+    /// Tells the user once that a login was rejected, although each poll of the databases reports it.
     async fn show_rejected_login(&self, message: String) {
         {
             let mut notified = self.notified_rejected_logins.lock();
@@ -873,16 +871,6 @@ impl Session {
             let _job = job;
             work()
         })
-    }
-
-    /// Tells the [`SessionState`] that a request of `uri` on the blocking thread pool answered
-    /// without the database, so that the client is asked to request it again once the database is
-    /// back.
-    pub(crate) fn answered_without_database(&self, uri: &Uri) {
-        let event = Event::AnsweredWithoutDatabase { uri: uri.clone() }.into();
-        if self.core.send((event, self.activity.job())).is_err() {
-            error!("the task of the session's documents stopped");
-        }
     }
 
     /// Asks the client to request inlay hints and semantic tokens again, if it supports that.
@@ -1379,8 +1367,8 @@ impl Session {
 /// The sender can't wait for a place, so what limits the queue is who sends. A handler of a client's
 /// message sends at most two and is done once the task handled them ([`Session::handle`]), and
 /// tower-lsp stops reading at 100 handlers that wait for a place among those that run
-/// ([`crate::server::MESSAGES_CONCURRENT_MAX`]). That's about 270. A run, a publish and a probe send
-/// one each when they are done. More than this means that a sender doesn't wait, and is logged.
+/// ([`crate::server::MESSAGES_CONCURRENT_MAX`]). That's about 270. A run and a publish send one
+/// each when they are done, and the databases have at most one. More than this means that a sender doesn't wait, and is logged.
 pub(crate) const EVENTS_QUEUED_MAX: usize = 512;
 
 /// A message to the task that owns the [`SessionState`].
@@ -1402,6 +1390,8 @@ pub(crate) enum CoreMessage {
         path: PgLSPath,
         write: FileWrite,
     },
+    /// The state of a database may have changed.
+    Databases,
 }
 
 /// The call of a `pgls/*` method that writes a file, see [`CoreMessage::Write`]. It gets the
@@ -1422,6 +1412,14 @@ struct CoreTask {
     start: tokio::time::Instant,
     /// Held while a deadline is pending, so that tests wait for its run.
     timer: Option<Job>,
+    /// Tells the state of the databases, and which work is due on them.
+    driver: Option<Box<dyn Driver>>,
+    /// Whether a [`CoreMessage::Databases`] is queued.
+    pending: Arc<AtomicBool>,
+    /// The databases of the open documents, as `driver` knows them.
+    interest: Vec<DatabaseId>,
+    /// When to poll `driver` again, also if nothing changes.
+    poll_at: Option<tokio::time::Instant>,
 }
 
 impl CoreTask {
@@ -1434,7 +1432,7 @@ impl CoreTask {
     ) {
         let mut effects = Vec::new();
         loop {
-            let deadline = self.state.next_deadline().map(|at| self.start + at);
+            let deadline = self.next_deadline();
             let received = match deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, receiver.recv()).await,
                 None => Ok(receiver.recv().await),
@@ -1448,6 +1446,7 @@ impl CoreTask {
                 Ok(Some((message, job))) => (message, Some(job)),
                 Ok(None) => return,
                 // The deadline's job ends with its step.
+                Err(_) if self.poll_at == deadline => (CoreMessage::Databases, self.timer.take()),
                 Err(_) => (Event::Timer.into(), self.timer.take()),
             };
             let Some(session) = session.upgrade() else {
@@ -1462,12 +1461,18 @@ impl CoreTask {
                 error!("The session's documents panicked while handling a message");
             }
             effects.clear();
-            if self.state.next_deadline().is_none() {
+            if self.next_deadline().is_none() {
                 self.timer = None;
             } else if self.timer.is_none() {
                 self.timer = Some(session.activity.job());
             }
         }
+    }
+
+    /// When the next debounced run or the next retry of a database is due.
+    fn next_deadline(&self) -> Option<tokio::time::Instant> {
+        let run = self.state.next_deadline().map(|at| self.start + at);
+        run.into_iter().chain(self.poll_at).min()
     }
 
     fn handle(&mut self, session: &Arc<Session>, message: CoreMessage, effects: &mut Vec<Effect>) {
@@ -1495,7 +1500,46 @@ impl CoreTask {
                 }
                 return;
             }
+            CoreMessage::Databases => {
+                // Before the poll, so that a change after it sends another message.
+                self.pending.store(false, Ordering::Release);
+                let Some(event) = self.poll(session) else {
+                    return;
+                };
+                event
+            }
         };
+        self.step(session, event, effects);
+        // A run told of a database that no other document uses, or the last one closed.
+        let databases = self.state.databases();
+        if databases != self.interest {
+            if let Some(driver) = &mut self.driver {
+                driver.set_interest(&databases);
+            }
+            self.interest = databases;
+            if let Some(event) = self.poll(session) {
+                self.step(session, event, effects);
+            }
+        }
+    }
+
+    /// Asks the workspace for the state of the databases, and starts the work that is due.
+    fn poll(&mut self, session: &Arc<Session>) -> Option<Event> {
+        let plan = self.driver.as_ref()?.poll();
+        self.poll_at = plan
+            .wake_after
+            .map(|wait| tokio::time::Instant::now() + wait);
+        for retry in plan.retries {
+            session.spawn_blocking(move || retry.run());
+        }
+        for message in plan.rejected_logins {
+            let shown = Arc::clone(session);
+            session.spawn(async move { shown.show_rejected_login(message).await });
+        }
+        Some(Event::Schemas(plan.schemas))
+    }
+
+    fn step(&mut self, session: &Arc<Session>, event: Event, effects: &mut Vec<Effect>) {
         let write = |write| session.write_document(write);
         self.state.step(self.start.elapsed(), event, write, effects);
         for effect in effects.drain(..) {
@@ -1521,8 +1565,13 @@ impl CoreTask {
             } => {
                 session.spawn(Arc::clone(session).publish(uri, version, diagnostics));
             }
-            Effect::Probe { uri } => {
-                session.spawn(Arc::clone(session).probe(uri));
+            Effect::Recheck(database) => {
+                if let Some(driver) = &self.driver {
+                    driver.recheck(database);
+                }
+                if let Some(event) = self.poll(session) {
+                    session.send(event.into());
+                }
             }
             Effect::RefreshEditorFeatures => session.refresh_editor_features(),
         }

@@ -15,6 +15,7 @@ use crate::{
 };
 
 mod client;
+pub mod maintenance;
 pub mod server;
 
 pub use server::StatementId;
@@ -330,6 +331,15 @@ macro_rules! workspace_trait {
 
             /// Returns information about the server this workspace is connected to or `None` if the workspace isn't connected to a server.
             fn server_info(&self) -> Option<&ServerInfo>;
+
+            /// Connects a client that lives as long as its user edits files, see [`maintenance`].
+            /// `None` if the workspace has no databases, or runs in another process.
+            fn maintenance(
+                self: Arc<Self>,
+                _on_change: maintenance::OnChange,
+            ) -> Option<Box<dyn maintenance::Driver>> {
+                None
+            }
         }
     };
 }

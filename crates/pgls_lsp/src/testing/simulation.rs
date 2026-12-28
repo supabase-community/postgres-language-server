@@ -583,7 +583,7 @@ pub(super) enum Action {
         line: u32,
         character: u32,
     },
-    /// Saves a document, which probes its database if it was checked without it.
+    /// Saves a document, which lets its database be tried again if it was missing.
     Save {
         document: usize,
     },
@@ -2094,7 +2094,7 @@ mod tests {
 
     /// A catalog load whose connections `TerminateBackends` killed fails only when it returns,
     /// which can be after the settle at the end repaired the database and waited for the
-    /// backoffs. Its backoff starts then, so the run of the reload and its probe found no
+    /// backoffs. Its backoff starts then, so the run of the reload found no
     /// catalog, and nothing checked the document again. A request doesn't hold the settings
     /// while it loads the catalog, so the settle's change of the settings doesn't wait for it.
     #[pgls_test_utils::db_test]
