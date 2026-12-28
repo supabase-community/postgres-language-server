@@ -396,9 +396,9 @@ mod tests {
     ];
 
     /// Statements that write to the database, most of them also to its catalogs, but don't change
-    /// the snapshot.
+    /// the snapshot. Each can run more than once.
     const OTHER_WRITES: &[&str] = &[
-        "insert into a (id, b) values (1000, 'x')",
+        "insert into a (id, b) select max(id) + 1, 'x' from a",
         "update a set b = 'y'",
         "select nextval('s')",
         "truncate p1",
