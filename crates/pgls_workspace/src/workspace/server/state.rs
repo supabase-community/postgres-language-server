@@ -35,14 +35,9 @@ use super::{
 
 /// What the shell learned, for [`WorkspaceState::step`].
 pub(super) enum Event {
-    /// A request uses the connection of `key` with the settings of `fingerprint` (see
-    /// [`ConnectionKey::fingerprint`]), and its catalog if `catalog`.
+    /// A request uses the connection of `key`, and its catalog if `catalog`.
     #[cfg(feature = "db")]
-    Connect {
-        key: ConnectionKey,
-        fingerprint: u64,
-        catalog: bool,
-    },
+    Connect { key: ConnectionKey, catalog: bool },
     /// The catalog load `load` of [`Effect::LoadCatalog`] returned.
     #[cfg(feature = "db")]
     CatalogLoaded {
@@ -50,11 +45,10 @@ pub(super) enum Event {
         load: LoadId,
         result: Result<Arc<Snapshot>, CatalogError>,
     },
-    /// An operation on the connection of `key` with the settings of `fingerprint` returned.
+    /// An operation on the connection of `key` returned.
     #[cfg(feature = "db")]
     ConnectionResult {
         key: ConnectionKey,
-        fingerprint: u64,
         result: Result<(), DatabaseConnectionError>,
     },
     /// A statement executed on the connection of `key` may have changed its schema.
@@ -164,26 +158,15 @@ impl WorkspaceState {
         let _ = (now, effects);
         match event {
             #[cfg(feature = "db")]
-            Event::Connect {
-                key,
-                fingerprint,
-                catalog,
-            } => self
-                .catalogs
-                .connect(now, key, fingerprint, catalog, effects),
+            Event::Connect { key, catalog } => self.catalogs.connect(now, key, catalog, effects),
             #[cfg(feature = "db")]
             Event::CatalogLoaded { key, load, result } => {
                 self.catalogs.loaded(now, &key, load, result);
                 self.drop_unused_connections(effects);
             }
             #[cfg(feature = "db")]
-            Event::ConnectionResult {
-                key,
-                fingerprint,
-                result,
-            } => {
-                self.catalogs
-                    .connection_result(now, key, fingerprint, result, effects);
+            Event::ConnectionResult { key, result } => {
+                self.catalogs.connection_result(now, key, result, effects);
                 self.drop_unused_connections(effects);
             }
             #[cfg(feature = "db")]

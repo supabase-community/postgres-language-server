@@ -4877,7 +4877,6 @@ async fn a_running_statement_can_be_cancelled_after_a_rejected_login(test_db: Pg
         &mut workspace.state.lock(),
         workspace.now(),
         ConnectionKey::from(&db),
-        ConnectionKey::fingerprint(&db),
         &Err(WorkspaceError::DatabaseConnectionError(rejected)),
     );
     assert_eq!(workspace.database.pool_count(), 0);

@@ -80,9 +80,8 @@ type SizeKey = (ConnectionKey, Of);
 /// When a size was looked up, and what the lookup found.
 type LookedUp = (Duration, Option<Size>);
 
-/// A connection failure of a lookup with the settings of `fingerprint`, at `at`.
+/// A connection failure of a lookup, at `at`.
 struct Failure {
-    fingerprint: u64,
     at: Duration,
     error: sqlx::Error,
 }
@@ -99,12 +98,7 @@ impl RelationSizeCache {
     /// Registers the lookup of `key` for a hover that came in at `now`, unless it runs already or
     /// [`RELATION_SIZE_LOOKUPS_MAX`] others of the connection do. The receiver disconnects when
     /// the lookup ends. O(running lookups), two for each database.
-    fn start(
-        &self,
-        key: &SizeKey,
-        fingerprint: u64,
-        now: Duration,
-    ) -> Option<(Lookup, mpsc::Receiver<()>)> {
+    fn start(&self, key: &SizeKey, now: Duration) -> Option<(Lookup, mpsc::Receiver<()>)> {
         let mut shared = self.shared.lock();
         if shared.running.contains(key) {
             return None;
@@ -122,7 +116,6 @@ impl RelationSizeCache {
         let lookup = Lookup {
             shared: Arc::clone(&self.shared),
             key: key.clone(),
-            fingerprint,
             now,
             started: Instant::now(),
             _ended: ended,
@@ -169,7 +162,6 @@ impl Sizes {
 struct Lookup {
     shared: Arc<Mutex<Sizes>>,
     key: SizeKey,
-    fingerprint: u64,
     /// When the hover came in, in the time of the workspace, and on the clock.
     now: Duration,
     started: Instant,
@@ -204,11 +196,7 @@ impl Lookup {
         shared
             .failures
             .retain(|_, failure| at.saturating_sub(failure.at) < RELATION_SIZE_TTL);
-        let failure = Failure {
-            fingerprint: self.fingerprint,
-            at,
-            error,
-        };
+        let failure = Failure { at, error };
         shared.failures.insert(self.key.0.clone(), failure);
     }
 
@@ -332,8 +320,7 @@ impl DatabaseSizes<'_> {
                     Ok(pools) => pools?,
                     Err(error) => return Some(Err(error)),
                 };
-                let fingerprint = ConnectionKey::fingerprint(self.settings);
-                let (lookup, ended) = cache.start(&key, fingerprint, self.now)?;
+                let (lookup, ended) = cache.start(&key, self.now)?;
                 let limit = self.settings.conn_timeout_secs;
                 let lookup = lookup.run(pools.pool, pools.address, object, limit);
                 if let Err(error) = database.runtime.spawn(lookup) {
@@ -369,7 +356,6 @@ impl DatabaseSizes<'_> {
             &mut self.workspace.state.lock(),
             failure.at,
             key.clone(),
-            failure.fingerprint,
             &result,
         );
     }
@@ -446,7 +432,7 @@ pub(super) mod tests {
     #[test]
     fn lookups_are_bounded_for_each_database() {
         let cache = RelationSizeCache::default();
-        let start = |key: &SizeKey| cache.start(key, 0, Duration::ZERO);
+        let start = |key: &SizeKey| cache.start(key, Duration::ZERO);
         let first = start(&key(1)).unwrap();
         assert!(start(&key(1)).is_none(), "one for each object");
         let _second = start(&key(2)).unwrap();
