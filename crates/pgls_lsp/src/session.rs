@@ -2,7 +2,7 @@ use crate::activity::{Activity, Job};
 use crate::adapters::negotiated_encoding;
 use crate::documents::Document;
 use crate::file_stamps::{FILES_MAX, FileStamps};
-use crate::session_state::{Analyse, Effect, Event, SessionState, Write};
+use crate::session_state::{Analyse, Effect, Event, Found, SessionState, Write};
 use crate::utils::apply_document_changes;
 use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
@@ -58,7 +58,8 @@ pub struct DebounceDurations {
     /// After each change of a document the server waits before it analyses it: twice as long as
     /// the last analysis of the document took, at least this and at most
     /// [`DebounceDurations::diagnostics_max`]. A change within the wait starts it again, so only
-    /// the last text of a burst is analysed.
+    /// the last text of a burst is analysed, unless the burst lasts longer than
+    /// `DIAGNOSTICS_WAIT_MAX`.
     pub diagnostics_min: Duration,
     /// The longest debounce of `textDocument/didChange` diagnostics, also the one of a document
     /// that wasn't analysed yet. See [`DebounceDurations::diagnostics_min`].
@@ -799,7 +800,7 @@ impl Session {
         }
         let (slot, run) = (analyse.slot, analyse.run);
         let session = Arc::clone(&self);
-        let diagnostics = self
+        let found = self
             .spawn_blocking(move || {
                 let project_key = session.project_key(&document_path(&analyse.uri));
                 analyse.execute(&*session.workspace, project_key)
@@ -807,16 +808,9 @@ impl Session {
             .await
             .unwrap_or_else(|err| {
                 error!("A diagnostics run failed: {err}");
-                (None, None, false)
+                Found::default()
             });
-        let (diagnostics, schema, early) = diagnostics;
-        let analysed = Event::Analysed {
-            slot,
-            run,
-            diagnostics,
-            schema,
-            early,
-        };
+        let analysed = Event::Analysed { slot, run, found };
         self.send(analysed.into());
     }
 

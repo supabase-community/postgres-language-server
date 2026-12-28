@@ -187,7 +187,10 @@ mod tests {
         state::Event,
     };
     use super::*;
-    use crate::workspace::{InvalidateSnapshotParams, SnapshotScope, Workspace};
+    use crate::features::diagnostics::PullFileDiagnosticsParams;
+    use crate::workspace::{InvalidateSnapshotParams, OpenFileParams, SnapshotScope, Workspace};
+    use pgls_analyse::RuleCategories;
+    use pgls_fs::PgLSPath;
 
     const BACKOFF: Duration = Duration::from_secs(5);
 
@@ -395,6 +398,43 @@ mod tests {
         world.clock.advance(BACKOFF);
         assert!(!world.request_early().1);
         assert_eq!(world.driver.poll().schemas[0].schema.version, failed);
+    }
+
+    /// The time that a pull waited for the schema is told apart from the time of its analysis.
+    #[pgls_test_utils::db_test]
+    async fn a_pull_tells_how_long_it_waited(test_db: PgPool) {
+        const LOAD: Duration = Duration::from_secs(3);
+        let world = World::new(&test_db, Fault::None).await;
+        let clock = world.clock.clone();
+        world.database.set_hook(move |_| clock.advance(LOAD));
+        let project_key = world.workspace.state.lock().use_database(&world.settings);
+        let path = PgLSPath::new("db/a.sql");
+        world
+            .workspace
+            .open_file(OpenFileParams {
+                project_key,
+                path: path.clone(),
+                content: "select 1;".to_string(),
+                version: 1,
+            })
+            .unwrap();
+        let waited = || {
+            let params = PullFileDiagnosticsParams {
+                project_key,
+                path: path.clone(),
+                categories: RuleCategories::all(),
+                max_diagnostics: u32::MAX,
+                only: Vec::new(),
+                skip: Vec::new(),
+            };
+            world
+                .workspace
+                .pull_file_diagnostics(params)
+                .unwrap()
+                .waited
+        };
+        assert_eq!(waited(), LOAD);
+        assert_eq!(waited(), Duration::ZERO, "the schema is loaded");
     }
 
     /// Databases that no client uses aren't retried, nor are those without a missed schema.
