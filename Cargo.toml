@@ -73,9 +73,12 @@ toml                     = "0.9"
 tracing                  = { version = "0.1.40", default-features = false, features = ["std"] }
 tracing-bunyan-formatter = { version = "0.3.10 " }
 tracing-subscriber       = "0.3.18"
-tree-sitter              = "0.27.2"
-unicode-segmentation     = "1.12.0"
-unicode-width            = "0.1.12"
+# Exactly this version: `keyword_parser.rs` of pgls_completions reads its log, which isn't an API, and
+# relies on when it asks for text. To upgrade, compare its `src/lexer.c` and the `LOG` calls of its
+# `src/parser.c` with what the comments there say. The tests of that file fail if it logs differently.
+tree-sitter          = "=0.27.2"
+unicode-segmentation = "1.12.0"
+unicode-width        = "0.1.12"
 
 # postgres specific crates
 pgls_analyse                = { path = "./crates/pgls_analyse", version = "0.0.0" }

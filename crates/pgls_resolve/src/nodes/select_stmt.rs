@@ -7,6 +7,7 @@ use pgls_query::{
 
 use super::{
     Resolver,
+    column_ref::record_selected_column,
     from_clause::resolve_from_clause,
     record_unresolved_node,
     res_target::{infer_select_list, select_list_output},
@@ -216,7 +217,7 @@ fn resolve_select(r: &mut Resolver, n: &SelectStmt) -> Option<QueryOutput> {
         }
         // In `GROUP BY`, a column of FROM takes precedence over an output column with its name,
         // unlike in `ORDER BY` and `DISTINCT ON`.
-        resolve_clause_items(r, &n.group_clause, OutputNames::AfterColumns, true);
+        resolve_clause_items(r, &n.group_clause, OutputNames::AfterColumns, true, &[]);
         for node in &n.group_clause {
             if let Some(expr) = node.node.as_ref()
                 && !is_output_reference(expr, &output_names)
@@ -224,7 +225,13 @@ fn resolve_select(r: &mut Resolver, n: &SelectStmt) -> Option<QueryOutput> {
                 infer_expr(r, expr);
             }
         }
-        resolve_clause_items(r, &n.sort_clause, OutputNames::BeforeColumns, false);
+        resolve_clause_items(
+            r,
+            &n.sort_clause,
+            OutputNames::BeforeColumns,
+            false,
+            &n.target_list,
+        );
         for node in &n.sort_clause {
             if let Some(expr) = node.node.as_ref().and_then(|sort| match sort {
                 NodeEnum::SortBy(sort) => sort.node.as_deref().and_then(|node| node.node.as_ref()),
@@ -234,7 +241,13 @@ fn resolve_select(r: &mut Resolver, n: &SelectStmt) -> Option<QueryOutput> {
                 infer_expr(r, expr);
             }
         }
-        resolve_clause_items(r, &n.distinct_clause, OutputNames::BeforeColumns, false);
+        resolve_clause_items(
+            r,
+            &n.distinct_clause,
+            OutputNames::BeforeColumns,
+            false,
+            &n.target_list,
+        );
         for node in &n.distinct_clause {
             if let Some(expr) = node.node.as_ref()
                 && !is_output_reference(expr, &output_names)
@@ -273,7 +286,8 @@ fn resolve_select(r: &mut Resolver, n: &SelectStmt) -> Option<QueryOutput> {
 /// The names in an expression are columns, like elsewhere ([`findTargetlistEntrySQL99`]). In
 /// `GROUP BY` (`grouping`), the items of grouping sets and of parenthesized lists are items of
 /// their own ([`flatten_grouping_sets`]). Every node of the clause is visited once, without
-/// recursion.
+/// recursion. Where output columns come first, `targets` is the select list: an item that names
+/// a column of it that isn't renamed references that column.
 ///
 /// [`findTargetlistEntrySQL92`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_clause.c#L2006
 /// [`findTargetlistEntrySQL99`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_clause.c#L2172
@@ -283,6 +297,7 @@ fn resolve_clause_items(
     items: &[Node],
     output_names: OutputNames,
     grouping: bool,
+    targets: &[Node],
 ) {
     let mut pending: Vec<&Node> = items.iter().rev().collect();
     while let Some(node) = pending.pop() {
@@ -315,6 +330,9 @@ fn resolve_clause_items(
         }
         resolve_node(r, item);
         r.set_output_names_visible(OutputNames::Hidden);
+        if is_bare_name && let Some(NodeEnum::ColumnRef(column)) = item.node.as_ref() {
+            record_selected_column(r, column, targets);
+        }
     }
 }
 

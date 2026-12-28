@@ -84,7 +84,11 @@ pub(crate) fn run_server(
             res = run_daemon(factory, config_path).instrument(span) => {
                 match res {
                     Ok(never) => match never {},
-                    Err(err) => Err(err.into()),
+                    Err(err) => {
+                        // The process that started the daemon doesn't read its output.
+                        tracing::error!("The daemon failed: {err}");
+                        Err(err.into())
+                    }
                 }
             }
             _ = cancellation.notified() => {

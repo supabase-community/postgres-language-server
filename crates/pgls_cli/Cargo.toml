@@ -52,10 +52,15 @@ libc  = "0.2.161"
 tokio = { workspace = true, features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]
-mimalloc = "0.1.43"
+mimalloc    = "0.1.43"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
 
-[target.'cfg(all(target_family="unix", not(all(target_arch = "aarch64", target_env = "musl"))))'.dependencies]
+[target.'cfg(all(target_family = "unix", not(target_env = "musl")))'.dependencies]
 tikv-jemallocator = "0.6.0"
+
+# Unprefixed, jemalloc also replaces musl's slow `malloc` for the C code (libpg_query, tree-sitter).
+[target.'cfg(all(target_os = "linux", target_env = "musl", target_arch = "x86_64"))'.dependencies]
+tikv-jemallocator = { version = "0.6.0", features = ["unprefixed_malloc_on_supported_platforms"] }
 
 [dev-dependencies]
 assert_cmd              = "2.1.2"
@@ -71,7 +76,16 @@ pgls_test_utils         = { workspace = true }
 pgls_workspace          = { workspace = true, features = ["testing"] }
 sqlx                    = { workspace = true }
 tempfile                = "3.15.0"
+tokio                   = { workspace = true, features = ["test-util"] }
 toml                    = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+] }
 
 [lib]
 doctest = false
