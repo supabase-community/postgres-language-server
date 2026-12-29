@@ -6,7 +6,9 @@ use pgls_catalog::{
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
 use pgls_query::QualifiedName;
-use pgls_query::protobuf::{ColumnDef, RangeVar};
+use pgls_query::protobuf::{
+    AlterTableCmd, ColumnDef, DropBehavior, ObjectType, RangeVar, TypeName,
+};
 
 declare_lint_rule! {
     /// Changing a column type may require a table rewrite and break existing clients.
@@ -17,15 +19,17 @@ declare_lint_rule! {
     ///
     /// A type change doesn't rewrite the table when the old type is binary coercible to the new
     /// one, like `varchar` to `text`, or when the column keeps its type and only drops a type
-    /// modifier, like `numeric(10,2)` to `numeric`. A `USING` clause other than the column itself
-    /// rewrites the table. The old type comes from the database and the statements before; when
+    /// modifier, like `numeric(10,2)` to `numeric`. A `USING` clause rewrites the table, unless it
+    /// is the column itself or its cast to the new type, which count like no `USING`. The old type comes from the database and the statements before; when
     /// it isn't known, only changes to these types count as safe:
     /// - `text`
     /// - `varchar` without a length limit
     /// - `numeric` without a precision
     ///
     /// Changing the type of a virtual generated column (Postgres 18) doesn't rewrite the table
-    /// either: its values are computed when rows are read.
+    /// either: its values are computed when rows are read. Foreign tables and composite types have
+    /// no rows of their own, so the rule only reports `ALTER TYPE ... ALTER ATTRIBUTE` with
+    /// `CASCADE`, which rewrites the tables of the type.
     ///
     /// For unsafe type changes, consider creating a new column with the desired type,
     /// migrating the data, and then dropping the old column.
@@ -68,13 +72,16 @@ impl LinterRule for ChangingColumnType {
             return vec![];
         }
         let mut diagnostics = Vec::new();
-        let relation = match ctx.stmt() {
-            pgls_query::NodeEnum::AlterTableStmt(stmt) => stmt.relation.as_ref(),
-            _ => None,
+        let (relation, object_type) = match ctx.stmt() {
+            pgls_query::NodeEnum::AlterTableStmt(stmt) => (stmt.relation.as_ref(), stmt.objtype()),
+            _ => (None, ObjectType::Undefined),
         };
 
         for cmd in ctx.stmt().alter_table_commands() {
             if cmd.subtype() == pgls_query::protobuf::AlterTableType::AtAlterColumnType {
+                if !has_rows(object_type, cmd) {
+                    continue;
+                }
                 if let Some(pgls_query::NodeEnum::ColumnDef(col_def)) = cmd.definition()
                     && !rewrites(ctx, relation, &cmd.name, col_def)
                 {
@@ -95,6 +102,18 @@ impl LinterRule for ChangingColumnType {
         }
 
         diagnostics
+    }
+}
+
+/// Whether the command changes rows that Postgres stores: those of a table, or with `CASCADE`,
+/// those of the typed tables of a composite type ([`ATTypedTableRecursion`]).
+///
+/// [`ATTypedTableRecursion`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L6900
+fn has_rows(object_type: ObjectType, cmd: &AlterTableCmd) -> bool {
+    match object_type {
+        ObjectType::ObjectForeignTable => false,
+        ObjectType::ObjectType => cmd.behavior() == DropBehavior::DropCascade,
+        _ => true,
     }
 }
 
@@ -132,13 +151,44 @@ fn rewrites(
         .raw_default
         .as_deref()
         .and_then(|using| using.node.as_ref());
-    if using.is_some_and(|using| !is_column(using, column)) {
-        return true;
-    }
+    let has_cast = match using {
+        Some(using) if is_column(using, column) => false,
+        Some(using) if is_cast_to_new_type(ctx, using, column, col_def) => true,
+        Some(_) => return true,
+        None => false,
+    };
     match type_change_rewrites(ctx, relation, column, col_def) {
         Decision::Known(rewrites) => rewrites,
-        Decision::Unknown => !is_safe_type_widening(col_def),
+        Decision::Unknown => has_cast || !is_safe_type_widening(col_def),
     }
+}
+
+/// Whether `expr` casts `column` to its new type, without a type modifier, like
+/// `TYPE text USING name::text`. Postgres then does the same as without `USING`.
+fn is_cast_to_new_type(
+    ctx: &LinterRuleContext<ChangingColumnType>,
+    expr: &pgls_query::NodeEnum,
+    column: &str,
+    col_def: &ColumnDef,
+) -> bool {
+    let pgls_query::NodeEnum::TypeCast(cast) = expr else {
+        return false;
+    };
+    let (Some(argument), Some(cast_type), Some(new_type)) = (
+        cast.arg
+            .as_deref()
+            .and_then(|argument| argument.node.as_ref()),
+        cast.type_name.as_ref(),
+        col_def.type_name.as_ref(),
+    ) else {
+        return false;
+    };
+    let normalize = |type_name: &TypeName| {
+        normalize_type_name(ctx.catalog(), type_name, ctx.session().search_path()).0
+    };
+    is_column(argument, column)
+        && cast_type.typmods.is_empty()
+        && normalize(cast_type).is_some_and(|cast_type| normalize(new_type) == Some(cast_type))
 }
 
 /// Whether `expr` is a reference to `column`, like `USING price`.

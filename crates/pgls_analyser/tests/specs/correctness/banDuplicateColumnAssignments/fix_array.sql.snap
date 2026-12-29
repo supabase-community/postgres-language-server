@@ -1,0 +1,30 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- The fix removes the whole array.
+-- expect_lint/banDuplicateColumnAssignments
+update u set tags = array[1, 2], tags = null;
+
+```
+
+# Diagnostics
+lint/banDuplicateColumnAssignments  FIXABLE  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Multiple assignments to column tags.
+  
+  i Postgres rejects statements that assign a column more than once.
+  
+  i Remove all but one of the assignments.
+  
+
+
+## Fix (unsafe): Keep only the last assignment to tags
+```
+-- The fix removes the whole array.
+-- expect_lint/banDuplicateColumnAssignments
+update u set tags = null;
+
+```

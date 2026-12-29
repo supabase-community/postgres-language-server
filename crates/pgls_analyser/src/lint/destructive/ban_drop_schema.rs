@@ -4,11 +4,12 @@ use pgls_console::markup;
 use pgls_diagnostics::Severity;
 
 declare_lint_rule! {
-    /// Dropping a schema will remove all objects within it and may break existing clients.
+    /// Dropping a schema may break existing clients, and with `CASCADE` removes all objects in it.
     ///
-    /// A `DROP SCHEMA` statement removes the entire schema and all objects it contains.
-    /// This is a destructive operation that can cause significant data loss and break
-    /// dependent applications.
+    /// `DROP SCHEMA ... CASCADE` removes the schema with everything it contains, which can cause
+    /// significant data loss and break dependent applications. Without `CASCADE`, Postgres only
+    /// drops an empty schema, but clients that name it, e.g. in their `search_path`, may still
+    /// break.
     ///
     /// ## Examples
     ///
@@ -43,14 +44,13 @@ impl LinterRule for BanDropSchema {
         if let pgls_query::NodeEnum::DropStmt(stmt) = &ctx.stmt()
             && stmt.remove_type() == pgls_query::protobuf::ObjectType::ObjectSchema
         {
+            let title = if stmt.behavior() == pgls_query::protobuf::DropBehavior::DropCascade {
+                "Dropping a schema with CASCADE removes all objects within it and may break existing clients."
+            } else {
+                "Dropping a schema may break existing clients."
+            };
             diagnostics.push(
-                LinterDiagnostic::new(
-                    rule_category!(),
-                    None,
-                    markup! {
-                        "Dropping a schema will remove all objects within it and may break existing clients."
-                    },
-                )
+                LinterDiagnostic::new(rule_category!(), None, markup! { {title} })
                 .detail(
                     None,
                     "Remove objects individually instead, or ensure all dependent applications have been updated.",

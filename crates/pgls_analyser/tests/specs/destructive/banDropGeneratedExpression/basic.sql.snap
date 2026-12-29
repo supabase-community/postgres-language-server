@@ -14,6 +14,6 @@ lint/banDropGeneratedExpression ━━━━━━━━━━━━━━━━
 
   × Dropping the expression of generated column total may break existing clients.
   
-  i Postgres no longer computes the column, so inserts and updates that omit it write NULL.
+  i Postgres no longer computes the column, so inserts that omit it write NULL, and updates that omit it keep the old value.
   
   i Update clients to write the column themselves before dropping the expression.

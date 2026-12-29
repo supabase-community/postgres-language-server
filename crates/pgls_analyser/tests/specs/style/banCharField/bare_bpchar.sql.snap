@@ -1,0 +1,23 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- bpchar without a length isn't padded, but char without one is char(1).
+create table codes (
+    a bpchar,
+    -- expect_lint/banCharField
+    b char
+);
+
+```
+
+# Diagnostics
+lint/banCharField ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × CHAR type is discouraged due to space padding behavior.
+  
+  i CHAR types are fixed-length and padded with spaces, which can lead to unexpected behavior.
+  
+  i Use VARCHAR or TEXT instead for variable-length character data.

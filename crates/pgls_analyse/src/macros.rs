@@ -11,7 +11,8 @@
 ///     /// Documentation
 ///     pub(crate) ExampleRule {
 ///         version: "1.0.0",
-///         name: "rule-name",
+///         name: "ruleName",
+///         severity: Severity::Warning,
 ///         recommended: false,
 ///     }
 /// }

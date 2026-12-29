@@ -1,0 +1,19 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- An assignment of several rows fails, while the SELECT takes the first one.
+-- expect_no_diagnostics
+create function pairs() returns setof int language sql as 'select 1';
+create function f(a int[]) returns int language plpgsql as $$
+declare x int;
+begin
+  select unnest(a) into x;
+  select pairs() + 1 into x;
+  select unknown_function(a) into x;
+  return x;
+end $$;
+
+```

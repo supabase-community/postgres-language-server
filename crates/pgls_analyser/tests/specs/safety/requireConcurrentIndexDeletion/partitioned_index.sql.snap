@@ -22,7 +22,7 @@ lint/requireConcurrentIndexDeletion ━━━━━━━━━━━━━━�
 
   × Dropping an index non-concurrently blocks reads and writes to the table.
   
-  i Use DROP INDEX CONCURRENTLY to avoid blocking concurrent operations on the table.
+  i Postgres can't drop the index of a partitioned table concurrently. Drop it when the table is little used, with a lock_timeout.
   
 
 

@@ -93,7 +93,7 @@ pub enum RequireReturnReport {
 #[derive(
     Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
 )]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct RequireReturnOptions {
     /// Which functions to report: `"certain"`, those in which no `RETURN` of the body can be
     /// reached, or `"possible"`, also those in which some path reaches the end (the default).
@@ -190,5 +190,12 @@ mod tests {
             ),
             ["begin"]
         );
+    }
+
+    #[test]
+    fn unknown_options_are_rejected() {
+        let options = |json| serde_json::from_str::<super::RequireReturnOptions>(json);
+        assert!(options(r#"{ "report": "certain" }"#).is_ok());
+        assert!(options(r#"{ "nope": 1 }"#).is_err());
     }
 }

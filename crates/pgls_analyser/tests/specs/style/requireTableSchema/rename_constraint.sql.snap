@@ -1,0 +1,33 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/requireTableSchema
+alter table users rename constraint a to b;
+-- expect_lint/requireTableSchema
+alter table if exists users rename constraint a to b;
+alter table public.users rename constraint a to b;
+alter domain d rename constraint a to b;
+
+```
+
+# Diagnostics
+lint/requireTableSchema ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Table users is not schema-qualified.
+  
+  i Without a schema, the table is resolved through the search_path of the session that runs the statement.
+  
+  i Specify the schema, e.g. public.users.
+  
+
+
+lint/requireTableSchema ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Table users is not schema-qualified.
+  
+  i Without a schema, the table is resolved through the search_path of the session that runs the statement.
+  
+  i Specify the schema, e.g. public.users.
