@@ -54,14 +54,14 @@ pub(super) fn emit_alter_domain_stmt(e: &mut EventEmitter, n: &AlterDomainStmt) 
             e.space();
             e.token(TokenKind::NOT_KW);
             e.space();
-            e.token(TokenKind::NULL);
+            e.token(TokenKind::NULL_KW);
         }
         "O" => {
             e.token(TokenKind::SET_KW);
             e.space();
             e.token(TokenKind::NOT_KW);
             e.space();
-            e.token(TokenKind::NULL);
+            e.token(TokenKind::NULL_KW);
         }
         "C" => {
             e.token(TokenKind::ADD_KW);

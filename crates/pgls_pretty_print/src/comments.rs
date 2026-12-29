@@ -33,6 +33,9 @@ pub(crate) struct Comment {
     /// True for a comment after the last token of the statement, before its terminator, as in
     /// `drop table a -- why`. When no node holds it, it is emitted before the terminator.
     pub ends_statement: bool,
+    /// True for a comment right after a `]`, as in `a[1] -- why`. It is attached to the last node
+    /// before the brackets, and the subscripted expression prints it after them.
+    pub after_brackets: bool,
 }
 
 /// Comments of a statement, indexed by the node they surround.
@@ -140,12 +143,25 @@ pub(crate) fn attach_comments(source: &Source<'_>, ast: &NodeEnum) -> AttachedCo
             .rev()
             .find(|location| **location as usize <= source_comment.start)
             .copied();
-        // Brackets that hold no node, like the bounds of `int[]` or an empty `array[]`, end the
-        // node before them. A comment after them belongs to that node, like after any other token
-        // of it, so that it doesn't move past what the parent prints before the next node.
-        let ends_empty_brackets = bracket_starts
-            .get(&(line_start + line_code.len()))
-            .is_some_and(|start| previous.is_none_or(|location| (location as usize) < *start));
+        let code_end = line_start + line_code.len();
+        // Brackets end the node before them, like the array of `array[1, 2]`, the column of `a[1]`
+        // or the type of `int[]`. A comment after them belongs to that node, not to one inside the
+        // brackets, nor to the next one, which may follow a keyword its parent prints first.
+        let brackets_start = source.subscripts_start(code_end, &bracket_starts);
+        source_comment.comment.after_brackets = brackets_start.is_some();
+        let previous = match brackets_start {
+            Some(start) => locations
+                .iter()
+                .rev()
+                .find(|location| **location as usize <= start)
+                .copied(),
+            None => previous,
+        };
+        // An empty `array[ -- x` has no node that the comment can lead.
+        let opens_empty_brackets = line_code.ends_with('[')
+            && !bracket_starts.iter().any(|(end, start)| {
+                start + 1 == code_end && next.is_some_and(|location| (location as usize) < *end)
+            });
 
         // A column named like a clause keyword, as `set` in `(set -- x\n::int)`, isn't one.
         let last_word_start = line_code
@@ -160,7 +176,7 @@ pub(crate) fn attach_comments(source: &Source<'_>, ast: &NodeEnum) -> AttachedCo
             && (!source_comment.comment.line_comment
                 || line_code.is_empty()
                 || (ends_with_clause_header(line_prefix) && !names_a_column)
-                || (ends_with_structural_separator(line_prefix) && !ends_empty_brackets));
+                || (ends_with_structural_separator(line_prefix) && !opens_empty_brackets));
 
         let anchor = keyword_after.get(&source_comment.start);
         // A comma only anchors a comment within the line of the item before it.
@@ -273,19 +289,19 @@ fn ends_with_clause_header(line_prefix: &str) -> bool {
 
 /// Returns whether `line_prefix` ends with punctuation that separates AST nodes.
 ///
-/// Commas, opening parentheses, brackets and braces are emitted by parent formatters rather than
-/// a dedicated AST node.
+/// Commas, opening parentheses and opening brackets are emitted by parent formatters rather than a
+/// dedicated AST node.
 /// A comment after one of them must be emitted before the following node; otherwise it is
 /// incorrectly attached to the last child inside the preceding expression on the next pass.
-/// A closing parenthesis can finish a semantic expression, so a following comment belongs to that
-/// expression rather than to the next node.
+/// A closing parenthesis or bracket can finish a semantic expression, so a following comment belongs
+/// to that expression rather than to the next node.
 fn ends_with_structural_separator(line_prefix: &str) -> bool {
     matches!(
         line_prefix
             .trim_end_matches(Whitespace::CHARS)
             .chars()
             .last(),
-        Some(',' | '(' | ']' | '}')
+        Some(',' | '(' | '[')
     )
 }
 
@@ -411,6 +427,7 @@ fn collect_comments(source: &Source<'_>) -> Vec<SourceComment> {
                     after_separator: false,
                     before_keyword: None,
                     ends_statement: false,
+                    after_brackets: false,
                 },
             })
         })

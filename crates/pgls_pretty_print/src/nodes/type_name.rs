@@ -268,37 +268,21 @@ fn emit_time_with_tz_type(e: &mut EventEmitter, n: &TypeName, name_parts: &[Stri
         return;
     };
 
-    match name.as_str() {
-        "timetz" => {
-            e.token(TokenKind::TIME_KW);
-            // Emit precision if any
-            if !n.typmods.is_empty() {
-                emit_parenthesized_list(e, &n.typmods, emit_node);
-            }
-            e.space();
-            e.token(TokenKind::WITH_KW);
-            e.space();
-            e.token(TokenKind::TIME_KW);
-            e.space();
-            e.token(TokenKind::ZONE_KW);
-        }
-        "timestamptz" => {
-            e.token(TokenKind::TIMESTAMP_KW);
-            // Emit precision if any
-            if !n.typmods.is_empty() {
-                emit_parenthesized_list(e, &n.typmods, emit_node);
-            }
-            e.space();
-            e.token(TokenKind::WITH_KW);
-            e.space();
-            e.token(TokenKind::TIME_KW);
-            e.space();
-            e.token(TokenKind::ZONE_KW);
-        }
+    let base: &'static str = match name.as_str() {
+        "timetz" => "time",
+        "timestamptz" => "timestamp",
         _ => {
             emit_normalized_type_name(e, name_parts);
+            return;
         }
+    };
+    emit_keyword_sequence(e, &[base]);
+    // Emit precision if any
+    if !n.typmods.is_empty() {
+        emit_parenthesized_list(e, &n.typmods, emit_node);
     }
+    e.space();
+    emit_keyword_sequence(e, &["with", "time", "zone"]);
 }
 
 fn emit_interval_type_modifiers(e: &mut EventEmitter, n: &TypeName) -> bool {

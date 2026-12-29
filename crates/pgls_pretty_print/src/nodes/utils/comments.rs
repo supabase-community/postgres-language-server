@@ -110,6 +110,7 @@ mod tests {
             after_separator: false,
             before_keyword: None,
             ends_statement: false,
+            after_brackets: false,
         };
         let leading = HashMap::from([(7, vec![comment])]);
         let mut e = EventEmitter::with_comments(Default::default(), leading, HashMap::new());

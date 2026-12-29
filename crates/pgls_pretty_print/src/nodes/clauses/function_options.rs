@@ -133,7 +133,7 @@ pub(crate) fn format_function_option(e: &mut EventEmitter, d: &pgls_query::proto
                             e.space();
                             e.token(TokenKind::ON_KW);
                             e.space();
-                            e.token(TokenKind::NULL);
+                            e.token(TokenKind::NULL_KW);
                             e.space();
                             e.token(TokenKind::INPUT_KW);
                         }
@@ -204,7 +204,7 @@ pub(crate) fn format_function_option(e: &mut EventEmitter, d: &pgls_query::proto
                 }
             }
             "support" => {
-                e.token(TokenKind::IDENT("support".to_string()));
+                emit_keyword(e, "support");
                 e.space();
                 // The list of the parts of the function's name, `schema.name`.
                 // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L8784

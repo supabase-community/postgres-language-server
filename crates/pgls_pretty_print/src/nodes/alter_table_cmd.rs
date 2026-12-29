@@ -812,41 +812,15 @@ pub(super) fn emit_alter_table_cmd_of(
                 emit_identifier_maybe_quoted(e, &cmd.name);
             }
             e.space();
-            e.token(TokenKind::OPTIONS_KW);
-            e.space();
-            e.token(TokenKind::L_PAREN);
-            if let Some(ref def) = cmd.def
-                && let Some(NodeEnum::List(list)) = &def.node
-            {
-                for (i, opt) in list.items.iter().enumerate() {
-                    if i > 0 {
-                        emit_list_comma(e, Some(opt), ListSeparatorSpacing::Space);
-                    }
-                    if let Some(NodeEnum::DefElem(de)) = &opt.node {
-                        emit_options_def_elem(e, de);
-                    }
-                }
+            if let Some(NodeEnum::List(list)) = cmd.def.as_ref().and_then(|def| def.node.as_ref()) {
+                emit_options_clause(e, &list.items);
             }
-            e.token(TokenKind::R_PAREN);
         }
         AlterTableType::AtGenericOptions => {
             // OPTIONS (SET/ADD/DROP name 'value') - table-level options
-            e.token(TokenKind::OPTIONS_KW);
-            e.space();
-            e.token(TokenKind::L_PAREN);
-            if let Some(ref def) = cmd.def
-                && let Some(NodeEnum::List(list)) = &def.node
-            {
-                for (i, opt) in list.items.iter().enumerate() {
-                    if i > 0 {
-                        emit_list_comma(e, Some(opt), ListSeparatorSpacing::Space);
-                    }
-                    if let Some(NodeEnum::DefElem(de)) = &opt.node {
-                        emit_options_def_elem(e, de);
-                    }
-                }
+            if let Some(NodeEnum::List(list)) = cmd.def.as_ref().and_then(|def| def.node.as_ref()) {
+                emit_options_clause(e, &list.items);
             }
-            e.token(TokenKind::R_PAREN);
         }
         _ => {
             // Fallback for unimplemented subtypes

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use pgls_query::Whitespace;
 use pgls_query::protobuf::{ScanToken, Token};
 
 /// The text of a statement and its tokens, scanned once per formatting pass. Comment attachment
@@ -61,6 +62,25 @@ impl<'a> Source<'a> {
             }
         }
         starts
+    }
+
+    /// The start of the brackets that end at `end`, or of the first ones when several follow each
+    /// other, as in `a[1][2]`. `None` when no brackets end there. `bracket_starts` is
+    /// [`Self::bracket_starts`]. Takes O(brackets that follow each other).
+    pub(crate) fn subscripts_start(
+        &self,
+        end: usize,
+        bracket_starts: &HashMap<usize, usize>,
+    ) -> Option<usize> {
+        let mut start = *bracket_starts.get(&end)?;
+        // Ends: each step goes to brackets before `start`.
+        while let Some(before) = self.sql.get(..start)
+            && let Some(previous) =
+                bracket_starts.get(&before.trim_end_matches(Whitespace::CHARS).len())
+        {
+            start = *previous;
+        }
+        Some(start)
     }
 
     /// How many string constants of `sql` are empty, like `''`, `E''` or `$$$$`.

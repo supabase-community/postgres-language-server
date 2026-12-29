@@ -180,7 +180,7 @@ when matched then do nothing
 returning merge_action(),
   t.*;
 
-reindex (verbose, concurrently, tablespace ts) system ;
+reindex (verbose, concurrently, tablespace ts) system;
 
 security label on aggregate agg(int) is 'x';
 

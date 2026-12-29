@@ -1268,3 +1268,60 @@ fn a_line_comment_keeps_its_trailing_non_ascii_character() {
         "select\n  1 -- c\u{a0}\n;"
     );
 }
+
+#[test]
+fn a_line_comment_after_an_opening_bracket_stays_inside_the_brackets() {
+    for (sql, expected) in [
+        (
+            "select array[ -- one\n1, 2]",
+            "select\n  array[\n    -- one\n    1, 2\n  ];",
+        ),
+        (
+            "select * from t where a = any(array[ -- ids\n1, 2]) and b = 2",
+            "select\n  *\nfrom\n  t\nwhere\n  a = any (array[\n    -- ids\n    1, 2\n  ]) and\n  b = 2;",
+        ),
+        // No item that the comment could lead.
+        (
+            "select array[ -- none\n]::int[], b",
+            "select\n  cast(\n    array[] -- none\n    as int[]\n  ),\n  b;",
+        ),
+    ] {
+        assert_eq!(
+            format_idempotently(sql, &FormatConfig::default()),
+            expected,
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn a_line_comment_after_subscripts_stays_after_them() {
+    for (sql, expected) in [
+        (
+            "select x[1] -- first\n+ 2 from t",
+            "select\n  x[1] -- first\n  +\n  2\nfrom\n  t;",
+        ),
+        (
+            "select x[1] [2] -- c\nfrom t",
+            "select\n  x[1][2] -- c\nfrom\n  t;",
+        ),
+        (
+            "select (f(a, b))[1] -- c\nfrom t",
+            "select\n  (f(a, b))[1] -- c\nfrom\n  t;",
+        ),
+        (
+            "select array[array[1, 2] -- c\n, array[3, 4]]",
+            "select\n  array[\n    array[1, 2] -- c\n    , array[3, 4]\n  ];",
+        ),
+        (
+            "update t set a[1] = b[2] -- c\nwhere c",
+            "update t\nset a[1] = b[2] -- c\nwhere\n  c;",
+        ),
+    ] {
+        assert_eq!(
+            format_idempotently(sql, &FormatConfig::default()),
+            expected,
+            "{sql}"
+        );
+    }
+}

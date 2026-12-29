@@ -573,75 +573,73 @@ select cast('abc' as bytea) like cast('_b_' as bytea) as "true";
 
 select cast('abc' as bytea) not like cast('_b_' as bytea) as "false";
 
-select 'hawkeye' like pg_catalog.like_escape('h%', '#') as "true";
+select 'hawkeye' like 'h%' escape '#' as "true";
 
-select 'hawkeye' not like pg_catalog.like_escape('h%', '#') as "false";
+select 'hawkeye' not like 'h%' escape '#' as "false";
 
-select 'indio' like pg_catalog.like_escape('ind_o', '$') as "true";
+select 'indio' like 'ind_o' escape '$' as "true";
 
-select 'indio' not like pg_catalog.like_escape('ind_o', '$') as "false";
+select 'indio' not like 'ind_o' escape '$' as "false";
 
-select 'h%' like pg_catalog.like_escape('h#%', '#') as "true";
+select 'h%' like 'h#%' escape '#' as "true";
 
-select 'h%' not like pg_catalog.like_escape('h#%', '#') as "false";
+select 'h%' not like 'h#%' escape '#' as "false";
 
-select 'h%wkeye' like pg_catalog.like_escape('h#%', '#') as "false";
+select 'h%wkeye' like 'h#%' escape '#' as "false";
 
-select 'h%wkeye' not like pg_catalog.like_escape('h#%', '#') as "true";
+select 'h%wkeye' not like 'h#%' escape '#' as "true";
 
-select 'h%wkeye' like pg_catalog.like_escape('h#%%', '#') as "true";
+select 'h%wkeye' like 'h#%%' escape '#' as "true";
 
-select 'h%wkeye' not like pg_catalog.like_escape('h#%%', '#') as "false";
+select 'h%wkeye' not like 'h#%%' escape '#' as "false";
 
-select 'h%awkeye' like pg_catalog.like_escape('h#%a%k%e', '#') as "true";
+select 'h%awkeye' like 'h#%a%k%e' escape '#' as "true";
 
-select 'h%awkeye' not like pg_catalog.like_escape('h#%a%k%e', '#') as "false";
+select 'h%awkeye' not like 'h#%a%k%e' escape '#' as "false";
 
-select 'indio' like pg_catalog.like_escape('_ndio', '$') as "true";
+select 'indio' like '_ndio' escape '$' as "true";
 
-select 'indio' not like pg_catalog.like_escape('_ndio', '$') as "false";
+select 'indio' not like '_ndio' escape '$' as "false";
 
-select 'i_dio' like pg_catalog.like_escape('i$_d_o', '$') as "true";
+select 'i_dio' like 'i$_d_o' escape '$' as "true";
 
-select 'i_dio' not like pg_catalog.like_escape('i$_d_o', '$') as "false";
+select 'i_dio' not like 'i$_d_o' escape '$' as "false";
 
-select 'i_dio' like pg_catalog.like_escape('i$_nd_o', '$') as "false";
+select 'i_dio' like 'i$_nd_o' escape '$' as "false";
 
-select 'i_dio' not like pg_catalog.like_escape('i$_nd_o', '$') as "true";
+select 'i_dio' not like 'i$_nd_o' escape '$' as "true";
 
-select 'i_dio' like pg_catalog.like_escape('i$_d%o', '$') as "true";
+select 'i_dio' like 'i$_d%o' escape '$' as "true";
 
-select 'i_dio' not like pg_catalog.like_escape('i$_d%o', '$') as "false";
+select 'i_dio' not like 'i$_d%o' escape '$' as "false";
 
 select
-  cast('a_c' as bytea) like
-  pg_catalog.like_escape(cast('a$__' as bytea), cast('$' as bytea))
+  cast('a_c' as bytea) like cast('a$__' as bytea) escape cast('$' as bytea)
   as "true";
 
 select
-  cast('a_c' as bytea) not like
-  pg_catalog.like_escape(cast('a$__' as bytea), cast('$' as bytea))
+  cast('a_c' as bytea) not like cast('a$__' as bytea) escape cast('$' as bytea)
   as "false";
 
-select 'maca' like pg_catalog.like_escape('m%aca', '%') as "true";
+select 'maca' like 'm%aca' escape '%' as "true";
 
-select 'maca' not like pg_catalog.like_escape('m%aca', '%') as "false";
+select 'maca' not like 'm%aca' escape '%' as "false";
 
-select 'ma%a' like pg_catalog.like_escape('m%a%%a', '%') as "true";
+select 'ma%a' like 'm%a%%a' escape '%' as "true";
 
-select 'ma%a' not like pg_catalog.like_escape('m%a%%a', '%') as "false";
+select 'ma%a' not like 'm%a%%a' escape '%' as "false";
 
-select 'bear' like pg_catalog.like_escape('b_ear', '_') as "true";
+select 'bear' like 'b_ear' escape '_' as "true";
 
-select 'bear' not like pg_catalog.like_escape('b_ear', '_') as "false";
+select 'bear' not like 'b_ear' escape '_' as "false";
 
-select 'be_r' like pg_catalog.like_escape('b_e__r', '_') as "true";
+select 'be_r' like 'b_e__r' escape '_' as "true";
 
-select 'be_r' not like pg_catalog.like_escape('b_e__r', '_') as "false";
+select 'be_r' not like 'b_e__r' escape '_' as "false";
 
-select 'be_r' like pg_catalog.like_escape('__e__r', '_') as "false";
+select 'be_r' like '__e__r' escape '_' as "false";
 
-select 'be_r' not like pg_catalog.like_escape('__e__r', '_') as "true";
+select 'be_r' not like '__e__r' escape '_' as "true";
 
 select 'hawkeye' ilike 'h%' as "true";
 

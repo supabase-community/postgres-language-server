@@ -10,6 +10,23 @@ pub(super) fn emit_a_indirection(e: &mut EventEmitter, n: &AIndirection) {
         .as_ref()
         .is_some_and(|arg| base_needs_parens(arg.node.as_ref(), n));
 
+    // A comment written after the subscripts, `a[1] -- x`, is attached to the last node of the
+    // base, which would print it before them.
+    let mut comments = Vec::new();
+    if let Some(location) = n
+        .arg
+        .as_ref()
+        .and_then(|arg| arg.node.as_ref())
+        .and_then(|arg| crate::comments::last_node_location(arg.to_ref()))
+    {
+        let (after_brackets, rest) = e
+            .remove_trailing_comments_at(location)
+            .into_iter()
+            .partition(|comment| comment.after_brackets);
+        e.restore_trailing_comments_at(location, rest);
+        comments = after_brackets;
+    }
+
     if needs_parens {
         e.token(TokenKind::L_PAREN);
     }
@@ -35,6 +52,7 @@ pub(super) fn emit_a_indirection(e: &mut EventEmitter, n: &AIndirection) {
     }
 
     e.group_end();
+    e.emit_trailing_comments(comments);
 }
 
 /// The parser only builds an `AIndirection` without parentheses for a parameter or for a column
