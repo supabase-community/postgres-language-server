@@ -17,32 +17,25 @@ There are two main entry points, both thin frontends over the shared `pgls_works
 - `crates/pgls_lsp` — the language server. It spawns the server and listens for incoming LSP messages.
 - `crates/pgls_cli` — the command-line interface, exposing commands like `check`. The published binary is `postgres-language-server`.
 
-### Layering
+### How the crates depend on each other
 
-This is the layering we're moving to: a crate depends only on crates in its own layer or in one below it, never on one above. Dev-dependencies are exempt. [CONTRIBUTING.md](./CONTRIBUTING.md#api-conventions) has the conventions that go with it. Crates marked with `*` don't exist yet.
+A crate depends on crates further down in this list, or on others in its own row:
 
 ```
-apps        pgls_cli ─► pgls_lsp    pgls_wasm
-            pgls_lsp_converters* (LSP types, for pgls_lsp and pgls_wasm)
-service     pgls_workspace (wire types, settings, documents, the databases and their schemas)
-features    pgls_completions  pgls_hover  pgls_inlay_hints  pgls_semantic_tokens
-checks      pgls_analyser ─► pgls_walk ─► pgls_resolve ─► pgls_catalog
-            pgls_suppressions  pgls_splinter  pgls_pglinter
-config      pgls_configuration ─► pgls_analyse, pgls_migrations, pgls_matcher, pgls_format_options*
-format      pgls_pretty_print ─► pgls_format_options*
-syntax      pgls_query_ext ─► pgls_statement_splitter ─► pgls_lexer, pgls_query
-            pgls_templating ─► pgls_lexer    pgls_treesitter ─► pgls_treesitter_grammar, pgls_query
-foundation  pgls_diagnostics  pgls_console  pgls_markup  pgls_fs  pgls_env
-            pgls_line_index  pgls_text_edit  pgls_text_size
+frontends      pgls_cli (starts pgls_lsp)  pgls_lsp  pgls_wasm
+workspace      pgls_workspace
+editor         pgls_completions  pgls_hover  pgls_inlay_hints  pgls_semantic_tokens
+database lint  pgls_splinter  pgls_pglinter
+configuration  pgls_configuration  pgls_suppressions
+lint           pgls_analyser ─► pgls_walk ─► pgls_resolve ─► pgls_catalog    pgls_analyse
+formatter      pgls_pretty_print
+text and SQL   pgls_migrations  pgls_templating  pgls_treesitter  pgls_query_ext  pgls_statement_splitter
+               pgls_lexer  pgls_tokenizer  pgls_query
+base           pgls_diagnostics  pgls_console  pgls_markup  pgls_matcher  pgls_fs  pgls_env
+               pgls_line_index  pgls_text_edit  pgls_text_size
 ```
 
-Where the code still differs:
-
-- `pgls_configuration` depends on `pgls_analyser` and `pgls_pretty_print`, for the rules with their options and for the formatter's options. So everything that reads the configuration builds the whole analysis stack. The rule table and the rule options move to `pgls_analyse`, and the formatter's options to a new leaf crate, `pgls_format_options`.
-- `pgls_suppressions` depends on `pgls_analyser` for the names of the rules, the replacements of removed rule ids and `PlpgsqlCheckScope`. The replacements, which `pgls_configuration` needs too, and the data of the scope move to `pgls_analyse` with the rule table; computing the scope stays in `pgls_analyser`.
-- The frontends use crates below the workspace directly, e.g. `pgls_lsp` and `pgls_wasm` the items of `pgls_completions`, and `pgls_cli` the parser. `pgls_lsp` and `pgls_wasm` also convert to LSP types on their own, one with `ls-types` and one with `lsp-types`. These conversions move to a new crate, `pgls_lsp_converters`.
-- `pgls_lexer`, `pgls_statement_splitter` and `pgls_query_ext` depend on `pgls_diagnostics` for one diagnostic each. They will return plain error data instead.
-- `pgls_tokenizer` is folded into `pgls_lexer`. The code generators `pgls_query_macros`, `pgls_lexer_codegen` and `pgls_pretty_print_codegen` are proc macros; they become `xtask` generators with checked-in output. `pgls_workspace_macros` goes.
+`pgls_configuration` depends on `pgls_analyser` for the lint rules and their options, and on `pgls_pretty_print` for the formatter's options. The frontends mostly go through `pgls_workspace`, but also use some of the crates below it directly. Macro, code generation and test crates are left out, and so are dev-dependencies.
 
 ### Code Map
 
