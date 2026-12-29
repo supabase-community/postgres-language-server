@@ -533,6 +533,36 @@ fn renames_and_schema_moves() {
     );
 }
 
+/// `CREATE TYPE name (...)` creates a base type, which fills in the shell that its functions name.
+#[test]
+fn base_types_fill_in_their_shell() {
+    let search_path = path(&["public"]);
+    let sql = "create type point3;
+        create function point3_in(cstring) returns point3 language internal as 'int4in';
+        create type point3 (input = point3_in, output = point3_out, category = 'N');
+        create type point4 (input = point4_in, output = point4_out);";
+    let catalog = catalog_after(sql, &search_path);
+    let type_of = |name| catalog.type_(None, name, &search_path).found().unwrap();
+    let point3 = type_of("point3");
+    assert_eq!(point3.kind, Some(crate::TypeKind::Base));
+    assert_eq!(
+        (point3.category, type_of("point4").category),
+        (Some('N'), Some('U'))
+    );
+    assert_eq!(type_of("_point3").element, point3.id);
+
+    let functions = catalog
+        .functions(None, "point3_in", &search_path)
+        .found()
+        .unwrap();
+    let signature = functions[0].signature.as_ref().unwrap();
+    assert_eq!(signature.return_type, point3.id);
+
+    let shell = catalog_after("create type point3;", &search_path);
+    let shell = shell.type_(None, "point3", &search_path).found().unwrap();
+    assert_eq!(shell.kind, Some(crate::TypeKind::Pseudo));
+}
+
 /// The array types of the file and of the database follow their types.
 #[cfg(feature = "db")]
 #[pgls_test_utils::db_test]

@@ -610,6 +610,10 @@ impl Catalog {
         );
     }
 
+    /// Defines a type and its array type. A shell type that it fills in keeps its identity, which
+    /// the signatures of the input and output functions refer to ([`TypeCreate`]).
+    ///
+    /// [`TypeCreate`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_type.c#L195
     pub(super) fn define_type_with_metadata(
         &mut self,
         schema: String,
@@ -620,7 +624,12 @@ impl Catalog {
         base: Option<crate::typing::TypeId>,
     ) {
         let type_key = key(&schema, &name);
-        let id = self.allocate_type_id();
+        let id = self
+            .type_in(&schema, &name)
+            .found()
+            .filter(|existing| existing.kind == Some(crate::TypeKind::Pseudo))
+            .and_then(|shell| shell.id.clone())
+            .unwrap_or_else(|| self.allocate_type_id());
         let array_name = format!("_{name}");
         let array_id = self.allocate_type_id();
         self.types.insert(
