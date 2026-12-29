@@ -909,6 +909,8 @@ async fn result_types_agree_with_postgres(pool: PgPool) {
         create function negated_match(negated, text) returns bool language sql as 'select true';
         create operator !~~* (leftarg = negated, rightarg = text, function = negated_match);
         create operator !~ (leftarg = negated, rightarg = text, function = negated_match);
+        create domain label as text[];
+        create domain pair_domain as pair;
         create function records() returns setof record language sql as 'select 1::int8, true';
     ";
     check_cases(
@@ -924,6 +926,11 @@ async fn result_types_agree_with_postgres(pool: PgPool) {
                 "select nullif('a'::name, 'b'::text), nullif(1, 2.5), nullif('a'::varchar, 'b'), \
                  nullif(mood, 'sad'), nullif(tags, '{}'), nullif(p, null), nullif(score, 1) \
                  from items",
+                Accept,
+            ),
+            ("select same(nullif(tags::label, tags), tags) from items", Accept),
+            (
+                "select same(nullif(p::pair_domain, p), p::pair_domain) from items",
                 Accept,
             ),
             ("select upper(nullif(1, 2))", Detect("42883", Kind::Function)),

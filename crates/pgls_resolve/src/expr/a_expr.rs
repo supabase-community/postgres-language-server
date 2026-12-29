@@ -8,7 +8,7 @@ use crate::{
 };
 use pgls_catalog::{
     OperatorKind, TypeKind,
-    typing::{Selection, Type, select_common_type, select_operator},
+    typing::{Decision, Selection, Type, base_type, select_common_type, select_operator},
 };
 
 /// Operators, `IS DISTINCT FROM`, `= ANY`, `IN`, `BETWEEN`, `LIKE` and `NULLIF`, which
@@ -242,11 +242,18 @@ pub(super) fn infer_a_expr(r: &mut Resolver<'_>, n: &pgls_query::protobuf::AExpr
                 let operator = check_operator(r, "=", Some(&left), &right, n.location)?;
                 record_enum_operands(r, &operator, (lexpr, &left), (rexpr, &right));
                 // The result is the first operand as `=` takes it, so `nullif(1, 2.5)` is numeric.
-                // An operand of a pseudo-type, like `anyenum` or `record`, keeps its type.
+                // An operand of a pseudo-type keeps its type, but polymorphic types like `anyarray`
+                // take a domain as its base type, unlike `record`.
                 let declared = operator.left?;
-                let kind = r.catalog.type_by_id(&declared).found()?.kind?;
-                return match (kind, left) {
+                let info = r.catalog.type_by_id(&declared).found()?;
+                return match (info.kind?, left) {
                     (TypeKind::Pseudo, Type::UnknownLiteral) => None,
+                    (TypeKind::Pseudo, Type::Named(left)) if info.name != "record" => {
+                        match base_type(r.catalog, &left) {
+                            Decision::Known(base) => Some(Type::Named(base)),
+                            Decision::Unknown => None,
+                        }
+                    }
                     (TypeKind::Pseudo, left) => Some(left),
                     _ => Some(Type::Named(declared)),
                 };
