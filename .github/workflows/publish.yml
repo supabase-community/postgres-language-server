@@ -7,8 +7,15 @@ on:
         type: string
         required: true
         description: Release Tag to Publish
+  # `published` also covers a pre-release that was a draft, which `prereleased` doesn't. `released` covers a
+  # pre-release that becomes a release.
   release:
-    types: [released, prereleased]
+    types: [published, released]
+
+# A draft that is published as a release triggers both. The second run finds every package published.
+concurrency:
+  group: publish-npm
+  cancel-in-progress: false
 
 jobs:
   validate_tag:
@@ -74,8 +81,10 @@ jobs:
       contents: write
       id-token: write
     steps:
+      # The release's own files, also when an older release is published by hand.
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.release_tag || github.ref }}
           submodules: true
 
       - name: Install Node
