@@ -139,11 +139,16 @@ fn calls_by_name(expr: &str, is_function: &impl Fn(&str) -> bool) -> bool {
     let Ok(scanned) = pgls_query::scan(expr) else {
         return true;
     };
-    scanned.tokens.windows(2).any(|pair| {
+    let tokens: Vec<_> = scanned
+        .tokens
+        .iter()
+        .filter(|token| !matches!(token.token(), Token::SqlComment | Token::CComment))
+        .collect();
+    tokens.windows(2).any(|pair| {
         let [name, next] = pair else {
             return false;
         };
-        next.token == Token::Ascii40 as i32
+        next.token() == Token::Ascii40
             && name
                 .text(expr)
                 .is_some_and(|name| is_function(&Identifier::new(name).name()))
@@ -271,6 +276,8 @@ mod tests {
         assert!(changes("x := make_table() + 1;"));
         assert!(changes("if \"make_table\"() then return; end if;"));
         assert!(changes("if public.MAKE_TABLE() then return; end if;"));
+        assert!(changes("x := make_table /* c */ ();"));
+        assert!(changes("x := make_table -- c\n ();"));
         assert!(!changes("x := make_table + 1;"));
     }
 
