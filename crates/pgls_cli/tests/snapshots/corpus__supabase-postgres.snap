@@ -13,7 +13,7 @@ check:
   lint/banAlterRoleOptions: 32
   lint/banAlterRowLevelSecurity: 2
   lint/banAlterViewOptions: 1
-  lint/banCharField: 2
+  lint/banCharField: 1
   lint/banConcurrentIndexCreationInTransaction: 6
   lint/banDeleteWithoutWhere: 27
   lint/banDropConstraint: 6

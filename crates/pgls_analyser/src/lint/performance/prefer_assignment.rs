@@ -15,8 +15,8 @@ declare_lint_rule! {
     /// Unlike `SELECT ... INTO`, an assignment doesn't set `FOUND` and `ROW_COUNT`: keep the
     /// `SELECT` where the code after it reads them. Expressions that call a function that returns a
     /// set, like `unnest`, are not reported: the `SELECT` takes the first row, while an assignment
-    /// fails if there are several. Neither are calls of functions that aren't known, e.g. without a
-    /// database.
+    /// fails if there are several. Without a database, the
+    /// rule only knows this of the built-in functions.
     ///
     /// [`exec_eval_simple_expr`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L6019
     ///
@@ -113,8 +113,30 @@ impl LinterRule for PreferAssignment {
     }
 }
 
-/// Whether the expression calls a function with an overload that returns a set, or one that isn't
-/// known.
+/// The built-in functions that return a set and make sense in an expression of one value, for when
+/// the catalog doesn't have them.
+const SET_RETURNING_BUILTINS: &[&str] = &[
+    "generate_series",
+    "generate_subscripts",
+    "json_array_elements",
+    "json_array_elements_text",
+    "json_each",
+    "json_each_text",
+    "json_object_keys",
+    "jsonb_array_elements",
+    "jsonb_array_elements_text",
+    "jsonb_each",
+    "jsonb_each_text",
+    "jsonb_object_keys",
+    "jsonb_path_query",
+    "jsonb_path_query_tz",
+    "regexp_matches",
+    "regexp_split_to_table",
+    "string_to_table",
+    "unnest",
+];
+
+/// Whether the expression calls a function with an overload that returns a set.
 fn may_return_set(ctx: &LinterRuleContext<PreferAssignment>, target: &ResTarget) -> bool {
     let Some(value) = target.val.as_deref().and_then(|value| value.node.as_ref()) else {
         return false;
@@ -123,11 +145,16 @@ fn may_return_set(ctx: &LinterRuleContext<PreferAssignment>, target: &ResTarget)
         let NodeRef::FuncCall(call) = node else {
             return false;
         };
-        QualifiedName::of(&call.funcname).is_none_or(|name| {
-            ctx.catalog()
-                .functions(name.schema, name.name, ctx.session().search_path())
-                .found()
-                .is_none_or(|overloads| overloads.iter().any(|function| function.returns_set))
+        QualifiedName::of(&call.funcname).is_some_and(|name| {
+            let is_builtin = name
+                .builtin()
+                .is_some_and(|name| SET_RETURNING_BUILTINS.contains(&name));
+            is_builtin
+                || ctx
+                    .catalog()
+                    .functions(name.schema, name.name, ctx.session().search_path())
+                    .found()
+                    .is_some_and(|overloads| overloads.iter().any(|function| function.returns_set))
         })
     })
 }

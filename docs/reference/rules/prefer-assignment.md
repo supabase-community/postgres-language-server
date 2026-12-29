@@ -15,8 +15,8 @@ reports a `SELECT` of a single expression without any clause into a single varia
 Unlike `SELECT ... INTO`, an assignment doesn't set `FOUND` and `ROW_COUNT`: keep the
 `SELECT` where the code after it reads them. Expressions that call a function that returns a
 set, like `unnest`, are not reported: the `SELECT` takes the first row, while an assignment
-fails if there are several. Neither are calls of functions that aren't known, e.g. without a
-database.
+fails if there are several. Without a database, the
+rule only knows this of the built-in functions.
 
 ## Examples
 
