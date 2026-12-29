@@ -1191,6 +1191,30 @@ fn rollback_restores_the_catalog() {
 }
 
 #[test]
+fn chained_transactions_roll_back_on_their_own() {
+    let search_path = path(&["public"]);
+    for chained in ["commit and chain", "rollback and chain"] {
+        let catalog = catalog_after(
+            &format!("begin; {chained}; drop table users; create table made (id int); rollback;"),
+            &search_path,
+        );
+        let exists = |name| catalog.relation(None, name, &search_path).found().is_some();
+        assert!(exists("users") && !exists("made"), "{chained}");
+    }
+    // The statements before `COMMIT AND CHAIN` stay.
+    let catalog = catalog_after(
+        "begin; create table made (id int); commit and chain; drop table made; rollback;",
+        &search_path,
+    );
+    assert!(
+        catalog
+            .relation(None, "made", &search_path)
+            .found()
+            .is_some()
+    );
+}
+
+#[test]
 fn rollback_to_nested_savepoints_undoes_their_changes() {
     let search_path = path(&["public"]);
     let exists = |catalog: &Catalog, name: &str| {

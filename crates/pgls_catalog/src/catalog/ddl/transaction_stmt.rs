@@ -41,11 +41,11 @@ pub(super) fn apply_transaction_stmt(c: &mut Catalog, n: &TransactionStmt) {
             if !c.savepoints.is_empty() {
                 c.savepoints.truncate(1);
                 c.roll_back_to_last_savepoint();
-                c.end_transaction();
+                c.end_transaction_block(n.chain);
             }
         }
         Kind::TransStmtCommit | Kind::TransStmtCommitPrepared | Kind::TransStmtPrepare => {
-            c.end_transaction();
+            c.end_transaction_block(n.chain);
         }
         _ => {}
     }
@@ -76,6 +76,16 @@ impl Catalog {
             journal.undo_to(len);
         }
         self.restore_flags(savepoint.flags);
+    }
+
+    /// Ends the transaction. `AND CHAIN` starts the next one right away; outside of a transaction
+    /// block, Postgres rejects it.
+    fn end_transaction_block(&mut self, chain: bool) {
+        let chain = chain && !self.savepoints.is_empty();
+        self.end_transaction();
+        if chain {
+            self.push_savepoint(None);
+        }
     }
 
     /// Forgets the savepoints and the undo logs.
