@@ -158,16 +158,17 @@ impl Locks {
                 }
             }
             NodeEnum::AlterTableStmt(s) => {
+                // `ALTER TABLE ONLY` doesn't lock the partitions.
+                if let Some(r) = s.relation.as_ref().filter(|r| r.inh)
+                    && alter_table_lock(s) == LockMode::AccessExclusive
+                    && !s.cmds.iter().all(only_moves_partition)
+                {
+                    let (schema, table) = name_of(r);
+                    self.access_exclusive_trees.insert(schema, table);
+                }
                 if let Some(r) = &s.relation {
                     let (schema, table) = name_of(r);
                     self.add_not_valid_constraints(s, &schema, &table);
-                    // `ALTER TABLE ONLY` doesn't lock the partitions.
-                    if r.inh
-                        && alter_table_lock(s) == LockMode::AccessExclusive
-                        && !s.cmds.iter().all(only_moves_partition)
-                    {
-                        self.access_exclusive_trees.insert(schema, table);
-                    }
                 }
                 for lock in self.table_locks(stmt, catalog, search_path) {
                     if lock.mode != LockMode::AccessExclusive {
