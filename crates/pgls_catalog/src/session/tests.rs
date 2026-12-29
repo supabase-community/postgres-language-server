@@ -77,6 +77,18 @@ fn timeouts_last_like_in_postgres() {
     apply(&mut s, "ROLLBACK TO a");
     assert!(!s.has_lock_timeout());
 
+    // Outside of a transaction block, `SET LOCAL` only warns.
+    let mut autocommit = Session::new(vec![]).with_transaction_mode(TransactionMode::Autocommit);
+    for timeout in [
+        "lock_timeout",
+        "statement_timeout",
+        "idle_in_transaction_session_timeout",
+    ] {
+        apply(&mut autocommit, &format!("SET LOCAL {timeout}='1s'"));
+    }
+    assert!(!autocommit.has_lock_timeout() && !autocommit.has_statement_timeout());
+    assert!(!autocommit.has_idle_in_transaction_timeout());
+
     // A `SET` after `SET LOCAL` stays.
     apply(&mut s, "SET LOCAL lock_timeout='1s'");
     apply(&mut s, "SET lock_timeout='2s'");
@@ -330,6 +342,46 @@ fn search_path_and_role_settings() {
     apply(&mut s, "SET ROLE some_role");
     apply(&mut s, "RESET ROLE");
     assert_eq!(s.role(), None);
+}
+
+/// Like in Postgres, the last of `SET LOCAL` and a plain `SET` or `RESET` decides what a commit
+/// restores.
+#[test]
+fn session_settings_after_local_ones_survive_the_commit() {
+    let after = |statements: &[&str]| {
+        let mut s = Session::new(vec!["public".into()]);
+        for statement in statements {
+            apply(&mut s, statement);
+        }
+        apply(&mut s, "COMMIT");
+        s
+    };
+    let s = after(&[
+        "BEGIN",
+        "SET LOCAL search_path = a",
+        "SET search_path = b",
+        "SET LOCAL role = x",
+        "SET ROLE y",
+        "SET LOCAL check_function_bodies = on",
+        "SET check_function_bodies = off",
+    ]);
+    assert_eq!(s.search_path(), ["b"]);
+    assert_eq!(s.role(), Some("y"));
+    assert!(!s.check_function_bodies());
+
+    for reset in ["RESET search_path", "RESET ALL"] {
+        let s = after(&[
+            "SET search_path = b",
+            "BEGIN",
+            "SET LOCAL search_path = a",
+            reset,
+        ]);
+        assert_eq!(s.search_path(), ["public"], "{reset}");
+    }
+
+    // The other way around, the commit restores what the plain `SET` set.
+    let s = after(&["BEGIN", "SET search_path = b", "SET LOCAL search_path = a"]);
+    assert_eq!(s.search_path(), ["b"]);
 }
 
 #[test]
