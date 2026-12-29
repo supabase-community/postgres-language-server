@@ -111,6 +111,8 @@ Every command, including `lsp-proxy`, stops at startup while a removed variable 
 | `security_qualification` and `with_check` of a policy, in the schema JSON and the WASM type `Policy` | Nothing: read `qual` and `with_check` of `pg_catalog.pg_policies` from the database. An older schema JSON with them still loads. | No |
 | `body` of a function, in the schema JSON and the WASM type `Function` | `definition`, the whole `CREATE FUNCTION` statement, which contains the same code. `body` was already empty for a function with a `BEGIN ATOMIC` body. An older schema JSON with it still loads. | No |
 | `identity_argument_types` of a function, in the schema JSON and the WASM type `Function` | Nothing: call `pg_get_function_identity_arguments(oid)` in the database, with the function's `id` as the `oid`. An older schema JSON with it still loads. | No |
+| `total_size` of a schema and `bytes` and `size` of a table, in the schema JSON and the WASM types `Schema` and `Table` | Nothing: call `pg_total_relation_size(oid)` in the database, with the table's `id` as the `oid`. Hover still shows sizes. An older schema JSON with them still loads. | No |
+| The methods about a file, like `openFile`, of `@postgres-language-server/backend-jsonrpc` without a `project_key` | Pass the key that `registerProjectFolder` returned | No |
 | `PullFileDiagnosticsParams.databaseChecks` and `DatabaseChecks` | Nothing: the database checks are gone, see below | No |
 | Diagnostic category `plpgsql_check` | The categories of the PL/pgSQL rules | No |
 
