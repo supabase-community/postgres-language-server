@@ -64,16 +64,18 @@ pub(super) fn get_completion_text(ctx: &TreesitterContext, func: &Function) -> C
             range = range.checked_expand_end(1.into()).unwrap_or(range);
         }
 
+        // Only the arguments a call passes; `OUT` and `TABLE` parameters are output columns.
+        let is_snippet = func.call_arguments().next().is_some();
+        if is_snippet {
+            text = escape_snippet(&text);
+        }
         text.push('(');
 
-        // Only the arguments a call passes; `OUT` and `TABLE` parameters are output columns.
-        let mut num_args = 0;
         for (idx, arg) in func.call_arguments().enumerate() {
             if idx > 0 {
                 text.push_str(", ");
             }
-            text.push_str(format!(r#"${{{}:{}}}"#, idx + 1, arg.name).as_str());
-            num_args += 1;
+            text.push_str(format!(r#"${{{}:{}}}"#, idx + 1, escape_snippet(&arg.name)).as_str());
         }
 
         text.push(')');
@@ -81,9 +83,22 @@ pub(super) fn get_completion_text(ctx: &TreesitterContext, func: &Function) -> C
         CompletionText {
             text,
             range,
-            is_snippet: num_args > 0,
+            is_snippet,
         }
     }
+}
+
+/// `text` as it's written in a snippet, where `$` starts a placeholder and `}` ends one.
+/// <https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#snippet_syntax>
+fn escape_snippet(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '$' | '}') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
 }
 
 #[cfg(test)]
@@ -403,6 +418,12 @@ mod tests {
 
           create function only_out_fn(out x int, out y int)
           language sql as $$ select 1, 2 $$;
+
+          create function "pay$now"(a int) returns int language sql as $$ select a $$;
+
+          create function brace("x}y" int, "a\b" int) returns int language sql as $$ select 1 $$;
+
+          create function "no$args"() returns int language sql as $$ select 1 $$;
         "#;
         pool.execute(setup).await.unwrap();
 
@@ -415,6 +436,10 @@ mod tests {
                 "variadic_fn(${1:a}, ${2:rest})",
             ),
             ("select only_out_f{c}", "only_out_fn", "only_out_fn()"),
+            // In a snippet, `$`, `}` and `\` are escaped.
+            (r"select pay{c}", "pay$now", r#""pay\$now"(${1:a})"#),
+            (r"select brac{c}", "brace", r"brace(${1:x\}y}, ${2:a\\b})"),
+            (r"select no{c}", "no$args", r#""no$args"()"#),
         ] {
             let query = query.replace("{c}", &QueryWithCursorPosition::cursor_marker().to_string());
             let (tree, cache) = get_test_deps(None, query.as_str().into(), &pool).await;
@@ -427,7 +452,7 @@ mod tests {
                 .and_then(|item| item.completion_text.as_ref())
                 .unwrap_or_else(|| panic!("no completion for {label} in {query}"));
             assert_eq!(text.text, expected, "{query}");
-            assert_eq!(text.is_snippet, expected.contains('$'), "{query}");
+            assert_eq!(text.is_snippet, expected.contains("${"), "{query}");
         }
     }
 }
