@@ -1,12 +1,11 @@
 use std::collections::HashMap;
 use std::io;
 use std::str::FromStr;
-#[cfg(feature = "testing")]
 use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::RwLock;
-use pgls_catalog::{LOAD_CONNECTIONS_MAX, Snapshot};
+use pgls_catalog::{CatalogComparison, CatalogMark, LOAD_CONNECTIONS_MAX, Snapshot};
 use sqlx::{Connection, PgPool, Postgres, pool::PoolOptions, postgres::PgConnectOptions};
 
 use crate::{
@@ -14,7 +13,7 @@ use crate::{
     settings::{DEFAULT_DATABASE_PASSWORD, DatabaseSettings, connection_hostaddr},
 };
 
-use super::catalogs::POOL_IDLE_TIMEOUT;
+use super::catalogs::{LoadedCatalog, Looked, POOL_IDLE_TIMEOUT};
 use super::connection_key::ConnectionKey;
 use super::pgpass::{PassfileTarget, password_from_passfile};
 use super::refusal::DatabaseAddress;
@@ -34,6 +33,10 @@ pub(super) const POOL_CONNECTIONS_MAX: u32 = 2 * LOAD_CONNECTIONS_MAX;
 /// load, so a slow link may take as long as it needs. Healthy loads were silent for less than half
 /// a second, also with 20,000 tables and on a link of 0.8 Mbit/s with round trips of 200 ms.
 const CATALOG_SILENCE_MAX: Duration = Duration::from_secs(30);
+
+/// How long a look whether the schema changed may take. It reads a few catalogs, 31 ms with 5,000
+/// tables, so this only ends one on a connection that is gone or behind a lock.
+const LOOK_DURATION_MAX: Duration = Duration::from_secs(10);
 
 /// The longest wait for the ping that tests an idle connection before its use. A connection that a
 /// NAT timeout, a VPN drop or a sleep of the laptop cut off never answers it. Two seconds are far
@@ -177,20 +180,28 @@ impl Database {
         &self,
         settings: &DatabaseSettings,
         pools: &DatabasePools,
-    ) -> Result<Snapshot, WorkspaceError> {
-        self.load_catalog_unless_silent(settings, pools, CATALOG_SILENCE_MAX)
+        with_mark: bool,
+    ) -> Result<LoadedCatalog, WorkspaceError> {
+        self.load_catalog_unless_silent(settings, pools, with_mark, CATALOG_SILENCE_MAX)
     }
 
     fn load_catalog_unless_silent(
         &self,
         settings: &DatabaseSettings,
         pools: &DatabasePools,
+        with_mark: bool,
         silence_max: Duration,
-    ) -> Result<Snapshot, WorkspaceError> {
+    ) -> Result<LoadedCatalog, WorkspaceError> {
         let DatabasePools { pool, address, .. } = pools.clone();
         let loaded = self.runtime.run(async move {
             address
-                .unless_refused(Snapshot::load_unless_silent(&pool, silence_max))
+                .unless_refused(async {
+                    if with_mark {
+                        return Snapshot::load_marked(&pool, None, silence_max).await;
+                    }
+                    let snapshot = Snapshot::load_unless_silent(&pool, silence_max).await?;
+                    Ok((snapshot, None))
+                })
                 .await
         })?;
         if let Err(sqlx::Error::Io(error)) = &loaded
@@ -199,7 +210,44 @@ impl Database {
             tracing::warn!("Dropping the connections of a schema snapshot: {error}");
             self.drop_pools(&ConnectionKey::from(settings), pools);
         }
-        loaded.map_err(WorkspaceError::from)
+        loaded
+            .map(|(snapshot, mark)| LoadedCatalog {
+                snapshot: Arc::new(snapshot),
+                mark,
+            })
+            .map_err(WorkspaceError::from)
+    }
+
+    /// Looks whether the schema of the database of `pools` changed since `catalog` was loaded, from the
+    /// state `mark`, for at most [`LOOK_DURATION_MAX`], and loads it again if so.
+    pub(super) fn look(
+        &self,
+        pools: &DatabasePools,
+        catalog: &Snapshot,
+        mark: &CatalogMark,
+    ) -> Result<Looked, WorkspaceError> {
+        let (DatabasePools { pool, address, .. }, mark) = (pools.clone(), mark.clone());
+        let compared = self.runtime.run({
+            let pool = pool.clone();
+            async move {
+                let compare = address.unless_refused(async {
+                    let mut connection = pool.acquire().await?;
+                    mark.compare(&mut connection).await
+                });
+                tokio::time::timeout(LOOK_DURATION_MAX, compare)
+                    .await
+                    .unwrap_or_else(|_| Err(sqlx::Error::Io(io::ErrorKind::TimedOut.into())))
+            }
+        })??;
+        let mark = match compared {
+            CatalogComparison::Same(mark) => return Ok(Looked::Unchanged(mark)),
+            CatalogComparison::Changed(mark) => mark,
+        };
+        let (snapshot, mark) = self.runtime.run(async move {
+            Snapshot::load_marked(&pool, Some(mark), CATALOG_SILENCE_MAX).await
+        })??;
+        let snapshot = Arc::new(snapshot);
+        Ok(Looked::reloaded(catalog, LoadedCatalog { snapshot, mark }))
     }
 
     /// Closes `pools`, and drops them unless other pools took their place for `key` meanwhile.
@@ -481,7 +529,10 @@ mod tests {
         let loaded = Event::CatalogLoaded {
             key,
             load,
-            result: Ok(Arc::new(Snapshot::default())),
+            result: Ok(LoadedCatalog {
+                snapshot: Arc::new(Snapshot::default()),
+                mark: None,
+            }),
         };
         state.step(START, loaded, &mut Vec::new());
     }
@@ -960,7 +1011,8 @@ mod tests {
 
         let database = Database::default();
         let pools = database.pools(&settings).unwrap().unwrap();
-        let loaded = database.load_catalog_unless_silent(&settings, &pools, Duration::from_secs(2));
+        let loaded =
+            database.load_catalog_unless_silent(&settings, &pools, false, Duration::from_secs(2));
         let Err(WorkspaceError::DatabaseConnectionError(error)) = loaded else {
             panic!("{loaded:?}");
         };
@@ -974,7 +1026,10 @@ mod tests {
 
         let before = opened.load(Ordering::SeqCst);
         let pools = database.pools(&settings).unwrap().unwrap();
-        let snapshot = database.load_catalog(&settings, &pools).unwrap();
+        let snapshot = database
+            .load_catalog(&settings, &pools, false)
+            .unwrap()
+            .snapshot;
         assert!(!snapshot.types.is_empty());
         assert!(opened.load(Ordering::SeqCst) > before);
     }
@@ -993,7 +1048,7 @@ mod tests {
         let database = Database::default();
         let pools = database.pools(&settings).unwrap().unwrap();
         let start = Instant::now();
-        let loaded = database.load_catalog_unless_silent(&settings, &pools, silence_max);
+        let loaded = database.load_catalog_unless_silent(&settings, &pools, false, silence_max);
         assert!(loaded.is_ok(), "{loaded:?}");
         assert!(start.elapsed() > silence_max, "{:?}", start.elapsed());
         assert!(!pools.pool.is_closed());

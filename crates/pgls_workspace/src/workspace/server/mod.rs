@@ -659,7 +659,9 @@ impl WorkspaceServer {
         load: LoadId,
     ) -> Option<Acquisition> {
         let loaded = self.database.pools(settings).map(|pools| {
-            pools.map(|pools| self.database.load_catalog(settings, &pools).map(Arc::new))
+            // Only a client looks for changes, and the mark takes time.
+            let with_mark = !self.clients.is_empty();
+            pools.map(|pools| self.database.load_catalog(settings, &pools, with_mark))
         });
         #[cfg(feature = "testing")]
         let loaded = match &self.database.simulated {
@@ -671,9 +673,8 @@ impl WorkspaceServer {
             Ok(None) => None,
             Err(err) => Some(Err(err)),
         };
-
         let result = match &loaded {
-            Some(Ok(catalog)) => Ok(Arc::clone(catalog)),
+            Some(Ok(catalog)) => Ok(catalog.clone()),
             Some(Err(WorkspaceError::DatabaseConnectionError(error)))
                 if !error.connection_failure =>
             {
@@ -703,7 +704,7 @@ impl WorkspaceServer {
         self.clients.wake();
         match loaded {
             Some(Ok(_)) if is_overtaken => None,
-            Some(Ok(catalog)) => Some(Acquisition::Ready(catalog)),
+            Some(Ok(catalog)) => Some(Acquisition::Ready(catalog.snapshot)),
             Some(Err(error)) => Some(Acquisition::Failed(error)),
             None => Some(Acquisition::Disabled),
         }

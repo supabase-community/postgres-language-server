@@ -20,6 +20,9 @@ pub struct BackoffDurations {
     pub initial: Duration,
     pub max: Duration,
     pub refused: Duration,
+    /// The shortest pause between two looks at a database whether its schema changed, 3 seconds. A look
+    /// takes one round trip if nothing was committed since the last one.
+    pub look: Duration,
 }
 
 impl Default for BackoffDurations {
@@ -28,6 +31,7 @@ impl Default for BackoffDurations {
             initial: Duration::from_secs(5),
             max: Duration::from_secs(60),
             refused: Duration::from_secs(2),
+            look: Duration::from_secs(3),
         }
     }
 }
@@ -150,6 +154,7 @@ mod tests {
             initial: Duration::from_millis(10),
             max: Duration::from_millis(15),
             refused: Duration::from_millis(5),
+            look: Duration::from_millis(5),
         };
         let failed_at = Duration::from_secs(1);
         let first = Backoff::after_failure(None, durations, failed_at);

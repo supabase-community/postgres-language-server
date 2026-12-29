@@ -11,7 +11,7 @@ All these features need:
 - A configured database connection. See the [database configuration guide](../guides/configure_database.md).
 - A database user that can read the schema.
 
-Without a database connection, they are not available. The language server caches the schema when it connects. Run the `pgls.invalidateSnapshot` command after changing the schema outside the editor.
+Without a database connection, they are not available. The language server caches the schema when it connects. When you open, save or edit a file, it looks whether the schema changed since, e.g. by a migration that ran outside the editor, and loads it again in the background. It looks at most every 3 seconds. The `pgls.invalidateSnapshot` command loads the schema again at once.
 
 ## Autocompletion
 
