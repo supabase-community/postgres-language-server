@@ -48,9 +48,9 @@ pub fn complete(params: CompletionParams) -> Vec<CompletionItem> {
     let uses_upper_case = params
         .text
         .split_ascii_whitespace()
-        // filter out special chars and numbers
-        .filter(|word| word.chars().all(|c| c.is_alphabetic()))
-        .any(|t| t == t.to_ascii_uppercase());
+        // Special chars, numbers and letters like `日` have no case that tells how the keywords
+        // are written.
+        .any(|word| word.bytes().all(|byte| byte.is_ascii_uppercase()));
 
     let (catalog, search_path, session_search_path, function, plpgsql_slot) = (
         params.catalog,
@@ -116,6 +116,31 @@ mod tests {
         CompletionItemKind, CompletionParams, complete,
         test_helper::{get_test_deps, get_test_params},
     };
+
+    /// Names of letters without a case, or with one that only Unicode knows, don't tell that the
+    /// keywords are written in upper case.
+    #[pgls_test_utils::db_test]
+    async fn completes_keywords_in_the_case_of_the_statement(pool: PgPool) {
+        pool.execute("create table 日本 (id int); create table é (id int);")
+            .await
+            .unwrap();
+
+        for (sql, expected) in [
+            ("select * from 日本 whe|", "where"),
+            ("select * from é whe|", "where"),
+            ("SELECT * FROM 日本 whe|", "WHERE"),
+        ] {
+            let query = sql.replacen(
+                '|',
+                &QueryWithCursorPosition::cursor_marker().to_string(),
+                1,
+            );
+            let (tree, snapshot) = get_test_deps(None, query.as_str().into(), &pool).await;
+            let items = complete(get_test_params(&tree, &snapshot, query.as_str().into()));
+            let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+            assert_eq!(labels, [expected], "{sql}");
+        }
+    }
 
     /// A word right before a dot or another token is completed, and accepting an item replaces
     /// only the word.
