@@ -1,0 +1,48 @@
+---
+source: crates/pgls_treesitter_grammar/tests/grammar_tests.rs
+expression: writer
+---
+select $1,$2 from t where a in ($3,$1,$4) and b in ($1,$2);
+-----------------------
+program [0..59] 'select $1,$2 from t where a in ($3,$1,$4) and b in ($1,$2);'
+  statement [0..58] 'select $1,$2 from t where a in ($3,$1,$4) and b in ($1,$2)'
+    select [0..12] 'select $1,$2'
+      keyword_select [0..6] 'select'
+      select_expression [7..12] '$1,$2' (@end)
+        term [7..9] '$1' (@end)
+          parameter [7..9] '$1' (@end)
+        , [9..10] ',' (@end)
+        term [10..12] '$2' (@end)
+          parameter [10..12] '$2' (@end)
+    from [13..19] 'from t'
+      keyword_from [13..17] 'from'
+      relation [18..19] 't' (@end)
+        table_reference [18..19] 't' (@end)
+          any_identifier [18..19] 't' (@table_reference_1of1)
+    where [20..58] 'where a in ($3,$1,$4) and b in ($1,$2)'
+      keyword_where [20..25] 'where'
+      binary_expression [26..58] 'a in ($3,$1,$4) and b in ($1,$2)' (@end)
+        binary_expression [26..41] 'a in ($3,$1,$4)' (@binary_expr_left)
+          object_reference [26..27] 'a' (@binary_expr_left)
+            any_identifier [26..27] 'a' (@object_reference_1of1)
+          keyword_in [28..30] 'in' (@binary_expr_operator)
+          list [31..41] '($3,$1,$4)' (@end)
+            ( [31..32] '('
+            parameter [32..34] '$3'
+            , [34..35] ','
+            parameter [35..37] '$1'
+            , [37..38] ','
+            parameter [38..40] '$4'
+            ) [40..41] ')' (@end)
+        keyword_and [42..45] 'and' (@binary_expr_operator)
+        binary_expression [46..58] 'b in ($1,$2)' (@end)
+          object_reference [46..47] 'b' (@binary_expr_left)
+            any_identifier [46..47] 'b' (@object_reference_1of1)
+          keyword_in [48..50] 'in' (@binary_expr_operator)
+          list [51..58] '($1,$2)' (@end)
+            ( [51..52] '('
+            parameter [52..54] '$1'
+            , [54..55] ','
+            parameter [55..57] '$2'
+            ) [57..58] ')' (@end)
+  ; [58..59] ';'

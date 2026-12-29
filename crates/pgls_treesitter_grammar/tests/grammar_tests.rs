@@ -411,6 +411,14 @@ fn upper_case_exponents() {
 }
 
 #[test]
+fn parameters_without_spaces_are_no_dollar_quoted_string() {
+    valid_snapshot(
+        "parameters_without_spaces",
+        "select $1,$2 from t where a in ($3,$1,$4) and b in ($1,$2);",
+    );
+}
+
+#[test]
 fn dollars_in_dollar_quoted_strings() {
     valid_snapshot(
         "dollars_in_dollar_quoted_strings",

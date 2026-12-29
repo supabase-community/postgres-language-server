@@ -50,6 +50,13 @@ static char* add_char(char* text, size_t* text_size, char c, int index) {
   return text;
 }
 
+// A tag is empty or an identifier without `$`: `$1,$` in `($1,$2)` is none.
+// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L285
+static bool continues_tag(int32_t c, bool is_first) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80 ||
+         (!is_first && c >= '0' && c <= '9');
+}
+
 static char* scan_dollar_string_tag(TSLexer *lexer) {
   char* tag = NULL;
   int index = 0;
@@ -63,7 +70,7 @@ static char* scan_dollar_string_tag(TSLexer *lexer) {
     return NULL;
   }
 
-  while (lexer->lookahead != '$' && !iswspace(lexer->lookahead) && !lexer->eof(lexer)) {
+  while (!lexer->eof(lexer) && continues_tag(lexer->lookahead, index == 0)) {
     tag = add_char(tag, text_size, lexer->lookahead, ++index);
     lexer->advance(lexer, false);
   }
