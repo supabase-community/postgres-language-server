@@ -123,8 +123,8 @@ impl<'a> KeywordParser<'a> {
         };
         // The grammar reads some keywords in the middle of a word, like `null` and `check` in
         // `nullcheck`, which Postgres doesn't.
-        if before.chars().next_back().is_some_and(is_word) {
-            debug_assert!(tree.is_none(), "{keyword} after a word: {before}");
+        if is_glued(before, after) {
+            debug_assert!(tree.is_none(), "{keyword} next to a word: {}", self.text);
             return;
         }
         let mut parser = Parser::new();
@@ -160,8 +160,8 @@ impl<'a> KeywordParser<'a> {
 
         let parses = &mut self.parses;
         let accepted = self.accepted.get_or_insert_with(|| {
-            if before.chars().next_back().is_some_and(is_word) {
-                // The keyword would only make the word before it longer.
+            if is_glued(before, after) {
+                // The keyword would only make the word next to it longer.
                 return Accepted::Only(HashSet::new());
             }
             if self.tries_state || !Accepted::is_known_after(before) {
@@ -209,6 +209,13 @@ impl<'a> KeywordParser<'a> {
 
         tree.filter(|tree| !tree.root_node().has_error())
     }
+}
+
+/// Whether a keyword between the two texts would be part of a word that starts before or ends after
+/// it. After, that happens if the token at the cursor isn't a word: `value` in place of the `%` of
+/// `%s` is `values`.
+fn is_glued(before: &str, after: &str) -> bool {
+    before.chars().next_back().is_some_and(is_word) || after.chars().next().is_some_and(is_word)
 }
 
 /// The tree of `text`, or `None` if the parser stopped at a syntax error, and its log.
@@ -615,8 +622,8 @@ mod tests {
     use tree_sitter::{InputEdit, Parser, Tree};
 
     use super::{
-        Accepted, KeywordParser, LogType, ParseLog, READ_BYTES_MAX, STATE_KEYWORDS_MAX, is_word,
-        parse_until_error, point_at, read_at,
+        Accepted, KeywordParser, LogType, ParseLog, READ_BYTES_MAX, STATE_KEYWORDS_MAX, is_glued,
+        is_word, parse_until_error, point_at, read_at,
     };
     use crate::providers::{ALL_KEYWORDS, keywords_to_try};
 
@@ -654,7 +661,7 @@ mod tests {
             let word = parser.word.clone();
             // The grammar reads some keywords in the middle of a word, like `null` and `check` in
             // `nullcheck`, which Postgres doesn't.
-            let in_word = text[..word.start].chars().next_back().is_some_and(is_word);
+            let in_word = is_glued(&text[..word.start], &text[word.end..]);
             for keyword in keywords_to_try(ctx) {
                 let replaced = format!(
                     "{}{}{}",
@@ -697,6 +704,9 @@ mod tests {
             "explain (analyze, ver) select 1",
             "select a1.b, é.c, \"x\".d, $1.e, a.b[1] from t1 a1",
             "create function f() returns int as $a$ select 1 $a$; select $$x$$, $b$y$b$",
+            // A keyword in place of the `%` would be read as part of `values`.
+            "%s",
+            "%alues",
         ];
         for text in statements {
             let mut boundaries: Vec<usize> = pgls_query::scan(text)
