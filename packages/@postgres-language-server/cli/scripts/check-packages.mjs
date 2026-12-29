@@ -25,7 +25,7 @@ async function packedFiles(packageRoot) {
   return packed.files.map(({ path }) => path);
 }
 
-/** Every file that `main`, `module`, `types`, `bin` and `exports` point to, with the field it's from. */
+/** Every file that `main`, `module`, `types`, `bin`, `exports` and `files` name, with the field it's from. */
 function entryPoints(manifest) {
   const found = [];
   const pending = ["main", "module", "types", "typings", "bin", "exports"].map((field) => [
@@ -42,6 +42,13 @@ function entryPoints(manifest) {
       for (const [key, nested] of Object.entries(value)) {
         pending.push([`${field}[${JSON.stringify(key)}]`, nested]);
       }
+    }
+  }
+
+  // npm leaves out what `files` lists but doesn't exist. Folders and globs are up to the entry points.
+  for (const path of manifest.files ?? []) {
+    if (posix.extname(path) !== "" && !path.includes("*")) {
+      found.push({ field: "files", path: posix.normalize(path) });
     }
   }
 

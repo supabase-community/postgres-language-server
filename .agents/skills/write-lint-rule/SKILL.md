@@ -10,8 +10,8 @@ description: Write or change a lint rule of pgls_analyser, from scaffolding to s
 ## Steps
 
 1. Scaffold with `just new-lintrule <group> <ruleName> <info|warn|error>`. It runs all of `just gen-lint`; for several rules, run `cargo run -p xtask_codegen -- new-lintrule --category=lint --group=<group> --name=<ruleName> --severity=<severity>` for each, then `just gen-lint` once.
-2. Implement `run`. Reuse what exists before writing a helper: AST matching shared by rules in `src/utils.rs`, token spans and fixes in `src/fix.rs`, names in `pgls_query_ext::utils` (`QualifiedName`), statement options in `pgls_query_ext::options`. The context has the statement (`ctx.stmt()`), the catalog and session before it (`ctx.catalog()`, `ctx.session()`), and its tokens (`ctx.tokens()`).
-3. Document it in the doc comment. Every `sql,expect_diagnostic` snippet must produce exactly one diagnostic, or `docs_codegen` fails.
+2. Implement `run`. Reuse what exists before writing a helper: AST matching in the methods on the parse tree types of `pgls_query` (`src/ast_impl/`), token spans and fixes in `src/fix.rs`, names in `pgls_query::QualifiedName`, statement options in `DefElem::find`. The context has the statement (`ctx.stmt()`), the catalog and session before it (`ctx.catalog()`, `ctx.session()`), and its tokens (`ctx.tokens()`).
+3. Document it in the doc comment. Every `sql,expect_diagnostic` snippet must produce exactly one diagnostic, or `rules_check` fails.
 4. Add specs under `crates/pgls_analyser/tests/specs/<group>/<ruleName>/`: one `-- expect_lint/<ruleName>` line per expected diagnostic, or `-- expect_no_diagnostics`. Only the count per rule is checked. Cover the valid cases that look like the invalid ones.
 5. Run `cargo test -p pgls_analyser --test rules_tests` (`INSTA_UPDATE=always` writes new snapshots; read the diff), then `just gen-lint`, and commit the generated files.
 

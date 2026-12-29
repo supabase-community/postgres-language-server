@@ -292,7 +292,11 @@ export class Workspace {
 }
 
 /**
- * Create a new Workspace instance.
+ * Create a Workspace.
+ *
+ * All instances share the files, the schema and the configuration of the WASM module, and so does
+ * `format`: options given here apply to the others too. Load the module in a worker of its own for
+ * a separate workspace.
  */
 export async function createWorkspace(options?: WorkspaceOptions): Promise<Workspace> {
   const module = await loadWasm();
@@ -313,7 +317,8 @@ export async function createWorkspace(options?: WorkspaceOptions): Promise<Works
  *
  * Convenience wrapper that loads the WASM module on first use and returns only
  * the formatted SQL. Statements that cannot be formatted are kept verbatim; use
- * `Workspace.formatSql` to also get diagnostics for them.
+ * `Workspace.formatSql` to also get diagnostics for them. `options` go on top of the configuration
+ * that `createWorkspace` or `Workspace.configure` set, if any.
  *
  * @example
  * ```typescript

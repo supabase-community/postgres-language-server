@@ -90,6 +90,7 @@ plugins:
           - installation.md: Install the CLI with a package manager, Homebrew, Nix or a binary
           - getting_started.md: Create a configuration file and run the first check
           - guides/ide_setup.md: Set up VS Code, Neovim, Emacs, Helix, Zed, Sublime Text and others
+          - guides/coding_agents.md: Let a coding agent set it up and check the SQL it writes
         Configuration:
           - configuration.md: Every option of `postgres-language-server.jsonc`
           - guides/configure_database.md: Connect to a database, Supabase projects, read-only access

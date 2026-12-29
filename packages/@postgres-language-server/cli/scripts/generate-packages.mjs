@@ -212,9 +212,8 @@ function copyBinaryToNativePackage(platform, arch, os) {
   fs.chmodSync(binaryTarget, 0o755);
 }
 
-function copySchemaToNativePackage(platform, arch) {
-  const buildName = getBuildName(platform, arch);
-  const packageRoot = resolve(PACKAGES_PGLS_ROOT, buildName);
+function copySchemaToPackage(packagePath) {
+  const packageRoot = resolve(PACKAGES_PGLS_ROOT, packagePath);
 
   const schemaSrc = resolve(PGLS_ROOT, "schema.json");
   const schemaTarget = resolve(packageRoot, "schema.json");
@@ -224,7 +223,7 @@ function copySchemaToNativePackage(platform, arch) {
     process.exit(1);
   }
 
-  console.info("Copying schema.json");
+  console.info(`Copying schema.json to ${packagePath}`);
   fs.copyFileSync(schemaSrc, schemaTarget);
   fs.chmodSync(schemaTarget, 0o666);
 }
@@ -291,13 +290,15 @@ function getVersion(releaseTag, isPrerelease) {
   // Copy README to main packages
   copyReadmeToPackage("cli");
   copyReadmeToPackage("backend-jsonrpc");
+  // `init` and `migrate` point `$schema` to it
+  copySchemaToPackage("cli");
 
   for (const { platform, arch } of platformArchCombinations()) {
     const os = getOs(platform);
     await makePackageDir(platform, arch);
     await downloadBinary(platform, arch, os, releaseTag, githubToken);
     copyBinaryToNativePackage(platform, arch, os);
-    copySchemaToNativePackage(platform, arch);
+    copySchemaToPackage(getBuildName(platform, arch));
   }
 
   process.exit(0);

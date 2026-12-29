@@ -25,6 +25,10 @@ Each API manages its own workspace independently. Use one or the other, not both
 
 Use this for custom editor integrations, build-time SQL linting, or simple tooling that doesn't need full LSP.
 
+Every `createWorkspace()` returns the same workspace: its files, schema and configuration belong to the
+loaded WASM module, and `format()` uses its configuration too. Load the module in a worker of its own for
+a separate one.
+
 ```typescript
 import { createWorkspace } from "@postgres-language-server/wasm/workspace";
 

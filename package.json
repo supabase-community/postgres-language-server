@@ -17,6 +17,6 @@
   ],
   "keywords": [],
   "author": "Supabase Community",
-  "license": "MIT OR Apache-2.0",
+  "license": "MIT",
   "packageManager": "bun@1"
 }

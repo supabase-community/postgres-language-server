@@ -32,7 +32,7 @@ export async function createWorkspaceWithBinary(command: string): Promise<Worksp
 
   await transport.request("initialize", {
     capabilities: {},
-    client_info: {
+    clientInfo: {
       name: "@postgres-language-server/backend-jsonrpc",
       version: "0.0.0",
     },
