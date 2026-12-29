@@ -41,10 +41,10 @@ check:
   lint/requireConcurrentIndexCreation: 1
   lint/requireFunctionSchema: 360
   lint/requireFunctionSearchPath: 116
-  lint/requireIdleInTransactionTimeout: 31
+  lint/requireIdleInTransactionTimeout: 22
   lint/requireOperatorSchema: 197
   lint/requireRelationSchema: 155
-  lint/requireStatementTimeout: 31
+  lint/requireStatementTimeout: 22
   lint/requireTableSchema: 31
   lint/requireTypeSchema: 188
   lint/transactionNesting: 34

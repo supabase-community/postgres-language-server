@@ -48,11 +48,11 @@ check:
   lint/requireEnumValueOrdering: 3
   lint/requireFunctionSchema: 640
   lint/requireFunctionSearchPath: 95
-  lint/requireIdleInTransactionTimeout: 130
+  lint/requireIdleInTransactionTimeout: 29
   lint/requireOperatorSchema: 977
   lint/requireRelationSchema: 731
   lint/requireSelectInto: 3
-  lint/requireStatementTimeout: 130
+  lint/requireStatementTimeout: 29
   lint/requireTableSchema: 352
   lint/requireTypeSchema: 1078
   lint/runningStatementWhileHoldingAccessExclusive: 25
