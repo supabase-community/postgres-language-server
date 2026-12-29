@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::{collections::BTreeMap, path::Path};
 
 use crate::{glue::fs2, project_root, update, Mode};
@@ -18,51 +17,7 @@ fn generate_linter() -> Result<()> {
     let mut all_rules = BTreeMap::new();
     generate_category("lint", &mut analysers, &mut all_rules, &base_path)?;
 
-    generate_options(&base_path)?;
-
     update_linter_registry_builder(analysers, all_rules)
-}
-
-fn generate_options(base_path: &Path) -> Result<()> {
-    let mut rules_options = BTreeMap::new();
-    let mut crates = vec![];
-    for category in ["lint"] {
-        let category_path = base_path.join(category);
-        if !category_path.exists() {
-            continue;
-        }
-        let category_name = format_ident!("{}", filename(&category_path)?);
-        for group_path in list_entry_paths(&category_path)?.filter(|path| path.is_dir()) {
-            let group_name = format_ident!("{}", filename(&group_path)?.to_string());
-            for rule_path in list_entry_paths(&group_path)?.filter(|path| !path.is_dir()) {
-                let rule_filename = filename(&rule_path)?;
-                // The group's own module.
-                if rule_filename == "mod" {
-                    continue;
-                }
-                let rule_name = rule_filename.to_case(Case::Pascal);
-                let rule_module_name = format_ident!("{}", rule_filename);
-                let rule_name = format_ident!("{}", rule_name);
-                rules_options.insert(rule_filename.to_string(), quote! {
-                    pub type #rule_name = <#category_name::#group_name::#rule_module_name::#rule_name as crate::LinterRule>::Options;
-                });
-            }
-        }
-        if category == "lint" {
-            crates.push(quote! {
-                use crate::lint;
-            })
-        }
-    }
-    let rules_options = rules_options.values();
-    let tokens = crate::reformat(quote! {
-        #( #crates )*
-
-        #( #rules_options )*
-    })?;
-    update(&base_path.join("options.rs"), &tokens, &Mode::Overwrite)?;
-
-    Ok(())
 }
 
 fn generate_category(
@@ -274,20 +229,4 @@ fn update_linter_registry_builder(
     update(&path, &tokens, &Mode::Overwrite)?;
 
     Ok(())
-}
-
-/// Returns file paths of the given directory.
-fn list_entry_paths(dir: &Path) -> Result<impl Iterator<Item = PathBuf> + use<>> {
-    Ok(fs2::read_dir(dir)
-        .context("A directory is expected")?
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path()))
-}
-
-/// Returns filename if any.
-fn filename(file: &Path) -> Result<&str> {
-    file.file_stem()
-        .context("path has no file name")?
-        .to_str()
-        .context("could not convert file name to string")
 }

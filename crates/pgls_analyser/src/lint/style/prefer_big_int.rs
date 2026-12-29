@@ -1,5 +1,5 @@
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext};
-use pgls_analyse::{RuleSource, declare_lint_rule};
+use pgls_analyse::{RuleSource, declare_lint_rule, options::PreferBigIntOptions};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
 use pgls_query::QualifiedName;
@@ -50,24 +50,6 @@ declare_lint_rule! {
         severity: Severity::Warning,
         recommended: false,
         sources: &[RuleSource::Squawk("prefer-big-int")],
-    }
-}
-
-#[derive(
-    Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
-pub struct PreferBigIntOptions {
-    pub check_int: bool,
-    pub check_smallint: bool,
-}
-
-impl Default for PreferBigIntOptions {
-    fn default() -> Self {
-        Self {
-            check_int: true,
-            check_smallint: true,
-        }
     }
 }
 
@@ -125,17 +107,5 @@ fn check_column_def(
             )
             .note("Consider using BIGINT for integer columns to avoid future migration issues."),
         );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::PreferBigIntOptions;
-
-    #[test]
-    fn unknown_options_are_rejected() {
-        let options = |json| serde_json::from_str::<PreferBigIntOptions>(json);
-        assert!(!options(r#"{ "checkInt": false }"#).unwrap().check_int);
-        assert!(options(r#"{ "checkInts": false }"#).is_err());
     }
 }

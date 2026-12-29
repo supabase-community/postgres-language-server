@@ -69,6 +69,9 @@ pub struct RegistryLinterRule {
     pub scope: RuleScope,
     /// See [`LinterRule::IN_PLPGSQL_BODIES`].
     pub in_plpgsql_bodies: bool,
+    /// Whether the options are configured for the rule. Panics if they are of another type.
+    #[cfg(test)]
+    has_options: fn(&LinterOptions) -> bool,
 }
 
 impl LinterRuleRegistry {
@@ -139,6 +142,8 @@ impl RegistryLinterRule {
             reads_references: R::READS_REFERENCES,
             scope: R::SCOPE,
             in_plpgsql_bodies: R::IN_PLPGSQL_BODIES,
+            #[cfg(test)]
+            has_options: |options| options.rule_options::<R>().is_some(),
         }
     }
 }
@@ -156,5 +161,34 @@ impl LinterRuleRegistryBuilder<'_> {
             .collect();
 
         LinterRuleRegistry { rules }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pgls_configuration::{LinterRuleSettings, Rules};
+    use serde_json::json;
+
+    use crate::{LinterOptions, METADATA, registry::get_linter_rule_executor};
+
+    /// The configuration names the options type of each rule itself, see `linter_rule_options` in
+    /// `xtask/codegen`. A rule would silently run with its default options if it was another one.
+    #[test]
+    fn rules_get_the_options_of_the_configuration() {
+        for rule in pgls_configuration::linter::LINTER_RULES {
+            let rules = [json!({}), json!(null)]
+                .into_iter()
+                .find_map(|options| {
+                    let rule = json!({ rule.name: { "level": "warn", "options": options } });
+                    serde_json::from_value::<Rules>(rule).ok()
+                })
+                .unwrap_or_else(|| panic!("no default options for {}", rule.name));
+            let mut options = LinterOptions::default();
+            LinterRuleSettings::new(&rules, &Default::default())
+                .push_to_analyser_rules(&METADATA, &mut options.rules);
+            let key = METADATA.find_rule(rule.group, rule.name).unwrap();
+            let registered = get_linter_rule_executor(&key).unwrap();
+            assert!((registered.has_options)(&options), "{}", rule.name);
+        }
     }
 }

@@ -15,7 +15,7 @@ use std::{
     sync::Arc,
 };
 
-use pgls_analyser::LinterRules;
+use pgls_analyse::LinterRules;
 use pgls_configuration::Merge;
 use pgls_configuration::{
     ConfigurationDiagnostic, ConfigurationPathHint, ConfigurationPayload, PartialConfiguration,

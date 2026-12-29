@@ -26,8 +26,6 @@ pgls_text_size   = { workspace = true }
 pgls_tokenizer   = { workspace = true }
 pgls_walk        = { workspace = true }
 rustc-hash       = { workspace = true }
-schemars         = { workspace = true }
-serde            = { workspace = true }
 
 [dev-dependencies]
 dir-test                = { workspace = true }

@@ -35,7 +35,7 @@ base           pgls_diagnostics  pgls_console  pgls_markup  pgls_matcher  pgls_f
                pgls_line_index  pgls_text_edit  pgls_text_size
 ```
 
-`pgls_configuration` depends on `pgls_analyser` for the lint rules and their options, and on `pgls_pretty_print` for the formatter's options. The frontends mostly go through `pgls_workspace`, but also use some of the crates below it directly. Macro, code generation and test crates are left out, and so are dev-dependencies.
+`pgls_configuration` depends on neither `pgls_analyser` nor `pgls_pretty_print`: the options of the lint rules are in `pgls_analyse`, and `pgls_workspace` converts the formatter's options. The frontends mostly go through `pgls_workspace`, but also use some of the crates below it directly. Macro, code generation and test crates are left out, and so are dev-dependencies.
 
 ### Code Map
 

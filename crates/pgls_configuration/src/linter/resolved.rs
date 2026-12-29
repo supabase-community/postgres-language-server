@@ -6,8 +6,7 @@
 //! 2. `linter.groups.<group>`
 //! 3. the presets `linter.rules.all` and `linter.rules.recommended` (never enabling `nursery`)
 
-use pgls_analyse::{MetadataRegistry, RuleFilter};
-use pgls_analyser::{LinterRules, RuleOptions};
+use pgls_analyse::{LinterRules, MetadataRegistry, RuleFilter, RuleOptions};
 use pgls_diagnostics::{Category, Severity};
 use rustc_hash::FxHashSet;
 
