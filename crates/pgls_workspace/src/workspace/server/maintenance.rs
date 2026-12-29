@@ -680,7 +680,6 @@ mod tests {
         world.version();
         world.driver.recheck(id);
         assert!(world.request());
-        world.driver.recheck(id);
         let before = world.version();
 
         world.database.migrate("db", 1);

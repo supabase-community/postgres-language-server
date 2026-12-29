@@ -566,14 +566,6 @@ impl Catalogs {
             return false;
         };
         let has_retried = std::mem::take(&mut schema.retries) > 0;
-        // Without a mark there is nothing to compare with until the catalog is dropped.
-        let has_no_mark = self.connections.get(key).is_some_and(|connection| {
-            matches!(&connection.catalog, Catalog::Loaded { catalog, .. } if catalog.mark.is_none())
-        });
-        if has_no_mark {
-            schema.look_wanted = false;
-            return has_retried;
-        }
         !std::mem::replace(&mut schema.look_wanted, true) || has_retried
     }
 
@@ -803,7 +795,7 @@ impl Catalogs {
     #[cfg(feature = "db")]
     pub(super) fn expire(&mut self, now: Duration, effects: &mut Vec<Effect>) {
         self.connections.retain(|key, connection| {
-            if let Catalog::Loaded { used_at, .. } = connection.catalog
+            if let Catalog::Loaded { catalog, used_at } = &connection.catalog
                 && now >= used_at.saturating_add(CATALOG_IDLE_TIMEOUT)
             {
                 tracing::debug!(
@@ -811,13 +803,15 @@ impl Catalogs {
                     key.host,
                     key.port,
                     key.database,
-                    now.saturating_sub(used_at)
+                    now.saturating_sub(*used_at)
                 );
+                let has_mark = catalog.mark.is_some();
                 connection.catalog = Catalog::Absent;
                 if let Some(schema) = self.schemas.get_mut(key) {
                     schema.expired = true;
-                    // The look in flight can't install what it finds any more.
-                    schema.look_wanted |= schema.looking;
+                    // A look in flight can't install what it finds any more. One that waited for a mark
+                    // never started, so the next client that asks has to count as the first.
+                    schema.look_wanted = schema.looking || (schema.look_wanted && has_mark);
                 }
             }
             if let Some(used_at) = connection.used_at
