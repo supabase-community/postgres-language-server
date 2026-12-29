@@ -458,11 +458,11 @@ fn emit_sql_syntax_call(e: &mut EventEmitter, n: &FuncCall) -> bool {
             open_call_arguments(e);
             // The arguments stay together on the indented line when they fit there.
             e.group_start();
-            emit_parenthesized_unless_simple(e, xpath);
+            emit_c_expr(e, xpath);
             e.line(LineType::SoftOrSpace);
             e.token(TokenKind::PASSING_KW);
             e.space();
-            emit_parenthesized_unless_simple(e, document);
+            emit_c_expr(e, document);
             e.group_end();
             close_call_arguments(e);
         }

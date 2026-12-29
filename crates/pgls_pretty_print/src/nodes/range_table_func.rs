@@ -56,23 +56,11 @@ pub(super) fn emit_range_table_func(e: &mut EventEmitter, n: &RangeTableFunc) {
     }
 
     // Row expression (XPath for rows)
-    // Wrap complex expressions in parentheses to keep them together
     if let Some(ref rowexpr) = n.rowexpr {
         if !n.namespaces.is_empty() {
             e.line(LineType::SoftOrSpace);
         }
-        // Check if rowexpr is a complex expression that needs wrapping
-        let needs_parens = matches!(
-            rowexpr.node.as_ref(),
-            Some(NodeEnum::AExpr(_)) | Some(NodeEnum::FuncCall(_)) | Some(NodeEnum::BoolExpr(_))
-        );
-        if needs_parens {
-            e.token(TokenKind::L_PAREN);
-        }
-        emit_node(e, rowexpr);
-        if needs_parens {
-            e.token(TokenKind::R_PAREN);
-        }
+        emit_c_expr(e, rowexpr);
     }
 
     // PASSING clause (document expression)
@@ -80,7 +68,7 @@ pub(super) fn emit_range_table_func(e: &mut EventEmitter, n: &RangeTableFunc) {
         e.line(LineType::SoftOrSpace);
         e.token(TokenKind::PASSING_KW);
         e.space();
-        emit_node(e, docexpr);
+        emit_c_expr(e, docexpr);
     }
 
     // COLUMNS clause

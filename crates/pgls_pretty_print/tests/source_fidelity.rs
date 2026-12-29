@@ -691,3 +691,33 @@ fn like_keeps_its_escape_clause() {
         assert_eq!(format(sql), sql);
     }
 }
+
+/// `XMLTABLE` and `XMLEXISTS` take `c_expr`s, which have no operators outside parentheses.
+#[test]
+fn xml_arguments_keep_the_parentheses_they_need() {
+    let config = FormatConfig {
+        cast_style: CastStyle::Operator,
+        ..Default::default()
+    };
+    for sql in [
+        "select * from xmltable((a is null) passing d columns x int);",
+        "select * from xmltable((a is true) passing d columns x int);",
+        "select * from xmltable(('/a'::text) passing d columns x int);",
+        "select * from xmltable('/a' passing (a || b) columns x int);",
+        "select * from xmltable('/a' passing (d::xml) columns x int);",
+        "select * from xmltable('/a' passing xmlparse(document d) columns x int);",
+        "select xmlexists('/a' passing (d::xml));",
+    ] {
+        assert_eq!(format_with(sql, &config), sql);
+    }
+}
+
+#[test]
+fn a_locked_operand_of_a_set_operation_keeps_its_parentheses() {
+    for sql in [
+        "(select a from t for update) union all select b from u;",
+        "select b from u union all (select a from t for update);",
+    ] {
+        assert_eq!(format(sql), sql);
+    }
+}

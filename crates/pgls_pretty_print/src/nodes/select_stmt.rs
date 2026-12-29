@@ -94,7 +94,7 @@ pub(super) fn emit_select_stmt(e: &mut EventEmitter, n: &SelectStmt) {
                         e.line(LineType::SoftOrSpace);
                         e.token(TokenKind::OFFSET_KW);
                         e.space();
-                        emit_fetch_first_value(e, offset);
+                        emit_c_expr(e, offset);
                         e.space();
                         e.token(TokenKind::ROWS_KW);
                     }
@@ -106,7 +106,7 @@ pub(super) fn emit_select_stmt(e: &mut EventEmitter, n: &SelectStmt) {
                         e.space();
                         e.token(TokenKind::FIRST_KW);
                         e.space();
-                        emit_fetch_first_value(e, limit);
+                        emit_c_expr(e, limit);
                         e.space();
                         e.token(TokenKind::ROWS_KW);
                         e.space();
@@ -336,7 +336,7 @@ pub(super) fn emit_select_stmt(e: &mut EventEmitter, n: &SelectStmt) {
                 emit_layout_break(e);
                 e.token(TokenKind::OFFSET_KW);
                 e.space();
-                emit_fetch_first_value(e, limit_offset);
+                emit_c_expr(e, limit_offset);
                 e.space();
                 e.token(TokenKind::ROWS_KW);
             }
@@ -348,7 +348,7 @@ pub(super) fn emit_select_stmt(e: &mut EventEmitter, n: &SelectStmt) {
                 e.space();
                 e.token(TokenKind::FIRST_KW);
                 e.space();
-                emit_fetch_first_value(e, limit_count);
+                emit_c_expr(e, limit_count);
                 e.space();
                 e.token(TokenKind::ROWS_KW);
                 e.space();
@@ -390,21 +390,6 @@ pub(super) fn emit_select_stmt(e: &mut EventEmitter, n: &SelectStmt) {
 }
 
 /// Emits the comments written before `LIMIT`, or before `FETCH FIRST`, which is written as `LIMIT`.
-/// The count of `FETCH FIRST … ROWS` and `OFFSET … ROWS` is a `c_expr` or a signed number, so any
-/// other expression is parenthesised: `fetch first (null + 1) rows`.
-/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L13413
-fn emit_fetch_first_value(e: &mut EventEmitter, node: &Node) {
-    let is_operator_cast = matches!(node.node.as_ref(), Some(NodeEnum::TypeCast(_)))
-        && e.config().cast_style == crate::CastStyle::Operator;
-    if is_operator_cast || needs_parentheses(node, Position::Postfix) {
-        e.token(TokenKind::L_PAREN);
-        emit_node(e, node);
-        e.token(TokenKind::R_PAREN);
-    } else {
-        emit_node(e, node);
-    }
-}
-
 fn emit_comments_before_limit(e: &mut EventEmitter, limit_count: &Node) {
     emit_comments_before_keyword(e, "limit", limit_count);
     emit_comments_before_keyword(e, "fetch", limit_count);
@@ -478,15 +463,16 @@ fn emit_distinct_clause(e: &mut EventEmitter, clause: &[Node]) {
 
 /// Determines if we need parentheses around a set operation operand.
 /// Check if a SelectStmt needs parentheses when used as a child of a set operation.
-/// This is needed when the SELECT has ORDER BY, LIMIT, or OFFSET clauses that
+/// This is needed when the SELECT has ORDER BY, LIMIT, OFFSET or FOR UPDATE clauses that
 /// would be ambiguous without parentheses, or when it has a WITH clause.
 fn select_needs_parens(stmt: &SelectStmt) -> bool {
-    // SELECTs (including set operations) with ORDER BY/LIMIT/OFFSET/WITH need parens
+    // SELECTs (including set operations) with ORDER BY/LIMIT/OFFSET/FOR UPDATE/WITH need parens
     // when used as a child of a set operation
     !stmt.sort_clause.is_empty()
         || stmt.limit_count.is_some()
         || stmt.limit_offset.is_some()
         || stmt.with_clause.is_some()
+        || !stmt.locking_clause.is_empty()
 }
 
 /// SQL set operations have this precedence: INTERSECT > UNION = EXCEPT
