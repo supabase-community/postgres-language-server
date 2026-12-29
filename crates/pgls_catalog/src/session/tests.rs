@@ -656,6 +656,130 @@ fn created_relations_are_resolved_with_the_catalog() {
         [("public", "users")]
     );
 }
+/// Only what other sessions can see is locked dangerously. `true` marks the statements that lock
+/// something this transaction didn't create, checked with `pg_locks` on Postgres 15.
+#[test]
+fn locks_of_created_objects_are_not_dangerous() {
+    let dangerous = |statements: &[&str]| {
+        let mut catalog = catalog_with_users(&["public", "app"]);
+        let mut s = Session::new(vec!["public".into()]);
+        run(&mut s, &mut catalog, "BEGIN");
+        let mut last = false;
+        for statement in statements {
+            last = run(&mut s, &mut catalog, statement);
+        }
+        last
+    };
+    let table = "CREATE TABLE t (id int)";
+    let index = "CREATE INDEX t_i ON t (id)";
+    for statement in [
+        "TRUNCATE t",
+        "REINDEX TABLE t",
+        "REINDEX INDEX t_i",
+        "ALTER TABLE t RENAME COLUMN id TO c",
+        "ALTER TABLE t RENAME TO u",
+        "ALTER INDEX t_i RENAME TO t_j",
+        "DROP INDEX t_i",
+        "DROP TABLE t",
+    ] {
+        assert!(!dangerous(&[table, index, statement]), "{statement}");
+    }
+    let view = "CREATE MATERIALIZED VIEW mv AS SELECT 1 AS a";
+    assert!(!dangerous(&[view, "REFRESH MATERIALIZED VIEW mv"]));
+    assert!(!dangerous(&[view, "DROP MATERIALIZED VIEW mv"]));
+
+    for statement in [
+        "TRUNCATE users",
+        "TRUNCATE t, users",
+        "TRUNCATE t CASCADE",
+        "REINDEX TABLE users",
+        "REINDEX SCHEMA public",
+        "ALTER TABLE users RENAME COLUMN id TO c",
+        "DROP TABLE users",
+        "DROP TABLE t, users",
+        "DROP TABLE t CASCADE",
+        "DROP TABLE unknown",
+    ] {
+        assert!(dangerous(&[table, statement]), "{statement}");
+    }
+    // An index locks its table.
+    let users_index = "CREATE INDEX users_i ON users (id)";
+    assert!(dangerous(&[users_index, "DROP INDEX users_i"]));
+    assert!(dangerous(&[users_index, "REINDEX INDEX users_i"]));
+
+    // Dropping a table also locks those that its foreign keys reference.
+    let column = "CREATE TABLE t (id int REFERENCES users (id))";
+    let constraint = "CREATE TABLE t (id int, FOREIGN KEY (id) REFERENCES users (id))";
+    assert!(dangerous(&[column, "DROP TABLE t"]));
+    assert!(dangerous(&[constraint, "DROP TABLE t"]));
+    assert!(!dangerous(&[column, "TRUNCATE t"]));
+    for alter in [
+        "ALTER TABLE t ADD FOREIGN KEY (id) REFERENCES users (id)",
+        "ALTER TABLE t ADD COLUMN u int REFERENCES users (id)",
+    ] {
+        assert!(dangerous(&[table, alter, "DROP TABLE t"]), "{alter}");
+    }
+    assert!(dangerous(&[
+        column,
+        "ALTER TABLE t RENAME TO u",
+        "DROP TABLE u"
+    ]));
+    let own = "CREATE TABLE o (id int REFERENCES t (id))";
+    assert!(!dangerous(&[table, own, "DROP TABLE o"]));
+
+    // So does dropping a partition with its partitioned table, and any statement on a table with
+    // a partition that existed.
+    let partition = "CREATE TABLE p PARTITION OF users FOR VALUES IN (1)";
+    assert!(dangerous(&[partition, "DROP TABLE p"]));
+    assert!(!dangerous(&[partition, "TRUNCATE p"]));
+    let parent = "CREATE TABLE p (id int) PARTITION BY LIST (id)";
+    let attach = "ALTER TABLE p ATTACH PARTITION users FOR VALUES IN (1)";
+    assert!(dangerous(&[parent, attach, "TRUNCATE p"]));
+    assert!(dangerous(&[parent, attach, "DROP TABLE p"]));
+}
+/// A table stays new when the transaction renames it or moves it to another schema.
+#[test]
+fn moved_relations_stay_created() {
+    for (moves, name) in [
+        (&["ALTER TABLE a RENAME TO b"][..], "b"),
+        (&["ALTER TABLE a SET SCHEMA app"], "app.a"),
+        (
+            &[
+                "ALTER TABLE a SET SCHEMA app",
+                "ALTER TABLE app.a RENAME TO b",
+            ],
+            "app.b",
+        ),
+    ] {
+        for create in ["CREATE TABLE a (id int)", "CREATE TEMP TABLE a (id int)"] {
+            if create.contains("TEMP") && moves.iter().any(|sql| sql.contains("SCHEMA")) {
+                continue; // Postgres can't move a temporary table.
+            }
+            let mut catalog = catalog_with_users(&["public", "app"]);
+            let mut s = Session::new(vec!["public".into()]);
+            run(&mut s, &mut catalog, "BEGIN");
+            run(&mut s, &mut catalog, create);
+            for sql in moves {
+                assert!(!run(&mut s, &mut catalog, sql), "{sql}");
+            }
+            let alter = format!("ALTER TABLE {name} ADD COLUMN c text");
+            assert!(!run(&mut s, &mut catalog, &alter), "{create}: {alter}");
+            assert!(!s.is_holding_access_exclusive());
+        }
+    }
+    // A table that existed doesn't become new, nor does another one of the old name.
+    let mut catalog = catalog_with_users(&["public", "app"]);
+    let mut s = Session::new(vec!["public".into()]);
+    for sql in [
+        "BEGIN",
+        "CREATE TABLE a (id int)",
+        "ALTER TABLE a RENAME TO b",
+        "ALTER TABLE users RENAME TO a",
+    ] {
+        run(&mut s, &mut catalog, sql);
+    }
+    assert!(run(&mut s, &mut catalog, "ALTER TABLE a ADD COLUMN c text"));
+}
 #[test]
 fn skipped_if_not_exists_creates_nothing() {
     // Postgres skips both statements: `users` exists in `public`, and indexes share their names

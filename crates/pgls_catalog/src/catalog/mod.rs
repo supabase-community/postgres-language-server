@@ -581,19 +581,75 @@ impl Catalog {
         search_path: &[String],
     ) -> (String, String) {
         let name = QualifiedName::of_range_var(range_var);
-        let in_schema = |schema: &str| {
-            self.class_in(schema, name.name)
-                .map(|_| key(schema, name.name))
-        };
-        let found = match name.schema {
-            Some(schema) => in_schema(schema),
-            None => self.search(relation_search_path(search_path), in_schema),
-        };
-        match found.found() {
+        match self.existing_relation_name(name, search_path) {
             Some(key) => key,
             None if range_var.relpersistence == "t" => key("pg_temp", &range_var.relname),
             None => self.creation_key(name, search_path),
         }
+    }
+
+    /// The schema and name of the relation or index that `name` resolves to, if the catalog knows
+    /// one.
+    fn existing_relation_name(&self, name: QualifiedName, search_path: &[String]) -> Option<Key> {
+        let in_schema = |schema: &str| {
+            self.class_in(schema, name.name)
+                .map(|_| key(schema, name.name))
+        };
+        match name.schema {
+            Some(schema) => in_schema(schema),
+            None => self.search(relation_search_path(search_path), in_schema),
+        }
+        .found()
+    }
+
+    /// The table whose `ACCESS EXCLUSIVE` lock a statement needs that changes the relation `name`:
+    /// the table of an index, or else the relation itself. `None` if the catalog doesn't know it.
+    pub(crate) fn locked_relation(
+        &self,
+        name: QualifiedName,
+        search_path: &[String],
+    ) -> Option<Key> {
+        let relation = self.existing_relation_name(name, search_path)?;
+        match self.index_in(&relation.0, &relation.1) {
+            Lookup::Found(index) => Some((index.schema, index.table)),
+            _ => Some(relation),
+        }
+    }
+
+    /// A relation with its partitions and inheritance children, as far as the file created or
+    /// attached them, which statements on the relation lock too.
+    pub(crate) fn relation_tree(&self, relation: Key) -> Vec<Key> {
+        self.with_descendants(relation)
+    }
+
+    /// The tables that the relation inherits from or is a partition of, as far as the file created
+    /// or attached it. O(inheritance edges of the file).
+    pub(crate) fn parents<'a>(&'a self, relation: &'a Key) -> impl Iterator<Item = &'a Key> {
+        self.children
+            .iter()
+            .filter(move |(_, children)| children.contains(relation))
+            .map(|(parent, _)| parent)
+    }
+
+    /// Where `RENAME` or `SET SCHEMA` moved a relation or index from: the first schema of the search
+    /// path, or that of its name, for which `is_moved` holds and that no longer has it.
+    pub(crate) fn moved_relation_name(
+        &self,
+        range_var: &pgls_query::protobuf::RangeVar,
+        search_path: &[String],
+        is_moved: impl Fn(&str, &str) -> bool,
+    ) -> Option<Key> {
+        let name = QualifiedName::of_range_var(range_var);
+        let schemas: Vec<String> = match name.schema {
+            Some(schema) => vec![schema.to_owned()],
+            None => relation_search_path(search_path).collect(),
+        };
+        schemas
+            .into_iter()
+            .find(|schema| {
+                is_moved(schema, name.name) && self.class_in(schema, name.name).found().is_none()
+            })
+            .map(|schema| (schema, name.name.to_owned()))
     }
 
     /// Whether the last statement applied was a no-op because of `IF NOT EXISTS`, like `CREATE
