@@ -1393,17 +1393,18 @@
 <strong>Diagnostic</strong> <code>lint/banDropSchema</code></p>
 <p><strong>Sources</strong>: inspired by <a href="https://github.com/flvmnt/pgfence"><code>pgfence/drop-schema</code></a></p>
 <h2 id="description">Description<a class="headerlink" href="#description" title="Permanent link">&para;</a></h2>
-<p>Dropping a schema will remove all objects within it and may break existing clients.</p>
-<p>A <code>DROP SCHEMA</code> statement removes the entire schema and all objects it contains.
-This is a destructive operation that can cause significant data loss and break
-dependent applications.</p>
+<p>Dropping a schema may break existing clients, and with <code>CASCADE</code> removes all objects in it.</p>
+<p><code>DROP SCHEMA ... CASCADE</code> removes the schema with everything it contains, which can cause
+significant data loss and break dependent applications. Without <code>CASCADE</code>, Postgres only
+drops an empty schema, but clients that name it, e.g. in their <code>search_path</code>, may still
+break.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">drop</span><span class="w"> </span><span class="k">schema</span><span class="w"> </span><span class="n">my_schema</span><span class="p">;</span>
 </code></pre></div>
 <div class="highlight"><pre><span></span><code>code-block.sql:1:1<span class="w"> </span>lint/banDropSchema<span class="w"> </span>━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-<span class="w">  </span>×<span class="w"> </span>Dropping<span class="w"> </span>a<span class="w"> </span>schema<span class="w"> </span>will<span class="w"> </span>remove<span class="w"> </span>all<span class="w"> </span>objects<span class="w"> </span>within<span class="w"> </span>it<span class="w"> </span>and<span class="w"> </span>may<span class="w"> </span><span class="k">break</span><span class="w"> </span>existing<span class="w"> </span>clients.
+<span class="w">  </span>×<span class="w"> </span>Dropping<span class="w"> </span>a<span class="w"> </span>schema<span class="w"> </span>may<span class="w"> </span><span class="k">break</span><span class="w"> </span>existing<span class="w"> </span>clients.
 
 <span class="w">  </span>&gt;<span class="w"> </span><span class="m">1</span><span class="w"> </span>│<span class="w"> </span>drop<span class="w"> </span>schema<span class="w"> </span>my_schema<span class="p">;</span>
 <span class="w">      </span>│<span class="w"> </span>^^^^^^^^^^^^^^^^^^^^^^

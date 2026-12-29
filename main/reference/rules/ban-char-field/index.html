@@ -1397,6 +1397,7 @@
 <p>CHAR types are fixed-length and padded with spaces, which can lead to unexpected behavior
 when comparing strings or concatenating values. They also waste storage space when values
 are shorter than the declared length.</p>
+<p><code>bpchar</code> without a length has no fixed length and isn't padded, so it is not reported.</p>
 <p>Use VARCHAR or TEXT instead for variable-length character data.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>

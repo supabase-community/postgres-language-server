@@ -1394,9 +1394,10 @@
 <p><strong>Sources</strong>: inspired by <a href="https://github.com/flvmnt/pgfence"><code>pgfence/truncate</code></a></p>
 <h2 id="description">Description<a class="headerlink" href="#description" title="Permanent link">&para;</a></h2>
 <p>Truncating a table removes all rows and can cause data loss in production.</p>
-<p><code>TRUNCATE</code> is a fast, non-transactional (in terms of row-level locking) way to remove
-all data from a table. It acquires an <code>ACCESS EXCLUSIVE</code> lock and cannot be safely
-rolled back in all scenarios. In a migration context, this is almost always a mistake.</p>
+<p><code>TRUNCATE</code> removes all rows of a table at once, without reading them. It takes an
+<code>ACCESS EXCLUSIVE</code> lock, which blocks reads and writes until the transaction ends. Only a
+<code>ROLLBACK</code> of that transaction brings the rows back. In a migration, this is almost always a
+mistake.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">truncate</span><span class="w"> </span><span class="n">my_table</span><span class="p">;</span>

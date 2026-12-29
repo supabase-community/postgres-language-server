@@ -1402,6 +1402,8 @@ not on partitioned tables, which Postgres can't index concurrently. Without migr
 section markers, we don't know whether the migration tool runs the file in a transaction: a
 file with more than one statement gets no fix, and the fix is unsafe in a file with a single
 statement.</p>
+<p>Create the index of a large partitioned table with <code>ON ONLY</code>, which only takes a moment and
+isn't reported, then build the index of each partition concurrently and attach it.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">CREATE</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">users_email_idx</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="p">(</span><span class="n">email</span><span class="p">);</span>

@@ -19,6 +19,8 @@ In Postgres 11+, this behavior was optimized for non-volatile defaults. However:
 
 The server version and the volatility of the functions, operators and casts of a default come from the database. Without a connection, or when the volatility of a default isn't known, the rule assumes that it rewrites the table.
 
+`DEFAULT NULL` is the same as no default, so it doesn't rewrite the table.
+
 Virtual generated columns (Postgres 18) are computed when rows are read, so adding one doesn't rewrite the table.
 
 ## Examples

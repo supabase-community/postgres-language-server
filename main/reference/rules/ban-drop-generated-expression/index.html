@@ -1384,8 +1384,9 @@
 <h2 id="description">Description<a class="headerlink" href="#description" title="Permanent link">&para;</a></h2>
 <p>Dropping the expression of a generated column may break existing clients.</p>
 <p><code>DROP EXPRESSION</code> turns a stored generated column into an ordinary column. Existing values
-remain, but Postgres no longer computes the value for new or updated rows, so clients that
-omit the column write <code>NULL</code> instead of the computed value.</p>
+remain, but Postgres no longer computes the value: an insert that omits the column writes
+<code>NULL</code>, and an update that omits it keeps the old value, even if it changes the columns that
+the value was computed from.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">alter</span><span class="w"> </span><span class="k">table</span><span class="w"> </span><span class="n">line_items</span><span class="w"> </span><span class="k">alter</span><span class="w"> </span><span class="k">column</span><span class="w"> </span><span class="n">total</span><span class="w"> </span><span class="k">drop</span><span class="w"> </span><span class="n">expression</span><span class="p">;</span>
@@ -1398,7 +1399,7 @@ omit the column write <code>NULL</code> instead of the computed value.</p>
 <span class="w">      </span>│<span class="w"> </span>^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 <span class="w">    </span><span class="m">2</span><span class="w"> </span>│<span class="w"> </span>
 
-<span class="w">  </span>i<span class="w"> </span>Postgres<span class="w"> </span>no<span class="w"> </span>longer<span class="w"> </span>computes<span class="w"> </span>the<span class="w"> </span>column,<span class="w"> </span>so<span class="w"> </span>inserts<span class="w"> </span>and<span class="w"> </span>updates<span class="w"> </span>that<span class="w"> </span>omit<span class="w"> </span>it<span class="w"> </span>write<span class="w"> </span>NULL.
+<span class="w">  </span>i<span class="w"> </span>Postgres<span class="w"> </span>no<span class="w"> </span>longer<span class="w"> </span>computes<span class="w"> </span>the<span class="w"> </span>column,<span class="w"> </span>so<span class="w"> </span>inserts<span class="w"> </span>that<span class="w"> </span>omit<span class="w"> </span>it<span class="w"> </span>write<span class="w"> </span>NULL,<span class="w"> </span>and<span class="w"> </span>updates<span class="w"> </span>that<span class="w"> </span>omit<span class="w"> </span>it<span class="w"> </span>keep<span class="w"> </span>the<span class="w"> </span>old<span class="w"> </span>value.
 
 <span class="w">  </span>i<span class="w"> </span>Update<span class="w"> </span>clients<span class="w"> </span>to<span class="w"> </span>write<span class="w"> </span>the<span class="w"> </span>column<span class="w"> </span>themselves<span class="w"> </span>before<span class="w"> </span>dropping<span class="w"> </span>the<span class="w"> </span>expression.
 </code></pre></div>

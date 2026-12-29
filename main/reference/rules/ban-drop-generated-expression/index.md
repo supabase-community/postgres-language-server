@@ -9,7 +9,7 @@
 
 Dropping the expression of a generated column may break existing clients.
 
-`DROP EXPRESSION` turns a stored generated column into an ordinary column. Existing values remain, but Postgres no longer computes the value for new or updated rows, so clients that omit the column write `NULL` instead of the computed value.
+`DROP EXPRESSION` turns a stored generated column into an ordinary column. Existing values remain, but Postgres no longer computes the value: an insert that omits the column writes `NULL`, and an update that omits it keeps the old value, even if it changes the columns that the value was computed from.
 
 ## Examples
 
@@ -28,7 +28,7 @@ code-block.sql:1:1 lint/banDropGeneratedExpression ━━━━━━━━━�
       │ ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
     2 │ 
 
-  i Postgres no longer computes the column, so inserts and updates that omit it write NULL.
+  i Postgres no longer computes the column, so inserts that omit it write NULL, and updates that omit it keep the old value.
 
   i Update clients to write the column themselves before dropping the expression.
 ```

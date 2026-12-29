@@ -1389,7 +1389,7 @@
           ]
         },
         "banDropSchema": {
-          "description": "Dropping a schema will remove all objects within it and may break existing clients.",
+          "description": "Dropping a schema may break existing clients, and with CASCADE removes all objects in it.",
           "anyOf": [
             {
               "$ref": "#/definitions/RuleConfiguration"
@@ -2869,7 +2869,8 @@
           "default": true,
           "type": "boolean"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "RequireReturnConfiguration": {
       "anyOf": [
@@ -2893,7 +2894,8 @@
             }
           ]
         }
-      }
+      },
+      "additionalProperties": false
     },
     "RequireReturnReport": {
       "description": "Which functions `requireReturn` reports.",

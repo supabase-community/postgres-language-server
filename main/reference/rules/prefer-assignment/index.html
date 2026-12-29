@@ -1398,7 +1398,10 @@
 a simple assignment directly (<a href="https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L6019"><code>exec_eval_simple_expr</code></a>), which is much faster. The rule
 reports a <code>SELECT</code> of a single expression without any clause into a single variable.</p>
 <p>Unlike <code>SELECT ... INTO</code>, an assignment doesn't set <code>FOUND</code> and <code>ROW_COUNT</code>: keep the
-<code>SELECT</code> where the code after it reads them.</p>
+<code>SELECT</code> where the code after it reads them. Expressions that call a function that returns a
+set, like <code>unnest</code>, are not reported: the <code>SELECT</code> takes the first row, while an assignment
+fails if there are several. Without a database, the
+rule only knows this of the built-in functions.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <h3 id="invalid">Invalid<a class="headerlink" href="#invalid" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">create</span><span class="w"> </span><span class="k">function</span><span class="w"> </span><span class="n">twice</span><span class="p">(</span><span class="n">a</span><span class="w"> </span><span class="nb">int</span><span class="p">)</span><span class="w"> </span><span class="k">returns</span><span class="w"> </span><span class="nb">int</span><span class="w"> </span><span class="k">language</span><span class="w"> </span><span class="n">plpgsql</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="err">$$</span>

@@ -13,6 +13,8 @@ When creating an index on an existing table, using CREATE INDEX without CONCURRE
 
 The fix adds `CONCURRENTLY` where the statement surely runs outside a transaction block, and not on partitioned tables, which Postgres can't index concurrently. Without migration section markers, we don't know whether the migration tool runs the file in a transaction: a file with more than one statement gets no fix, and the fix is unsafe in a file with a single statement.
 
+Create the index of a large partitioned table with `ON ONLY`, which only takes a moment and isn't reported, then build the index of each partition concurrently and attach it.
+
 ## Examples
 
 ### Invalid

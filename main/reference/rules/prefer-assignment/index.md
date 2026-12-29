@@ -11,7 +11,7 @@
 
 PL/pgSQL runs a `SELECT ... INTO` as a query through SPI, while it evaluates the value of a simple assignment directly ([`exec_eval_simple_expr`](<https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L6019>)), which is much faster. The rule reports a `SELECT` of a single expression without any clause into a single variable.
 
-Unlike `SELECT ... INTO`, an assignment doesn't set `FOUND` and `ROW_COUNT`: keep the `SELECT` where the code after it reads them.
+Unlike `SELECT ... INTO`, an assignment doesn't set `FOUND` and `ROW_COUNT`: keep the `SELECT` where the code after it reads them. Expressions that call a function that returns a set, like `unnest`, are not reported: the `SELECT` takes the first row, while an assignment fails if there are several. Without a database, the rule only knows this of the built-in functions.
 
 ## Examples
 

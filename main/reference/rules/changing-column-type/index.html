@@ -1399,8 +1399,8 @@ table is rewritten. This can take a long time for large tables and will block
 reads and writes.</p>
 <p>A type change doesn't rewrite the table when the old type is binary coercible to the new
 one, like <code>varchar</code> to <code>text</code>, or when the column keeps its type and only drops a type
-modifier, like <code>numeric(10,2)</code> to <code>numeric</code>. A <code>USING</code> clause other than the column itself
-rewrites the table. The old type comes from the database and the statements before; when
+modifier, like <code>numeric(10,2)</code> to <code>numeric</code>. A <code>USING</code> clause rewrites the table, unless it
+is the column itself or its cast to the new type, which count like no <code>USING</code>. The old type comes from the database and the statements before; when
 it isn't known, only changes to these types count as safe:</p>
 <ul>
 <li><code>text</code></li>
@@ -1408,7 +1408,9 @@ it isn't known, only changes to these types count as safe:</p>
 <li><code>numeric</code> without a precision</li>
 </ul>
 <p>Changing the type of a virtual generated column (Postgres 18) doesn't rewrite the table
-either: its values are computed when rows are read.</p>
+either: its values are computed when rows are read. Foreign tables and composite types have
+no rows of their own, so the rule only reports <code>ALTER TYPE ... ALTER ATTRIBUTE</code> with
+<code>CASCADE</code>, which rewrites the tables of the type.</p>
 <p>For unsafe type changes, consider creating a new column with the desired type,
 migrating the data, and then dropping the old column.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>

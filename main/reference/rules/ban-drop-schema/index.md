@@ -7,9 +7,9 @@
 
 ## Description
 
-Dropping a schema will remove all objects within it and may break existing clients.
+Dropping a schema may break existing clients, and with `CASCADE` removes all objects in it.
 
-A `DROP SCHEMA` statement removes the entire schema and all objects it contains. This is a destructive operation that can cause significant data loss and break dependent applications.
+`DROP SCHEMA ... CASCADE` removes the schema with everything it contains, which can cause significant data loss and break dependent applications. Without `CASCADE`, Postgres only drops an empty schema, but clients that name it, e.g. in their `search_path`, may still break.
 
 ## Examples
 
@@ -22,7 +22,7 @@ drop schema my_schema;
 ```
 code-block.sql:1:1 lint/banDropSchema ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-  × Dropping a schema will remove all objects within it and may break existing clients.
+  × Dropping a schema may break existing clients.
 
   > 1 │ drop schema my_schema;
       │ ^^^^^^^^^^^^^^^^^^^^^^

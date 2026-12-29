@@ -9,7 +9,7 @@
 
 Truncating a table removes all rows and can cause data loss in production.
 
-`TRUNCATE` is a fast, non-transactional (in terms of row-level locking) way to remove all data from a table. It acquires an `ACCESS EXCLUSIVE` lock and cannot be safely rolled back in all scenarios. In a migration context, this is almost always a mistake.
+`TRUNCATE` removes all rows of a table at once, without reading them. It takes an `ACCESS EXCLUSIVE` lock, which blocks reads and writes until the transaction ends. Only a `ROLLBACK` of that transaction brings the rows back. In a migration, this is almost always a mistake.
 
 ## Examples
 
