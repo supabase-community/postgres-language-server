@@ -123,17 +123,18 @@ jobs:
       - name: Check that the packages ship their entry points
         run: node packages/@postgres-language-server/cli/scripts/check-packages.mjs --released packages/@postgres-language-server/*
 
+      # The binaries first: if one of them can't be published, nobody gets a CLI without it.
       - name: Publish npm packages as nightly
         if: (github.event_name == 'workflow_dispatch' && needs.validate_tag.outputs.is-prerelease == 'true') || (github.event_name == 'release' && github.event.release.prerelease)
         run: |
-          for package in packages/@postgres-language-server/*; do
+          for package in packages/@postgres-language-server/{postgres-language-server_*,wasm,backend-jsonrpc,cli}; do
             npm publish "$package" --tag nightly --access public --provenance
           done
 
       - name: Publish npm packages as latest
         if: (github.event_name == 'workflow_dispatch' && needs.validate_tag.outputs.is-prerelease != 'true') || (github.event_name == 'release' && !github.event.release.prerelease)
         run: |
-          for package in packages/@postgres-language-server/*; do
+          for package in packages/@postgres-language-server/{postgres-language-server_*,wasm,backend-jsonrpc,cli}; do
             version="${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.event.release.tag_name }}"
             npm_package_name=$(jq -r ".name" "$package/package.json")
 

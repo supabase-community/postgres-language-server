@@ -2,6 +2,11 @@ name: Release Binary
 
 on:
   workflow_dispatch:
+    inputs:
+      allow_untagged_libpg_query:
+        description: Release although libpg_query is pinned to an untagged commit. Homebrew then keeps the previous version.
+        type: boolean
+        default: false
   # A change to this file builds and tests everything a release does, without publishing it.
   pull_request:
     paths:
@@ -54,14 +59,14 @@ jobs:
       # Homebrew's formula links Homebrew's own libpg_query, which packages releases only. A pin
       # to an untagged commit would not build there, or would decode its parse trees wrongly.
       - name: Check that libpg_query is pinned to a release
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && !inputs.allow_untagged_libpg_query
         run: |
           pin="$(git rev-parse HEAD:crates/pgls_query/vendor/libpg_query)"
           tags="$(git ls-remote --tags https://github.com/pganalyze/libpg_query)"
           # Lightweight tags list the commit, annotated tags list it peeled (`<tag>^{}`).
           tag="$(awk -v pin="$pin" '$1 == pin { sub(/^refs\/tags\//, "", $2); sub(/\^\{\}$/, "", $2); print $2 }' <<<"$tags")"
           if [[ -z "$tag" ]]; then
-            echo "::error::The libpg_query submodule is pinned to $pin, which is no tagged libpg_query release. Homebrew links its own libpg_query, so it needs a libpg_query release of the same version: wait for a release that contains the pin, move the submodule to its tag, and make sure Homebrew's libpg_query formula has it."
+            echo "::error::The libpg_query submodule is pinned to $pin, which is no tagged libpg_query release. Homebrew links its own libpg_query, so it needs a libpg_query release of the same version: wait for a release that contains the pin, move the submodule to its tag, and make sure Homebrew's libpg_query formula has it. To release without Homebrew, run this workflow with allow_untagged_libpg_query."
             exit 1
           fi
           echo "libpg_query is pinned to the release $tag"
@@ -143,7 +148,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
 
       - name: Setup Postgres
         uses: ./.github/actions/setup-postgres
@@ -206,7 +211,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
 
       - name: 🛠️ Run Build
         run: cargo build -p pgls_cli --release --target ${{ matrix.config.target }}
@@ -307,7 +312,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          body: ${{ steps.create_changelog.outputs.content }}
+          # Not `body`: the action gets that in an environment variable, which Linux limits to 128 KB, and
+          # the changelog of 1.0.0 is longer. The action cuts it at GitHub's limit of 125,000 characters.
+          body_path: ${{ steps.create_changelog.outputs.changelog }}
           tag_name: ${{ steps.create_changelog.outputs.version }}
           files: |
             postgres-language-server_*
