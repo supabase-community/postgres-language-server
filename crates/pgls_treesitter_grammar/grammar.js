@@ -2490,7 +2490,10 @@ module.exports = grammar({
     _update_statement: ($) => seq($.update, optional($.returning)),
 
     _merge_statement: ($) =>
-      seq($.merge, repeat($.when_clause), optional($.returning)),
+      seq(
+        $.merge,
+        optional(seq(repeat1($.when_clause), optional($.returning))),
+      ),
 
     merge: ($) =>
       partialSeq(
@@ -2509,30 +2512,21 @@ module.exports = grammar({
       partialSeq(
         $.keyword_when,
         choice(
-          $.keyword_matched,
+          partialSeq($.keyword_matched, merge_when_action($, true)),
           // Only `NOT MATCHED` names the side: `BY SOURCE` or `BY TARGET`.
           partialSeq(
             $.keyword_not,
             $.keyword_matched,
-            optional(
+            choice(
+              merge_when_action($, false),
               partialSeq(
                 $.keyword_by,
-                choice($.keyword_source, $.keyword_target),
+                choice(
+                  partialSeq($.keyword_source, merge_when_action($, true)),
+                  partialSeq($.keyword_target, merge_when_action($, false)),
+                ),
               ),
             ),
-          ),
-        ),
-        optional(
-          partialSeq($.keyword_and, optional_parenthesis($._expression)),
-        ),
-        $.keyword_then,
-        field(
-          "end",
-          choice(
-            $.merge_insert,
-            $.merge_update,
-            $.keyword_delete,
-            $.merge_do_nothing,
           ),
         ),
       ),
@@ -4088,6 +4082,31 @@ function constraint_attribute($, alterConstraint) {
   }
   const attributes = [
     field("end", $.keyword_deferrable),
+/**
+ * `[AND condition] THEN action` of a `WHEN` clause of `MERGE`. A row of the target can be updated or
+ * deleted, and without one, a row can only be inserted.
+ * https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12604
+ *
+ * @param {RuleRecord} $
+ * @param {boolean} hasTargetRow
+ */
+function merge_when_action($, hasTargetRow) {
+  const actions = hasTargetRow
+    ? [$.merge_update, $.keyword_delete]
+    : [$.merge_insert];
+  const then = partialSeq(
+    $.keyword_then,
+    field("end", choice(...actions, $.merge_do_nothing)),
+  );
+  return choice(
+    then,
+    seq(
+      partialSeq($.keyword_and, optional_parenthesis($._expression)),
+      optional(then),
+    ),
+  );
+}
+
     field("end", $.keyword_enforced),
     partialSeq($.keyword_not, field("end", choice(...negated))),
     partialSeq(

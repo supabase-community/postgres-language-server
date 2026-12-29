@@ -1376,6 +1376,27 @@ mod tests {
     }
 
     #[pgls_test_utils::db_test]
+    async fn completes_the_actions_of_each_merge_branch(pool: PgPool) {
+        let cursor = QueryWithCursorPosition::cursor_marker();
+        let merge = "merge into t using s on t.a = s.a";
+        let matched = &["delete", "do", "update"][..];
+        let not_matched = &["do", "insert"][..];
+
+        for (clause, expected) in [
+            // RETURNING follows a WHEN clause.
+            ("{}", &["when"][..]),
+            ("when matched then {}", matched),
+            ("when matched and t.b > 1 then {}", matched),
+            ("when not matched by source then {}", matched),
+            ("when not matched then {}", not_matched),
+            ("when not matched by target then {}", not_matched),
+        ] {
+            let query = format!("{merge} {}", clause.replace("{}", &cursor.to_string()));
+            assert_eq!(keywords_at(&query, &pool).await, expected, "{clause}");
+        }
+    }
+
+    #[pgls_test_utils::db_test]
     async fn completes_after_literals_and_types(pool: PgPool) {
         let cursor = QueryWithCursorPosition::cursor_marker();
 

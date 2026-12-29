@@ -124,6 +124,7 @@ fn postgres_18_returning_old_new() {
     );
     valid_snapshot(
         "postgres_18_merge_returning",
+        "merge into t using s on t.id = s.id when matched then update set a = s.a returning old.a, new.*;",
     );
 }
 
@@ -243,6 +244,12 @@ fn rejects_what_postgres_rejects() {
         "delete from users order by id;",
         "delete from users limit 1;",
         "delete from users offset 1;",
+        "merge into t using s on t.id = s.id when matched then insert values (1);",
+        "merge into t using s on t.id = s.id when not matched then delete;",
+        "merge into t using s on t.id = s.id when not matched by target then update set a = 1;",
+        "merge into t using s on t.id = s.id when not matched by source then insert values (1);",
+        // MERGE needs a WHEN clause.
+        "merge into t using s on t.id = s.id returning t.id;",
     ] {
         let tree = parser.parse(sql, None).expect("Unable to parse!");
         assert!(
@@ -344,6 +351,14 @@ fn timestamptz_precision() {
     valid_snapshot(
         "timestamptz_precision",
         "create table t (a timestamptz(3), b timestamptz default now()::timestamptz(3));",
+    );
+}
+
+#[test]
+fn merge_actions() {
+    valid_snapshot(
+        "merge_actions",
+        "merge into t using s on t.id = s.id when not matched by source and t.a > 1 then delete when not matched by target then insert values (s.id) when matched then do nothing;",
     );
 }
 
