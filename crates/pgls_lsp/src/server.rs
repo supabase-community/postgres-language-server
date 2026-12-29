@@ -1262,10 +1262,12 @@ mod tests {
         std::fs::write(&extended, "{ broken").expect("the extended file");
         {
             let mut load = std::pin::pin!(session.reload_workspace_settings());
-            // Up to the search for the nested configuration files of `b`.
-            let _ = futures::poll!(&mut load);
+            // Up to the search for the nested configuration files of `b`, which can be done already.
+            let is_loading = futures::poll!(&mut load).is_pending();
             assert!(session.is_configuration_change(&extended));
-            load.await;
+            if is_loading {
+                load.await;
+            }
         }
         assert!(session.is_configuration_change(&extended));
     }

@@ -2650,6 +2650,26 @@ fn check_fails_with_an_unreadable_configuration_file() {
     assert!(!output.contains("banDropTable"), "{output}");
 }
 
+/// Git reads it in any encoding.
+#[test]
+fn check_keeps_the_configuration_next_to_an_unreadable_ignore_file() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("postgres-language-server.jsonc"),
+        r#"{
+            "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
+            "linter": { "enabled": false }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(directory.path().join(".gitignore"), b"# \xe4\nb.sql\n").unwrap();
+    std::fs::write(directory.path().join("a.sql"), "drop table t;\n").unwrap();
+
+    let (success, output) = check_in(directory.path(), &["--disable-db", "a.sql"], &[]);
+    assert!(success, "{output}");
+    assert!(!output.contains("banDropTable"), "{output}");
+}
+
 #[test]
 fn check_finds_the_extended_file_of_a_configuration_two_folders_up() {
     let root = tempfile::tempdir().unwrap();
