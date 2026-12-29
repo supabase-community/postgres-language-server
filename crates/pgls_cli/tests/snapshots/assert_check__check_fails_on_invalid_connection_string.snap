@@ -11,7 +11,7 @@ database/connection ━━━━━━━━━━━━━━━━━━━━
 
   × Invalid `db.connectionString`: invalid port number. Expected a URL like `postgres://user:password@host:5432/database`.
   
-  i The checks that need the database were skipped. Fix the connection settings, or pass --disable-db or set db.disableConnection to check without a database.
+  i The checks that need the database were skipped. Fix the error above, or pass --disable-db or set db.disableConnection to check without a database.
   
 
 check ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
