@@ -208,7 +208,8 @@ impl Session {
         self.locks.holding_access_exclusive
     }
 
-    /// Returns true if the statement takes a dangerous lock on an existing object.
+    /// Returns true if the statement takes a dangerous lock on an existing object. No other session
+    /// can see what this transaction created, so its locks block no one.
     ///
     /// Covers: AlterTableStmt and IndexStmt with a lock that blocks writes (see
     /// [`Session::table_locks`]), DropStmt (table/index), TruncateStmt, VacuumStmt,

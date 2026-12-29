@@ -166,7 +166,7 @@ impl Advices for DatabaseUnavailableAdvice {
         visitor.record_log(
             LogCategory::Info,
             &markup! {
-                "The checks that need the database were skipped. Fix the connection settings, or pass "<Emphasis>"--disable-db"</Emphasis>" or set "<Emphasis>"db.disableConnection"</Emphasis>" to check without a database."
+                "The checks that need the database were skipped. Fix the error above, or pass "<Emphasis>"--disable-db"</Emphasis>" or set "<Emphasis>"db.disableConnection"</Emphasis>" to check without a database."
             },
         )
     }

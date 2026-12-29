@@ -19,18 +19,19 @@ schema = ["dep:schemars"]
 testing = []
 
 [dependencies]
-futures-util = { version = "0.3.31", optional = true }
-globset      = "0.4.16"
-indexmap     = { workspace = true }
-pgls_query   = { workspace = true }
-rustc-hash   = { workspace = true }
-schemars     = { workspace = true, optional = true }
-serde        = { workspace = true, features = ["derive"] }
-serde_json   = { workspace = true }
-sqlx         = { workspace = true, optional = true }
-strum        = { workspace = true }
-tokio        = { workspace = true, features = ["macros", "time"], optional = true }
-tracing      = { workspace = true }
+futures-util   = { version = "0.3.31", optional = true }
+globset        = "0.4.16"
+indexmap       = { workspace = true }
+pgls_query     = { workspace = true }
+pgls_tokenizer = { workspace = true }
+rustc-hash     = { workspace = true }
+schemars       = { workspace = true, optional = true }
+serde          = { workspace = true, features = ["derive"] }
+serde_json     = { workspace = true }
+sqlx           = { workspace = true, optional = true }
+strum          = { workspace = true }
+tokio          = { workspace = true, features = ["macros", "time"], optional = true }
+tracing        = { workspace = true }
 
 [dev-dependencies]
 insta                 = { workspace = true }

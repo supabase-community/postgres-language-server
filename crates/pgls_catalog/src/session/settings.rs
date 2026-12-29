@@ -16,7 +16,8 @@ pub(super) struct Settings {
     role: Option<String>,
     /// Search path at the start of the outermost explicit transaction.
     transaction_search_path: Option<Vec<String>>,
-    /// Search path to restore when the transaction ends after `SET LOCAL`.
+    /// Search path to restore when the transaction ends after `SET LOCAL`. A plain `SET` or
+    /// `RESET` after it lasts for the session, so there is nothing to restore then.
     local_search_path: Option<Vec<String>>,
     /// Role at the start of the outermost explicit transaction.
     transaction_role: Option<Option<String>>,
@@ -205,6 +206,9 @@ impl Settings {
             self.role = None;
             self.function_bodies_unchecked = false;
             self.timeouts = Timeouts::default();
+            self.local_search_path = None;
+            self.local_role = None;
+            self.local_function_bodies_unchecked = None;
             return;
         }
         let resets = matches!(
@@ -213,7 +217,9 @@ impl Settings {
         );
 
         if stmt.name.eq_ignore_ascii_case("search_path") {
-            if stmt.is_local && self.local_search_path.is_none() {
+            if !stmt.is_local {
+                self.local_search_path = None;
+            } else if self.local_search_path.is_none() {
                 self.local_search_path = Some(self.search_path.clone());
             }
             if resets {
@@ -229,7 +235,9 @@ impl Settings {
                 }
             }
         } else if stmt.name.eq_ignore_ascii_case("role") {
-            if stmt.is_local && self.local_role.is_none() {
+            if !stmt.is_local {
+                self.local_role = None;
+            } else if self.local_role.is_none() {
                 self.local_role = Some(self.role.clone());
             }
             let role = stmt
@@ -249,7 +257,9 @@ impl Settings {
                 role
             };
         } else if stmt.name.eq_ignore_ascii_case("check_function_bodies") {
-            if stmt.is_local && self.local_function_bodies_unchecked.is_none() {
+            if !stmt.is_local {
+                self.local_function_bodies_unchecked = None;
+            } else if self.local_function_bodies_unchecked.is_none() {
                 self.local_function_bodies_unchecked = Some(self.function_bodies_unchecked);
             }
             if resets {

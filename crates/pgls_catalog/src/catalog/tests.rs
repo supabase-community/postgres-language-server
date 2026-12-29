@@ -533,6 +533,321 @@ fn renames_and_schema_moves() {
     );
 }
 
+/// `CREATE TYPE name (...)` creates a base type, which fills in the shell that its functions name.
+#[test]
+fn base_types_fill_in_their_shell() {
+    let search_path = path(&["public"]);
+    let sql = "create type point3;
+        create function point3_in(cstring) returns point3 language internal as 'int4in';
+        create type point3 (input = point3_in, output = point3_out, category = 'N');
+        create type point4 (input = point4_in, output = point4_out);";
+    let catalog = catalog_after(sql, &search_path);
+    let type_of = |name| catalog.type_(None, name, &search_path).found().unwrap();
+    let point3 = type_of("point3");
+    assert_eq!(point3.kind, Some(crate::TypeKind::Base));
+    assert_eq!(
+        (point3.category, type_of("point4").category),
+        (Some('N'), Some('U'))
+    );
+    assert_eq!(type_of("_point3").element, point3.id);
+
+    let functions = catalog
+        .functions(None, "point3_in", &search_path)
+        .found()
+        .unwrap();
+    let signature = functions[0].signature.as_ref().unwrap();
+    assert_eq!(signature.return_type, point3.id);
+
+    let shell = catalog_after("create type point3;", &search_path);
+    let shell = shell.type_(None, "point3", &search_path).found().unwrap();
+    assert_eq!(shell.kind, Some(crate::TypeKind::Pseudo));
+}
+
+/// The array types of the file and of the database follow their types.
+#[cfg(feature = "db")]
+#[pgls_test_utils::db_test]
+async fn array_types_follow_their_types(test_db: sqlx::PgPool) {
+    use sqlx::Executor;
+    test_db
+        .execute(
+            "create schema app; create type status as enum ('on'); create type app.color as enum ('r');
+             create type pair as (a int); create table t (a int);",
+        )
+        .await
+        .unwrap();
+    let base = Arc::new(CatalogBase::new(Arc::new(
+        Snapshot::load(&test_db).await.unwrap(),
+    )));
+    let search_path = path(&["public"]);
+    // The statements, an array type that exists after them and one that doesn't.
+    for (sql, found, missing) in [
+        (
+            "create type mood as enum ('ok'); alter type mood rename to feeling",
+            "_feeling",
+            "_mood",
+        ),
+        ("alter type status rename to state", "_state", "_status"),
+        ("alter type app.color set schema public", "_color", ""),
+        ("alter table t rename to u", "_u", "_t"),
+        ("drop table t; create type pairs as (a int)", "_pairs", "_t"),
+        ("drop type pair", "_t", "_pair"),
+        ("create table made (a int); drop table made", "_t", "_made"),
+    ] {
+        let catalog = catalog_of(Arc::clone(&base), sql, &search_path);
+        let array = catalog.type_(None, found, &search_path).found();
+        let element = array
+            .unwrap_or_else(|| panic!("{found}: {sql}"))
+            .element
+            .clone();
+        let element_type = catalog
+            .type_(None, &found[1..], &search_path)
+            .found()
+            .unwrap();
+        assert!(element.is_some() && element == element_type.id, "{sql}");
+        if !missing.is_empty() {
+            assert!(
+                catalog.type_(None, missing, &search_path).is_missing(),
+                "{sql}"
+            );
+        }
+    }
+    // An unrelated type keeps the name.
+    let sql = "create type _state as enum ('a'); alter type status rename to state";
+    let catalog = catalog_of(Arc::clone(&base), sql, &search_path);
+    let unrelated = catalog.type_(None, "_state", &search_path).found().unwrap();
+    assert_eq!(unrelated.kind, Some(crate::TypeKind::Enum));
+    let catalog = catalog_of(base, "alter type app.color set schema public", &search_path);
+    assert!(catalog.type_(Some("app"), "_color", &[]).is_missing());
+}
+
+/// Dropping a relation drops its partitions, and with `CASCADE` its inheritance children and the
+/// views that use it.
+#[test]
+fn dropped_relations_take_their_dependents_with_them() {
+    let search_path = path(&["public"]);
+    let state = |sql: &str, name: &str| {
+        let catalog = catalog_after(sql, &search_path);
+        match catalog.relation(None, name, &search_path) {
+            Lookup::Found(_) => "found",
+            Lookup::Missing => "missing",
+            Lookup::Unknown => "unknown",
+        }
+    };
+    let partitions = "create table p (a int) partition by list (a);
+        create table p1 partition of p for values in (1) partition by list (a);
+        create table p11 partition of p1 for values in (1);";
+    for name in ["p", "p1", "p11"] {
+        assert_eq!(
+            state(&format!("{partitions} drop table p"), name),
+            "missing"
+        );
+    }
+    assert_eq!(state(&format!("{partitions} drop table p1"), "p"), "found");
+
+    let views = "create table t (a int); create table child () inherits (t);
+        create view v as select a from t; create materialized view mv as select a from v;
+        create view other as select 1 as a; create view named as with t as (select 1) select * from t;";
+    let after = |drop: &str, name: &str| state(&format!("{views} {drop}"), name);
+    assert_eq!(after("drop table t cascade", "child"), "missing");
+    assert_eq!(after("drop table t cascade", "v"), "unknown");
+    assert_eq!(after("drop table t cascade", "mv"), "unknown");
+    assert_eq!(after("drop table t cascade", "other"), "found");
+    // The view names a `WITH` query, but the walk doesn't tell.
+    assert_eq!(after("drop table t cascade", "named"), "unknown");
+    assert_eq!(
+        after("alter table t rename to u; drop table u cascade", "v"),
+        "unknown"
+    );
+    assert_eq!(
+        after("alter view v rename to w; drop table t cascade", "w"),
+        "unknown"
+    );
+    assert_eq!(after("begin; drop table t cascade; rollback", "v"), "found");
+    // Without `CASCADE`, Postgres rejects it if anything depends on it.
+    assert_eq!(after("drop table t", "v"), "found");
+    // A new table doesn't have the dependents of the old one.
+    let recreated = "drop table t; create table t (a int); drop table t cascade";
+    assert_eq!(after(recreated, "v"), "found");
+}
+
+/// Which partitions and views of the database depend on a dropped relation isn't known.
+#[cfg(feature = "db")]
+#[pgls_test_utils::db_test]
+async fn database_dependents_of_dropped_relations_are_unknown(test_db: sqlx::PgPool) {
+    use sqlx::Executor;
+    test_db
+        .execute(
+            "create table p (a int) partition by list (a);
+             create table p1 partition of p for values in (1); create index p1_a on p1 (a);
+             create table t (a int); create view v as select a from t;",
+        )
+        .await
+        .unwrap();
+    let base = Arc::new(CatalogBase::new(Arc::new(
+        Snapshot::load(&test_db).await.unwrap(),
+    )));
+    let search_path = path(&["public"]);
+    let after = |sql: &str| catalog_of(Arc::clone(&base), sql, &search_path);
+    let unknown = |catalog: &Catalog, name| {
+        let relation = catalog.relation(None, name, &search_path).found();
+        relation.unwrap().columns.is_none()
+    };
+    let catalog = after("drop table p");
+    assert!(unknown(&catalog, "p1") && !unknown(&catalog, "v"));
+    assert_eq!(catalog.index(None, "p1_a", &search_path), Lookup::Unknown);
+    // Editor features still show what the database has.
+    assert!(!unknown(&catalog.best_effort(), "p1"));
+
+    assert!(!unknown(&after("drop table t"), "v"));
+    assert!(unknown(&after("drop table t cascade"), "v"));
+    assert!(!unknown(
+        &after("begin; drop table t cascade; rollback"),
+        "v"
+    ));
+    // One that only the file has takes nothing of the database with it.
+    let catalog = after("create table made (a int); drop table made cascade");
+    assert!(!unknown(&catalog, "v") && !unknown(&catalog, "p1"));
+}
+
+/// `CASCADE` changes the typed tables of a composite type, and their partitions, with it.
+#[test]
+fn typed_tables_follow_their_type() {
+    let search_path = path(&["public"]);
+    let columns = |sql: &str, table: &str| {
+        let sql = format!("create type rt as (a int); create table x of rt; {sql}");
+        let catalog = catalog_after(&sql, &search_path);
+        column_names(&catalog, None, table, &search_path).map(|names| names.join(" "))
+    };
+    let add = "alter type rt add attribute b int cascade";
+    assert_eq!(columns(add, "x").unwrap(), "a b");
+    assert_eq!(
+        columns("alter type rt add attribute b int", "x").unwrap(),
+        "a"
+    );
+    let rename = "alter type rt rename attribute a to z cascade";
+    assert_eq!(columns(rename, "x").unwrap(), "z");
+    let drop = "alter type rt add attribute b int cascade; alter type rt drop attribute a cascade";
+    assert_eq!(columns(drop, "x").unwrap(), "b");
+    let partition = "create table p of rt partition by list (a);
+        create table p1 partition of p for values in (1);";
+    assert_eq!(columns(&format!("{partition} {add}"), "p1").unwrap(), "a b");
+    // The type and the table keep their relation when they are renamed.
+    let renamed = "alter type rt rename to rt2; alter table x rename to y;
+        alter type rt2 add attribute b int cascade";
+    assert_eq!(columns(renamed, "y").unwrap(), "a b");
+    // `NOT OF` and `OF` change it.
+    assert_eq!(
+        columns(&format!("alter table x not of; {add}"), "x").unwrap(),
+        "a"
+    );
+    let made = "create table y (a int); alter table y of rt;";
+    assert_eq!(columns(&format!("{made} {add}"), "y").unwrap(), "a b");
+    let recreated = "drop table x; create table x (a int);";
+    assert_eq!(columns(&format!("{recreated} {add}"), "x").unwrap(), "a");
+}
+
+/// `DROP COLUMN ... CASCADE` drops the generated columns that use the column, which we don't know.
+#[test]
+fn dropping_a_column_with_cascade_makes_generated_columns_unknown() {
+    let search_path = path(&["public"]);
+    let columns = |sql: &str| {
+        let table = "create table g (a int, b int, c int generated always as (b * 2) stored);";
+        let catalog = catalog_after(&format!("{table} {sql}"), &search_path);
+        column_names(&catalog, None, "g", &search_path)
+    };
+    assert_eq!(columns("alter table g drop column b cascade"), None);
+    assert_eq!(columns("alter table g drop column b").unwrap(), ["a", "c"]);
+    // Nothing depends on a generated column, and there is no column to drop.
+    assert_eq!(
+        columns("alter table g drop column c cascade").unwrap(),
+        ["a", "b"]
+    );
+    let missing = "alter table g drop column if exists nope cascade";
+    assert_eq!(columns(missing).unwrap(), ["a", "b", "c"]);
+}
+
+/// The snapshot has nothing of a database object that the file replaced, and the attributes that
+/// the file gave to one it altered.
+#[cfg(feature = "db")]
+#[pgls_test_utils::db_test]
+async fn snapshot_of_replaced_and_altered_database_objects(test_db: sqlx::PgPool) {
+    use sqlx::Executor;
+    test_db
+        .execute(
+            "create table users (id text primary key default 'x', note text);
+             comment on table users is 'old'; comment on column users.id is 'old';
+             create type address as (street text); create type status as enum ('on');
+             create sequence status_seq; create type status_seq as enum ('a');",
+        )
+        .await
+        .unwrap();
+    let base = Arc::new(CatalogBase::new(Arc::new(
+        Snapshot::load(&test_db).await.unwrap(),
+    )));
+    let search_path = path(&["public"]);
+    let after = |sql: &str| {
+        let catalog = catalog_of(Arc::clone(&base), sql, &search_path);
+        catalog.snapshot().unwrap()
+    };
+    let users = |snapshot: &Snapshot| {
+        let table = snapshot.tables.iter().find(|table| table.name == "users");
+        table.cloned().unwrap()
+    };
+
+    let snapshot = after("drop table users; create table users (id text)");
+    assert!(users(&snapshot).comment.is_none() && users(&snapshot).id < 0);
+    let columns: Vec<_> = snapshot
+        .columns
+        .iter()
+        .filter(|c| c.table_name == "users")
+        .collect();
+    assert_eq!(columns.len(), 1);
+    let id = columns[0];
+    assert!(id.is_nullable && !id.is_primary_key && !id.is_unique);
+    assert!(id.default_expr.is_none() && id.comment.is_none());
+    assert!(
+        !snapshot
+            .indexes
+            .iter()
+            .any(|index| index.table_name == "users")
+    );
+
+    let snapshot = after("drop table users; create view users as select 1 as id");
+    assert_eq!(users(&snapshot).table_kind, crate::TableKind::View);
+    // An altered table keeps its properties.
+    let snapshot = after("alter table users drop column note");
+    assert_eq!(users(&snapshot).comment.as_deref(), Some("old"));
+
+    let attributes = |snapshot: &Snapshot, name: &str| {
+        let type_ = snapshot
+            .types
+            .iter()
+            .find(|type_| type_.name == name)
+            .unwrap();
+        let attrs = type_.attributes.attrs.iter();
+        attrs
+            .map(|a| (a.name.clone(), a.type_id))
+            .collect::<Vec<_>>()
+    };
+    let snapshot = after("alter type address add attribute zip int");
+    let expected = [("street".to_owned(), 25), ("zip".to_owned(), 23)];
+    assert_eq!(attributes(&snapshot, "address"), expected);
+    let snapshot = after("drop type status; create type status as (a int)");
+    assert_eq!(attributes(&snapshot, "status"), [("a".to_owned(), 23)]);
+    let status = snapshot
+        .types
+        .iter()
+        .find(|type_| type_.name == "status")
+        .unwrap();
+    assert!(status.enums.values.is_empty());
+
+    // A sequence and a type can have the same name.
+    let snapshot = after("drop type status_seq");
+    assert!(snapshot.sequences.iter().any(|s| s.name == "status_seq"));
+    let snapshot = after("drop sequence status_seq");
+    assert!(snapshot.types.iter().any(|t| t.name == "status_seq"));
+}
+
 #[test]
 fn drops() {
     let search_path = path(&["public"]);
@@ -1188,6 +1503,39 @@ fn rollback_restores_the_catalog() {
             .found()
             .is_some()
     );
+}
+
+#[test]
+fn chained_transactions_roll_back_on_their_own() {
+    let search_path = path(&["public"]);
+    for chained in ["commit and chain", "rollback and chain"] {
+        let catalog = catalog_after(
+            &format!("begin; {chained}; drop table users; create table made (id int); rollback;"),
+            &search_path,
+        );
+        let exists = |name| catalog.relation(None, name, &search_path).found().is_some();
+        assert!(exists("users") && !exists("made"), "{chained}");
+    }
+    // The statements before `COMMIT AND CHAIN` stay.
+    let catalog = catalog_after(
+        "begin; create table made (id int); commit and chain; drop table made; rollback;",
+        &search_path,
+    );
+    assert!(
+        catalog
+            .relation(None, "made", &search_path)
+            .found()
+            .is_some()
+    );
+}
+
+/// The snapshot doesn't list the TOAST tables.
+#[test]
+fn toast_tables_are_unknown() {
+    let catalog = Catalog::from_base(base());
+    let toast = |name| catalog.relation(Some("pg_toast"), name, &[]);
+    assert_eq!(toast("pg_toast_1262"), Lookup::Unknown);
+    assert_eq!(toast("users"), Lookup::Missing);
 }
 
 #[test]

@@ -24,23 +24,31 @@ pub(super) fn apply_alter_table_stmt(c: &mut Catalog, n: &AlterTableStmt, search
     let commands: Vec<&AlterTableCmd> = n.commands().collect();
 
     if n.objtype() == ObjectType::ObjectType {
-        c.change_type(
-            QualifiedName::of_range_var(range_var),
-            search_path,
-            |c, type_info| {
-                if let Some(attributes) = type_info.attributes.as_mut() {
-                    for command in &commands {
-                        apply_column_change(
-                            c,
-                            attributes,
-                            command,
-                            search_path,
-                            IdentityChange::Apply,
-                        );
-                    }
+        let name = QualifiedName::of_range_var(range_var);
+        let type_key = c.type_key(name.schema, name.name, search_path);
+        c.change_type(name, search_path, |c, type_info| {
+            if let Some(attributes) = type_info.attributes.as_mut() {
+                for command in &commands {
+                    apply_column_change(c, attributes, command, search_path, IdentityChange::Apply);
                 }
-            },
-        );
+            }
+        });
+        // `CASCADE` changes the typed tables of the type too. Without it, Postgres rejects the
+        // change of a type that has any ([`find_typed_table_dependencies`]).
+        //
+        // [`find_typed_table_dependencies`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L7118
+        let cascaded: Vec<&AlterTableCmd> = commands
+            .into_iter()
+            .filter(|command| command.behavior() == DropBehavior::DropCascade)
+            .collect();
+        if !cascaded.is_empty()
+            && let Some(type_key) = type_key
+        {
+            for table in c.typed_tables(&type_key) {
+                apply_index_changes(c, &table, true, &cascaded);
+                apply_column_changes(c, &table, &cascaded, search_path);
+            }
+        }
         return;
     }
 
@@ -54,8 +62,38 @@ pub(super) fn apply_alter_table_stmt(c: &mut Catalog, n: &AlterTableStmt, search
     };
     apply_index_changes(c, &relation, range_var.inh, &commands);
     apply_column_changes(c, &relation, &commands, search_path);
+    apply_type_changes(c, &relation, &commands, search_path);
     if n.objtype() == ObjectType::ObjectTable || n.objtype() == ObjectType::ObjectForeignTable {
         apply_inheritance_changes(c, &relation, &commands, search_path);
+    }
+}
+
+/// `OF type` makes a table a typed table, and `NOT OF` an ordinary one ([`ATExecAddOf`],
+/// [`ATExecDropOf`]).
+///
+/// [`ATExecAddOf`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L18077
+/// [`ATExecDropOf`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L18186
+fn apply_type_changes(
+    c: &mut Catalog,
+    relation: &RelationInfo,
+    commands: &[&AlterTableCmd],
+    search_path: &[String],
+) {
+    for command in commands {
+        if !matches!(
+            command.subtype(),
+            AlterTableType::AtAddOf | AlterTableType::AtDropOf
+        ) {
+            continue;
+        }
+        let table = key(&relation.schema, &relation.name);
+        c.dependents.remove_everywhere(&table);
+        if let Some(NodeEnum::TypeName(of_type)) = command.definition()
+            && let Some(name) = QualifiedName::of_type_name(of_type)
+            && let Some(type_key) = c.type_key(name.schema, name.name, search_path)
+        {
+            c.dependents.push(type_key, table);
+        }
     }
 }
 
@@ -115,6 +153,7 @@ fn apply_column_changes(
         IdentityChange::Keep
     };
     c.change_columns(relation, |catalog, columns, is_descendant| {
+        let before = columns.clone();
         if let Some(columns) = columns.as_mut() {
             let identity = if is_descendant {
                 descendant_identity
@@ -124,6 +163,12 @@ fn apply_column_changes(
             for command in commands {
                 apply_column_change(catalog, columns, command, search_path, identity);
             }
+        }
+        if commands
+            .iter()
+            .any(|command| may_drop_generated_columns(command, before.as_deref()))
+        {
+            *columns = None;
         }
     });
 
@@ -142,6 +187,19 @@ fn apply_column_changes(
             }
         }
     }
+}
+
+/// Whether a command is a `DROP COLUMN ... CASCADE` that may drop generated columns of the table with
+/// its `columns`: those whose expression uses the column. We don't know which those are.
+fn may_drop_generated_columns(command: &AlterTableCmd, columns: Option<&[ColumnInfo]>) -> bool {
+    command.subtype() == AlterTableType::AtDropColumn
+        && command.behavior() == DropBehavior::DropCascade
+        && columns.is_some_and(|columns| {
+            columns.iter().any(|column| column.name == command.name)
+                && columns
+                    .iter()
+                    .any(|column| column.name != command.name && column.generated.is_generated())
+        })
 }
 
 /// `ATTACH PARTITION` and `INHERIT` make a table a child of another, so that it follows the

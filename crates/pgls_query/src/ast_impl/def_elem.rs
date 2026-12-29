@@ -84,7 +84,7 @@ impl DefElem {
     /// values that the grammar doesn't accept.
     ///
     /// [`defGetString`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/define.c#L35
-    fn string_value(&self) -> Option<Cow<'_, str>> {
+    pub fn string_value(&self) -> Option<Cow<'_, str>> {
         Some(match self.arg.as_deref()?.node.as_ref()? {
             NodeEnum::Integer(value) => Cow::Owned(value.ival.to_string()),
             NodeEnum::Float(value) => Cow::Borrowed(value.fval.as_str()),

@@ -52,6 +52,9 @@ pub(super) fn create_table(
     if table.merged && n.partbound.is_none() && !table.parents.is_empty() {
         c.children_with_own_columns.insert(new_key.clone());
     }
+    if let Some(of_type) = table.of_type {
+        c.dependents.push(of_type, new_key.clone());
+    }
     for parent in table.parents {
         c.children.push(parent, new_key.clone());
     }
@@ -76,6 +79,8 @@ struct NewTable {
     relation: RelationInfo,
     /// The tables that it inherits from.
     parents: Vec<Key>,
+    /// The composite type of a typed table.
+    of_type: Option<Key>,
     /// Whether a column is defined more than once, or an unknown one might be.
     merged: bool,
 }
@@ -110,13 +115,14 @@ fn new_table(
     };
 
     // Typed tables (`OF type`) take the attributes of the type.
+    let mut type_key = None;
     if let Some(of_type) = &n.of_typename {
-        let attributes = QualifiedName::of_type_name(of_type).and_then(|name| {
-            c.type_(name.schema, name.name, search_path)
-                .found()
-                .and_then(|type_info| type_info.attributes.clone())
-        });
-        add_columns(attributes);
+        let type_info = QualifiedName::of_type_name(of_type)
+            .and_then(|name| c.type_(name.schema, name.name, search_path).found());
+        type_key = type_info
+            .as_ref()
+            .map(|type_info| key(&type_info.schema, &type_info.name));
+        add_columns(type_info.and_then(|type_info| type_info.attributes.clone()));
     }
 
     // Inherited columns (`INHERITS`, `PARTITION OF`) come first. A column inherited from a
@@ -184,6 +190,7 @@ fn new_table(
             origin: Origin::File,
         },
         parents,
+        of_type: type_key,
         merged,
     }
 }

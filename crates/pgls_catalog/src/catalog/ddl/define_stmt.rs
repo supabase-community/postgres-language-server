@@ -6,7 +6,7 @@ use crate::catalog::Catalog;
 use crate::catalog::overlay::{OtherOperator, function_info};
 use crate::lookup::FunctionKind;
 use crate::typing::{TypeId, normalize_type_name};
-use crate::{OperatorInfo, OperatorKind};
+use crate::{OperatorInfo, OperatorKind, TypeKind};
 
 /// `CREATE AGGREGATE`, `CREATE OPERATOR`, `CREATE TYPE name (...)` and shell types. Models
 /// [`DefineType`] and [`DefineOperator`].
@@ -18,7 +18,7 @@ pub(super) fn apply_define_stmt(c: &mut Catalog, n: &DefineStmt, search_path: &[
         return;
     };
     match n.kind() {
-        ObjectType::ObjectType => c.define_type(name, None, search_path),
+        ObjectType::ObjectType => define_base_type(c, name, &n.definition, search_path),
         ObjectType::ObjectOperator => define_operator(c, name, &n.definition, search_path),
         ObjectType::ObjectAggregate => {
             let (schema, name) = c.creation_key(name, search_path);
@@ -33,6 +33,28 @@ pub(super) fn apply_define_stmt(c: &mut Catalog, n: &DefineStmt, search_path: &[
         }
         _ => {}
     }
+}
+
+/// Adds the base type of `CREATE TYPE name (...)`, or the shell type of `CREATE TYPE name`, which is
+/// a pseudo-type until the base type fills it in ([`TypeShellMake`]).
+///
+/// [`TypeShellMake`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_type.c#L57
+fn define_base_type(
+    c: &mut Catalog,
+    name: QualifiedName,
+    definition: &[Node],
+    search_path: &[String],
+) {
+    let (schema, name) = c.creation_key(name, search_path);
+    let (kind, category) = if definition.is_empty() {
+        (TypeKind::Pseudo, 'P')
+    } else {
+        // Without the option, `TYPCATEGORY_USER`.
+        let category = DefElem::find(definition, "category")
+            .and_then(|category| category.string_value()?.chars().next());
+        (TypeKind::Base, category.unwrap_or('U'))
+    };
+    c.define_type_with_metadata(schema, name, None, kind, category, None);
 }
 
 /// Adds the operator with its argument types, and the result type and volatility of its

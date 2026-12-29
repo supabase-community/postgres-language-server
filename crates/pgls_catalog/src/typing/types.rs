@@ -1,6 +1,7 @@
 //! Facts about a single type: its base type, category, and array element, and the
 //! conversion between type names and type identities.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::Catalog;
@@ -8,6 +9,7 @@ use crate::typing::{Decision, Type, TypeId, TypedColumn};
 use crate::{Lookup, TypeInfo, TypeKind};
 use pgls_query::QualifiedName;
 use pgls_query::protobuf;
+use pgls_tokenizer::NamePosition;
 
 /// The type with this identity. Unknown if it is missing too, as an identity always comes from
 /// the catalog.
@@ -255,6 +257,20 @@ pub fn format_type_with_search_path(
 /// but a snapshot from JSON may have a cycle of element types.
 const FORMAT_ELEMENTS_MAX: usize = 16;
 
+/// A name as Postgres writes it in messages: quoted if it is a keyword that isn't unreserved, or
+/// wouldn't read back as the same name. Port of [`quote_identifier`], but names that aren't ASCII
+/// stay unquoted, see [`NamePosition::needs_quotes`].
+///
+/// [`quote_identifier`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ruleutils.c#L13079
+fn quote_identifier(name: &str) -> Cow<'_, str> {
+    let position = if NamePosition::ColId.needs_quotes(name) {
+        NamePosition::ColId
+    } else {
+        NamePosition::TypeFunctionName
+    };
+    position.quote(name)
+}
+
 /// Port of [`format_type_extended`] without typmods: SQL-standard names for built-in types,
 /// and the schema only when the type is not visible on the search path.
 ///
@@ -266,7 +282,10 @@ fn format_named(c: &Catalog, id: &TypeId, search_path: &[String]) -> Option<Stri
         let Lookup::Found(info) = c.type_by_id(&id) else {
             return None;
         };
-        let Some(element) = info.element.clone() else {
+        // Postgres names these arrays of fixed storage by their own name.
+        let is_vector =
+            info.schema == "pg_catalog" && matches!(info.name.as_str(), "int2vector" | "oidvector");
+        let Some(element) = info.element.clone().filter(|_| !is_vector) else {
             break info;
         };
         if dimensions == FORMAT_ELEMENTS_MAX {
@@ -279,30 +298,36 @@ fn format_named(c: &Catalog, id: &TypeId, search_path: &[String]) -> Option<Stri
         dimensions += 1;
         id = element;
     };
+    // Only the types of `pg_catalog` have another name in SQL. The types that are keywords there
+    // are written without quotes.
     let standard = match info.name.as_str() {
-        "int2" => "smallint",
-        "int4" => "integer",
-        "int8" => "bigint",
-        "varchar" => "character varying",
-        "bpchar" => "character",
-        "bool" => "boolean",
-        "float4" => "real",
-        "float8" => "double precision",
-        "timetz" => "time with time zone",
-        "time" => "time without time zone",
-        "timestamptz" => "timestamp with time zone",
-        "timestamp" => "timestamp without time zone",
-        "bit" => "bit",
-        "varbit" => "bit varying",
-        "decimal" => "numeric",
-        name => name,
+        _ if info.schema != "pg_catalog" => None,
+        "int2" => Some("smallint"),
+        "int4" => Some("integer"),
+        "int8" => Some("bigint"),
+        "varchar" => Some("character varying"),
+        "bpchar" => Some("character"),
+        "bool" => Some("boolean"),
+        "float4" => Some("real"),
+        "float8" => Some("double precision"),
+        "timetz" => Some("time with time zone"),
+        "time" => Some("time without time zone"),
+        "timestamptz" => Some("timestamp with time zone"),
+        "timestamp" => Some("timestamp without time zone"),
+        "varbit" => Some("bit varying"),
+        name @ ("bit" | "interval" | "json" | "numeric") => Some(name),
+        _ => None,
     };
     let visible = info.schema == "pg_catalog"
         || matches!(c.type_(None, &info.name, search_path), Lookup::Found(visible) if visible.id.as_ref() == Some(&id));
-    let mut name = if visible {
-        standard.to_owned()
-    } else {
-        format!("{}.{}", info.schema, standard)
+    let mut name = match standard {
+        Some(standard) => standard.to_owned(),
+        None if visible => quote_identifier(&info.name).into_owned(),
+        None => format!(
+            "{}.{}",
+            quote_identifier(&info.schema),
+            quote_identifier(&info.name)
+        ),
     };
     name.push_str(&"[]".repeat(dimensions));
     Some(name)
@@ -310,17 +335,56 @@ fn format_named(c: &Catalog, id: &TypeId, search_path: &[String]) -> Option<Stri
 
 #[cfg(all(test, feature = "db"))]
 mod tests {
-    use super::format_type;
+    use super::{format_type, format_type_with_search_path};
     use crate::typing::Type;
     use crate::{Catalog, Snapshot};
     use sqlx::PgPool;
+
+    /// Only a type of `pg_catalog` has the SQL name of a built-in type.
+    #[pgls_test_utils::db_test]
+    async fn formats_user_types_like_postgres(test_db: PgPool) {
+        use sqlx::Executor;
+        test_db
+            .execute(
+                r#"create schema "App"; create type "App".time as (h int);
+                   create type public.decimal as (h int); create type public."Mood" as enum ('a');
+                   create type public.int4 as enum ('a'); create type public.plain as enum ('a');"#,
+            )
+            .await
+            .unwrap();
+        let snapshot = Snapshot::load(&test_db).await.unwrap();
+        let catalog = Catalog::from_snapshot(snapshot);
+        let path = ["public".to_owned()];
+        for (schema, name, qualified, visible) in [
+            ("App", "time", r#""App"."time""#, r#""App"."time""#),
+            ("public", "decimal", r#"public."decimal""#, r#""decimal""#),
+            ("public", "Mood", r#"public."Mood""#, r#""Mood""#),
+            ("public", "int4", "public.int4", "public.int4"),
+            ("public", "_plain", "public.plain[]", "plain[]"),
+        ] {
+            let ty = catalog.type_(Some(schema), name, &[]).found().unwrap();
+            let ty = Type::Named(ty.id.clone().unwrap());
+            assert_eq!(format_type(&catalog, &ty).as_deref(), Some(qualified));
+            let name = format_type_with_search_path(&catalog, &ty, &path);
+            assert_eq!(name.as_deref(), Some(visible));
+        }
+    }
 
     #[pgls_test_utils::db_test]
     async fn formats_postgres_builtin_types(test_db: PgPool) {
         let snapshot = Snapshot::load(&test_db).await.unwrap();
         let catalog = Catalog::from_snapshot(snapshot);
+        // Every type of `pg_catalog` has the name that the server gives it.
+        let types = &catalog.snapshot().unwrap().types;
+        let system_types = types.iter().filter(|ty| ty.schema == "pg_catalog");
+        for ty in system_types {
+            let id = crate::typing::TypeId::Snapshot(ty.id);
+            let name = format_type(&catalog, &Type::Named(id));
+            assert_eq!(name.as_deref(), Some(ty.format.as_str()), "{}", ty.name);
+        }
         for (oid, expected) in [
             (23, "integer"),
+            (18, "\"char\""),
             (20, "bigint"),
             (25, "text"),
             (1184, "timestamp with time zone"),

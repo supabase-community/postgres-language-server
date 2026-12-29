@@ -35,6 +35,29 @@ use super::{
 /// queries one, so more connections gain little.
 pub const LOAD_CONNECTIONS_MAX: u32 = 4;
 
+/// The oldest server version whose catalogs the queries of the snapshot can read, as in
+/// `server_version_num`: they need `pg_type.typsubscript`.
+const SERVER_VERSION_MIN: u32 = 140_000;
+
+/// Fails for a server that is too old, whose first query would fail with an error that doesn't
+/// name the reason. The server reports its version when it accepts the connection.
+fn check_server_version(version: Option<u32>) -> Result<(), sqlx::Error> {
+    let Some(version) = version.filter(|version| *version < SERVER_VERSION_MIN) else {
+        return Ok(());
+    };
+    // Before Postgres 10, the major version had two parts.
+    let (major, minor) = (version / 10_000, version % 10_000);
+    let version = if major < 10 {
+        format!("{major}.{}.{}", minor / 100, minor % 100)
+    } else {
+        format!("{major}.{minor}")
+    };
+    Err(sqlx::Error::InvalidArgument(format!(
+        "Postgres {version} is not supported, the oldest supported version is Postgres {}",
+        SERVER_VERSION_MIN / 10_000
+    )))
+}
+
 /// Puts the result of a query into the snapshot.
 type Store = Box<dyn FnOnce(&mut Snapshot) -> Result<(), sqlx::Error> + Send>;
 
@@ -536,6 +559,7 @@ pub(super) async fn load(
         // The connections that take the next batches.
         let ready = match step {
             Step::Connected(Ok(connection)) => {
+                check_server_version(connection.connection.server_version_num())?;
                 for _ in other_workers.by_ref() {
                     steps.push(Box::pin(connect(pool)));
                 }
@@ -729,6 +753,23 @@ mod tests {
     }
 
     /// Several rejected logins get the client banned, so one has to be enough.
+    #[test]
+    fn servers_before_postgres_14_are_not_supported() {
+        let error = |version| {
+            super::check_server_version(version)
+                .err()
+                .map(|error| error.to_string())
+        };
+        for supported in [None, Some(140_000), Some(180_006)] {
+            assert_eq!(error(supported), None);
+        }
+        assert_eq!(
+            error(Some(130_023)).as_deref(),
+            Some("Postgres 13.23 is not supported, the oldest supported version is Postgres 14")
+        );
+        assert!(error(Some(90_624)).unwrap().starts_with("Postgres 9.6.24 "));
+    }
+
     #[tokio::test]
     async fn a_rejected_login_is_the_only_one() {
         // A wrong password, a refused role and a missing database.

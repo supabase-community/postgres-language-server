@@ -39,6 +39,13 @@ impl QualifiedNames {
         self.0.contains(&NameRef(schema, name))
     }
 
+    /// Gives the name `from`, if the set has it, the name `to`. O(1), and changes the order.
+    pub(super) fn rename(&mut self, from: &(String, String), to: (String, String)) {
+        if self.0.swap_remove(from) {
+            self.0.insert(to);
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.0.clear();
     }

@@ -481,9 +481,12 @@ impl CatalogBase {
         self.inheritance_children.iter()
     }
 
+    /// Whether the snapshot may lack this relation: one of [`CatalogBase::possible_relations`], or
+    /// a TOAST table, which the snapshot leaves out. Their names all start with `pg_toast_`.
     pub(super) fn may_have_relation(&self, schema: &str, name: &str) -> bool {
         self.possible_relations
             .contains(&(schema, name) as &dyn KeyRef)
+            || schema == "pg_toast" && name.starts_with("pg_toast_")
     }
 
     pub(super) fn index(&self, schema: &str, name: &str) -> Option<&IndexInfo> {

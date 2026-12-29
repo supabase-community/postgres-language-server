@@ -1878,6 +1878,12 @@ impl Workspace for WorkspaceServer {
                     if error.is_rejected_login() {
                         rejected_logins.push(unavailable_message(db, &error));
                     }
+                    // The schema of a server that is too old doesn't load, for example.
+                    let failed = if error.is_connection_failure() {
+                        "Could not connect to"
+                    } else {
+                        "Could not load the schema of"
+                    };
                     let err = WorkspaceError::DatabaseConnectionError(error);
                     // A check that failed just now started the backoff, one during it found it.
                     let checked_at = self.now();
@@ -1901,7 +1907,7 @@ impl Workspace for WorkspaceServer {
                         format!(", the database of {}", folders.join(", "))
                     };
                     errors.push(format!(
-                        "Could not connect to {}@{}:{}/{}{used_by}: {err}",
+                        "{failed} {}@{}:{}/{}{used_by}: {err}",
                         db.username, db.host, db.port, db.database
                     ));
                 }
