@@ -194,7 +194,8 @@ impl Driver for Client {
 
     fn recheck(&self, database: DatabaseId) {
         for (_, key, _) in self.databases(|id| id == database) {
-            let mut state = self.workspace.state.lock();
+            // Drops a catalog that nobody used for too long first.
+            let mut state = self.workspace.lock_state(self.workspace.now());
             let is_new = state.catalogs_mut().recheck(&key);
             drop(state);
             if is_new {
@@ -603,6 +604,93 @@ mod tests {
             jobs.into_iter().for_each(Job::run);
             assert_eq!(world.workspace.state.lock().connection_count(), 0);
         }
+    }
+
+    /// A migration while nobody used the schema for so long that it was dropped: a client that asks
+    /// loads it again, and what was found with the old one is outdated. So it is if a request loads it.
+    #[pgls_test_utils::db_test]
+    async fn a_migration_is_noticed_after_the_catalog_was_dropped(test_db: PgPool) {
+        let schemas: [&[&str]; 2] = [&[], &["create table migrated ()"]];
+        let world = World::with_schemas(&test_db, Fault::None, &schemas).await;
+        assert!(world.request());
+        let id = DatabaseId::from(&ConnectionKey::from(&world.settings));
+        let has_table = || {
+            let catalog = world.workspace.catalog(&world.settings, world.clock.now());
+            is_migrated(&catalog.unwrap().unwrap())
+        };
+        let mut last = world.version();
+        for (loads, schema, asks) in [(2, 1, true), (3, 0, false)] {
+            world.database.migrate("db", schema);
+            world.clock.advance(Duration::from_secs(60 * 60));
+            assert_eq!(world.version(), last, "nobody asked");
+            if asks {
+                world.driver.recheck(id);
+                let jobs = world.driver.poll().jobs;
+                assert_eq!(jobs.len(), 1);
+                jobs.into_iter().for_each(Job::run);
+            } else {
+                assert!(world.request());
+            }
+            assert_eq!(world.loads(), loads);
+            assert_eq!(has_table(), schema == 1);
+            // The load may be from before the client asked, so a look may follow.
+            for job in world.driver.poll().jobs {
+                job.run();
+            }
+            let version = world.version();
+            assert_ne!(version, last);
+            last = version;
+        }
+    }
+
+    /// The catalog is dropped while a look at it runs, which finds a migration but can't install it: the
+    /// next poll loads the schema.
+    #[pgls_test_utils::db_test]
+    async fn a_look_that_outlasts_its_catalog_is_repeated(test_db: PgPool) {
+        let schemas: [&[&str]; 2] = [&[], &["create table migrated ()"]];
+        let world = World::with_schemas(&test_db, Fault::None, &schemas).await;
+        assert!(world.request());
+        let before = world.version();
+        world.database.migrate("db", 1);
+        world
+            .driver
+            .recheck(DatabaseId::from(&ConnectionKey::from(&world.settings)));
+        let look = world.driver.poll().jobs.pop().expect("a look");
+        world.clock.advance(Duration::from_secs(60 * 60));
+        look.run();
+        for job in world.driver.poll().jobs {
+            job.run();
+        }
+        assert_eq!(world.loads(), 2);
+        assert_ne!(
+            (world.workspace.schema_version(&world.settings).unwrap()).version,
+            before
+        );
+    }
+
+    /// A role that may not read what tells a change: nothing looks, but a save after the catalog was
+    /// dropped still loads it.
+    #[pgls_test_utils::db_test]
+    async fn a_save_loads_a_dropped_catalog_without_a_mark(test_db: PgPool) {
+        let schemas: [&[&str]; 2] = [&[], &["create table migrated ()"]];
+        let world = World::with_schemas(&test_db, Fault::None, &schemas).await;
+        world.database.hide_marks();
+        let id = DatabaseId::from(&ConnectionKey::from(&world.settings));
+        // An opened file asks before the catalog is there.
+        world.version();
+        world.driver.recheck(id);
+        assert!(world.request());
+        let before = world.version();
+
+        world.database.migrate("db", 1);
+        world.clock.advance(Duration::from_secs(60 * 60));
+        let wakes = world.wakes.load(Ordering::Relaxed);
+        world.driver.recheck(id);
+        assert!(world.wakes.load(Ordering::Relaxed) > wakes);
+        let jobs = world.driver.poll().jobs;
+        assert_eq!(jobs.len(), 1);
+        jobs.into_iter().for_each(Job::run);
+        assert_ne!(world.version(), before);
     }
 
     /// A migration that leaves the schema as it was causes a load, but makes nothing outdated. The next

@@ -12,7 +12,10 @@
 //! itself starts, so the operations in flight are at most two deep.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use parking_lot::Mutex;
 use pgls_catalog::{CatalogComparison, CatalogMark, Snapshot};
@@ -26,6 +29,7 @@ use crate::WorkspaceError;
 use crate::diagnostics::DatabaseConnectionError;
 use crate::features::code_actions::{ExecuteStatementError, ExecuteStatementResult};
 use crate::settings::DatabaseSettings;
+use crate::workspace::maintenance::DatabaseId;
 
 /// What a database of the simulation answers: the catalog of each schema it can have, and which
 /// executed statements change one schema into another.
@@ -98,6 +102,8 @@ pub struct SimulatedDatabase {
     loading: Mutex<Vec<String>>,
     /// See [`Self::migrate`].
     migrated: Mutex<HashSet<String>>,
+    /// See [`Self::hide_marks`].
+    hides_marks: AtomicBool,
 }
 
 impl SimulatedDatabase {
@@ -111,6 +117,7 @@ impl SimulatedDatabase {
             hook: Mutex::default(),
             loading: Mutex::default(),
             migrated: Mutex::default(),
+            hides_marks: AtomicBool::default(),
         }
     }
 
@@ -148,16 +155,17 @@ impl SimulatedDatabase {
         self.recording.catalogs.get(self.schema(database)).cloned()
     }
 
+    /// From now on, loads don't tell the state that a catalog is from, as for a role that may not read it.
+    pub fn hide_marks(&self) {
+        self.hides_marks.store(true, Ordering::Relaxed);
+    }
+
     /// Gives `database` the schema `schema` without the workspace, like a migration that runs outside of
-    /// the editor. The catalog that a workspace keeps may be older until [`Self::forget_migrations`].
+    /// the editor. The catalog that a workspace keeps may be older until
+    /// [`super::WorkspaceServer::forget_migrations`].
     pub fn migrate(&self, database: &str, schema: usize) {
         self.set_schema(database, schema);
         self.migrated.lock().insert(database.to_string());
-    }
-
-    /// The workspace has to know the schema of every database now.
-    pub fn forget_migrations(&self) {
-        self.migrated.lock().clear();
     }
 
     /// Gives `database` the schema `schema`, e.g. to make a fresh workspace see what another
@@ -269,7 +277,7 @@ impl SimulatedDatabase {
         loaded?;
         Ok(LoadedCatalog {
             snapshot: catalog.ok_or_else(Self::no_catalog)?,
-            mark: Some(mark),
+            mark: (!self.hides_marks.load(Ordering::Relaxed)).then_some(mark),
         })
     }
 
@@ -399,6 +407,28 @@ impl super::WorkspaceServer {
                 || simulated
                     .catalog(&key.database)
                     .is_some_and(|current| Arc::ptr_eq(&current, catalog))
+        });
+    }
+
+    /// The workspace has to know the schemas of the databases now. Nobody looks at those that aren't
+    /// `used`, so a catalog that it keeps of them may still be from before a migration.
+    pub fn forget_migrations(&self, used: &[DatabaseId]) {
+        let Some(simulated) = &self.database.simulated else {
+            return;
+        };
+        let mut state = self.state.lock();
+        let catalogs = state.catalogs_mut();
+        simulated.migrated.lock().retain(|database| {
+            let current = simulated.catalog(database);
+            catalogs.connections().any(|(key, catalog)| {
+                key.database == *database
+                    && !used.contains(&DatabaseId::from(key))
+                    && catalog.is_some_and(|catalog| {
+                        !current
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, catalog))
+                    })
+            })
         });
     }
 

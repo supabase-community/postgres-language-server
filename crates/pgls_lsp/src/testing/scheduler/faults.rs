@@ -965,7 +965,8 @@ impl Walk {
         }
         workspaces.live.as_ref().unwrap().0.check_quiescent_core();
         // Every open document was saved, and shows what its database has now.
-        workspaces.faults().live.forget_migrations();
+        let live = &workspaces.live.as_ref().unwrap().0;
+        live.forget_migrations(&world.interest);
         self.interleaving.store(true, Ordering::Relaxed);
     }
 

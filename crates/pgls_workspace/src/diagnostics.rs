@@ -302,6 +302,7 @@ impl DatabaseConnectionError {
 
     /// Whether the server rejected the login: 28P01 is a wrong password, 28000 e.g. a role that may
     /// not log in or an address that `pg_hba.conf` doesn't allow.
+    #[cfg(feature = "db")]
     pub(crate) fn is_rejected_login(&self) -> bool {
         self.connection_failure && matches!(self.code.as_deref(), Some("28P01" | "28000"))
     }
