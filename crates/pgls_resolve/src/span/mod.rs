@@ -279,16 +279,22 @@ impl<'a> Tokens<'a> {
     }
 
     /// The end of the select list entry starting at `start`, with its alias: before the next `,`
-    /// outside parentheses, the `)` around the list, or the keyword after the select list.
+    /// outside parentheses and brackets, the `)` around the list, or the keyword after the select
+    /// list. The `FROM` of `IS DISTINCT FROM` and the `GROUP` of `WITHIN GROUP (` belong to the entry.
     pub(crate) fn target_end(&self, start: usize) -> Option<usize> {
         let first = self.at(start)?;
         let mut depth = 0usize;
         let mut last = None;
         for (index, token) in self.tokens.iter().enumerate().skip(first) {
             match token.kind {
-                Kind::Ascii40 => depth += 1,
-                Kind::Ascii41 if depth == 0 => break,
-                Kind::Ascii41 => depth -= 1,
+                Kind::Ascii40 | Kind::Ascii91 => depth += 1,
+                Kind::Ascii41 | Kind::Ascii93 if depth == 0 => break,
+                Kind::Ascii41 | Kind::Ascii93 => depth -= 1,
+                Kind::From if depth == 0 && self.is_distinct_from(index) => {}
+                Kind::GroupP
+                    if depth == 0
+                        && self.kind(index.wrapping_sub(1)) == Some(Kind::Within)
+                        && self.kind(index + 1) == Some(Kind::Ascii40) => {}
                 Kind::Ascii44
                 | Kind::Ascii59
                 | Kind::From
@@ -314,6 +320,14 @@ impl<'a> Tokens<'a> {
             last = Some(index);
         }
         self.end(last?)
+    }
+
+    /// Whether the `FROM` at `index` ends `IS [NOT] DISTINCT FROM`. Another one may follow an alias
+    /// `distinct`.
+    fn is_distinct_from(&self, index: usize) -> bool {
+        index >= 2
+            && self.kind(index - 1) == Some(Kind::Distinct)
+            && matches!(self.kind(index - 2), Some(Kind::Is | Kind::Not))
     }
 
     /// The end of the first token of the expression starting at `start`, or of the whole name if
@@ -626,6 +640,20 @@ mod tests {
         let sql = "values (1, f(2, 3))";
         let start = sql.find("f(").unwrap();
         assert_eq!(text(sql, start, end(sql, start)), "f(2, 3)");
+        for entry in [
+            "array[1, 2] as a",
+            "a[1:2] b",
+            "a is distinct from 3 as x",
+            "a is not distinct from 3 as x",
+            "percentile_cont(0.5) within group (order by a) as x",
+            "1 as distinct",
+            "1 as within",
+        ] {
+            for rest in ["", " from t", ", 2 from t", " group by a"] {
+                let sql = format!("select {entry}{rest}");
+                assert_eq!(text(&sql, 7, end(&sql, 7)), entry, "{sql}");
+            }
+        }
     }
 
     #[test]

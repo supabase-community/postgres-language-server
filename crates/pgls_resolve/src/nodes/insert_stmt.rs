@@ -69,7 +69,7 @@ fn resolve_insert(r: &mut Resolver, n: &InsertStmt) -> Option<QueryOutput> {
             Some(rows) => {
                 for row in rows {
                     for (value, target) in row.iter().zip(&target_types) {
-                        let location = node_location(value).unwrap_or_default();
+                        let location = node_location(value).unwrap_or(-1);
                         let Some(value) = value.node.as_ref() else {
                             continue;
                         };
