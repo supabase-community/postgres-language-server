@@ -17,6 +17,26 @@ There are two main entry points, both thin frontends over the shared `pgls_works
 - `crates/pgls_lsp` — the language server. It spawns the server and listens for incoming LSP messages.
 - `crates/pgls_cli` — the command-line interface, exposing commands like `check`. The published binary is `postgres-language-server`.
 
+### How the crates depend on each other
+
+A crate depends on crates further down in this list, or on others in its own row:
+
+```
+frontends      pgls_cli (starts pgls_lsp)  pgls_lsp  pgls_wasm
+workspace      pgls_workspace
+editor         pgls_completions  pgls_hover  pgls_inlay_hints  pgls_semantic_tokens
+database lint  pgls_splinter  pgls_pglinter
+configuration  pgls_configuration  pgls_suppressions
+lint           pgls_analyser ─► pgls_walk ─► pgls_resolve ─► pgls_catalog    pgls_analyse
+formatter      pgls_pretty_print
+text and SQL   pgls_migrations  pgls_templating  pgls_treesitter  pgls_query_ext  pgls_statement_splitter
+               pgls_lexer  pgls_tokenizer  pgls_query
+base           pgls_diagnostics  pgls_console  pgls_markup  pgls_matcher  pgls_fs  pgls_env
+               pgls_line_index  pgls_text_edit  pgls_text_size
+```
+
+`pgls_configuration` depends on `pgls_analyser` for the lint rules and their options, and on `pgls_pretty_print` for the formatter's options. The frontends mostly go through `pgls_workspace`, but also use some of the crates below it directly. Macro, code generation and test crates are left out, and so are dev-dependencies.
+
 ### Code Map
 
 This section talks briefly about various important crates and data structures. All crates are prefixed with `pgls_`.
@@ -25,7 +45,7 @@ This section talks briefly about various important crates and data structures. A
 
 ##### `crates/pgls_workspace`
 
-The main API for consumers of the IDE (both the LSP and the CLI). It stores the internal state of the workspace — the database snapshots, the parsed documents and their per-feature analysis — and orchestrates the feature crates. Its `_macros` companion (`pgls_workspace_macros`) generates repetitive glue code.
+The main API for consumers of the IDE (both the LSP and the CLI). It stores the internal state of the workspace — the database snapshots, the parsed documents and their per-feature analysis — and orchestrates the feature crates. It also owns the connections to the databases: it loads their schemas, retries, and looks whether they changed. Each schema has a version, and the language server checks a file again when the version it was checked with is outdated (`workspace/maintenance.rs`). Its `_macros` companion (`pgls_workspace_macros`) generates repetitive glue code.
 
 ##### `crates/pgls_fs`
 
