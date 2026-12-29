@@ -1,0 +1,26 @@
+---
+source: crates/pgls_treesitter_grammar/tests/grammar_tests.rs
+expression: writer
+---
+select $$costs $5$$, $$a $b$$, $a$x $b$a$, $ab$x $a$$ab$, $$$$;
+-----------------------
+program [0..63] 'select $$costs $5$$, $$a $b$$, $a$x $b$a$, $ab$x $a$$ab$, $$$$;'
+  statement [0..62] 'select $$costs $5$$, $$a $b$$, $a$x $b$a$, $ab$x $a$$ab$, $$$$'
+    select [0..62] 'select $$costs $5$$, $$a $b$$, $a$x $b$a$, $ab$x $a$$ab$, $$$$'
+      keyword_select [0..6] 'select'
+      select_expression [7..62] '$$costs $5$$, $$a $b$$, $a$x $b$a$, $ab$x $a$$ab$, $$$$' (@end)
+        term [7..19] '$$costs $5$$' (@end)
+          literal [7..19] '$$costs $5$$' (@end)
+        , [19..20] ',' (@end)
+        term [21..29] '$$a $b$$' (@end)
+          literal [21..29] '$$a $b$$' (@end)
+        , [29..30] ',' (@end)
+        term [31..41] '$a$x $b$a$' (@end)
+          literal [31..41] '$a$x $b$a$' (@end)
+        , [41..42] ',' (@end)
+        term [43..56] '$ab$x $a$$ab$' (@end)
+          literal [43..56] '$ab$x $a$$ab$' (@end)
+        , [56..57] ',' (@end)
+        term [58..62] '$$$$' (@end)
+          literal [58..62] '$$$$' (@end)
+  ; [62..63] ';'

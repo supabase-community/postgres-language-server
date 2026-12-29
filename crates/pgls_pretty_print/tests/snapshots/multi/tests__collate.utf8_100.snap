@@ -1,7 +1,6 @@
 ---
 source: crates/pgls_pretty_print/tests/tests.rs
 input_file: crates/pgls_pretty_print/tests/data/multi/collate.utf8.sql
-snapshot_kind: text
 ---
 select getdatabaseencoding() <> 'UTF8' as skip_test;
 
@@ -79,8 +78,7 @@ select 'Î' ~* '[Î³-Î»]' collate "pg_c_utf8";
 
 select 'Î´' ~* '[Î-Î]' collate "pg_c_utf8";
 
-select
-  casefold('AbCd 123 #$% Ä±iIÄ° áº Ã ÇÇÇ Î£ÏÏ' collate "pg_c_utf8");
+select casefold('AbCd 123 #$% Ä±iIÄ° áº Ã ÇÇÇ Î£ÏÏ' collate "pg_c_utf8");
 
 create collation regress_pg_unicode_fast (provider = builtin, locale = 'unicode');
 
@@ -152,7 +150,4 @@ select 'Î' ~* '[Î³-Î»]' collate "pg_unicode_fast";
 
 select 'Î´' ~* '[Î-Î]' collate "pg_unicode_fast";
 
-select
-  casefold(
-    'AbCd 123 #$% Ä±iIÄ° áº Ã ÇÇÇ Î£ÏÏ' collate "pg_unicode_fast"
-  );
+select casefold('AbCd 123 #$% Ä±iIÄ° áº Ã ÇÇÇ Î£ÏÏ' collate "pg_unicode_fast");

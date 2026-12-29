@@ -58,13 +58,13 @@ use pgls_diagnostics::Severity;
     ///
     /// ### Invalid
     ///
-    /// ```sql,expect_diagnostic
+    /// ```sql,expect_diagnostic,ignore
     /// select 1;
     /// ```
     ///
     /// ### Valid
     ///
-    /// ``sql`
+    /// ```sql
     /// select 2;
     /// ```
     ///
@@ -123,7 +123,7 @@ pub fn generate_new_analyser_rule(
     let categories_path = "crates/pgls_diagnostics_categories/src/categories.rs";
     let mut categories = std::fs::read_to_string(categories_path)?;
 
-    if !categories.contains(&rule_name_camel) {
+    if !categories.contains(&format!("\"lint/{rule_name_camel}\"")) {
         let kebab_case_rule = rule_name_camel.to_case(Case::Kebab);
         // We sort rules to reduce conflicts between contributions made in parallel.
         let rule_line = match category {

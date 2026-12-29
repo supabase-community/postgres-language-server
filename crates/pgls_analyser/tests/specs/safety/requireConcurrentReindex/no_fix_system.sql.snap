@@ -15,4 +15,4 @@ lint/requireConcurrentReindex ━━━━━━━━━━━━━━━━�
 
   × REINDEX without CONCURRENTLY blocks all table access.
   
-  i Use REINDEX CONCURRENTLY to rebuild the index without blocking reads and writes.
+  i Postgres can't reindex system catalogs concurrently. Reindex them when the database is little used, with a lock_timeout.

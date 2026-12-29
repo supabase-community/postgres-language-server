@@ -1,0 +1,22 @@
+---
+source: crates/pgls_treesitter_grammar/tests/grammar_tests.rs
+expression: writer
+---
+alter index if exists s.i rename to j;
+-----------------------
+program [0..38] 'alter index if exists s.i rename to j;'
+  statement [0..37] 'alter index if exists s.i rename to j'
+    alter_index [0..37] 'alter index if exists s.i rename to j'
+      keyword_alter [0..5] 'alter'
+      keyword_index [6..11] 'index'
+      keyword_if [12..14] 'if'
+      keyword_exists [15..21] 'exists'
+      object_reference [22..25] 's.i' (@end)
+        any_identifier [22..23] 's' (@object_reference_1of2)
+        . [23..24] '.'
+        any_identifier [24..25] 'i' (@object_reference_2of2)
+      rename_object [26..37] 'rename to j'
+        keyword_rename [26..32] 'rename'
+        keyword_to [33..35] 'to'
+        any_identifier [36..37] 'j'
+  ; [37..38] ';'

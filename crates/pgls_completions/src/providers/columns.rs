@@ -1362,6 +1362,28 @@ mod tests {
     }
 
     #[pgls_test_utils::db_test]
+    async fn completes_the_columns_of_a_privilege(pool: PgPool) {
+        pool.execute(
+            "create table public.users (id int, name text); create table public.posts (title text);",
+        )
+        .await
+        .unwrap();
+        let cursor = QueryWithCursorPosition::cursor_marker();
+        let users = &["id", "name"][..];
+
+        for (sql, expected) in [
+            ("grant select ({}) on users to bob", users),
+            ("grant select (id), update ({}) on users to bob", users),
+            ("revoke select ({}) on public.users from bob", users),
+            // Not without parentheses.
+            ("grant select {} on users to bob", &[]),
+        ] {
+            let query = sql.replace("{}", &cursor.to_string());
+            assert_eq!(columns_at(&query, &pool).await, expected, "{sql}");
+        }
+    }
+
+    #[pgls_test_utils::db_test]
     async fn completes_the_columns_of_merge_aliases(pool: PgPool) {
         pool.execute(
             r#"
@@ -1401,6 +1423,40 @@ mod tests {
                 .replace("{merge}", merge)
                 .replace("{}", &cursor.to_string());
             assert_eq!(columns_at(&query, &pool).await, columns, "{sql}");
+        }
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn completes_no_target_columns_in_insert_values(pool: PgPool) {
+        pool.execute("create table public.users (id int, usr_label text);")
+            .await
+            .unwrap();
+        let cursor = QueryWithCursorPosition::cursor_marker();
+
+        for (sql, offered) in [
+            ("insert into users (id, usr_label) values ({})", false),
+            (
+                "insert into users as u (id, usr_label) values (1, {})",
+                false,
+            ),
+            ("insert into public.users values (1, 'a'), (2, us{})", false),
+            ("insert into users values (users.{})", false),
+            // A subquery sees the tables of its FROM.
+            (
+                "insert into users (id) values ((select {} from users))",
+                true,
+            ),
+            ("insert into users (id, {}) values (1, 'a')", true),
+            ("insert into users (id) values (1) returning {}", true),
+            ("insert into users (id) select {} from users", true),
+        ] {
+            let query = sql.replace("{}", &cursor.to_string());
+            let columns = columns_at(&query, &pool).await;
+            assert_eq!(
+                columns.contains(&"usr_label".to_string()),
+                offered,
+                "{sql}: {columns:?}"
+            );
         }
     }
 

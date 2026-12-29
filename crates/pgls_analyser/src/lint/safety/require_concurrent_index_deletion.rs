@@ -1,4 +1,4 @@
-use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, RuleFix, fix};
+use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, fix};
 use pgls_analyse::{FixKind, RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
@@ -52,6 +52,7 @@ impl LinterRule for RequireConcurrentIndexDeletion {
             && !stmt.concurrent
             && stmt.remove_type() == pgls_query::protobuf::ObjectType::ObjectIndex
         {
+            let obstacle = concurrent_drop_obstacle(ctx, stmt);
             diagnostics.push(LinterDiagnostic::new(
                     rule_category!(),
                     None,
@@ -61,33 +62,48 @@ impl LinterRule for RequireConcurrentIndexDeletion {
                 ).detail(None, if ctx.in_do_block() {
                     "DROP INDEX CONCURRENTLY can't run in a DO block. Drop the index outside of it to drop it concurrently."
                 } else {
-                    "Use DROP INDEX CONCURRENTLY to avoid blocking concurrent operations on the table."
+                    obstacle.unwrap_or("Use DROP INDEX CONCURRENTLY to avoid blocking concurrent operations on the table.")
                 })
-                .maybe_fix(add_concurrently(ctx, stmt)));
+                .maybe_fix(
+                    obstacle
+                        .is_none()
+                        .then(|| fix::add_concurrently(ctx, &[Token::Index]))
+                        .flatten(),
+                ));
         }
 
         diagnostics
     }
 }
 
-/// `DROP INDEX CONCURRENTLY` drops a single index, without `CASCADE`, outside of a transaction
-/// block. It can't drop the index of a partitioned table.
-fn add_concurrently(
+/// Why `DROP INDEX CONCURRENTLY` can't run the statement, and what to do instead: it drops a single
+/// index, without `CASCADE`, and not the index of a partitioned table ([`RemoveRelations`]).
+///
+/// [`RemoveRelations`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L1547
+fn concurrent_drop_obstacle(
     ctx: &LinterRuleContext<RequireConcurrentIndexDeletion>,
     stmt: &pgls_query::protobuf::DropStmt,
-) -> Option<RuleFix> {
-    let [object] = stmt.objects.as_slice() else {
-        return None;
-    };
-    let Some(pgls_query::NodeEnum::List(names)) = &object.node else {
-        return None;
-    };
-    if stmt.behavior() == DropBehavior::DropCascade
-        || ctx
-            .catalog()
-            .is_partitioned_index(&names.items, ctx.session().search_path())
-    {
-        return None;
+) -> Option<&'static str> {
+    if stmt.behavior() == DropBehavior::DropCascade {
+        return Some(
+            "DROP INDEX CONCURRENTLY doesn't support CASCADE. Drop what depends on the index first, then the index with DROP INDEX CONCURRENTLY.",
+        );
     }
-    fix::add_concurrently(ctx, &[Token::Index])
+    let [object] = stmt.objects.as_slice() else {
+        return Some(
+            "DROP INDEX CONCURRENTLY drops a single index. Drop each one with a DROP INDEX CONCURRENTLY of its own.",
+        );
+    };
+    match &object.node {
+        Some(pgls_query::NodeEnum::List(names))
+            if ctx
+                .catalog()
+                .is_partitioned_index(&names.items, ctx.session().search_path()) =>
+        {
+            Some(
+                "Postgres can't drop the index of a partitioned table concurrently. Drop it when the table is little used, with a lock_timeout.",
+            )
+        }
+        _ => None,
+    }
 }

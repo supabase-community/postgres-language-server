@@ -22,6 +22,14 @@ pub(super) fn apply_create_table_as_stmt(
     } else {
         RelationKind::Table
     };
+    if kind == RelationKind::MaterializedView
+        && let Some(view) = into
+            .rel
+            .as_ref()
+            .and_then(|view| c.relation_creation_key(view, search_path))
+    {
+        c.add_view_dependencies(&view, n.query.as_deref(), search_path);
+    }
     let columns = c.query_columns(output);
     apply_into_clause(c, into, kind, columns, n.if_not_exists, search_path);
 }

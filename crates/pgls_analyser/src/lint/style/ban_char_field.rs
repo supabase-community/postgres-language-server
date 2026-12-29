@@ -12,6 +12,8 @@ declare_lint_rule! {
     /// when comparing strings or concatenating values. They also waste storage space when values
     /// are shorter than the declared length.
     ///
+    /// `bpchar` without a length has no fixed length and isn't padded, so it is not reported.
+    ///
     /// Use VARCHAR or TEXT instead for variable-length character data.
     ///
     /// ## Examples
@@ -63,6 +65,10 @@ fn check_column_for_char_type(
     // `char(n)` and `character(n)` are `bpchar`. The quoted `"char"` is a single-byte internal
     // type.
     if QualifiedName::of_type_name(type_name).and_then(QualifiedName::builtin)? != "bpchar" {
+        return None;
+    }
+    // `char` without a length is `char(1)`, which the parser writes out.
+    if type_name.typmods.is_empty() {
         return None;
     }
     Some(

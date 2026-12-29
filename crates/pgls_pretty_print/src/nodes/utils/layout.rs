@@ -1,6 +1,7 @@
 //! Breaks and indentation shared by several nodes: call arguments, clause conditions and the
 //! break between statement clauses.
 
+use pgls_query::protobuf::XmlExprOp;
 use pgls_query::{Node, NodeEnum};
 
 use crate::emitter::{EventEmitter, LineType};
@@ -64,6 +65,29 @@ pub(crate) fn emit_condition_on_keyword_line(e: &mut EventEmitter, condition: &N
 /// Emits an expression where the grammar takes a `b_expr`, in parentheses unless it is one.
 pub(crate) fn emit_b_expr(e: &mut EventEmitter, node: &Node) {
     if needs_parentheses(node, Position::BExpr) {
+        e.token(TokenKind::L_PAREN);
+        emit_node(e, node);
+        e.token(TokenKind::R_PAREN);
+    } else {
+        emit_node(e, node);
+    }
+}
+
+/// Emits an expression where the grammar takes a `c_expr`, in parentheses unless it is one: the row
+/// expression and the document of `XMLTABLE`, or the count of `FETCH FIRST ... ROWS` and
+/// `OFFSET ... ROWS`, which also takes a signed number.
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L13413
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L14135
+pub(crate) fn emit_c_expr(e: &mut EventEmitter, node: &Node) {
+    // `a::int` can be the operand of another `::`, but is no `c_expr`.
+    let is_operator_cast = matches!(node.node.as_ref(), Some(NodeEnum::TypeCast(_)))
+        && e.config().cast_style == crate::CastStyle::Operator;
+    // `xmlparse(document a)` and the like are, unlike `a is document`.
+    let is_xml_function = matches!(
+        node.node.as_ref(),
+        Some(NodeEnum::XmlExpr(xml)) if xml.op() != XmlExprOp::IsDocument
+    );
+    if is_operator_cast || (!is_xml_function && needs_parentheses(node, Position::Postfix)) {
         e.token(TokenKind::L_PAREN);
         emit_node(e, node);
         e.token(TokenKind::R_PAREN);

@@ -205,7 +205,7 @@ pub(crate) fn apply_document_changes(
     // Some clients (e.g. Code) sort the ranges in reverse. As an optimization, we
     // remember the last valid line in the index and only rebuild it if needed.
     let mut index_valid = u32::MAX;
-    for change in content_changes {
+    for change in content_changes.into_iter().skip(start) {
         // The None case can't happen as we have handled it above already
         if let Some(range) = change.range {
             if index_valid <= range.end.line {
@@ -247,6 +247,28 @@ mod tests {
         let expected = "(\"Jan 1, 2018\u{2009}–\u{2009}Jan 1, 2019\");(\"Jan 1, 2018\u{2009}–\u{2009}Jan 1, 2019\");\nisSpreadAssignment;\n";
 
         assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn document_changes_before_a_full_change_are_skipped() {
+        let insert = |text: &str| TextDocumentContentChangeEvent {
+            range: Some(Range::new(Position::new(0, 0), Position::new(0, 0))),
+            range_length: None,
+            text: text.to_string(),
+        };
+        let full = TextDocumentContentChangeEvent {
+            range: None,
+            range_length: None,
+            text: "elect 1;".to_string(),
+        };
+        assert_eq!(
+            apply_document_changes(
+                PositionEncoding::Utf8,
+                "old".to_string(),
+                vec![insert("x"), full, insert("s")]
+            ),
+            "select 1;"
+        );
     }
 
     #[test]

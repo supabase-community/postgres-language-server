@@ -32,7 +32,7 @@ select
         n.nspname,
         c.relname,
         a.attname
-    ) AS cache_key
+    ) AS "cache_key!"
 from
     pg_catalog.pg_attribute a
     join pg_catalog.pg_class c

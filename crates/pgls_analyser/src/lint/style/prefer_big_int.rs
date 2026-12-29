@@ -56,7 +56,7 @@ declare_lint_rule! {
 #[derive(
     Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
 )]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct PreferBigIntOptions {
     pub check_int: bool,
     pub check_smallint: bool,
@@ -125,5 +125,17 @@ fn check_column_def(
             )
             .note("Consider using BIGINT for integer columns to avoid future migration issues."),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PreferBigIntOptions;
+
+    #[test]
+    fn unknown_options_are_rejected() {
+        let options = |json| serde_json::from_str::<PreferBigIntOptions>(json);
+        assert!(!options(r#"{ "checkInt": false }"#).unwrap().check_int);
+        assert!(options(r#"{ "checkInts": false }"#).is_err());
     }
 }

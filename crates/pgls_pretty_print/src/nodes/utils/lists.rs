@@ -12,8 +12,6 @@ pub(crate) enum ListSeparatorSpacing {
     /// Breaks when the enclosing group breaks, and is a space otherwise.
     #[default]
     SoftOrSpace,
-    /// Always a space, never a break.
-    Space,
     /// Always breaks.
     Hard,
     /// Breaks only before an item that doesn't fit on the line, so each line takes as many items
@@ -60,7 +58,6 @@ pub(crate) fn emit_list_comma_before(
         // a single line one still reads "a, b".
         match spacing {
             ListSeparatorSpacing::SoftOrSpace => e.line(LineType::Soft),
-            ListSeparatorSpacing::Space => {}
             ListSeparatorSpacing::Hard => e.line(LineType::Hard),
             ListSeparatorSpacing::Fill => e.line(LineType::FillNoSpace),
         }
@@ -70,7 +67,6 @@ pub(crate) fn emit_list_comma_before(
         e.token(TokenKind::COMMA);
         match spacing {
             ListSeparatorSpacing::SoftOrSpace => e.line(LineType::SoftOrSpace),
-            ListSeparatorSpacing::Space => e.space(),
             ListSeparatorSpacing::Hard => e.line(LineType::Hard),
             ListSeparatorSpacing::Fill => e.line(LineType::Fill),
         }

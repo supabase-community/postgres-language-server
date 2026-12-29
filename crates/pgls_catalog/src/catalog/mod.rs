@@ -87,6 +87,9 @@ pub struct Catalog {
     renamed_schemas: JournaledMap<String, String>,
     relations: JournaledMap<Key, Entry<RelationInfo>>,
     types: FileTypes,
+    /// The names of the tables and types that the file dropped, renamed or moved, also if it
+    /// created another object with the name since: the database's object of the name is gone.
+    dropped_types: JournaledSet<Key>,
     /// All overloads with a given name.
     functions: JournaledMap<Key, Entry<Vec<Arc<FunctionInfo>>>>,
     /// The operators with a schema and name that the file changed: those of the database it kept,
@@ -97,6 +100,9 @@ pub struct Catalog {
     /// Inheritance children of [`Catalog::children`] whose inherited columns may also be their own,
     /// or inherited from another parent. They keep a column their parent drops.
     children_with_own_columns: JournaledSet<Key>,
+    /// The views that the file created, by the relations their queries name, and the typed tables
+    /// (`CREATE TABLE ... OF type`), by their composite type. The database's aren't known.
+    dependents: JournaledChildren,
     indexes: JournaledMap<Key, Entry<IndexInfo>>,
     /// Set once the file may have created an index whose name we don't know: one with a
     /// generated name, or one that comes with a constraint or a partition. From then on, no
@@ -105,6 +111,12 @@ pub struct Catalog {
     /// Set once the file changed the columns of a database table. Its partitions and
     /// inheritance children in the database changed too, but we don't know which they are.
     database_columns_changed: bool,
+    /// Set once the file dropped a database table with its partitions or inheritance children.
+    /// We don't know which those of the database are, so the columns of all are unknown.
+    database_children_dropped: bool,
+    /// Set once the file dropped a database relation with `CASCADE`. We don't know which views of
+    /// the database use it, so the columns of all are unknown.
+    database_views_dropped: bool,
     /// Set once the file ran a statement with effects the catalog can't model (`DO`, `CALL`,
     /// `CREATE EXTENSION` of a new extension, ...). From then on, nothing is known to be missing.
     tainted: bool,
@@ -124,7 +136,7 @@ pub struct Catalog {
 }
 
 /// How many maps [`Catalog::journals`] returns.
-const JOURNALS: usize = 11;
+const JOURNALS: usize = 13;
 
 /// `BEGIN` (`name: None`) or `SAVEPOINT`: the length of each map's undo log and the flags at
 /// that point.
@@ -140,6 +152,8 @@ struct Savepoint {
 struct Flags {
     indexes_incomplete: bool,
     database_columns_changed: bool,
+    database_children_dropped: bool,
+    database_views_dropped: bool,
     tainted: bool,
     skipped_existing: bool,
     casts_incomplete: bool,
@@ -171,13 +185,17 @@ impl Catalog {
             renamed_schemas: JournaledMap::default(),
             relations: JournaledMap::default(),
             types: FileTypes::default(),
+            dropped_types: JournaledSet::default(),
             functions: JournaledMap::default(),
             operators: JournaledMap::default(),
             children: JournaledChildren::default(),
             children_with_own_columns: JournaledSet::default(),
+            dependents: JournaledChildren::default(),
             indexes: JournaledMap::default(),
             indexes_incomplete: false,
             database_columns_changed: false,
+            database_children_dropped: false,
+            database_views_dropped: false,
             tainted: false,
             skipped_existing: false,
             best_effort: false,
@@ -198,10 +216,12 @@ impl Catalog {
             &mut self.relations,
             types,
             type_keys,
+            &mut self.dropped_types,
             &mut self.functions,
             &mut self.operators,
             &mut self.children,
             &mut self.children_with_own_columns,
+            &mut self.dependents,
             &mut self.indexes,
         ]
     }
@@ -210,6 +230,8 @@ impl Catalog {
         Flags {
             indexes_incomplete: self.indexes_incomplete,
             database_columns_changed: self.database_columns_changed,
+            database_children_dropped: self.database_children_dropped,
+            database_views_dropped: self.database_views_dropped,
             tainted: self.tainted,
             skipped_existing: self.skipped_existing,
             casts_incomplete: self.casts_incomplete,
@@ -221,6 +243,8 @@ impl Catalog {
         let Flags {
             indexes_incomplete,
             database_columns_changed,
+            database_children_dropped,
+            database_views_dropped,
             tainted,
             skipped_existing,
             casts_incomplete,
@@ -228,6 +252,8 @@ impl Catalog {
         } = flags;
         self.indexes_incomplete = indexes_incomplete;
         self.database_columns_changed = database_columns_changed;
+        self.database_children_dropped = database_children_dropped;
+        self.database_views_dropped = database_views_dropped;
         self.tainted = tainted;
         self.skipped_existing = skipped_existing;
         self.casts_incomplete = casts_incomplete;
@@ -331,9 +357,20 @@ impl Catalog {
         match self.base_for(schema) {
             Some((base, database_schema)) => {
                 if let Some(relation) = base.relation(database_schema, name) {
+                    let is_view = matches!(
+                        relation.kind,
+                        RelationKind::View | RelationKind::MaterializedView
+                    );
                     let mut relation = relation.clone();
-                    if self.database_columns_changed
-                        && base.is_inheritance_child(database_schema, name)
+                    // It may be gone, and another one may have its name. It still is found, as a
+                    // lookup in the search path would go on to the next schema otherwise.
+                    let may_be_dropped = !self.best_effort
+                        && (self.database_views_dropped && is_view
+                            || self.database_children_dropped
+                                && base.is_inheritance_child(database_schema, name));
+                    if may_be_dropped
+                        || self.database_columns_changed
+                            && base.is_inheritance_child(database_schema, name)
                     {
                         relation.columns = None;
                     }
@@ -544,19 +581,75 @@ impl Catalog {
         search_path: &[String],
     ) -> (String, String) {
         let name = QualifiedName::of_range_var(range_var);
-        let in_schema = |schema: &str| {
-            self.class_in(schema, name.name)
-                .map(|_| key(schema, name.name))
-        };
-        let found = match name.schema {
-            Some(schema) => in_schema(schema),
-            None => self.search(relation_search_path(search_path), in_schema),
-        };
-        match found.found() {
+        match self.existing_relation_name(name, search_path) {
             Some(key) => key,
             None if range_var.relpersistence == "t" => key("pg_temp", &range_var.relname),
             None => self.creation_key(name, search_path),
         }
+    }
+
+    /// The schema and name of the relation or index that `name` resolves to, if the catalog knows
+    /// one.
+    fn existing_relation_name(&self, name: QualifiedName, search_path: &[String]) -> Option<Key> {
+        let in_schema = |schema: &str| {
+            self.class_in(schema, name.name)
+                .map(|_| key(schema, name.name))
+        };
+        match name.schema {
+            Some(schema) => in_schema(schema),
+            None => self.search(relation_search_path(search_path), in_schema),
+        }
+        .found()
+    }
+
+    /// The table whose `ACCESS EXCLUSIVE` lock a statement needs that changes the relation `name`:
+    /// the table of an index, or else the relation itself. `None` if the catalog doesn't know it.
+    pub(crate) fn locked_relation(
+        &self,
+        name: QualifiedName,
+        search_path: &[String],
+    ) -> Option<Key> {
+        let relation = self.existing_relation_name(name, search_path)?;
+        match self.index_in(&relation.0, &relation.1) {
+            Lookup::Found(index) => Some((index.schema, index.table)),
+            _ => Some(relation),
+        }
+    }
+
+    /// A relation with its partitions and inheritance children, as far as the file created or
+    /// attached them, which statements on the relation lock too.
+    pub(crate) fn relation_tree(&self, relation: Key) -> Vec<Key> {
+        self.with_descendants(relation)
+    }
+
+    /// The tables that the relation inherits from or is a partition of, as far as the file created
+    /// or attached it. O(inheritance edges of the file).
+    pub(crate) fn parents<'a>(&'a self, relation: &'a Key) -> impl Iterator<Item = &'a Key> {
+        self.children
+            .iter()
+            .filter(move |(_, children)| children.contains(relation))
+            .map(|(parent, _)| parent)
+    }
+
+    /// Where `RENAME` or `SET SCHEMA` moved a relation or index from: the first schema of the search
+    /// path, or that of its name, for which `is_moved` holds and that no longer has it.
+    pub(crate) fn moved_relation_name(
+        &self,
+        range_var: &pgls_query::protobuf::RangeVar,
+        search_path: &[String],
+        is_moved: impl Fn(&str, &str) -> bool,
+    ) -> Option<Key> {
+        let name = QualifiedName::of_range_var(range_var);
+        let schemas: Vec<String> = match name.schema {
+            Some(schema) => vec![schema.to_owned()],
+            None => relation_search_path(search_path).collect(),
+        };
+        schemas
+            .into_iter()
+            .find(|schema| {
+                is_moved(schema, name.name) && self.class_in(schema, name.name).found().is_none()
+            })
+            .map(|schema| (schema, name.name.to_owned()))
     }
 
     /// Whether the last statement applied was a no-op because of `IF NOT EXISTS`, like `CREATE
@@ -640,18 +733,6 @@ impl Catalog {
         index
             .found()
             .is_some_and(|index| self.index_is_partitioned(&index) == Lookup::Found(true))
-    }
-
-    /// Finds the schema of a relation, if the relation is known to exist.
-    fn relation_key(
-        &self,
-        schema: Option<&str>,
-        name: &str,
-        search_path: &[String],
-    ) -> Option<Key> {
-        self.relation(schema, name, search_path)
-            .found()
-            .map(|relation| (relation.schema, relation.name))
     }
 
     fn type_key(&self, schema: Option<&str>, name: &str, search_path: &[String]) -> Option<Key> {

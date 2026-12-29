@@ -117,6 +117,7 @@ impl<T, L> SourceCode<T, L> {
 }
 
 #[derive(Debug)]
+#[repr(transparent)]
 pub struct LineIndex([TextSize]);
 
 impl LineIndex {

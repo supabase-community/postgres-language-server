@@ -70,7 +70,7 @@ pub fn normalize_path(path: &Path) -> PathBuf {
                 components.clear();
             }
             std::path::Component::ParentDir => {
-                if !components.is_empty() {
+                if components.last().is_some_and(|last| *last != "..") {
                     components.pop();
                 } else if !is_absolute && prefix_component.is_none() {
                     // Only keep parent dir if we're not absolute and have no prefix
@@ -118,4 +118,29 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::normalize_path;
+
+    #[test]
+    fn normalizes_parent_segments() {
+        for (path, expected) in [
+            ("../../shared/cfg.jsonc", "../../shared/cfg.jsonc"),
+            ("../a/../../b", "../../b"),
+            ("a/b/../c", "a/c"),
+            ("a/../..", ".."),
+            ("a/..", "."),
+            ("/../a", "/a"),
+        ] {
+            assert_eq!(
+                normalize_path(Path::new(path)),
+                Path::new(expected),
+                "{path}"
+            );
+        }
+    }
 }

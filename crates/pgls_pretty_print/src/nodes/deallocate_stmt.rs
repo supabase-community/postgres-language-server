@@ -8,7 +8,7 @@ pub(super) fn emit_deallocate_stmt(e: &mut EventEmitter, n: &DeallocateStmt) {
     e.token(TokenKind::DEALLOCATE_KW);
     e.space();
 
-    if n.name.is_empty() || n.name == "ALL" {
+    if n.isall {
         e.token(TokenKind::ALL_KW);
     } else {
         emit_identifier_maybe_quoted(e, &n.name);

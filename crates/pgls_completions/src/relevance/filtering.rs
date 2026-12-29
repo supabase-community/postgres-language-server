@@ -47,7 +47,7 @@ impl CompletionFilter<'_> {
             self.check_mentioned_schema_or_alias(ctx)?;
             self.check_column_in_scope(ctx)?;
             self.check_sort_clause(ctx)?;
-            self.check_merge_visibility(ctx)?;
+            self.check_relation_visibility(ctx)?;
 
             Some(())
         }
@@ -549,6 +549,8 @@ impl CompletionFilter<'_> {
                     | WrappingClause::Update
                     | WrappingClause::Delete
                     | WrappingClause::Returning
+                    | WrappingClause::GrantStatement
+                    | WrappingClause::RevokeStatement
             )
         );
         if !scoped_clause
@@ -603,14 +605,15 @@ impl CompletionFilter<'_> {
         is_allowed.then_some(())
     }
 
-    /// A `WHEN` clause of MERGE sees only the target, only the source, or both.
-    fn check_merge_visibility(&self, ctx: &TreesitterContext) -> Option<()> {
+    /// A `WHEN` clause of MERGE sees only the target, only the source, or both, and the `VALUES` of
+    /// INSERT don't see its target.
+    fn check_relation_visibility(&self, ctx: &TreesitterContext) -> Option<()> {
         let hidden = match self.data {
             CompletionRelevanceData::Column(column) => {
-                ctx.is_hidden_merge_relation(&column.schema_name, &column.table_name)
+                ctx.is_hidden_relation(&column.schema_name, &column.table_name)
             }
             CompletionRelevanceData::Table(table) => {
-                ctx.is_hidden_merge_relation(&table.schema, &table.name)
+                ctx.is_hidden_relation(&table.schema, &table.name)
             }
             _ => false,
         };
@@ -723,14 +726,16 @@ impl CompletionFilter<'_> {
         }
 
         // After `WHEN [NOT] MATCHED [BY SOURCE | TARGET]` of MERGE, only `AND` and `THEN`
-        // continue the clause.
+        // continue the clause, and after `READ` of a transaction mode, only `ONLY` and `WRITE`.
         if goto_previous_leaf(ctx.node_under_cursor).is_some_and(|leaf| {
+            let clause = leaf.parent().map(|clause| clause.kind());
             matches!(
-                leaf.kind(),
-                "keyword_matched" | "keyword_source" | "keyword_target"
-            ) && leaf
-                .parent()
-                .is_some_and(|clause| clause.kind() == "when_clause")
+                (leaf.kind(), clause),
+                (
+                    "keyword_matched" | "keyword_source" | "keyword_target",
+                    Some("when_clause")
+                ) | ("keyword_read", Some("transaction_mode"))
+            )
         }) {
             return Some(());
         }

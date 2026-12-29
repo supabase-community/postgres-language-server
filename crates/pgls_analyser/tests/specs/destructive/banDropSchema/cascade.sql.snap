@@ -1,0 +1,17 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/banDropSchema
+drop schema my_schema cascade;
+
+```
+
+# Diagnostics
+lint/banDropSchema ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Dropping a schema with CASCADE removes all objects within it and may break existing clients.
+  
+  i Remove objects individually instead, or ensure all dependent applications have been updated.

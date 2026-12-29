@@ -51,9 +51,9 @@ fn append_diagnostics(
 
         status.set_description(match &start {
             Some(start) => format!(
-                "line {row:?}, col {col:?}, {body}",
-                row = start.line_number.to_zero_indexed(),
-                col = start.column_number.to_zero_indexed(),
+                "line {row}, col {col}, {body}",
+                row = start.line_number,
+                col = start.column_number,
                 body = message
             ),
             None => message,

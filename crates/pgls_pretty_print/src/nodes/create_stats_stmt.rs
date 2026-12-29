@@ -7,7 +7,7 @@ pub(super) fn emit_create_stats_stmt(e: &mut EventEmitter, n: &CreateStatsStmt) 
 
     e.token(TokenKind::CREATE_KW);
     e.space();
-    e.token(TokenKind::IDENT("statistics".to_string()));
+    emit_keyword(e, "statistics");
 
     if n.if_not_exists {
         e.space();

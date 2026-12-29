@@ -8,17 +8,22 @@
     reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
 )]
 
-use pgls_pretty_print::{FormatConfig, FormatError, FormatStatementParams, format_statement};
+use pgls_pretty_print::{
+    CastStyle, FormatConfig, FormatError, FormatStatementParams, format_statement,
+};
 
 fn format(sql: &str) -> String {
-    let config = FormatConfig::default();
+    format_with(sql, &FormatConfig::default())
+}
+
+fn format_with(sql: &str, config: &FormatConfig) -> String {
     let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
-    let first = format_statement(FormatStatementParams::new(&ast, sql, &config))
+    let first = format_statement(FormatStatementParams::new(&ast, sql, config))
         .unwrap()
         .formatted;
 
     let ast = pgls_query::parse(&first).unwrap().into_root().unwrap();
-    let second = format_statement(FormatStatementParams::new(&ast, &first, &config))
+    let second = format_statement(FormatStatementParams::new(&ast, &first, config))
         .unwrap()
         .formatted;
     assert_eq!(second, first, "formatting is not idempotent");
@@ -666,5 +671,106 @@ fn the_order_by_of_an_aggregate_is_kept() {
             )),
             format!("create aggregate a ({expected}) (sfunc = f, stype = internal);")
         );
+    }
+}
+
+/// The parser stores `ESCAPE` as a call of `pg_catalog.like_escape`.
+#[test]
+fn like_keeps_its_escape_clause() {
+    for sql in [
+        "select a like 'b' escape 'c';",
+        "select a not like 'b' || c escape 'c' and d;",
+        "select a ilike 'b' escape 'c';",
+        "select a not ilike 'b' escape (c = d);",
+        "select a like 'b' /* why */ escape 'c';",
+        "select a similar to 'b' /* why */ escape 'c';",
+        // Written as a call.
+        "select a like pg_catalog.like_escape('b', 'c');",
+        "select a ilike like_escape('b', 'c');",
+    ] {
+        assert_eq!(format(sql), sql);
+    }
+}
+
+/// `XMLTABLE` and `XMLEXISTS` take `c_expr`s, which have no operators outside parentheses.
+#[test]
+fn xml_arguments_keep_the_parentheses_they_need() {
+    let config = FormatConfig {
+        cast_style: CastStyle::Operator,
+        ..Default::default()
+    };
+    for sql in [
+        "select * from xmltable((a is null) passing d columns x int);",
+        "select * from xmltable((a is true) passing d columns x int);",
+        "select * from xmltable(('/a'::text) passing d columns x int);",
+        "select * from xmltable('/a' passing (a || b) columns x int);",
+        "select * from xmltable('/a' passing (d::xml) columns x int);",
+        "select * from xmltable('/a' passing xmlparse(document d) columns x int);",
+        "select xmlexists('/a' passing (d::xml));",
+    ] {
+        assert_eq!(format_with(sql, &config), sql);
+    }
+}
+
+#[test]
+fn transaction_isolation_can_be_set_like_any_setting() {
+    assert_eq!(
+        format("SET transaction_isolation = 'serializable'"),
+        "set transaction_isolation to serializable;"
+    );
+    assert_eq!(
+        format("SET transaction_isolation TO 'read committed'"),
+        "set transaction_isolation to 'read committed';"
+    );
+}
+
+#[test]
+fn alter_role_keeps_its_options_next_to_a_user_list() {
+    assert_eq!(
+        format("ALTER ROLE a SUPERUSER USER b, c"),
+        "alter role a superuser user b, c;"
+    );
+    assert_eq!(
+        format("ALTER GROUP a DROP USER b, c"),
+        "alter group a drop user b, c;"
+    );
+}
+
+#[test]
+fn a_quoted_name_that_reads_like_all_stays_a_name() {
+    for sql in [
+        "deallocate \"ALL\";",
+        "deallocate all;",
+        "unlisten \"*\";",
+        "unlisten *;",
+    ] {
+        assert_eq!(format(sql), sql);
+    }
+}
+
+#[test]
+fn reindex_without_a_name() {
+    for sql in [
+        "reindex database;",
+        "reindex (concurrently) system;",
+        "reindex database d;",
+    ] {
+        assert_eq!(format(sql), sql);
+    }
+}
+
+#[test]
+fn limit_comes_before_offset_after_a_set_operation() {
+    let sql = "select 1 union select 2 order by 1 limit 3 offset 4;";
+    assert_eq!(format(sql), sql);
+}
+
+#[test]
+fn a_locked_operand_of_a_set_operation_keeps_its_parentheses() {
+    for sql in [
+        "(select a from t for update) union all select b from u;",
+        "select b from u union all (select a from t for update);",
+    ] {
+        assert_eq!(format(sql), sql);
     }
 }

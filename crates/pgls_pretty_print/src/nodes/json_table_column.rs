@@ -1,6 +1,4 @@
-use pgls_query::protobuf::{
-    JsonQuotes, JsonTableColumn, JsonTableColumnType, JsonWrapper, TypeName,
-};
+use pgls_query::protobuf::{JsonQuotes, JsonTableColumn, JsonTableColumnType, JsonWrapper};
 
 use super::prelude::*;
 
@@ -64,11 +62,7 @@ pub(super) fn emit_json_table_column(e: &mut EventEmitter, col: &JsonTableColumn
 
     if let Some(type_name) = col.type_name.as_ref() {
         e.space();
-        emit_with_comments_at(e, type_name.location, |e| {
-            if !emit_inline_type_name(e, type_name) {
-                super::emit_type_name(e, type_name);
-            }
-        });
+        super::emit_type_name(e, type_name);
     }
 
     if col.coltype() == JsonTableColumnType::JtcExists {
@@ -150,30 +144,4 @@ pub(super) fn emit_json_table_column(e: &mut EventEmitter, col: &JsonTableColumn
 
     e.indent_end();
     e.group_end();
-}
-
-fn emit_inline_type_name(e: &mut EventEmitter, type_name: &TypeName) -> bool {
-    if type_name.setof
-        || type_name.pct_type
-        || !type_name.typmods.is_empty()
-        || !type_name.array_bounds.is_empty()
-    {
-        return false;
-    }
-
-    let mut parts = Vec::new();
-    for node in &type_name.names {
-        if let Some(NodeEnum::String(s)) = node.node.as_ref() {
-            parts.push(s.sval.as_str());
-        } else {
-            return false;
-        }
-    }
-
-    let [part] = parts.as_slice() else {
-        return false;
-    };
-
-    emit_identifier_maybe_quoted(e, part);
-    true
 }

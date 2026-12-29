@@ -33,6 +33,8 @@ pub enum CliDiagnostic {
     MissingArgument(MissingArgument),
     /// Returned when a subcommand is called with an unsupported combination of arguments
     IncompatibleArguments(IncompatibleArguments),
+    /// Returned when an argument is used without the one it needs
+    RequiredArgument(RequiredArgument),
     /// Returned when `--staged` or `--changed` is used outside a git repository
     GitRepositoryRequired(GitRepositoryRequired),
     /// Returned by a traversal command when error diagnostics were emitted
@@ -79,6 +81,20 @@ pub struct MissingArgument {
     argument: String,
     #[advice]
     advice: CliAdvice,
+}
+
+#[derive(Debug, Diagnostic)]
+#[diagnostic(
+    category = "flags/invalid",
+    severity = Error,
+    message(
+        description = "The argument {argument} needs {required_argument}",
+        message("The argument "<Emphasis>{self.argument}</Emphasis>" needs "<Emphasis>{self.required_argument}</Emphasis>)
+    )
+)]
+pub struct RequiredArgument {
+    argument: String,
+    required_argument: String,
 }
 
 #[derive(Debug, Diagnostic)]
@@ -150,7 +166,7 @@ impl Advices for DatabaseUnavailableAdvice {
         visitor.record_log(
             LogCategory::Info,
             &markup! {
-                "The checks that need the database were skipped. Fix the connection settings, or pass "<Emphasis>"--disable-db"</Emphasis>" or set "<Emphasis>"db.disableConnection"</Emphasis>" to check without a database."
+                "The checks that need the database were skipped. Fix the error above, or pass "<Emphasis>"--disable-db"</Emphasis>" or set "<Emphasis>"db.disableConnection"</Emphasis>" to check without a database."
             },
         )
     }
@@ -253,6 +269,17 @@ impl CliDiagnostic {
         Self::IncompatibleArguments(IncompatibleArguments {
             first_argument: first_argument.into(),
             second_argument: second_argument.into(),
+        })
+    }
+
+    /// Emitted when `argument` was given without `required_argument`
+    pub fn required_argument(
+        argument: impl Into<String>,
+        required_argument: impl Into<String>,
+    ) -> Self {
+        Self::RequiredArgument(RequiredArgument {
+            argument: argument.into(),
+            required_argument: required_argument.into(),
         })
     }
 

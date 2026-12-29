@@ -1,0 +1,25 @@
+---
+source: crates/pgls_treesitter_grammar/tests/grammar_tests.rs
+expression: writer
+---
+set transaction isolation level repeatable read, read only, not deferrable;
+-----------------------
+program [0..75] 'set transaction isolation level repeatable read, read only, not deferrable;'
+  statement [0..74] 'set transaction isolation level repeatable read, read only, not deferrable'
+    set_statement [0..74] 'set transaction isolation level repeatable read, read only, not deferrable'
+      keyword_set [0..3] 'set'
+      keyword_transaction [4..15] 'transaction'
+      transaction_mode [16..47] 'isolation level repeatable read' (@end)
+        keyword_isolation [16..25] 'isolation'
+        keyword_level [26..31] 'level'
+        keyword_repeatable [32..42] 'repeatable'
+        keyword_read [43..47] 'read' (@end)
+      , [47..48] ','
+      transaction_mode [49..58] 'read only' (@end)
+        keyword_read [49..53] 'read'
+        keyword_only [54..58] 'only' (@end)
+      , [58..59] ','
+      transaction_mode [60..74] 'not deferrable' (@end)
+        keyword_not [60..63] 'not'
+        keyword_deferrable [64..74] 'deferrable' (@end)
+  ; [74..75] ';'

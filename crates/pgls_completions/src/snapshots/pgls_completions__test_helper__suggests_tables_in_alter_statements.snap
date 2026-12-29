@@ -38,6 +38,7 @@ alter |
 
 Results:
 default - default (Keyword)
+index - index (Keyword)
 table - table (Keyword)
 
 --------------

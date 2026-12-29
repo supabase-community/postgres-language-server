@@ -8,7 +8,8 @@ pub(super) fn emit_unlisten_stmt(e: &mut EventEmitter, n: &UnlistenStmt) {
     e.token(TokenKind::UNLISTEN_KW);
     e.space();
 
-    if n.conditionname.is_empty() || n.conditionname == "*" {
+    // The channel of `UNLISTEN *` is empty; `*` is the one written `"*"`.
+    if n.conditionname.is_empty() {
         e.token(TokenKind::IDENT("*".to_string()));
     } else {
         emit_identifier_maybe_quoted(e, &n.conditionname);

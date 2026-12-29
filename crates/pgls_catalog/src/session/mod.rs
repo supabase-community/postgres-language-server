@@ -179,6 +179,11 @@ impl Session {
     pub fn holds_access_exclusive_on(&self, schema: &str, name: &str) -> bool {
         self.locks.access_exclusive_tables.contains(schema, name)
     }
+    /// Returns true if the transaction may hold ACCESS EXCLUSIVE locks on the partitions of the
+    /// table: an `ALTER TABLE` locked it and did more than attach or detach a partition.
+    pub fn may_hold_access_exclusive_on_partitions_of(&self, schema: &str, name: &str) -> bool {
+        self.locks.access_exclusive_trees.contains(schema, name)
+    }
     /// Returns true if any object was created in this transaction. Unlike
     /// [`Session::has_created_relation`], no name has to be resolved for it.
     pub fn has_created_objects(&self) -> bool {
@@ -203,7 +208,8 @@ impl Session {
         self.locks.holding_access_exclusive
     }
 
-    /// Returns true if the statement takes a dangerous lock on an existing object.
+    /// Returns true if the statement takes a dangerous lock on an existing object. No other session
+    /// can see what this transaction created, so its locks block no one.
     ///
     /// Covers: AlterTableStmt and IndexStmt with a lock that blocks writes (see
     /// [`Session::table_locks`]), DropStmt (table/index), TruncateStmt, VacuumStmt,

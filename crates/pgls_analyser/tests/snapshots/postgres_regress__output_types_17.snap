@@ -2,7 +2,7 @@
 source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: total.report(&version)
 ---
-REL_17_11: 14573 statements that return rows, 2085 without inferred output columns. Of the columns of the others, 19117 have the type Postgres described, 1912 an unknown type. 24 statements differ
+REL_17_11: 14573 statements that return rows, 2085 without inferred output columns. Of the columns of the others, 19119 have the type Postgres described, 1910 an unknown type. 24 statements differ
 
 alter_table.sql:1327:1: inferred pg_catalog.text, ?, pg_catalog.text, Postgres pg_catalog.text, pg_catalog.text
   select * from foo;

@@ -245,7 +245,7 @@ pub(crate) fn emit_grant_role_option(e: &mut EventEmitter, n: &DefElem) {
 }
 
 /// Emit role options with proper SQL syntax
-/// Used by CREATE ROLE, ALTER ROLE, CREATE USER, etc.
+/// Used by ALTER ROLE
 /// Role options like SUPERUSER, NOSUPERUSER, etc. use special syntax
 pub(crate) fn emit_role_option(e: &mut EventEmitter, n: &DefElem) {
     emit_with_comments_at(e, n.location, |e| {
@@ -267,51 +267,51 @@ pub(crate) fn emit_role_option(e: &mut EventEmitter, n: &DefElem) {
         match defname {
             "superuser" => {
                 if is_true.unwrap_or(true) {
-                    e.token(TokenKind::IDENT("superuser".to_string()));
+                    emit_keyword(e, "superuser");
                 } else {
-                    e.token(TokenKind::IDENT("nosuperuser".to_string()));
+                    emit_keyword(e, "nosuperuser");
                 }
             }
             "createdb" => {
                 if is_true.unwrap_or(true) {
-                    e.token(TokenKind::IDENT("createdb".to_string()));
+                    emit_keyword(e, "createdb");
                 } else {
-                    e.token(TokenKind::IDENT("nocreatedb".to_string()));
+                    emit_keyword(e, "nocreatedb");
                 }
             }
             "createrole" => {
                 if is_true.unwrap_or(true) {
-                    e.token(TokenKind::IDENT("createrole".to_string()));
+                    emit_keyword(e, "createrole");
                 } else {
-                    e.token(TokenKind::IDENT("nocreaterole".to_string()));
+                    emit_keyword(e, "nocreaterole");
                 }
             }
             "inherit" => {
                 if is_true.unwrap_or(true) {
                     e.token(TokenKind::INHERIT_KW);
                 } else {
-                    e.token(TokenKind::IDENT("noinherit".to_string()));
+                    emit_keyword(e, "noinherit");
                 }
             }
             "canlogin" | "login" => {
                 if is_true.unwrap_or(true) {
-                    e.token(TokenKind::IDENT("login".to_string()));
+                    emit_keyword(e, "login");
                 } else {
-                    e.token(TokenKind::IDENT("nologin".to_string()));
+                    emit_keyword(e, "nologin");
                 }
             }
             "isreplication" | "replication" => {
                 if is_true.unwrap_or(true) {
-                    e.token(TokenKind::IDENT("replication".to_string()));
+                    emit_keyword(e, "replication");
                 } else {
-                    e.token(TokenKind::IDENT("noreplication".to_string()));
+                    emit_keyword(e, "noreplication");
                 }
             }
             "bypassrls" => {
                 if is_true.unwrap_or(true) {
-                    e.token(TokenKind::IDENT("bypassrls".to_string()));
+                    emit_keyword(e, "bypassrls");
                 } else {
-                    e.token(TokenKind::IDENT("nobypassrls".to_string()));
+                    emit_keyword(e, "nobypassrls");
                 }
             }
             "connectionlimit" => {
@@ -367,8 +367,10 @@ pub(crate) fn emit_role_option(e: &mut EventEmitter, n: &DefElem) {
                     }
                 }
             }
+            // ALTER ROLE only takes `USER role_list`.
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L1239
             "rolemembers" => {
-                e.token(TokenKind::ROLE_KW);
+                e.token(TokenKind::USER_KW);
                 if let Some(ref arg) = n.arg {
                     e.space();
                     emit_node(e, arg);
@@ -522,7 +524,7 @@ pub(crate) fn emit_sequence_option(e: &mut EventEmitter, n: &DefElem) {
             _ => {
                 // Fallback to default behavior for unknown sequence options
                 if !n.defname.is_empty() {
-                    e.token(TokenKind::IDENT(n.defname.clone()));
+                    emit_keyword(e, &n.defname);
                 }
                 if let Some(ref arg) = n.arg {
                     e.space();

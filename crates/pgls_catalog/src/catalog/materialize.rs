@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{Catalog, Entry, Key, key};
+use super::journal::JournaledSet;
+use super::{Catalog, Entry, Key, KeyRef, key};
 use crate::lookup::{
-    FunctionInfo, FunctionKind, IndexInfo, Origin, RelationInfo, RelationKind, TypeInfo,
+    ColumnInfo, FunctionInfo, FunctionKind, IndexInfo, Origin, RelationInfo, RelationKind, TypeInfo,
 };
 use crate::snapshot::{
     ArgumentMode, Column, ColumnClassKind, Function, Index, PostgresType, PostgresTypeAttribute,
@@ -43,6 +44,7 @@ impl Catalog {
         };
 
         builder.apply_schemas(self);
+        builder.drop_replaced(&self.dropped_types);
         builder.update_database_functions(&self.functions);
         for (name, exists) in &self.schemas {
             if *exists {
@@ -77,6 +79,7 @@ impl Catalog {
             });
         }
         builder.index();
+        builder.update_database_types(self);
         for (key, entry) in self.types.iter() {
             if let Entry::Defined(type_) = entry
                 && type_.origin == Origin::File
@@ -231,6 +234,31 @@ impl Builder {
             id,
             name: name.to_owned(),
             ..Default::default()
+        });
+    }
+
+    /// Removes the database's tables and types with these names, with all that belongs to them. The
+    /// file may define others with the names, which don't have their properties.
+    fn drop_replaced(&mut self, dropped: &JournaledSet<Key>) {
+        if dropped.is_empty() {
+            return;
+        }
+        let tables: FxHashSet<Key> = self
+            .snapshot
+            .tables
+            .iter()
+            .map(|table| key(&table.schema, &table.name))
+            .filter(|table| dropped.contains(table))
+            .collect();
+        // Not `dropped` itself: a sequence may have the name of a type that isn't a table's.
+        self.drop_relations(
+            &tables
+                .iter()
+                .map(|(schema, name)| (schema.as_str(), name.as_str()))
+                .collect(),
+        );
+        self.snapshot.types.retain(|type_| {
+            !dropped.contains(&(type_.schema.as_str(), type_.name.as_str()) as &dyn KeyRef)
         });
     }
 
@@ -409,17 +437,24 @@ impl Builder {
         self.type_ids.insert(TypeId::File(*file_id), id);
     }
 
-    fn define_type(&mut self, (schema, name): &Key, info: &TypeInfo) {
-        if self.types.contains_key(&key(schema, name)) {
-            return;
+    /// Gives the composite types of the database that the file altered, and the row types of its
+    /// tables, their attributes in the file.
+    fn update_database_types(&mut self, catalog: &Catalog) {
+        let mut types = std::mem::take(&mut self.snapshot.types);
+        for type_ in &mut types {
+            let name = (type_.schema.as_str(), type_.name.as_str());
+            if let Some(Entry::Defined(info)) = catalog.types.get(&name as &dyn KeyRef)
+                && info.origin == Origin::File
+                && let Some(attributes) = &info.attributes
+            {
+                type_.attributes = self.type_attributes(attributes);
+            }
         }
-        let Some(id) = info.id.as_ref().and_then(|id| self.id_for(id)) else {
-            return;
-        };
-        let attrs = info
-            .attributes
-            .as_deref()
-            .unwrap_or_default()
+        self.snapshot.types = types;
+    }
+
+    fn type_attributes(&self, attributes: &[ColumnInfo]) -> TypeAttributes {
+        let attrs = attributes
             .iter()
             .map(|attribute| PostgresTypeAttribute {
                 name: attribute.name.clone(),
@@ -433,11 +468,22 @@ impl Builder {
                     .unwrap_or_else(|| self.type_id(attribute.type_name.as_deref())),
             })
             .collect();
+        TypeAttributes { attrs }
+    }
+
+    fn define_type(&mut self, (schema, name): &Key, info: &TypeInfo) {
+        if self.types.contains_key(&key(schema, name)) {
+            return;
+        }
+        let Some(id) = info.id.as_ref().and_then(|id| self.id_for(id)) else {
+            return;
+        };
+        let attributes = self.type_attributes(info.attributes.as_deref().unwrap_or_default());
         let mut type_ = PostgresType {
             id,
             name: name.clone(),
             schema: schema.clone(),
-            attributes: TypeAttributes { attrs },
+            attributes,
             ..Default::default()
         };
         type_.typtype = info.kind.into();

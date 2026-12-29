@@ -1,9 +1,10 @@
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext};
 use pgls_analyse::{RuleSource, declare_lint_rule};
-use pgls_catalog::Decision;
+use pgls_catalog::{Decision, base_type, normalize_type_name};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
-use pgls_query::protobuf::Constraint;
+use pgls_query::NodeEnum;
+use pgls_query::protobuf::{ColumnDef, Constraint};
 use pgls_resolve::contains_volatile_functions;
 
 declare_lint_rule! {
@@ -20,6 +21,8 @@ declare_lint_rule! {
     /// The server version and the volatility of the functions, operators and casts of a default
     /// come from the database. Without a connection, or when the volatility of a default isn't
     /// known, the rule assumes that it rewrites the table.
+    ///
+    /// `DEFAULT NULL` is the same as no default, so it doesn't rewrite the table.
     ///
     /// Virtual generated columns (Postgres 18) are computed when rows are read, so adding one
     /// doesn't rewrite the table.
@@ -73,7 +76,8 @@ impl LinterRule for AddingFieldWithDefault {
                 && let Some(pgls_query::NodeEnum::ColumnDef(col_def)) = cmd.definition()
             {
                 let has_default = Constraint::in_list(&col_def.constraints)
-                    .any(|c| c.contype() == pgls_query::protobuf::ConstrType::ConstrDefault);
+                    .any(|c| c.contype() == pgls_query::protobuf::ConstrType::ConstrDefault)
+                    && !has_null_default(ctx, col_def);
 
                 // A virtual generated column ('v', Postgres 18) is computed on read and
                 // needs no rewrite.
@@ -144,6 +148,32 @@ impl LinterRule for AddingFieldWithDefault {
 
         diagnostics
     }
+}
+
+/// Whether the column has a `DEFAULT NULL` that Postgres drops, so that the column has no default
+/// ([`AddRelationNewConstraints`]). It keeps the default of a type with a modifier, like
+/// `varchar(10)`, whose length function it calls, and of a domain. A type that isn't known counts
+/// as none of these.
+///
+/// [`AddRelationNewConstraints`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/heap.c#L2405
+fn has_null_default(ctx: &LinterRuleContext<AddingFieldWithDefault>, column: &ColumnDef) -> bool {
+    let is_null = Constraint::in_list(&column.constraints).any(|constraint| {
+        constraint.contype() == pgls_query::protobuf::ConstrType::ConstrDefault
+            && matches!(
+                constraint.raw_expr.as_ref().and_then(|expr| expr.node.as_ref()),
+                Some(NodeEnum::AConst(constant)) if constant.isnull
+            )
+    });
+    let Some(type_name) = column.type_name.as_ref().filter(|_| is_null) else {
+        return false;
+    };
+    if !type_name.typmods.is_empty() {
+        return false;
+    }
+    let catalog = ctx.catalog();
+    normalize_type_name(catalog, type_name, ctx.session().search_path())
+        .0
+        .is_none_or(|ty| base_type(catalog, &ty) == Decision::Known(ty.clone()))
 }
 
 #[cfg(test)]

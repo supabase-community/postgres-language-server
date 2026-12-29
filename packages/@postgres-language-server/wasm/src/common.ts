@@ -72,8 +72,13 @@ async function instantiate(): Promise<PGLSModule> {
 
 /**
  * Allocate a string in WASM memory.
+ *
+ * Throws for a string with a NUL character, which would end it there: Postgres has none in SQL.
  */
 export function allocateString(module: PGLSModule, str: string): number {
+  if (str.includes("\0")) {
+    throw new Error("The text has a NUL character, which Postgres doesn't allow in SQL");
+  }
   const length = module.lengthBytesUTF8(str) + 1;
   const ptr = module._malloc(length);
   module.stringToUTF8(str, ptr, length);

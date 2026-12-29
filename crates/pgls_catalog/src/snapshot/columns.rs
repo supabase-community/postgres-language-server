@@ -298,7 +298,9 @@ mod tests {
                 "create table public.comp (a int, b int, c int, d int, e int unique, unique (a, b));
                 create unique index on public.comp (c) where d > 0;
                 create table public.inc (a int, b int, primary key (a) include (b));
-                create table public.pair (a int, b int, primary key (a, b));",
+                create table public.pair (a int, b int, primary key (a, b));
+                create table public.part (a int primary key, b int) partition by range (a);
+                create table public.part_unique (a int unique, b int) partition by range (a);",
             )
             .await
             .unwrap();
@@ -330,6 +332,12 @@ mod tests {
         );
         assert_eq!(flags("inc"), [("a", true, true), ("b", false, false)]);
         assert_eq!(flags("pair"), [("a", true, false), ("b", true, false)]);
+        // The index of a partitioned table is a partitioned index.
+        assert_eq!(flags("part"), [("a", true, true), ("b", false, false)]);
+        assert_eq!(
+            flags("part_unique"),
+            [("a", false, true), ("b", false, false)]
+        );
     }
 
     #[pgls_test_utils::db_test]

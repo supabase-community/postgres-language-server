@@ -244,6 +244,15 @@ fn rejects_what_postgres_rejects() {
         "delete from users order by id;",
         "delete from users limit 1;",
         "delete from users offset 1;",
+        "alter sequence s minvalue no minvalue;",
+        "create sequence s maxvalue no maxvalue;",
+        "merge into t using s on t.id = s.id when matched then insert values (1);",
+        "merge into t using s on t.id = s.id when not matched then delete;",
+        "merge into t using s on t.id = s.id when not matched by target then update set a = 1;",
+        "merge into t using s on t.id = s.id when not matched by source then insert values (1);",
+        // MERGE needs a WHEN clause.
+        "merge into t using s on t.id = s.id returning t.id;",
+        "grant select id on users to bob;",
     ] {
         let tree = parser.parse(sql, None).expect("Unable to parse!");
         assert!(
@@ -338,4 +347,106 @@ fn policy_expressions() {
         "alter policy p on t to public using (a) with check (b);",
     );
     valid_snapshot("alter_policy_using", "alter policy p on t using (a);");
+}
+
+#[test]
+fn timestamptz_precision() {
+    valid_snapshot(
+        "timestamptz_precision",
+        "create table t (a timestamptz(3), b timestamptz default now()::timestamptz(3));",
+    );
+}
+
+#[test]
+fn sequence_without_bounds() {
+    valid_snapshot(
+        "alter_sequence_no_bounds",
+        "alter sequence s no minvalue no maxvalue minvalue 1 no cycle;",
+    );
+}
+
+#[test]
+fn index_names() {
+    valid_snapshot("drop_qualified_indexes", "drop index s.i, j cascade;");
+    valid_snapshot(
+        "rename_qualified_index",
+        "alter index if exists s.i rename to j;",
+    );
+}
+
+#[test]
+fn merge_actions() {
+    valid_snapshot(
+        "merge_actions",
+        "merge into t using s on t.id = s.id when not matched by source and t.a > 1 then delete when not matched by target then insert values (s.id) when matched then do nothing;",
+    );
+}
+
+#[test]
+fn column_privileges() {
+    valid_snapshot(
+        "grant_column_privileges",
+        "grant select (id, name), update (id), delete on users to bob;",
+    );
+    valid_snapshot(
+        "revoke_all_column_privileges",
+        "revoke all privileges (id) on users from bob;",
+    );
+}
+
+#[test]
+fn escape_strings() {
+    valid_snapshot(
+        "escape_strings",
+        r"select E'it''s', e'it\'s', E'a\\', b from t where c = 'x';",
+    );
+}
+
+#[test]
+fn upper_case_exponents() {
+    valid_snapshot(
+        "upper_case_exponents",
+        "select 1E5, 1.5E-3, .5E+3 from t where b = 1E5 and c = 2.E3;",
+    );
+}
+
+#[test]
+fn parameters_without_spaces_are_no_dollar_quoted_string() {
+    valid_snapshot(
+        "parameters_without_spaces",
+        "select $1,$2 from t where a in ($3,$1,$4) and b in ($1,$2);",
+    );
+}
+
+#[test]
+fn dollars_in_dollar_quoted_strings() {
+    valid_snapshot(
+        "dollars_in_dollar_quoted_strings",
+        "select $$costs $5$$, $$a $b$$, $a$x $b$a$, $ab$x $a$$ab$, $$$$;",
+    );
+}
+
+#[test]
+fn transaction_modes() {
+    for (name, sql) in [
+        ("transaction_read_only", "set transaction read only;"),
+        (
+            "transaction_modes_with_commas",
+            "set transaction isolation level repeatable read, read only, not deferrable;",
+        ),
+        (
+            "transaction_modes_without_commas",
+            "set session characteristics as transaction isolation level read committed read write deferrable;",
+        ),
+    ] {
+        valid_snapshot(name, sql);
+    }
+}
+
+#[test]
+fn trigger_transition_tables() {
+    valid_snapshot(
+        "trigger_transition_tables",
+        "create trigger tr after update on t referencing old table as o new table n for each statement execute function f();",
+    );
 }

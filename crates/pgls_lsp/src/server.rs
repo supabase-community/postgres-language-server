@@ -1237,6 +1237,41 @@ mod tests {
         }
     }
 
+    /// A load may have read an extended file before it changed, so the file counts as part of the
+    /// configuration while it is loading, also if the file that extends it can't be read.
+    #[tokio::test]
+    async fn a_change_of_an_extended_file_during_a_load_is_noticed() {
+        let root = tempfile::tempdir().expect("a directory");
+        let path = |name: &str| root.path().join(name);
+        for folder in ["a", "b", "shared"] {
+            std::fs::create_dir(path(folder)).expect("a folder");
+        }
+        let extended = path("shared").join("base.jsonc");
+        std::fs::write(&extended, "{}").expect("the extended file");
+        std::fs::write(
+            path("a").join(ConfigName::pgls_jsonc()),
+            r#"{ "extends": ["../shared/base.jsonc"] }"#,
+        )
+        .expect("the configuration file");
+        let (_service, session, socket) = session_in(root.path());
+        tokio::spawn(socket.for_each(|_| ready(())));
+        session.change_workspace_folders(vec![path("a"), path("b")], &[]);
+        session.reload_workspace_settings().await;
+        assert!(session.is_configuration_change(&extended));
+
+        std::fs::write(&extended, "{ broken").expect("the extended file");
+        {
+            let mut load = std::pin::pin!(session.reload_workspace_settings());
+            // Up to the search for the nested configuration files of `b`, which can be done already.
+            let is_loading = futures::poll!(&mut load).is_pending();
+            assert!(session.is_configuration_change(&extended));
+            if is_loading {
+                load.await;
+            }
+        }
+        assert!(session.is_configuration_change(&extended));
+    }
+
     /// What the first `initialize` of a client does.
     fn initialize(factory: &ServerFactory) {
         factory.is_initialized.store(true, Ordering::Relaxed);

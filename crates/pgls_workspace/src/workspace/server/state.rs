@@ -192,12 +192,6 @@ impl WorkspaceState {
         self.catalogs.status(key, now)
     }
 
-    /// See [`Catalogs::loaded_catalog`].
-    #[cfg(feature = "db")]
-    pub(super) fn loaded_catalog(&self, key: &ConnectionKey) -> Option<Arc<Snapshot>> {
-        self.catalogs.loaded_catalog(key)
-    }
-
     /// Whether the schema may have changed since the load `load` of `key` in flight started. Not if
     /// no settings use the connection any more: the load is as current as another one would be.
     ///

@@ -113,13 +113,6 @@ fn emit_variable_set_stmt_inner(e: &mut EventEmitter, n: &VariableSetStmt) {
                 e.space();
                 e.token(TokenKind::AUTHORIZATION_KW);
             }
-            "transaction_isolation" => {
-                e.token(TokenKind::TRANSACTION_KW);
-                e.space();
-                e.token(TokenKind::ISOLATION_KW);
-                e.space();
-                e.token(TokenKind::LEVEL_KW);
-            }
             _ => {
                 // Generic variable name - may contain dots and special chars
                 emit_variable_name(e, &n.name);

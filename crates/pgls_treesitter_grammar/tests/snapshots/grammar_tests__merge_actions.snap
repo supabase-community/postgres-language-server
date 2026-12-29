@@ -1,0 +1,68 @@
+---
+source: crates/pgls_treesitter_grammar/tests/grammar_tests.rs
+expression: writer
+---
+merge into t using s on t.id = s.id when not matched by source and t.a > 1 then delete when not matched by target then insert values (s.id) when matched then do nothing;
+-----------------------
+program [0..169] 'merge into t using s on t.id = s.id when not matched by source and t.a > 1 then delete when not matched by target then insert values (s.id) when matched then do nothing;'
+  statement [0..168] 'merge into t using s on t.id = s.id when not matched by source and t.a > 1 then delete when not matched by target then insert values (s.id) when matched then do nothing'
+    merge [0..35] 'merge into t using s on t.id = s.id'
+      keyword_merge [0..5] 'merge'
+      keyword_into [6..10] 'into'
+      table_reference [11..12] 't'
+        any_identifier [11..12] 't' (@table_reference_1of1)
+      keyword_using [13..18] 'using'
+      table_reference [19..20] 's'
+        any_identifier [19..20] 's' (@table_reference_1of1)
+      keyword_on [21..23] 'on'
+      binary_expression [24..35] 't.id = s.id' (@end)
+        object_reference [24..28] 't.id' (@binary_expr_left)
+          any_identifier [24..25] 't' (@object_reference_1of2)
+          . [25..26] '.'
+          any_identifier [26..28] 'id' (@object_reference_2of2)
+        = [29..30] '=' (@binary_expr_operator)
+        object_reference [31..35] 's.id' (@end)
+          any_identifier [31..32] 's' (@object_reference_1of2)
+          . [32..33] '.'
+          any_identifier [33..35] 'id' (@object_reference_2of2)
+    when_clause [36..86] 'when not matched by source and t.a > 1 then delete'
+      keyword_when [36..40] 'when'
+      keyword_not [41..44] 'not'
+      keyword_matched [45..52] 'matched'
+      keyword_by [53..55] 'by'
+      keyword_source [56..62] 'source'
+      keyword_and [63..66] 'and'
+      binary_expression [67..74] 't.a > 1'
+        object_reference [67..70] 't.a' (@binary_expr_left)
+          any_identifier [67..68] 't' (@object_reference_1of2)
+          . [68..69] '.'
+          any_identifier [69..70] 'a' (@object_reference_2of2)
+        > [71..72] '>' (@binary_expr_operator)
+        literal [73..74] '1' (@end)
+      keyword_then [75..79] 'then'
+      keyword_delete [80..86] 'delete' (@end)
+    when_clause [87..139] 'when not matched by target then insert values (s.id)'
+      keyword_when [87..91] 'when'
+      keyword_not [92..95] 'not'
+      keyword_matched [96..103] 'matched'
+      keyword_by [104..106] 'by'
+      keyword_target [107..113] 'target'
+      keyword_then [114..118] 'then'
+      merge_insert [119..139] 'insert values (s.id)' (@end)
+        keyword_insert [119..125] 'insert'
+        insert_values [126..139] 'values (s.id)' (@end)
+          keyword_values [126..132] 'values'
+          ( [133..134] '('
+          object_reference [134..138] 's.id'
+            any_identifier [134..135] 's' (@object_reference_1of2)
+            . [135..136] '.'
+            any_identifier [136..138] 'id' (@object_reference_2of2)
+          ) [138..139] ')' (@end)
+    when_clause [140..168] 'when matched then do nothing'
+      keyword_when [140..144] 'when'
+      keyword_matched [145..152] 'matched'
+      keyword_then [153..157] 'then'
+      merge_do_nothing [158..168] 'do nothing' (@end)
+        keyword_do [158..160] 'do'
+        keyword_nothing [161..168] 'nothing' (@end)
+  ; [168..169] ';'

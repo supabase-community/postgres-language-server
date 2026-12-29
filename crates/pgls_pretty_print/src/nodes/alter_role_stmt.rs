@@ -10,13 +10,17 @@ pub(super) fn emit_alter_role_stmt(e: &mut EventEmitter, n: &AlterRoleStmt) {
     e.space();
 
     // Check if this is ALTER GROUP ... ADD/DROP USER (for group membership changes)
-    // This is indicated by having a "rolemembers" option with a non-zero action
-    let rolemembers_opt = n.options.iter().find(|opt| {
-        matches!(
-            opt.node.as_ref(),
-            Some(NodeEnum::DefElem(def)) if def.defname == "rolemembers"
-        )
-    });
+    // This is indicated by having a "rolemembers" option with a non-zero action. ALTER GROUP has no
+    // other options: with some, it is `ALTER ROLE a SUPERUSER USER b`.
+    let rolemembers_opt = match n.options.as_slice() {
+        [opt] => Some(opt).filter(|opt| {
+            matches!(
+                opt.node.as_ref(),
+                Some(NodeEnum::DefElem(def)) if def.defname == "rolemembers"
+            )
+        }),
+        _ => None,
+    };
     let is_member_change = rolemembers_opt.is_some() && n.action != 0;
 
     if is_member_change {

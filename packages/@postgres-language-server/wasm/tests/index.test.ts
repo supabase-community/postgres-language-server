@@ -105,6 +105,13 @@ describe("Workspace API", () => {
     expect(errors.length).toBe(0);
   });
 
+  test("text with a NUL character is rejected, not cut", () => {
+    const sql = "select 1;\0selec 2;";
+    expect(() => workspace.parse(sql)).toThrow("NUL character");
+    expect(() => workspace.formatSql(sql)).toThrow("NUL character");
+    expect(() => workspace.splitStatements(sql)).toThrow("NUL character");
+  });
+
   test("splitStatements splits semicolon-separated SQL", () => {
     const statements = workspace.splitStatements("SELECT 1; SELECT 2;");
     expect(statements.map((s) => s.sql)).toEqual(["SELECT 1;", "SELECT 2;"]);

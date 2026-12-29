@@ -423,7 +423,11 @@ impl LspHandler {
         let position = params.text_document_position_params.position;
 
         let Some(doc) = self.documents.get(uri.as_str()) else {
-            return JsonRpcResponse::error(id, -32002, &format!("Document not found: {uri:?}"));
+            return JsonRpcResponse::error(
+                id,
+                -32002,
+                &format!("Document not found: {}", uri.as_str()),
+            );
         };
 
         let offset = position_to_offset(&doc.line_index, position);
@@ -451,7 +455,11 @@ impl LspHandler {
         let position = params.text_document_position.position;
 
         let Some(doc) = self.documents.get(uri.as_str()) else {
-            return JsonRpcResponse::error(id, -32002, &format!("Document not found: {uri:?}"));
+            return JsonRpcResponse::error(
+                id,
+                -32002,
+                &format!("Document not found: {}", uri.as_str()),
+            );
         };
 
         let offset = position_to_offset(&doc.line_index, position);
@@ -732,7 +740,7 @@ impl LspHandler {
 
     fn clear_schema_notification(&mut self) -> Vec<JsonRpcNotification> {
         self.workspace.clear_schema();
-        vec![]
+        self.publish_all_diagnostics()
     }
 
     // -------------------------------------------------------------------------
@@ -954,6 +962,46 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// Findings that need the schema would otherwise stay on screen.
+    #[test]
+    fn clearing_the_schema_publishes_the_diagnostics_again() {
+        let mut handler = test_handler();
+        handler.handle_message(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{
+                "uri":"file:///test.sql","languageId":"sql","version":1,"text":"select 1;"}}}"#,
+        );
+        let response =
+            handler.handle_message(r#"{"jsonrpc":"2.0","method":"pgls/clearSchema","params":{}}"#);
+        let msgs: Vec<Value> = serde_json::from_str(&response).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["method"], "textDocument/publishDiagnostics");
+        assert_eq!(msgs[0]["params"]["uri"], "file:///test.sql");
+    }
+
+    #[test]
+    fn requests_for_unknown_documents_name_them() {
+        let mut handler = test_handler();
+        for (method, context) in [
+            ("completion", r#"{"triggerKind":1}"#),
+            ("hover", "null"),
+            ("definition", "null"),
+            ("references", r#"{"includeDeclaration":true}"#),
+        ] {
+            let response = handler.handle_message(&format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"textDocument/{method}","params":{{
+                    "textDocument":{{"uri":"file:///missing.sql"}},
+                    "position":{{"line":0,"character":0}},
+                    "context":{context}
+                }}}}"#
+            ));
+            let msgs: Vec<Value> = serde_json::from_str(&response).unwrap();
+            assert_eq!(
+                msgs[0]["error"]["message"], "Document not found: file:///missing.sql",
+                "{method}"
+            );
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ use pgls_console::markup;
 use pgls_diagnostics::Severity;
 use pgls_query::NodeEnum;
 use pgls_query::protobuf::{
-    CreateFunctionStmt, FunctionParameterMode, PLpgSqlExpr, PLpgSqlStmt, PLpgSqlStmtExecsql,
+    CreateFunctionStmt, FunctionParameterMode, Node, PLpgSqlExpr, PLpgSqlStmt, PLpgSqlStmtExecsql,
     SetOperation, p_lpg_sql_datum, p_lpg_sql_stmt::Node as Stmt,
 };
 use pgls_query_ext::plpgsql_flow::LastAssignment;
@@ -361,21 +361,54 @@ impl<'c, 'a> Values<'c, 'a> {
     ///
     /// [`Node::string_operands`]: pgls_query::protobuf::Node::string_operands
     fn operands(&self, sql: &str, column: usize, context: &FunctionContext) -> Option<Operands> {
+        let mut branches = self.branch_operands(sql, column, context)?;
+        let operands = branches.pop()?;
+        branches.is_empty().then_some(operands)
+    }
+
+    /// The [`Self::operands`] of each query of `sql` that its rows can come from, like the two of
+    /// `SELECT a UNION SELECT b`, the rows of a `VALUES`, and the left one of an `EXCEPT`. `None`
+    /// also if one has no such column.
+    ///
+    /// Cost: a parse and a resolution of `sql`.
+    fn branch_operands(
+        &self,
+        sql: &str,
+        column: usize,
+        context: &FunctionContext,
+    ) -> Option<Vec<Operands>> {
         let root = pgls_query::parse(sql).ok()?.into_root()?;
         let NodeEnum::SelectStmt(select) = &root else {
             return None;
         };
-        if select.op() != SetOperation::SetopNone {
-            return None;
+        let mut values = Vec::new();
+        let mut selects = vec![&**select];
+        while let Some(select) = selects.pop() {
+            if select.op() != SetOperation::SetopNone {
+                selects.extend(select.larg.as_deref());
+                if select.op() != SetOperation::SetopExcept {
+                    selects.extend(select.rarg.as_deref());
+                }
+                continue;
+            }
+            if !select.values_lists.is_empty() {
+                for row in &select.values_lists {
+                    let Some(NodeEnum::List(row)) = &row.node else {
+                        return None;
+                    };
+                    values.push(row.items.get(column)?);
+                }
+                continue;
+            }
+            let Some(NodeEnum::ResTarget(target)) = select
+                .target_list
+                .get(column)
+                .and_then(|target| target.node.as_ref())
+            else {
+                return None;
+            };
+            values.push(target.val.as_deref()?);
         }
-        let Some(NodeEnum::ResTarget(target)) = select
-            .target_list
-            .get(column)
-            .and_then(|target| target.node.as_ref())
-        else {
-            return None;
-        };
-        let value = target.val.as_deref()?;
         let resolution = pgls_resolve::resolve(ResolveParams {
             stmt: &root,
             catalog: self.ctx.catalog(),
@@ -423,41 +456,44 @@ impl<'c, 'a> Values<'c, 'a> {
                 )
             })
         };
-        let mut operands = Operands {
-            references: Vec::new(),
-            others_null: true,
-            columns: false,
-        };
-        let mut stack = value.string_operands();
-        stack.reverse();
-        while let Some(operand) = stack.pop() {
-            match operand.node.as_ref() {
-                Some(NodeEnum::ColumnRef(column)) => match reference(column.location) {
-                    Some(operand) => operands.references.push(operand),
-                    None => {
-                        operands.others_null = false;
-                        operands.columns = true;
+        let operands_of = |value: &Node| {
+            let mut operands = Operands {
+                references: Vec::new(),
+                others_null: true,
+                columns: false,
+            };
+            let mut stack = value.string_operands();
+            stack.reverse();
+            while let Some(operand) = stack.pop() {
+                match operand.node.as_ref() {
+                    Some(NodeEnum::ColumnRef(column)) => match reference(column.location) {
+                        Some(operand) => operands.references.push(operand),
+                        None => {
+                            operands.others_null = false;
+                            operands.columns = true;
+                        }
+                    },
+                    Some(NodeEnum::ParamRef(parameter)) => match reference(parameter.location) {
+                        Some(operand) => operands.references.push(operand),
+                        None => operands.others_null = false,
+                    },
+                    Some(NodeEnum::TypeCast(cast))
+                        if cast.type_name.as_ref().is_some_and(|type_name| {
+                            type_name.array_bounds.is_empty() && is_string_type(type_name.location)
+                        }) =>
+                    {
+                        let Some(argument) = cast.arg.as_deref() else {
+                            continue;
+                        };
+                        stack.extend(argument.string_operands().into_iter().rev());
                     }
-                },
-                Some(NodeEnum::ParamRef(parameter)) => match reference(parameter.location) {
-                    Some(operand) => operands.references.push(operand),
-                    None => operands.others_null = false,
-                },
-                Some(NodeEnum::TypeCast(cast))
-                    if cast.type_name.as_ref().is_some_and(|type_name| {
-                        type_name.array_bounds.is_empty() && is_string_type(type_name.location)
-                    }) =>
-                {
-                    let Some(argument) = cast.arg.as_deref() else {
-                        continue;
-                    };
-                    stack.extend(argument.string_operands().into_iter().rev());
+                    Some(NodeEnum::AConst(constant)) if constant.isnull => {}
+                    _ => operands.others_null = false,
                 }
-                Some(NodeEnum::AConst(constant)) if constant.isnull => {}
-                _ => operands.others_null = false,
             }
-        }
-        Some(operands)
+            operands
+        };
+        Some(values.into_iter().map(operands_of).collect())
     }
 
     /// The string that the parameter or variable `dno` holds when the statement `at` starts,
@@ -561,10 +597,19 @@ impl<'c, 'a> Values<'c, 'a> {
                 let Some(expr) = &assign.expr else {
                     return Taint::Other;
                 };
-                // Not an element of an array, nor a field of a record.
+                // Not an element of an array, nor a field of a record. A string variable has
+                // neither, so its target has at most a qualifier: `block.name`, or `"a.b"`.
+                let is_variable = matches!(
+                    self.plpgsql
+                        .function()
+                        .datums
+                        .get(dno)
+                        .and_then(|datum| datum.node.as_ref()),
+                    Some(p_lpg_sql_datum::Node::Var(_))
+                );
                 if expr
                     .assignment()
-                    .is_none_or(|(target, _)| target.contains(['[', '.']))
+                    .is_none_or(|(target, _)| !is_variable && target.contains(['[', '.']))
                 {
                     return Taint::Other;
                 }
@@ -587,8 +632,9 @@ impl<'c, 'a> Values<'c, 'a> {
 
     /// The string that `execsql`, the statement `index`, assigns to `dno` with `INTO`, if its
     /// query is a `SELECT`: that of the column it assigns to `dno`, which comes from the database
-    /// if a column is in its string ([`exec_move_row`]). `None` for other queries, and if it
-    /// isn't known which column it is.
+    /// if a column is in its string ([`exec_move_row`]). The row of a `UNION` can come from any
+    /// of its queries, so it is only unsafe if none of them may be safe. `None` for other
+    /// queries, and if it isn't known which column it is.
     ///
     /// [`exec_move_row`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L6961
     fn selected(&self, dno: usize, index: usize, execsql: &PLpgSqlStmtExecsql) -> Option<Taint> {
@@ -605,13 +651,17 @@ impl<'c, 'a> Values<'c, 'a> {
                 .iter()
                 .position(|&member| member == dno)?
         };
-        let operands = self.operands(&expr.query, column, self.plpgsql.scope(expr)?)?;
-        let taint = self.taint(&operands, |operand| self.value_at(operand, Some(index)));
-        Some(match taint {
-            Taint::Unsafe(_) => taint,
-            _ if operands.columns => Taint::Unsafe(Source::Query(index)),
-            _ => taint,
-        })
+        let mut result = Taint::Null;
+        for operands in self.branch_operands(&expr.query, column, self.plpgsql.scope(expr)?)? {
+            let taint = self.taint(&operands, |operand| self.value_at(operand, Some(index)));
+            match taint {
+                Taint::Unsafe(_) => result = taint,
+                _ if operands.columns => result = Taint::Unsafe(Source::Query(index)),
+                Taint::Other => return Some(Taint::Other),
+                Taint::Null => {}
+            }
+        }
+        Some(result)
     }
 
     /// The string that the parameter or variable `dno` starts with: the caller's value of a

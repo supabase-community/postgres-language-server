@@ -68,13 +68,17 @@ impl Catalog {
             renamed_schemas,
             relations,
             types,
+            dropped_types,
             functions,
             operators,
             children,
             children_with_own_columns,
+            dependents,
             indexes,
             indexes_incomplete,
             database_columns_changed,
+            database_children_dropped,
+            database_views_dropped,
             tainted,
             skipped_existing,
             best_effort,
@@ -90,6 +94,8 @@ impl Catalog {
             [
                 indexes_incomplete,
                 database_columns_changed,
+                database_children_dropped,
+                database_views_dropped,
                 tainted,
                 skipped_existing,
                 best_effort,
@@ -106,6 +112,11 @@ impl Catalog {
         map(&mut out, "renamed", renamed_schemas);
         map(&mut out, "relation", relations);
         map(&mut out, "type", types.iter());
+        map(
+            &mut out,
+            "dropped type",
+            dropped_types.into_iter().map(|key| (key, ())),
+        );
         map(&mut out, "function", functions);
         map(&mut out, "operator", operators);
         map(&mut out, "children", children.iter());
@@ -114,12 +125,14 @@ impl Catalog {
             "own columns",
             children_with_own_columns.into_iter().map(|key| (key, ())),
         );
+        map(&mut out, "dependents", dependents.iter());
         map(&mut out, "index", indexes);
         undo(&mut out, "schema", schemas.undo_log());
         undo(&mut out, "dropped", dropped_schemas.undo_log());
         undo(&mut out, "renamed", renamed_schemas.undo_log());
         undo(&mut out, "relation", relations.undo_log());
         undo(&mut out, "type", types.undo_log());
+        undo(&mut out, "dropped type", dropped_types.undo_log());
         undo(&mut out, "function", functions.undo_log());
         undo(&mut out, "operator", operators.undo_log());
         undo(&mut out, "children", children.undo_log());
@@ -128,6 +141,7 @@ impl Catalog {
             "own columns",
             children_with_own_columns.undo_log(),
         );
+        undo(&mut out, "dependents", dependents.undo_log());
         undo(&mut out, "index", indexes.undo_log());
         renumber_file_types(&out)
     }

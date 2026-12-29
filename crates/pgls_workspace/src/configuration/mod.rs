@@ -869,9 +869,16 @@ impl PartialConfigurationExt for PartialConfiguration {
             if let Some(client_kind) = &vcs.client_kind
                 && !vcs.ignore_file_disabled()
             {
+                // Git reads an ignore file in any encoding, so one that can't be read here is no
+                // reason to reject the configuration.
                 let result = file_system
                     .auto_search(&vcs_base_path, &[client_kind.ignore_file()], false)
-                    .map_err(WorkspaceError::from)?;
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(
+                            "Couldn't read the VCS ignore file, so it's not used: {error}"
+                        );
+                        None
+                    });
 
                 if let Some(result) = result {
                     return Ok((

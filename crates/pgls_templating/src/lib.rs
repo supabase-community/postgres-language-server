@@ -426,6 +426,16 @@ mod tests {
         assert_eq!(rust.matches("$b").count(), 1, "{rust}");
     }
 
+    /// In `{:0$}`, the `0` is the argument with the width, not the flag of `{:05}`.
+    #[test]
+    fn a_width_can_be_the_first_argument() {
+        for directive in ["{:0$}", "{0:0$}", "{:+0$}", "{:<0$}", "{:00$}", "{:05}"] {
+            let text = format!("select {directive};");
+            let placeholders = Read::of(Template::RustFmt, &text).unwrap().placeholders;
+            assert_eq!(placeholders, [directive]);
+        }
+    }
+
     #[test]
     fn templates_read_only_their_own_syntax() {
         let text = "select %s, {name};";

@@ -1716,7 +1716,7 @@ reindex (concurrently) system postgres;
 
 reindex (concurrently) system postgres;
 
-reindex (concurrently) system ;
+reindex (concurrently) system;
 
 reindex (concurrently) schema pg_catalog;
 

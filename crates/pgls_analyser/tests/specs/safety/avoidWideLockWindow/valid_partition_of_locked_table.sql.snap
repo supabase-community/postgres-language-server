@@ -1,0 +1,12 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- ADD COLUMN already locked every partition.
+-- expect_no_diagnostics
+alter table app.parent add column note text;
+alter table app.parent detach partition app.p1;
+
+```

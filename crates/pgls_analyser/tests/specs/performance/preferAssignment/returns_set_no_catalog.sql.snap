@@ -1,0 +1,25 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- Without a database, only the built-in functions that return a set are known.
+-- catalog: none
+create function f(a int[]) returns int language plpgsql as $$
+declare x int;
+begin
+  select unnest(a) into x;
+  -- expect_lint/preferAssignment
+  select cardinality(a) into x;
+  return x;
+end $$;
+
+```
+
+# Diagnostics
+lint/preferAssignment ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This SELECT INTO runs a query to assign x.
+  
+  i An assignment `variable := expression` evaluates the expression without a query, unless the code after it reads FOUND.

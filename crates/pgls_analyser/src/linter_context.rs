@@ -12,7 +12,6 @@ use pgls_resolve::{
 };
 use rustc_hash::FxHashMap;
 
-use pgls_query::Identifier;
 use pgls_query::protobuf::{
     AConst, CreateFunctionStmt, Node, ObjectType, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlRowField,
     PLpgSqlStmt, PLpgSqlTrigtype, RangeVar, ScanToken, SelectStmt, Token, TypeName,
@@ -997,10 +996,7 @@ impl<'a> PlpgsqlFunctionContext<'a> {
             if parameter.name.is_empty() {
                 return Some(tokens.range(start));
             }
-            (start..start + 2)
-                .filter(|&token| tokens.kind(token).is_some())
-                .find(|&token| Identifier::new(tokens.text(token)).name() == parameter.name)
-                .map(|token| tokens.range(token))
+            tokens.name_at(parameter.location, &parameter.name)
         };
         name_range().or(Some(self.body_range()))
     }

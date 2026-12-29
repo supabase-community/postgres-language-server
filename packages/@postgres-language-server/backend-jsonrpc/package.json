@@ -6,7 +6,7 @@
     "Postgres",
     "TypeScript"
   ],
-  "bugs": "ttps://github.com/supabase-community/postgres-language-server/issues",
+  "bugs": "https://github.com/supabase-community/postgres-language-server/issues",
   "license": "MIT",
   "author": "Supabase Community",
   "repository": {

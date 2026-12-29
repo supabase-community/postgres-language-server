@@ -12,6 +12,8 @@ CHAR types are fixed-length and padded with spaces, which can lead to unexpected
 when comparing strings or concatenating values. They also waste storage space when values
 are shorter than the declared length.
 
+`bpchar` without a length has no fixed length and isn't padded, so it is not reported.
+
 Use VARCHAR or TEXT instead for variable-length character data.
 
 ## Examples

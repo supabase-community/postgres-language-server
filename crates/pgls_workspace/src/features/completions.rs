@@ -59,7 +59,8 @@ impl CompletionsResult {
 }
 
 /// `text` as it is written in the source of a statement with the offsets `offsets`. In a
-/// snippet, `$`, `{` and `}` are the snippet's syntax, and a backslash is written `\\`.
+/// snippet, `$`, `{` and `}` are the snippet's syntax, and the characters `$`, `}` and `\` are
+/// written with a backslash before them.
 fn escape<'a>(offsets: &OffsetMap, text: &'a str, is_snippet: bool) -> Cow<'a, str> {
     if !is_snippet {
         return offsets.escape(text);
@@ -68,13 +69,19 @@ fn escape<'a>(offsets: &OffsetMap, text: &'a str, is_snippet: bool) -> Cow<'a, s
         return Cow::Borrowed(text);
     }
     let mut escaped = String::with_capacity(text.len() + 2);
-    for c in text.chars() {
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
         if matches!(c, '$' | '{' | '}') {
             escaped.push(c);
             continue;
         }
+        let c = if c == '\\' {
+            chars.next().unwrap_or(c)
+        } else {
+            c
+        };
         for c in offsets.escape(c.encode_utf8(&mut [0; 4])).chars() {
-            if c == '\\' {
+            if matches!(c, '\\' | '$' | '}') {
                 escaped.push('\\');
             }
             escaped.push(c);
@@ -210,7 +217,7 @@ mod tests {
         let texts = [
             ("it's", false),
             (r"a\b", false),
-            (r"f(${1:it's}, ${2:a\b})", true),
+            (r#""f\$"(${1:it's}, ${2:a\\b\}})"#, true),
         ];
         assert_eq!(
             completed(
@@ -223,8 +230,8 @@ mod tests {
                 ("it's".into(), "it''s".into()),
                 (r"a\b".into(), r"a\b".into()),
                 (
-                    r"f(${1:it's}, ${2:a\b})".into(),
-                    r"f(${1:it''s}, ${2:a\\b})".into()
+                    r#""f\$"(${1:it's}, ${2:a\\b\}})"#.into(),
+                    r#""f\$"(${1:it''s}, ${2:a\\b\}})"#.into()
                 ),
             ]
         );
@@ -239,8 +246,8 @@ mod tests {
                 ("it's".into(), "it''s".into()),
                 (r"a\b".into(), r"a\\b".into()),
                 (
-                    r"f(${1:it's}, ${2:a\b})".into(),
-                    r"f(${1:it''s}, ${2:a\\\\b})".into()
+                    r#""f\$"(${1:it's}, ${2:a\\b\}})"#.into(),
+                    r#""f\$"(${1:it''s}, ${2:a\\\\b\}})"#.into()
                 ),
             ]
         );

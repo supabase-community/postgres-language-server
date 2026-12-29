@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::{FunctionSignature, Generated, Identity, OperatorInfo};
 use pgls_query::QualifiedName;
-use pgls_query::{Node, NodeEnum, protobuf};
+use pgls_query::{Node, NodeEnum, NodeRef, protobuf};
 use rustc_hash::FxHashSet;
 
 use super::{Catalog, Entry, Key, KeyRef, explicit_schemas, key};
@@ -139,6 +139,7 @@ impl Catalog {
             entry.change(|relation| new.clone_into(&mut relation.schema));
         });
         self.types.move_schema(old, new);
+        self.dropped_types.move_schema(old, new);
         self.indexes.move_schema(old, new, |entry| {
             entry.change(|index| new.clone_into(&mut index.schema));
         });
@@ -158,6 +159,7 @@ impl Catalog {
         });
         self.children.move_schema(old, new);
         self.children_with_own_columns.move_schema(old, new);
+        self.dependents.move_schema(old, new);
     }
 
     // ----- relations -----
@@ -286,12 +288,117 @@ impl Catalog {
             .collect()
     }
 
-    /// Removes the inheritance edges of a dropped relation, so that a relation that reuses its
-    /// name doesn't inherit them.
-    pub(super) fn forget_inheritance(&mut self, relation: &Key) {
+    /// Drops a relation, like [`RemoveRelations`]. The partitions of a partitioned table are
+    /// dropped with it, and with `cascade` also inheritance children and the views that use it.
+    /// Those of the file become unknown, since a query may name a `WITH` query instead of the
+    /// relation. Which partitions, children and views of the database depend on a database
+    /// relation isn't known, so the columns of all of them become unknown.
+    ///
+    /// Cost: O(descendants and dependents, times the edges between the relations of the file).
+    ///
+    /// [`RemoveRelations`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L1547
+    pub(super) fn drop_relation(&mut self, relation: &RelationInfo, cascade: bool) {
+        let root = key(&relation.schema, &relation.name);
+        let drops_children = cascade || relation.kind == RelationKind::PartitionedTable;
+        let is_database_relation = self.is_database_relation(relation);
+        if drops_children && is_database_relation {
+            self.database_children_dropped = true;
+            self.mark_database_child_indexes_unknown();
+        }
+        self.database_views_dropped |= cascade && is_database_relation;
+
+        let dropped = if drops_children {
+            self.with_descendants(root)
+        } else {
+            vec![root]
+        };
+        if cascade {
+            for relation in &dropped {
+                self.drop_dependents(relation);
+            }
+        }
+        // Only a table has children, which are tables too.
+        let kind = relation.kind;
+        for relation in dropped {
+            self.drop_table_indexes(&relation.0, &relation.1);
+            self.forget_edges(&relation, kind);
+            // A sequence has no row type, but a type may have its name.
+            if kind != RelationKind::Other {
+                self.drop_type(relation.clone());
+            }
+            self.relations.insert(relation, Entry::Dropped);
+        }
+    }
+
+    /// Makes the views and typed tables of the file that depend on `object` unknown, and those that
+    /// depend on them: `CASCADE` drops them with it.
+    pub(super) fn drop_dependents(&mut self, object: &Key) {
+        let mut seen = FxHashSet::default();
+        let mut pending = self.dependents.get(object).cloned().unwrap_or_default();
+        while let Some(dependent) = pending.pop() {
+            if !seen.insert(dependent.clone()) {
+                continue;
+            }
+            for edges in [&self.dependents, &self.children] {
+                pending.extend(edges.get(&dependent).into_iter().flatten().cloned());
+            }
+            for index in self.table_indexes(&dependent.0, &dependent.1) {
+                self.indexes
+                    .insert(key(&index.schema, &index.name), Entry::Unknown);
+            }
+            let array = self
+                .type_in(&dependent.0, &dependent.1)
+                .found()
+                .and_then(|row_type| self.array_type(&row_type));
+            if let Some(array) = array {
+                self.types
+                    .insert(key(&array.schema, &array.name), Entry::Unknown);
+            }
+            self.mark_relation_unknown(dependent);
+        }
+    }
+
+    /// Records that the view `view` uses the relations that `query` names, so that `CASCADE` drops
+    /// it with them. What an earlier view of the name used stays recorded, which can only make
+    /// this one unknown.
+    pub(super) fn add_view_dependencies(
+        &mut self,
+        view: &Key,
+        query: Option<&Node>,
+        search_path: &[String],
+    ) {
+        let query = query.and_then(|query| query.node.as_ref());
+        for node in query.into_iter().flat_map(NodeEnum::iter) {
+            if let NodeRef::RangeVar(range_var) = node
+                && let Some(used) = self.relation_of(range_var, search_path).found()
+            {
+                self.dependents
+                    .push(key(&used.schema, &used.name), view.clone());
+            }
+        }
+    }
+
+    /// The typed tables of the file with the composite type.
+    pub(super) fn typed_tables(&self, type_key: &Key) -> Vec<RelationInfo> {
+        self.dependents
+            .get(type_key)
+            .into_iter()
+            .flatten()
+            .filter_map(|(schema, name)| self.relation_in(schema, name).found())
+            .collect()
+    }
+
+    /// Removes the inheritance edges and dependents of a dropped relation, so that a relation that
+    /// reuses its name doesn't inherit them. A view stays a dependent of what it used, see
+    /// [`Catalog::add_view_dependencies`].
+    fn forget_edges(&mut self, relation: &Key, kind: RelationKind) {
         self.children.remove_list(relation);
         self.children.remove_everywhere(relation);
         self.children_with_own_columns.remove(relation);
+        self.dependents.remove_list(relation);
+        if !matches!(kind, RelationKind::View | RelationKind::MaterializedView) {
+            self.dependents.remove_everywhere(relation);
+        }
     }
 
     fn is_database_relation(&self, relation: &RelationInfo) -> bool {
@@ -353,14 +460,9 @@ impl Catalog {
                 Entry::Defined(info) => Some(TypeInfo::clone(info)),
                 _ => None,
             });
-            self.types.insert(old_key.clone(), Entry::Dropped);
+            let array_info = old_type.as_ref().and_then(|info| self.array_type(info));
+            self.drop_type(old_key.clone());
             if let Some(mut info) = old_type {
-                let old_array = key(&info.schema, &format!("_{}", info.name));
-                let array_info = self.types.get(&old_array).and_then(|entry| match entry {
-                    Entry::Defined(info) => Some(TypeInfo::clone(info)),
-                    _ => None,
-                });
-                self.types.insert(old_array, Entry::Dropped);
                 info.schema = relation.schema.clone();
                 info.name = relation.name.clone();
                 self.types
@@ -373,10 +475,12 @@ impl Catalog {
                 }
             }
         }
-        // The inheritance follows the relation.
+        // The inheritance and the views that use it follow the relation.
         let new_key = key(&relation.schema, &relation.name);
         self.children.move_list(&old_key, new_key.clone());
         self.children.rename_everywhere(&old_key, &new_key);
+        self.dependents.move_list(&old_key, new_key.clone());
+        self.dependents.rename_everywhere(&old_key, &new_key);
         if self.children_with_own_columns.remove(&old_key) {
             self.children_with_own_columns.insert(new_key);
         }
@@ -500,11 +604,16 @@ impl Catalog {
             }
         }
         if recurse && self.is_database_relation(relation) {
-            for (schema, table) in self.database_inheritance_children() {
-                for index in self.table_indexes(&schema, &table) {
-                    self.indexes
-                        .insert(key(&index.schema, &index.name), Entry::Unknown);
-                }
+            self.mark_database_child_indexes_unknown();
+        }
+    }
+
+    /// Makes the indexes of all partitions and inheritance children of the database unknown.
+    fn mark_database_child_indexes_unknown(&mut self) {
+        for (schema, table) in self.database_inheritance_children() {
+            for index in self.table_indexes(&schema, &table) {
+                self.indexes
+                    .insert(key(&index.schema, &index.name), Entry::Unknown);
             }
         }
     }
@@ -615,6 +724,10 @@ impl Catalog {
         );
     }
 
+    /// Defines a type and its array type. A shell type that it fills in keeps its identity, which
+    /// the signatures of the input and output functions refer to ([`TypeCreate`]).
+    ///
+    /// [`TypeCreate`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_type.c#L195
     pub(super) fn define_type_with_metadata(
         &mut self,
         schema: String,
@@ -625,7 +738,12 @@ impl Catalog {
         base: Option<crate::typing::TypeId>,
     ) {
         let type_key = key(&schema, &name);
-        let id = self.allocate_type_id();
+        let id = self
+            .type_in(&schema, &name)
+            .found()
+            .filter(|existing| existing.kind == Some(crate::TypeKind::Pseudo))
+            .and_then(|shell| shell.id.clone())
+            .unwrap_or_else(|| self.allocate_type_id());
         let array_name = format!("_{name}");
         let array_id = self.allocate_type_id();
         self.types.insert(
@@ -726,7 +844,33 @@ impl Catalog {
         self.types.insert(key, Entry::defined(type_info));
     }
 
-    /// Moves a type to a new schema or name.
+    /// The array type of a type, by its name `_name`. An array type whose name Postgres had to
+    /// make unique or shorten isn't found.
+    fn array_type(&self, type_info: &TypeInfo) -> Option<TypeInfo> {
+        self.type_in(&type_info.schema, &format!("_{}", type_info.name))
+            .found()
+            .filter(|array| array.element.is_some() && array.element == type_info.id)
+            .map(Arc::unwrap_or_clone)
+    }
+
+    /// Drops a type and its array type, if there is one.
+    pub(super) fn drop_type(&mut self, type_key: Key) {
+        let array = self
+            .type_in(&type_key.0, &type_key.1)
+            .found()
+            .and_then(|type_info| self.array_type(&type_info));
+        let array_key = array.map(|array| key(&array.schema, &array.name));
+        for dropped in std::iter::once(type_key).chain(array_key) {
+            self.types.insert(dropped.clone(), Entry::Dropped);
+            self.dropped_types.insert(dropped);
+        }
+    }
+
+    /// Moves a type to a new schema or name, and its array type with it, like
+    /// [`RenameTypeInternal`] and [`AlterTypeNamespaceInternal`].
+    ///
+    /// [`RenameTypeInternal`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_type.c#L763
+    /// [`AlterTypeNamespaceInternal`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/typecmds.c#L4154
     pub(super) fn move_type(
         &mut self,
         name: QualifiedName,
@@ -741,17 +885,35 @@ impl Catalog {
         else {
             return;
         };
+        let array = self.array_type(&type_info);
         let old_key = key(&type_info.schema, &type_info.name);
+        self.drop_type(old_key.clone());
         if let Some(schema) = new_schema {
             type_info.schema = schema.to_owned();
         }
         if let Some(name) = new_name {
             type_info.name = name.to_owned();
         }
-        type_info.origin = Origin::File;
-        self.types.insert(old_key, Entry::Dropped);
-        let new_key = key(&type_info.schema, &type_info.name);
-        self.types.insert(new_key, Entry::defined(type_info));
+        // Postgres gives the array type another name if a type has this one.
+        let array_name = format!("_{}", type_info.name);
+        let array = array
+            .filter(|_| {
+                self.type_in(&type_info.schema, &array_name)
+                    .found()
+                    .is_none()
+            })
+            .map(|array| TypeInfo {
+                schema: type_info.schema.clone(),
+                name: array_name,
+                ..array
+            });
+        self.dependents
+            .move_list(&old_key, key(&type_info.schema, &type_info.name));
+        for mut moved in std::iter::once(type_info).chain(array) {
+            moved.origin = Origin::File;
+            self.types
+                .insert(key(&moved.schema, &moved.name), Entry::defined(moved));
+        }
     }
 
     // ----- operators -----

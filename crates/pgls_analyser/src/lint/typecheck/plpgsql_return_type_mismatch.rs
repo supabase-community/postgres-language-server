@@ -236,10 +236,13 @@ impl PlpgsqlReturnTypeMismatch {
         what: &str,
     ) -> Option<LinterDiagnostic> {
         let title = match mismatch {
-            ReturnMismatch::ColumnCount { expected, found } => markup! {
-                "The "{what}" has "{found}" columns, but the function returns "{expected}"."
+            ReturnMismatch::ColumnCount { expected, found } => {
+                let columns = if *found == 1 { "column" } else { "columns" };
+                markup! {
+                    "The "{what}" has "{found}" "{columns}", but the function returns "{expected}"."
+                }
+                .to_owned()
             }
-            .to_owned(),
             ReturnMismatch::ColumnType {
                 position,
                 expected,

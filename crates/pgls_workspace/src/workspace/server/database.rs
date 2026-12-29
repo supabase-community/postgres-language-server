@@ -55,10 +55,11 @@ fn idle_ping_timeout(acquire_timeout: Duration) -> Duration {
 pub(crate) struct DatabasePools {
     /// The pool for the language server's own queries.
     pub(crate) pool: PgPool,
-    /// The pool for the statements a user executes. Its connections never run the language server's
-    /// own queries, so the session state that a statement leaves behind can't leak into them. They
-    /// cache no prepared statements, and an execution resets the session of its connection with
-    /// `discard all` before returning it.
+    /// The pool for the statements a user executes, and for the typecheck, which prepares
+    /// statements. Its connections never run the language server's other queries, so the
+    /// session state that a statement leaves behind can't leak into them. They cache no
+    /// prepared statements, and each user of a connection resets its session with `discard all`
+    /// before returning it.
     pub(crate) statement_pool: PgPool,
     /// Where both pools connect to. What may open a connection of a pool runs in
     /// [`DatabaseAddress::unless_refused`], so that it doesn't wait for a database that isn't

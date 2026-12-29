@@ -6,15 +6,16 @@
 //! taint the catalog. Everything else (DML, `SET`, grants, comments, policies, triggers,
 //! constraints, ...) has no effect on name resolution and is ignored.
 //!
-//! Known gaps, all of which can only hide errors, never report wrong ones:
-//! - `CASCADE` does not drop dependent objects.
+//! Known gaps, which only hide errors unless the text says otherwise:
+//! - `CASCADE` makes dependents unknown only when they are the partitions, inheritance children or
+//!   views of a dropped relation, the typed tables of a dropped type, or in a table that drops a
+//!   column, its generated columns. Other dependents stay, like the columns of a dropped type,
+//!   the views of a dropped column or what uses the objects of a dropped schema, so an object that reuses the name of one may be reported.
 //! - `DROP EXTENSION` does not drop the extension's objects.
 //! - After a file changes the columns of a database table, the columns of every partition and
 //!   inheritance child in the database are unknown: we don't know which parent each belongs to.
-//! - `ALTER TYPE ... ADD ATTRIBUTE ... CASCADE` does not update typed tables (`CREATE TABLE ...
-//!   OF type`) that exist only in the database. This is the one gap that could report a column
-//!   as missing.
-//! - Renaming a schema makes the rest of the file unknown.
+//! - `ALTER TYPE ... ATTRIBUTE ... CASCADE` does not update typed tables (`CREATE TABLE ... OF
+//!   type`) that exist only in the database, so it could report one of their columns as missing.
 //! - Only indexes created with `CREATE INDEX` and a name are tracked. Once the file may have
 //!   created others (constraints, partitions, generated names), no index is known to be missing.
 //!   We don't know which constraints have an index, so `RENAME CONSTRAINT` and

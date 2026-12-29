@@ -86,7 +86,7 @@ pub(super) fn emit_create_table_as_stmt(e: &mut EventEmitter, n: &CreateTableAsS
                 e.space();
                 e.token(TokenKind::COMMIT_KW);
                 e.space();
-                e.token(TokenKind::IDENT("preserve".to_string()));
+                emit_keyword(e, "preserve");
                 e.space();
                 e.token(TokenKind::ROWS_KW);
             }

@@ -7,7 +7,7 @@ pub(super) fn emit_a_const(e: &mut EventEmitter, n: &AConst) {
     e.group_start();
 
     if n.isnull {
-        e.token(TokenKind::NULL_KW);
+        e.token(TokenKind::NULL);
     } else if let Some(ref val) = n.val {
         emit_val(e, val);
     }

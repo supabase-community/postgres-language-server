@@ -1,0 +1,25 @@
+---
+source: crates/pgls_treesitter_grammar/tests/grammar_tests.rs
+expression: writer
+---
+set session characteristics as transaction isolation level read committed read write deferrable;
+-----------------------
+program [0..96] 'set session characteristics as transaction isolation level read committed read write deferrable;'
+  statement [0..95] 'set session characteristics as transaction isolation level read committed read write deferrable'
+    set_statement [0..95] 'set session characteristics as transaction isolation level read committed read write deferrable'
+      keyword_set [0..3] 'set'
+      keyword_session [4..11] 'session'
+      keyword_characteristics [12..27] 'characteristics'
+      keyword_as [28..30] 'as'
+      keyword_transaction [31..42] 'transaction'
+      transaction_mode [43..73] 'isolation level read committed' (@end)
+        keyword_isolation [43..52] 'isolation'
+        keyword_level [53..58] 'level'
+        keyword_read [59..63] 'read'
+        keyword_committed [64..73] 'committed' (@end)
+      transaction_mode [74..84] 'read write' (@end)
+        keyword_read [74..78] 'read'
+        keyword_write [79..84] 'write' (@end)
+      transaction_mode [85..95] 'deferrable' (@end)
+        keyword_deferrable [85..95] 'deferrable' (@end)
+  ; [95..96] ';'

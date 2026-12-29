@@ -1,0 +1,38 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- DEFAULT NULL is the same as no default, except for types with a modifier and domains.
+-- server_version_num: 100000
+create domain code as text;
+begin;
+alter table core_recipe add column note text default null;
+alter table core_recipe add column n int default null;
+-- expect_lint/addingFieldWithDefault
+alter table core_recipe add column short varchar(10) default null;
+-- expect_lint/addingFieldWithDefault
+alter table core_recipe add column c code default null;
+commit;
+
+```
+
+# Diagnostics
+lint/addingFieldWithDefault ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Adding a column with a DEFAULT value causes a table rewrite.
+  
+  i This operation requires an ACCESS EXCLUSIVE lock and rewrites the entire table.
+  
+  i Add the column without a default, then set the default in a separate statement.
+  
+
+
+lint/addingFieldWithDefault ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Adding a column with a DEFAULT value causes a table rewrite.
+  
+  i This operation requires an ACCESS EXCLUSIVE lock and rewrites the entire table.
+  
+  i Add the column without a default, then set the default in a separate statement.

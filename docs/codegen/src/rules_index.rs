@@ -127,6 +127,12 @@ fn extract_group_metadata(group: &str) -> (&str, Option<Markup<'_>>) {
                 "Schema design preferences. Not enabled by the recommended preset."
             }),
         ),
+        "performance" => (
+            "Performance",
+            Some(markup! {
+                "Code that works, but runs slower than it needs to."
+            }),
+        ),
         "security" => (
             "Security",
             Some(markup! {

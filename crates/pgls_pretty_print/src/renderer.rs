@@ -32,6 +32,11 @@ impl Default for RenderConfig {
     }
 }
 
+/// The columns `text` takes on a line, one for each character.
+fn columns(text: &str) -> usize {
+    text.chars().count()
+}
+
 /// The column continuation lines align with, from `AlignStart`.
 struct Alignment {
     column: usize,
@@ -159,8 +164,8 @@ impl<W: Write> Renderer<W> {
                 LayoutEvent::Token(token) => {
                     let text = token.render(&self.config);
                     match text.split_once('\n') {
-                        Some((first_line, _)) => return width + first_line.len(),
-                        None => width += text.len(),
+                        Some((first_line, _)) => return width + columns(first_line),
+                        None => width += columns(&text),
                     }
                 }
                 LayoutEvent::Space => width += 1,
@@ -304,12 +309,13 @@ impl<W: Write> Renderer<W> {
             .max_line_length
             .saturating_sub(self.effective_line_length());
         let mut buffer = String::new();
-        // Where the line being measured starts in `buffer`. After a text spanning several lines,
-        // that is its last line, which starts at the left margin; the lines in between are the
-        // text's own.
-        let mut line_start = 0;
+        // The width of the line being measured. After a text spanning several lines, that is its
+        // last line, which starts at the left margin; the lines in between are the text's own.
+        let mut line_width = 0;
+        let mut on_first_line = true;
 
         for event in group_events {
+            let measured = buffer.len();
             match event {
                 LayoutEvent::Token(token) => buffer.push_str(&token.render(&self.config)),
                 // Two spaces in a row collapse, as in `write_space`.
@@ -338,14 +344,19 @@ impl<W: Write> Renderer<W> {
                 | LayoutEvent::AlignEnd => {}
             }
 
-            if let Some(last_break) = buffer[line_start..].rfind('\n') {
-                if line_start == 0 && buffer.find('\n').is_some_and(|first| first > available) {
+            let added = buffer.get(measured..).unwrap_or_default();
+            if let Some((_, last_line)) = added.rsplit_once('\n') {
+                let first_line = added.lines().next().unwrap_or_default();
+                if on_first_line && line_width + columns(first_line) > available {
                     return None;
                 }
-                line_start += last_break + 1;
+                on_first_line = false;
+                line_width = columns(last_line);
                 available = self.config.max_line_length;
+            } else {
+                line_width += columns(added);
             }
-            if buffer.len() - line_start + trailing_width > available {
+            if line_width + trailing_width > available {
                 return None;
             }
         }
@@ -395,7 +406,7 @@ impl<W: Write> Renderer<W> {
         for event in events.iter().skip(start) {
             match event {
                 LayoutEvent::Token(token) => {
-                    length += token.render(&self.config).len();
+                    length += columns(&token.render(&self.config));
                 }
                 LayoutEvent::Space => length += 1,
                 // A break of the list itself ends the item's line: the own-line comments a leading
@@ -415,7 +426,7 @@ impl<W: Write> Renderer<W> {
                     if *line_comment {
                         return None;
                     }
-                    length += text.len();
+                    length += columns(text);
                 }
                 LayoutEvent::GroupStart => depth += 1,
                 LayoutEvent::GroupEnd if depth == 0 => return Some((length, false)),
@@ -457,10 +468,10 @@ impl<W: Write> Renderer<W> {
 
         write!(self.writer, "{text}")?;
         if let Some((_, last_line)) = text.rsplit_once('\n') {
-            self.current_line_length = last_line.len();
+            self.current_line_length = columns(last_line);
             self.at_line_start = last_line.is_empty();
         } else {
-            self.current_line_length += text.len();
+            self.current_line_length += columns(text);
         }
         Ok(())
     }

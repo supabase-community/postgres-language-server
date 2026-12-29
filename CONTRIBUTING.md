@@ -71,6 +71,17 @@ The language server runs for hours on files we don't control: `pg_dump` output w
 - **State the cost of anything on the request path.** A PR that adds work per keystroke or per request says how it scales (O(statements before the cursor), O(range), ...) and how long it takes on a 20,000-statement file. A quadratic dedupe, a full walk per request and re-running the analyser for every code action all passed the tests on small files.
 - **Turn "Not covered" into issues.** Keep the "Not covered" list in the PR description and open an issue for each item, so the gaps don't get lost once the PR is merged.
 
+## Code conventions
+
+- **Keep logic in the crate that owns it.** Call it from there instead of copying it. Line breaks, for example, are found by `pgls_line_index`.
+- **No pairs of `bool`s and no sentinel values in signatures.** Use an enum or a struct instead of two flags, or of `-1` for an unknown position.
+- **"We can't tell" is its own result,** separate from "not found", like `Lookup::Unknown` in `pgls_catalog`.
+- **Each crate has its own error type** and doesn't expose the errors of other libraries. Some still do, e.g. `pgls_catalog` returns `sqlx::Error`.
+- **Use flat arrays and indices where speed matters,** instead of hash maps and pointers.
+- **Never edit generated files by hand.** Change the generator and run it again. CI runs `just gen-lint` and fails if that changes a file.
+- **Tests:** unit tests go inline, or in a `tests.rs` submodule once they outgrow the module. Specs and fixtures go in the crate's `tests/`, and snapshots next to the test that uses them. Database tests use `#[pgls_test_utils::db_test]`, not `#[sqlx::test]`.
+- **Refactors and behaviour changes go into separate commits or PRs.**
+
 ## Before opening a pull request
 
 ```bash

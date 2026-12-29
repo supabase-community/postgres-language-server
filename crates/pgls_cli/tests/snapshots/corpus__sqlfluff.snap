@@ -48,7 +48,7 @@ check:
   lint/banTruncateCascade: 2
   lint/banUpdateWithoutWhere: 3
   lint/banVacuumFull: 10
-  lint/changingColumnType: 5
+  lint/changingColumnType: 4
   lint/constraintMissingNotValid: 6
   lint/creatingEnum: 4
   lint/disallowUniqueConstraint: 8
@@ -79,7 +79,7 @@ check:
   lint/requireRelationSchema: 617
   lint/requireSeparateConstraintValidation: 1
   lint/requireStatementTimeout: 232
-  lint/requireTableSchema: 299
+  lint/requireTableSchema: 300
   lint/requireTypeSchema: 463
   lint/runningStatementWhileHoldingAccessExclusive: 187
   lint/transactionNesting: 24
