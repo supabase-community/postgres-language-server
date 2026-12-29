@@ -231,9 +231,10 @@ pub struct TreesitterContext<'a> {
     /// The names of the old and new row of the target table, by name, when the cursor is in a
     /// RETURNING list.
     returning_row_aliases: HashMap<String, ReturningRowAlias>,
-    /// The relation of MERGE, target or source, whose columns the `WHEN` clause under the cursor
-    /// can't reference.
-    hidden_merge_relation: Option<ObjectName>,
+    /// The relation whose columns can't be referenced at the cursor although the statement names
+    /// it: the target or source of MERGE in a `WHEN` clause, or the target of INSERT in its
+    /// `VALUES`.
+    hidden_relation: Option<ObjectName>,
     /// The `order_by` or `group_by` node around the cursor, if that is the wrapping clause.
     sort_clause: Option<tree_sitter::Node<'a>>,
     /// The relations in the FROM clause of the query that `sort_clause` is in, by the names of
@@ -306,7 +307,7 @@ impl<'a> TreesitterContext<'a> {
             mentioned_relations: HashMap::new(),
             mentioned_table_aliases: HashMap::new(),
             returning_row_aliases: HashMap::new(),
-            hidden_merge_relation: None,
+            hidden_relation: None,
             sort_clause: None,
             sorted_relations: HashSet::new(),
             named_argument: None,
@@ -323,7 +324,9 @@ impl<'a> TreesitterContext<'a> {
         ctx.gather_tree_context();
         ctx.sort_clause = ctx.find_sort_clause();
         ctx.gather_info_from_ts_queries();
-        ctx.hidden_merge_relation = ctx.find_hidden_merge_relation();
+        ctx.hidden_relation = ctx
+            .find_insert_target_of_values()
+            .or_else(|| ctx.find_hidden_merge_relation());
         ctx.named_argument = ctx.find_named_argument();
         ctx.gather_possible_keywords_at_position();
         ctx.check_previous_clause();
@@ -936,6 +939,43 @@ impl<'a> TreesitterContext<'a> {
         self.mentioned_relations.get(schema)
     }
 
+    /// The target of the INSERT whose `VALUES` the cursor is in, outside of a subquery. The values
+    /// can't reference it.
+    fn find_insert_target_of_values(&self) -> Option<ObjectName> {
+        let mut node = self.node_under_cursor;
+        // Ends: each step goes to the parent.
+        while node.kind() != "insert_values" {
+            if node.kind() == "subquery" {
+                return None;
+            }
+            node = node.parent()?;
+        }
+        // The `VALUES` of MERGE are in a `merge_insert`.
+        let insert = node.parent().filter(|node| node.kind() == "insert")?;
+        self.relation_after(insert, "keyword_into")
+    }
+
+    /// The table that `statement` names right after `keyword`.
+    fn relation_after(
+        &self,
+        statement: tree_sitter::Node<'a>,
+        keyword: &str,
+    ) -> Option<ObjectName> {
+        let mut cursor = statement.walk();
+        let children: Vec<_> = statement.children(&mut cursor).collect();
+        let position = children.iter().position(|child| child.kind() == keyword)?;
+        let reference = children
+            .get(position + 1)
+            .filter(|child| child.kind() == "table_reference")?;
+        let (_, schema, name) = parts_of_reference_query(*reference, self.text)?;
+        Some(ObjectName {
+            schema: schema
+                .and_then(|schema| self.get_ts_node_content(&schema))
+                .map(|schema| Identifier::new(&schema).name()),
+            name: Identifier::new(&self.get_ts_node_content(&name)?).name(),
+        })
+    }
+
     /// Which relation of MERGE the `WHEN` clause under the cursor can't see. Like Postgres'
     /// `setNamespaceForMergeWhen`, `NOT MATCHED [BY TARGET]` only sees the source, and
     /// `NOT MATCHED BY SOURCE` only the target. The target columns of `INSERT (...)` and
@@ -955,23 +995,8 @@ impl<'a> TreesitterContext<'a> {
                 .children(&mut cursor)
                 .find(|child| child.kind() == "merge")?
         };
-        let relation_after = |keyword: &str| {
-            let mut cursor = merge.walk();
-            let children: Vec<_> = merge.children(&mut cursor).collect();
-            let position = children.iter().position(|child| child.kind() == keyword)?;
-            let reference = children
-                .get(position + 1)
-                .filter(|child| child.kind() == "table_reference")?;
-            let (_, schema, name) = parts_of_reference_query(*reference, self.text)?;
-            Some(ObjectName {
-                schema: schema
-                    .and_then(|schema| self.get_ts_node_content(&schema))
-                    .map(|schema| Identifier::new(&schema).name()),
-                name: Identifier::new(&self.get_ts_node_content(&name)?).name(),
-            })
-        };
-        let target = relation_after("keyword_into");
-        let source = relation_after("keyword_using");
+        let target = self.relation_after(merge, "keyword_into");
+        let source = self.relation_after(merge, "keyword_using");
         if target.is_some() && target == source {
             return None;
         }
@@ -993,10 +1018,10 @@ impl<'a> TreesitterContext<'a> {
         }
     }
 
-    /// Whether the cursor is in a `WHEN` clause of MERGE that can't see the columns of the table
-    /// `schema.table`. Both are names, see [`Identifier::name`].
-    pub fn is_hidden_merge_relation(&self, schema: &str, table: &str) -> bool {
-        self.hidden_merge_relation.as_ref().is_some_and(|hidden| {
+    /// Whether the cursor is in a `WHEN` clause of MERGE or in the `VALUES` of INSERT that can't see
+    /// the columns of the table `schema.table`. Both are names, see [`Identifier::name`].
+    pub fn is_hidden_relation(&self, schema: &str, table: &str) -> bool {
+        self.hidden_relation.as_ref().is_some_and(|hidden| {
             hidden.name == table && hidden.schema.as_deref().is_none_or(|s| s == schema)
         })
     }
