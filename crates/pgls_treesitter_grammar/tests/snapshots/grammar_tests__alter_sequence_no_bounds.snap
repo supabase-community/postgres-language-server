@@ -1,0 +1,22 @@
+---
+source: crates/pgls_treesitter_grammar/tests/grammar_tests.rs
+expression: writer
+---
+alter sequence s no minvalue no maxvalue minvalue 1 no cycle;
+-----------------------
+program [0..61] 'alter sequence s no minvalue no maxvalue minvalue 1 no cycle;'
+  statement [0..60] 'alter sequence s no minvalue no maxvalue minvalue 1 no cycle'
+    alter_sequence [0..60] 'alter sequence s no minvalue no maxvalue minvalue 1 no cycle'
+      keyword_alter [0..5] 'alter'
+      keyword_sequence [6..14] 'sequence'
+      object_reference [15..16] 's'
+        any_identifier [15..16] 's' (@object_reference_1of1)
+      keyword_no [17..19] 'no'
+      keyword_minvalue [20..28] 'minvalue'
+      keyword_no [29..31] 'no'
+      keyword_maxvalue [32..40] 'maxvalue'
+      keyword_minvalue [41..49] 'minvalue'
+      literal [50..51] '1'
+      keyword_no [52..54] 'no'
+      keyword_cycle [55..60] 'cycle'
+  ; [60..61] ';'

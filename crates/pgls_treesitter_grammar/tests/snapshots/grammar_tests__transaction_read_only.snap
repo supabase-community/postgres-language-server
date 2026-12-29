@@ -1,0 +1,15 @@
+---
+source: crates/pgls_treesitter_grammar/tests/grammar_tests.rs
+expression: writer
+---
+set transaction read only;
+-----------------------
+program [0..26] 'set transaction read only;'
+  statement [0..25] 'set transaction read only'
+    set_statement [0..25] 'set transaction read only'
+      keyword_set [0..3] 'set'
+      keyword_transaction [4..15] 'transaction'
+      transaction_mode [16..25] 'read only' (@end)
+        keyword_read [16..20] 'read'
+        keyword_only [21..25] 'only' (@end)
+  ; [25..26] ';'

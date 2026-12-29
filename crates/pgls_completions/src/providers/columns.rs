@@ -1362,6 +1362,30 @@ mod tests {
     }
 
     #[pgls_test_utils::db_test]
+    async fn completes_the_columns_of_a_privilege(pool: PgPool) {
+        pool.execute("create table public.users (id int, name text);")
+            .await
+            .unwrap();
+        let cursor = QueryWithCursorPosition::cursor_marker();
+
+        for (sql, offered) in [
+            ("grant select ({}) on users to bob", true),
+            ("grant select (id), update (id, {}) on users to bob", true),
+            ("revoke select ({}) on users from bob", true),
+            // Not without parentheses.
+            ("grant select {} on users to bob", false),
+        ] {
+            let query = sql.replace("{}", &cursor.to_string());
+            let columns = columns_at(&query, &pool).await;
+            assert_eq!(
+                columns.contains(&"name".to_string()),
+                offered,
+                "{sql}: {columns:?}"
+            );
+        }
+    }
+
+    #[pgls_test_utils::db_test]
     async fn completes_the_columns_of_merge_aliases(pool: PgPool) {
         pool.execute(
             r#"

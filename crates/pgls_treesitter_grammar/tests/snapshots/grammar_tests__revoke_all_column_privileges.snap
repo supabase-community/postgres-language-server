@@ -1,0 +1,26 @@
+---
+source: crates/pgls_treesitter_grammar/tests/grammar_tests.rs
+expression: writer
+---
+revoke all privileges (id) on users from bob;
+-----------------------
+program [0..45] 'revoke all privileges (id) on users from bob;'
+  statement [0..44] 'revoke all privileges (id) on users from bob'
+    revoke_statement [0..44] 'revoke all privileges (id) on users from bob'
+      keyword_revoke [0..6] 'revoke'
+      grantables [7..35] 'all privileges (id) on users'
+        grantable [7..26] 'all privileges (id)'
+          keyword_all [7..10] 'all'
+          keyword_privileges [11..21] 'privileges' (@end)
+          privilege_columns [22..26] '(id)'
+            ( [22..23] '('
+            column_identifier [23..25] 'id'
+            ) [25..26] ')' (@end)
+        grantable_on_table [27..35] 'on users'
+          keyword_on [27..29] 'on'
+          table_reference [30..35] 'users'
+            any_identifier [30..35] 'users' (@table_reference_1of1)
+      keyword_from [36..40] 'from'
+      role_specification [41..44] 'bob'
+        role_identifier [41..44] 'bob' (@end)
+  ; [44..45] ';'

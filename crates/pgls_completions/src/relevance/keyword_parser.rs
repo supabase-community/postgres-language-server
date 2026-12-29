@@ -43,7 +43,7 @@ const START_STATE: u16 = 1;
 
 /// The most keywords that a state of the grammar reads, except for the one of the error recovery,
 /// which reads all. A test checks it.
-const STATE_KEYWORDS_MAX: usize = 111;
+const STATE_KEYWORDS_MAX: usize = 113;
 
 /// The longest text whose keywords are checked in a build with debug assertions. A check takes a
 /// parse per keyword, which is hundreds of times slower than the completion for a long text.

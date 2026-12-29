@@ -1,0 +1,36 @@
+---
+source: crates/pgls_treesitter_grammar/tests/grammar_tests.rs
+expression: writer
+---
+create trigger tr after update on t referencing old table as o new table n for each statement execute function f();
+-----------------------
+program [0..115] 'create trigger tr after update on t referencing old table as o new table n for each statement execute function f();'
+  statement [0..114] 'create trigger tr after update on t referencing old table as o new table n for each statement execute function f()'
+    create_trigger [0..114] 'create trigger tr after update on t referencing old table as o new table n for each statement execute function f()'
+      keyword_create [0..6] 'create'
+      keyword_trigger [7..14] 'trigger'
+      object_reference [15..17] 'tr'
+        any_identifier [15..17] 'tr' (@object_reference_1of1)
+      keyword_after [18..23] 'after'
+      keyword_update [24..30] 'update'
+      keyword_on [31..33] 'on'
+      table_reference [34..35] 't'
+        any_identifier [34..35] 't' (@table_reference_1of1)
+      keyword_referencing [36..47] 'referencing'
+      keyword_old [48..51] 'old'
+      keyword_table [52..57] 'table'
+      keyword_as [58..60] 'as'
+      any_identifier [61..62] 'o'
+      keyword_new [63..66] 'new'
+      keyword_table [67..72] 'table'
+      any_identifier [73..74] 'n'
+      keyword_for [75..78] 'for'
+      keyword_each [79..83] 'each'
+      keyword_statement [84..93] 'statement'
+      keyword_execute [94..101] 'execute'
+      keyword_function [102..110] 'function'
+      function_reference [111..112] 'f'
+        any_identifier [111..112] 'f' (@function_reference_1of1)
+      ( [112..113] '('
+      ) [113..114] ')' (@end)
+  ; [114..115] ';'

@@ -1150,22 +1150,35 @@ module.exports = grammar({
         field("end", choice($.keyword_all, $.any_identifier)),
       ),
 
-    _transaction_mode: ($) =>
-      seq(
-        $.keyword_isolation,
-        $.keyword_level,
-        choice(
-          $.keyword_serializable,
-          seq($.keyword_repeatable, $.keyword_read),
-          seq($.keyword_read, $.keyword_committed),
-          seq($.keyword_read, $.keyword_uncommitted),
+    // The modes are separated by commas or by nothing.
+    _transaction_modes: ($) =>
+      prec.right(
+        seq(
+          field("end", $.transaction_mode),
+          repeat(seq(optional(","), field("end", $.transaction_mode))),
         ),
-        choice(
-          seq($.keyword_read, $.keyword_write),
-          seq($.keyword_read, $.keyword_only),
+      ),
+
+    transaction_mode: ($) =>
+      choice(
+        partialSeq(
+          $.keyword_isolation,
+          $.keyword_level,
+          choice(
+            field("end", $.keyword_serializable),
+            partialSeq($.keyword_repeatable, field("end", $.keyword_read)),
+            partialSeq(
+              $.keyword_read,
+              field("end", choice($.keyword_committed, $.keyword_uncommitted)),
+            ),
+          ),
         ),
-        optional($.keyword_not),
+        partialSeq(
+          $.keyword_read,
+          field("end", choice($.keyword_write, $.keyword_only)),
+        ),
         field("end", $.keyword_deferrable),
+        partialSeq($.keyword_not, field("end", $.keyword_deferrable)),
       ),
 
     set_statement: ($) =>
@@ -1215,10 +1228,7 @@ module.exports = grammar({
             choice($.keyword_all, comma_list($.any_identifier, true)),
             field("end", choice($.keyword_deferred, $.keyword_immediate)),
           ),
-          partialSeq(
-            $.keyword_transaction,
-            field("end", comma_list($._transaction_mode, true)),
-          ),
+          partialSeq($.keyword_transaction, $._transaction_modes),
           partialSeq(
             $.keyword_transaction,
             $.keyword_snapshot,
@@ -1229,7 +1239,7 @@ module.exports = grammar({
             $.keyword_characteristics,
             $.keyword_as,
             $.keyword_transaction,
-            field("end", comma_list($._transaction_mode, true)),
+            $._transaction_modes,
           ),
         ),
       ),
@@ -1617,15 +1627,9 @@ module.exports = grammar({
               optional($.keyword_by),
               field("increment", alias($._integer, $.literal)),
             ),
-            seq(
-              $.keyword_minvalue,
-              choice($.literal, seq($.keyword_no, $.keyword_minvalue)),
-            ),
+            seq($.keyword_minvalue, $.literal),
             seq($.keyword_no, $.keyword_minvalue),
-            seq(
-              $.keyword_maxvalue,
-              choice($.literal, seq($.keyword_no, $.keyword_maxvalue)),
-            ),
+            seq($.keyword_maxvalue, $.literal),
             seq($.keyword_no, $.keyword_maxvalue),
             seq(
               $.keyword_start,
@@ -1688,10 +1692,14 @@ module.exports = grammar({
             ),
             seq(
               $.keyword_referencing,
-              choice($.keyword_old, $.keyword_new),
-              $.keyword_table,
-              optional($.keyword_as),
-              $.any_identifier,
+              repeat1(
+                seq(
+                  choice($.keyword_old, $.keyword_new),
+                  $.keyword_table,
+                  optional($.keyword_as),
+                  $.any_identifier,
+                ),
+              ),
             ),
             seq(
               $.keyword_for,
@@ -1991,9 +1999,10 @@ module.exports = grammar({
     alter_index: ($) =>
       seq(
         $.keyword_alter,
+        partialSeq(
         $.keyword_index,
         optional($._if_exists),
-        $.any_identifier,
+        field("end", $.object_reference),
         choice(
           $.rename_object,
           seq(
@@ -2016,6 +2025,7 @@ module.exports = grammar({
             ),
           ),
         ),
+        ),
       ),
 
     alter_sequence: ($) =>
@@ -2029,14 +2039,10 @@ module.exports = grammar({
             choice(
               seq($.keyword_as, $.type),
               seq($.keyword_increment, optional($.keyword_by), $.literal),
-              seq(
-                $.keyword_minvalue,
-                choice($.literal, seq($.keyword_no, $.keyword_minvalue)),
-              ),
-              seq(
-                $.keyword_maxvalue,
-                choice($.literal, seq($.keyword_no, $.keyword_maxvalue)),
-              ),
+              seq($.keyword_minvalue, $.literal),
+              seq($.keyword_no, $.keyword_minvalue),
+              seq($.keyword_maxvalue, $.literal),
+              seq($.keyword_no, $.keyword_maxvalue),
               seq(
                 $.keyword_start,
                 optional($.keyword_with),
@@ -2219,7 +2225,7 @@ module.exports = grammar({
         $.keyword_index,
         optional($.keyword_concurrently),
         optional($._if_exists),
-        field("end", $.any_identifier),
+        comma_list(field("end", $.object_reference), true),
         optional($._drop_behavior),
       ),
 
@@ -3541,7 +3547,7 @@ module.exports = grammar({
     grantables: ($) =>
       choice(
         seq(
-          seq($.grantable, comma_list($.column_identifier, false)),
+          $.grantable,
           choice(
             $.grantable_on_table,
             $.grantable_on_function,
@@ -3571,28 +3577,37 @@ module.exports = grammar({
     grantable: ($) =>
       choice(
         comma_list(
-          field(
-            "end",
-            choice(
-              $.keyword_select,
-              $.keyword_insert,
-              $.keyword_update,
-              $.keyword_delete,
-              $.keyword_truncate,
-              $.keyword_references,
-              $.keyword_trigger,
-              $.keyword_maintain,
-              $.keyword_execute,
-              $.keyword_references,
-              $.keyword_usage,
-              $.keyword_create,
+          seq(
+            field(
+              "end",
+              choice(
+                $.keyword_select,
+                $.keyword_insert,
+                $.keyword_update,
+                $.keyword_delete,
+                $.keyword_truncate,
+                $.keyword_references,
+                $.keyword_trigger,
+                $.keyword_maintain,
+                $.keyword_execute,
+                $.keyword_references,
+                $.keyword_usage,
+                $.keyword_create,
+              ),
             ),
+            optional($.privilege_columns),
           ),
           true,
         ),
-        field("end", $.keyword_all),
-        seq($.keyword_all, field("end", $.keyword_privileges)),
+        seq(field("end", $.keyword_all), optional($.privilege_columns)),
+        seq(
+          $.keyword_all,
+          field("end", $.keyword_privileges),
+          optional($.privilege_columns),
+        ),
       ),
+
+    privilege_columns: ($) => paren_list($.column_identifier, false),
 
     grantable_on_function: ($) =>
       seq(
@@ -4068,21 +4083,6 @@ function optional_parenthesis(rule) {
 }
 
 /**
- * An attribute after a constraint (`ConstraintAttributeSpec`): `[NOT] DEFERRABLE`,
- * `INITIALLY {DEFERRED | IMMEDIATE}`, `[NOT] ENFORCED`, `NOT VALID` or `NO INHERIT`.
- * `ALTER CONSTRAINT` takes `[NO] INHERIT` and no `NOT VALID`.
- *
- * @param {RuleRecord} $
- * @param {boolean} alterConstraint
- */
-function constraint_attribute($, alterConstraint) {
-  const negated = [$.keyword_deferrable, $.keyword_enforced];
-  if (!alterConstraint) {
-    negated.push($.keyword_valid);
-  }
-  const attributes = [
-    field("end", $.keyword_deferrable),
-/**
  * `[AND condition] THEN action` of a `WHEN` clause of `MERGE`. A row of the target can be updated or
  * deleted, and without one, a row can only be inserted.
  * https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12604
@@ -4107,6 +4107,21 @@ function merge_when_action($, hasTargetRow) {
   );
 }
 
+/**
+ * An attribute after a constraint (`ConstraintAttributeSpec`): `[NOT] DEFERRABLE`,
+ * `INITIALLY {DEFERRED | IMMEDIATE}`, `[NOT] ENFORCED`, `NOT VALID` or `NO INHERIT`.
+ * `ALTER CONSTRAINT` takes `[NO] INHERIT` and no `NOT VALID`.
+ *
+ * @param {RuleRecord} $
+ * @param {boolean} alterConstraint
+ */
+function constraint_attribute($, alterConstraint) {
+  const negated = [$.keyword_deferrable, $.keyword_enforced];
+  if (!alterConstraint) {
+    negated.push($.keyword_valid);
+  }
+  const attributes = [
+    field("end", $.keyword_deferrable),
     field("end", $.keyword_enforced),
     partialSeq($.keyword_not, field("end", choice(...negated))),
     partialSeq(

@@ -1397,6 +1397,50 @@ mod tests {
     }
 
     #[pgls_test_utils::db_test]
+    async fn completes_after_sequence_and_index_names(pool: PgPool) {
+        let cursor = QueryWithCursorPosition::cursor_marker();
+
+        for (sql, expected) in [
+            (
+                "alter sequence s no {}",
+                &["cycle", "maxvalue", "minvalue"][..],
+            ),
+            ("alter sequence s minvalue no {}", &[]),
+            ("create sequence s minvalue no {}", &[]),
+            ("drop index s.i {}", &["cascade", "restrict"]),
+            ("drop index i, s.j {}", &["cascade", "restrict"]),
+            ("alter index i {}", &["rename"]),
+            ("alter index s.i {}", &["rename"]),
+            ("alter index s.i rename {}", &["to"]),
+        ] {
+            let query = sql.replace("{}", &cursor.to_string());
+            assert_eq!(keywords_at(&query, &pool).await, expected, "{sql}");
+        }
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn completes_transaction_modes(pool: PgPool) {
+        let cursor = QueryWithCursorPosition::cursor_marker();
+        let modes = &["deferrable", "isolation", "read"][..];
+
+        for (sql, expected) in [
+            (
+                "set transaction isolation level {}",
+                &["read", "repeatable", "serializable"][..],
+            ),
+            (
+                "set transaction isolation level read {}",
+                &["committed", "uncommitted"],
+            ),
+            ("set transaction isolation level serializable {}", modes),
+            ("set transaction read only, {}", modes),
+        ] {
+            let query = sql.replace("{}", &cursor.to_string());
+            assert_eq!(keywords_at(&query, &pool).await, expected, "{sql}");
+        }
+    }
+
+    #[pgls_test_utils::db_test]
     async fn completes_after_literals_and_types(pool: PgPool) {
         let cursor = QueryWithCursorPosition::cursor_marker();
 
