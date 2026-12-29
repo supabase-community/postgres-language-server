@@ -4,10 +4,10 @@ use pgls_query::{NodeEnum, protobuf};
 use super::infer_expr;
 use crate::{
     resolver::Resolver,
-    utils::{check_operator, common_types, named, record_enum_operands},
+    utils::{check_operator, named, record_enum_operands},
 };
 use pgls_catalog::{
-    OperatorKind,
+    OperatorKind, TypeKind,
     typing::{Selection, Type, select_common_type, select_operator},
 };
 
@@ -204,8 +204,8 @@ pub(super) fn infer_a_expr(r: &mut Resolver<'_>, n: &pgls_query::protobuf::AExpr
                 }
                 return named(r, "bool");
             }
-            // Port of `transformAExprOp`: LIKE/ILIKE lower to ~~/~~*/!~~/!~~*; SIMILAR is
-            // conservatively checked as ~:
+            // Port of `transformAExprOp`. The parser names the operators: ~~, ~~*, !~~ and !~~* for
+            // LIKE and ILIKE, and ~ and !~ for SIMILAR TO:
             // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_expr.c#L922
             Kind::AexprLike | Kind::AexprIlike | Kind::AexprSimilar => {
                 let left = n
@@ -219,24 +219,7 @@ pub(super) fn infer_a_expr(r: &mut Resolver<'_>, n: &pgls_query::protobuf::AExpr
                     .and_then(|x| x.node.as_ref())
                     .and_then(|x| infer_expr(r, x));
                 if let (Some(left), Some(right)) = (left.as_ref(), right.as_ref()) {
-                    let negated = NameParts::last(&n.name) == Some("!~~");
-                    let op = match Kind::try_from(n.kind).ok()? {
-                        Kind::AexprLike => {
-                            if negated {
-                                "!~~"
-                            } else {
-                                "~~"
-                            }
-                        }
-                        Kind::AexprIlike => {
-                            if negated {
-                                "!~~*"
-                            } else {
-                                "~~*"
-                            }
-                        }
-                        _ => "~",
-                    };
+                    let op = NameParts::last(&n.name)?;
                     check_operator(r, op, Some(left), right, n.location);
                 }
                 return named(r, "bool");
@@ -256,10 +239,17 @@ pub(super) fn infer_a_expr(r: &mut Resolver<'_>, n: &pgls_query::protobuf::AExpr
                     .node
                     .as_ref()
                     .and_then(|x| infer_expr(r, x))?;
-                if let Some(operator) = check_operator(r, "=", Some(&left), &right, n.location) {
-                    record_enum_operands(r, &operator, (lexpr, &left), (rexpr, &right));
-                }
-                return common_types(r, &[left, right]);
+                let operator = check_operator(r, "=", Some(&left), &right, n.location)?;
+                record_enum_operands(r, &operator, (lexpr, &left), (rexpr, &right));
+                // The result is the first operand as `=` takes it, so `nullif(1, 2.5)` is numeric.
+                // An operand of a pseudo-type, like `anyenum` or `record`, keeps its type.
+                let declared = operator.left?;
+                let kind = r.catalog.type_by_id(&declared).found()?.kind?;
+                return match (kind, left) {
+                    (TypeKind::Pseudo, Type::UnknownLiteral) => None,
+                    (TypeKind::Pseudo, left) => Some(left),
+                    _ => Some(Type::Named(declared)),
+                };
             }
             _ => {}
         }

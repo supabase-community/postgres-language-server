@@ -2,7 +2,7 @@
 source: crates/pgls_analyser/tests/postgres_regress.rs
 expression: total.report(&version)
 ---
-REL_17_11: 14573 statements that return rows, 2085 without inferred output columns. Of the columns of the others, 19110 have the type Postgres described, 1907 an unknown type. 30 statements differ
+REL_17_11: 14573 statements that return rows, 2085 without inferred output columns. Of the columns of the others, 19117 have the type Postgres described, 1912 an unknown type. 24 statements differ
 
 alter_table.sql:1327:1: inferred pg_catalog.text, ?, pg_catalog.text, Postgres pg_catalog.text, pg_catalog.text
   select * from foo;
@@ -33,24 +33,6 @@ matview.sql:194:1: inferred pg_catalog.int4, pg_catalog.numeric, pg_catalog.text
 
 partition_join.sql:49:1: inferred pg_catalog.record, pg_catalog.record, Postgres public.prt1, public.prt2
   SELECT t1, t2 FROM prt1 t1 LEFT JOIN prt2 t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;
-
-polymorphism.sql:529:1: inferred pg_catalog.text, pg_catalog.int8, Postgres pg_catalog.text, pg_catalog._int4
-  select f3, myaggp01a(*) from t group by f3 order by f3;
-
-polymorphism.sql:530:1: inferred pg_catalog.text, pg_catalog.int8, Postgres pg_catalog.text, pg_catalog._int4
-  select f3, myaggp03a(*) from t group by f3 order by f3;
-
-polymorphism.sql:531:1: inferred pg_catalog.text, pg_catalog.int8, Postgres pg_catalog.text, pg_catalog._int4
-  select f3, myaggp03b(*) from t group by f3 order by f3;
-
-polymorphism.sql:541:1: inferred pg_catalog.text, pg_catalog.int8, Postgres pg_catalog.text, pg_catalog._int4
-  select f3, myaggn01a(*) from t group by f3 order by f3;
-
-polymorphism.sql:542:1: inferred pg_catalog.text, pg_catalog.int8, Postgres pg_catalog.text, pg_catalog._int4
-  select f3, myaggn01b(*) from t group by f3 order by f3;
-
-polymorphism.sql:543:1: inferred pg_catalog.text, pg_catalog.int8, Postgres pg_catalog.text, pg_catalog._int4
-  select f3, myaggn03a(*) from t group by f3 order by f3;
 
 returning.sql:137:1: inferred pg_catalog.record, Postgres pg_temp.foo_v
   UPDATE foo SET f2 = foo_v.f2 FROM foo_v WHERE foo_v.f1 = foo.f1   RETURNING foo_v;

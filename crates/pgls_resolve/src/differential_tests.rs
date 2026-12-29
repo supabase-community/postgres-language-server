@@ -897,6 +897,69 @@ async fn agrees_with_postgres(pool: PgPool) {
     check_cases(&pool, "", CASES).await;
 }
 
+/// The types of results that aren't simply those of the arguments.
+#[pgls_test_utils::db_test]
+async fn result_types_agree_with_postgres(pool: PgPool) {
+    const RESULT_TYPES_SETUP: &str = "
+        create function with_any(a anyarray, b anycompatible) returns int language sql as 'select 1';
+        create function same(a anyelement, b anyelement) returns bool language sql as 'select true';
+        create function step(text) returns text language sql as 'select $1';
+        create aggregate text_count(*) (sfunc = step, stype = text, initcond = 'x');
+        create type negated as (a int);
+        create function negated_match(negated, text) returns bool language sql as 'select true';
+        create operator !~~* (leftarg = negated, rightarg = text, function = negated_match);
+        create operator !~ (leftarg = negated, rightarg = text, function = negated_match);
+        create function records() returns setof record language sql as 'select 1::int8, true';
+    ";
+    check_cases(
+        &pool,
+        RESULT_TYPES_SETUP,
+        &[
+            ("select with_any(most_common_vals, 1) from pg_stats", Accept),
+            ("select with_any(array[1], 1)", Accept),
+            ("select with_any(1, 1)", Detect("42883", Kind::Function)),
+            // `NULLIF` has the type of its first operand, as `=` takes it.
+            ("select add_one(nullif(1, 2::int8))", Accept),
+            (
+                "select nullif('a'::name, 'b'::text), nullif(1, 2.5), nullif('a'::varchar, 'b'), \
+                 nullif(mood, 'sad'), nullif(tags, '{}'), nullif(p, null), nullif(score, 1) \
+                 from items",
+                Accept,
+            ),
+            ("select upper(nullif(1, 2))", Detect("42883", Kind::Function)),
+            // `CASE` considers `ELSE` first.
+            (
+                "select same('x'::text, case when true then 'a'::varchar else 'b'::text end)",
+                Accept,
+            ),
+            (
+                "select same('x'::varchar, case when true then 'a'::varchar else 'b'::text end)",
+                Detect("42883", Kind::Function),
+            ),
+            ("select upper(text_count(*)), count(*) from items", Accept),
+            (
+                "select upper(count(*)) from items",
+                Detect("42883", Kind::Function),
+            ),
+            ("select row(1)::negated not ilike 'b'::text", Accept),
+            ("select row(1)::negated not similar to 'b'", Accept),
+            (
+                "select row(1)::negated ilike 'b'::text",
+                Detect("42883", Kind::Operator),
+            ),
+            (
+                "select jsonb_each.key from rows from (jsonb_each('{\"a\": 1}'), generate_series(1, 2))",
+                Accept,
+            ),
+            (
+                "select records.a from rows from (records() as (a int8, b bool), records() as (c int8, d bool))",
+                Accept,
+            ),
+        ],
+    )
+    .await;
+}
+
 #[pgls_test_utils::db_test]
 async fn merge_agrees_with_postgres(pool: PgPool) {
     let (version,): (String,) = sqlx::query_as("select current_setting('server_version_num')")

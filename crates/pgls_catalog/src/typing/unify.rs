@@ -157,6 +157,13 @@ pub(crate) fn check_generic_type_consistency(
                     Lookup::Found(info) => info.element.clone(),
                     _ => return Decision::Unknown,
                 };
+                if declared == Polymorphic::AnyArray
+                    && ids.of(&flattened) == Some(Polymorphic::AnyArray)
+                    && array.as_ref().is_none_or(|previous| previous == &flattened)
+                {
+                    array = Some(flattened);
+                    continue;
+                }
                 let Some(element) = element else {
                     return Decision::Known(false);
                 };
@@ -207,7 +214,11 @@ pub(crate) fn check_generic_type_consistency(
             Polymorphic::Any => {}
         }
     }
-    if let (Some(element), Some(array)) = (&elem, &array) {
+    // Postgres accepts an input of type `anyarray`, like `pg_stats.most_common_vals`, whose
+    // element type isn't known, whatever the other arguments are.
+    if let (Some(element), Some(array)) = (&elem, &array)
+        && ids.of(array) != Some(Polymorphic::AnyArray)
+    {
         match c.type_by_id(array) {
             Lookup::Found(info) if info.element.as_ref() == Some(element) => {}
             Lookup::Found(_) => return Decision::Known(false),

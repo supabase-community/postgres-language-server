@@ -38,7 +38,7 @@ pub(super) fn resolve_range_function(
         // column definitions.
         let mut columns: Option<Vec<String>> = Some(Vec::new());
         let mut function_name = None;
-        for entry in &n.functions {
+        for (index, entry) in n.functions.iter().enumerate() {
             // Each entry is a list of the function call and its column definitions.
             let Some(NodeEnum::List(entry)) = entry.node.as_ref() else {
                 columns = None;
@@ -55,7 +55,8 @@ pub(super) fn resolve_range_function(
                 Some(NodeEnum::FuncCall(call)) => {
                     resolve_func_call(r, call);
                     function_columns = return_columns(r, call);
-                    if n.functions.len() == 1 {
+                    // Without an alias, the item has the name of the first function.
+                    if index == 0 {
                         function_name = call
                             .funcname
                             .last()

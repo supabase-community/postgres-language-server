@@ -71,15 +71,13 @@ pub(super) fn infer_case_expr(
             let result = when.result.as_deref().and_then(|x| x.node.as_ref());
             results.push((result, result.and_then(|x| infer_expr(r, x))));
         }
-        // Without ELSE, the result is NULL otherwise.
+        // Without ELSE, the result is NULL otherwise. The common type considers it first.
         let default = n.defresult.as_deref().and_then(|x| x.node.as_ref());
-        results.push((
-            default,
-            match default {
-                Some(default) => infer_expr(r, default),
-                None => Some(Type::UnknownLiteral),
-            },
-        ));
+        let default_type = match default {
+            Some(default) => infer_expr(r, default),
+            None => Some(Type::UnknownLiteral),
+        };
+        results.insert(0, (default, default_type));
         let types = results
             .iter()
             .map(|(_, ty)| ty.clone())
