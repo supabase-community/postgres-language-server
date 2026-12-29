@@ -116,20 +116,20 @@ pub(super) fn emit_select_stmt(e: &mut EventEmitter, n: &SelectStmt) {
                     }
                 }
                 _ => {
-                    if let Some(ref offset) = n.limit_offset {
-                        emit_comments_before_keyword(e, "offset", offset);
-                        e.line(LineType::SoftOrSpace);
-                        e.token(TokenKind::OFFSET_KW);
-                        e.space();
-                        emit_node(e, offset);
-                    }
-
                     if let Some(ref limit) = n.limit_count {
                         emit_comments_before_limit(e, limit);
                         e.line(LineType::SoftOrSpace);
                         e.token(TokenKind::LIMIT_KW);
                         e.space();
                         emit_node(e, limit);
+                    }
+
+                    if let Some(ref offset) = n.limit_offset {
+                        emit_comments_before_keyword(e, "offset", offset);
+                        e.line(LineType::SoftOrSpace);
+                        e.token(TokenKind::OFFSET_KW);
+                        e.space();
+                        emit_node(e, offset);
                     }
                 }
             }

@@ -31,12 +31,12 @@ pub(super) fn emit_reindex_stmt(e: &mut EventEmitter, n: &ReindexStmt) {
         _ => e.token(TokenKind::TABLE_KW), // default
     }
 
-    e.space();
-
-    // Either relation or name is used
+    // Either relation or name is used. DATABASE and SYSTEM can have neither.
     if let Some(ref relation) = n.relation {
+        e.space();
         super::emit_range_var(e, relation);
     } else if !n.name.is_empty() {
+        e.space();
         emit_identifier_maybe_quoted(e, &n.name);
     }
 

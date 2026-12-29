@@ -749,6 +749,23 @@ fn a_quoted_name_that_reads_like_all_stays_a_name() {
 }
 
 #[test]
+fn reindex_without_a_name() {
+    for sql in [
+        "reindex database;",
+        "reindex (concurrently) system;",
+        "reindex database d;",
+    ] {
+        assert_eq!(format(sql), sql);
+    }
+}
+
+#[test]
+fn limit_comes_before_offset_after_a_set_operation() {
+    let sql = "select 1 union select 2 order by 1 limit 3 offset 4;";
+    assert_eq!(format(sql), sql);
+}
+
+#[test]
 fn a_locked_operand_of_a_set_operation_keeps_its_parentheses() {
     for sql in [
         "(select a from t for update) union all select b from u;",
