@@ -26,6 +26,7 @@ use crate::WorkspaceError;
 use crate::diagnostics::DatabaseConnectionError;
 use crate::features::code_actions::{ExecuteStatementError, ExecuteStatementResult};
 use crate::settings::DatabaseSettings;
+use crate::workspace::maintenance::DatabaseId;
 
 /// What a database of the simulation answers: the catalog of each schema it can have, and which
 /// executed statements change one schema into another.
@@ -149,15 +150,11 @@ impl SimulatedDatabase {
     }
 
     /// Gives `database` the schema `schema` without the workspace, like a migration that runs outside of
-    /// the editor. The catalog that a workspace keeps may be older until [`Self::forget_migrations`].
+    /// the editor. The catalog that a workspace keeps may be older until
+    /// [`super::WorkspaceServer::forget_migrations`].
     pub fn migrate(&self, database: &str, schema: usize) {
         self.set_schema(database, schema);
         self.migrated.lock().insert(database.to_string());
-    }
-
-    /// The workspace has to know the schema of every database now.
-    pub fn forget_migrations(&self) {
-        self.migrated.lock().clear();
     }
 
     /// Gives `database` the schema `schema`, e.g. to make a fresh workspace see what another
@@ -400,6 +397,20 @@ impl super::WorkspaceServer {
                     .catalog(&key.database)
                     .is_some_and(|current| Arc::ptr_eq(&current, catalog))
         });
+    }
+
+    /// The workspace has to know the schemas of the databases `used` now. Nobody looks at the others, so
+    /// their catalogs may still be from before a migration.
+    pub fn forget_migrations(&self, used: &[DatabaseId]) {
+        let Some(simulated) = &self.database.simulated else {
+            return;
+        };
+        let mut state = self.state.lock();
+        for (key, _) in state.catalogs_mut().connections() {
+            if used.contains(&DatabaseId::from(key)) {
+                simulated.migrated.lock().remove(&key.database);
+            }
+        }
     }
 
     /// Checks what holds once no request has anything left to do (W5). A simulated workspace
