@@ -533,6 +533,58 @@ fn renames_and_schema_moves() {
     );
 }
 
+/// The array types of the file and of the database follow their types.
+#[cfg(feature = "db")]
+#[pgls_test_utils::db_test]
+async fn array_types_follow_their_types(test_db: sqlx::PgPool) {
+    use sqlx::Executor;
+    test_db
+        .execute(
+            "create schema app; create type status as enum ('on'); create type app.color as enum ('r');
+             create type pair as (a int); create table t (a int);",
+        )
+        .await
+        .unwrap();
+    let base = Arc::new(CatalogBase::new(Arc::new(
+        Snapshot::load(&test_db).await.unwrap(),
+    )));
+    let search_path = path(&["public"]);
+    // The statements, an array type that exists after them and one that doesn't.
+    for (sql, found, missing) in [
+        (
+            "create type mood as enum ('ok'); alter type mood rename to feeling",
+            "_feeling",
+            "_mood",
+        ),
+        ("alter type status rename to state", "_state", "_status"),
+        ("alter type app.color set schema public", "_color", ""),
+        ("alter table t rename to u", "_u", "_t"),
+        ("drop table t; create type pairs as (a int)", "_pairs", "_t"),
+        ("drop type pair", "_t", "_pair"),
+        ("create table made (a int); drop table made", "_t", "_made"),
+    ] {
+        let catalog = catalog_of(Arc::clone(&base), sql, &search_path);
+        let array = catalog.type_(None, found, &search_path).found();
+        let element = array
+            .unwrap_or_else(|| panic!("{found}: {sql}"))
+            .element
+            .clone();
+        let element_type = catalog
+            .type_(None, &found[1..], &search_path)
+            .found()
+            .unwrap();
+        assert!(element.is_some() && element == element_type.id, "{sql}");
+        if !missing.is_empty() {
+            assert!(
+                catalog.type_(None, missing, &search_path).is_missing(),
+                "{sql}"
+            );
+        }
+    }
+    let catalog = catalog_of(base, "alter type app.color set schema public", &search_path);
+    assert!(catalog.type_(Some("app"), "_color", &[]).is_missing());
+}
+
 #[test]
 fn drops() {
     let search_path = path(&["public"]);

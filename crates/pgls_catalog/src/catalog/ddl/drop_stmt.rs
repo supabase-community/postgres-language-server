@@ -39,7 +39,7 @@ pub(super) fn apply_drop_stmt(c: &mut Catalog, n: &DropStmt, search_path: &[Stri
                 {
                     c.drop_table_indexes(&key.0, &key.1);
                     c.forget_inheritance(&key);
-                    c.types.insert(key.clone(), Entry::Dropped);
+                    c.drop_type(key.clone());
                     c.relations.insert(key, Entry::Dropped);
                 }
             }
@@ -72,11 +72,7 @@ pub(super) fn apply_drop_stmt(c: &mut Catalog, n: &DropStmt, search_path: &[Stri
                     continue;
                 };
                 if let Some(key) = c.type_key(name.schema, name.name, search_path) {
-                    c.types.insert(key.clone(), Entry::Dropped);
-                    let array_key = (key.0, format!("_{}", key.1));
-                    if c.types.contains_key(&array_key) {
-                        c.types.insert(array_key, Entry::Dropped);
-                    }
+                    c.drop_type(key);
                     c.casts_incomplete = true;
                 }
             }

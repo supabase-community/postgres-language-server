@@ -353,14 +353,9 @@ impl Catalog {
                 Entry::Defined(info) => Some(TypeInfo::clone(info)),
                 _ => None,
             });
-            self.types.insert(old_key.clone(), Entry::Dropped);
+            let array_info = old_type.as_ref().and_then(|info| self.array_type(info));
+            self.drop_type(old_key.clone());
             if let Some(mut info) = old_type {
-                let old_array = key(&info.schema, &format!("_{}", info.name));
-                let array_info = self.types.get(&old_array).and_then(|entry| match entry {
-                    Entry::Defined(info) => Some(TypeInfo::clone(info)),
-                    _ => None,
-                });
-                self.types.insert(old_array, Entry::Dropped);
                 info.schema = relation.schema.clone();
                 info.name = relation.name.clone();
                 self.types
@@ -726,7 +721,33 @@ impl Catalog {
         self.types.insert(key, Entry::defined(type_info));
     }
 
-    /// Moves a type to a new schema or name.
+    /// The array type of a type, by its name `_name`. An array type whose name Postgres had to
+    /// make unique or shorten isn't found.
+    fn array_type(&self, type_info: &TypeInfo) -> Option<TypeInfo> {
+        self.type_in(&type_info.schema, &format!("_{}", type_info.name))
+            .found()
+            .filter(|array| array.element.is_some() && array.element == type_info.id)
+            .map(Arc::unwrap_or_clone)
+    }
+
+    /// Drops a type and its array type, if there is one.
+    pub(super) fn drop_type(&mut self, type_key: Key) {
+        let array = self
+            .type_in(&type_key.0, &type_key.1)
+            .found()
+            .and_then(|type_info| self.array_type(&type_info));
+        if let Some(array) = array {
+            self.types
+                .insert(key(&array.schema, &array.name), Entry::Dropped);
+        }
+        self.types.insert(type_key, Entry::Dropped);
+    }
+
+    /// Moves a type to a new schema or name, and its array type with it, like
+    /// [`RenameTypeInternal`] and [`AlterTypeNamespaceInternal`].
+    ///
+    /// [`RenameTypeInternal`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_type.c#L763
+    /// [`AlterTypeNamespaceInternal`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/typecmds.c#L4154
     pub(super) fn move_type(
         &mut self,
         name: QualifiedName,
@@ -741,17 +762,24 @@ impl Catalog {
         else {
             return;
         };
-        let old_key = key(&type_info.schema, &type_info.name);
+        let array = self.array_type(&type_info);
+        self.drop_type(key(&type_info.schema, &type_info.name));
         if let Some(schema) = new_schema {
             type_info.schema = schema.to_owned();
         }
         if let Some(name) = new_name {
             type_info.name = name.to_owned();
         }
-        type_info.origin = Origin::File;
-        self.types.insert(old_key, Entry::Dropped);
-        let new_key = key(&type_info.schema, &type_info.name);
-        self.types.insert(new_key, Entry::defined(type_info));
+        let array = array.map(|array| TypeInfo {
+            schema: type_info.schema.clone(),
+            name: format!("_{}", type_info.name),
+            ..array
+        });
+        for mut moved in std::iter::once(type_info).chain(array) {
+            moved.origin = Origin::File;
+            self.types
+                .insert(key(&moved.schema, &moved.name), Entry::defined(moved));
+        }
     }
 
     // ----- operators -----
