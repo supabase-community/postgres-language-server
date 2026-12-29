@@ -1,17 +1,17 @@
 # Editor Features
 
-When connected to a database, the language server helps you write SQL with autocompletion, hover information, inlay hints, and semantic highlighting.
+When it knows your database schema, the language server helps you write SQL with autocompletion, hover information, inlay hints, and semantic highlighting.
 
 Hover, inlay hints, and semantic highlighting follow Postgres' name resolution. They see the database schema with the DDL of the current file applied on top of it, so a table created or altered earlier in the file is known, and the search path follows `set search_path` in the file. They also work in the bodies of `LANGUAGE sql` functions, where the function's parameters are in scope, and of PL/pgSQL functions and `DO` blocks, where its parameters and variables are.
 
 ## Requirements
 
-All these features need:
+All these features need the schema of your database, from one of these:
 
-- A configured database connection. See the [database configuration guide](../guides/configure_database.md).
-- A database user that can read the schema.
+- A database connection with a user that can read the schema. See the [database configuration guide](../guides/configure_database.md).
+- A schema file in `db.schemaFile`. See [Type checking without a database](type_checking.md#without-a-database).
 
-Without a database connection, they are not available. The language server caches the schema when it connects. When you open, save or edit a file, it looks whether the schema changed since, e.g. by a migration that ran outside the editor, and loads it again in the background. It looks at most every 3 seconds. The `pgls.invalidateSnapshot` command loads the schema again at once.
+With a connection, the language server caches the schema when it connects. When you open, save or edit a file, it looks whether the schema changed since, e.g. by a migration that ran outside the editor, and loads it again in the background. It looks at most every 3 seconds. The `pgls.invalidateSnapshot` command loads the schema again at once. Use it after a migration if the role of the connection may not call functions like `pg_current_snapshot()`: the language server can't tell then whether the schema changed.
 
 ## Autocompletion
 
@@ -89,7 +89,7 @@ select u.id, u.name, p.id, p.user_id, p.title from users u join posts p on p.use
 
 Columns are qualified with the name or alias of their table when there are several in `FROM`, and quoted where needed. Joins with `USING` or `NATURAL` expand to the merged columns first, by their bare name, as Postgres orders them. The columns of CTEs, subqueries, and tables created earlier in the file are expanded too. The action is only offered when every column is known and can be referenced unambiguously, so not for tables whose columns are unknown, sources with two columns of the same name, or a merged column whose name another table in `FROM` has too.
 
-Like hover, it requires a database connection.
+Like hover, it requires a database connection or a schema file.
 
 ## Turning Features Off
 
