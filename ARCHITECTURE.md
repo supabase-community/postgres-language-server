@@ -19,7 +19,7 @@ There are two main entry points, both thin frontends over the shared `pgls_works
 
 ### Layering
 
-This is the layering we're moving to: a crate depends only on crates in its own layer or in one below it, never on one above. [CONTRIBUTING.md](./CONTRIBUTING.md#api-conventions) has the conventions that go with it. Crates marked with `*` don't exist yet.
+This is the layering we're moving to: a crate depends only on crates in its own layer or in one below it, never on one above. Dev-dependencies are exempt. [CONTRIBUTING.md](./CONTRIBUTING.md#api-conventions) has the conventions that go with it. Crates marked with `*` don't exist yet.
 
 ```
 apps        pgls_cli ─► pgls_lsp    pgls_wasm
@@ -39,9 +39,9 @@ foundation  pgls_diagnostics  pgls_console  pgls_markup  pgls_fs  pgls_env
 Where the code still differs:
 
 - `pgls_configuration` depends on `pgls_analyser` and `pgls_pretty_print`, for the rules with their options and for the formatter's options. So everything that reads the configuration builds the whole analysis stack. The rule table and the rule options move to `pgls_analyse`, and the formatter's options to a new leaf crate, `pgls_format_options`.
-- `pgls_suppressions` depends on `pgls_analyser` for the names of the rules. It only needs `pgls_analyse` once the rule table is there.
+- `pgls_suppressions` depends on `pgls_analyser` for the names of the rules, the replacements of removed rule ids and `PlpgsqlCheckScope`. The replacements, which `pgls_configuration` needs too, and the data of the scope move to `pgls_analyse` with the rule table; computing the scope stays in `pgls_analyser`.
 - The frontends use crates below the workspace directly, e.g. `pgls_lsp` and `pgls_wasm` the items of `pgls_completions`, and `pgls_cli` the parser. `pgls_lsp` and `pgls_wasm` also convert to LSP types on their own, one with `ls-types` and one with `lsp-types`. These conversions move to a new crate, `pgls_lsp_converters`.
-- `pgls_lexer` and `pgls_query_ext` depend on `pgls_diagnostics` for one diagnostic each.
+- `pgls_lexer`, `pgls_statement_splitter` and `pgls_query_ext` depend on `pgls_diagnostics` for one diagnostic each. They will return plain error data instead.
 - `pgls_tokenizer` is folded into `pgls_lexer`. The code generators `pgls_query_macros`, `pgls_lexer_codegen` and `pgls_pretty_print_codegen` are proc macros; they become `xtask` generators with checked-in output. `pgls_workspace_macros` goes.
 
 ### Code Map
