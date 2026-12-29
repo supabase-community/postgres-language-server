@@ -121,7 +121,7 @@ jobs:
 
       # npm publishes a package whose `dist` is missing without an error.
       - name: Check that the packages ship their entry points
-        run: node packages/@postgres-language-server/cli/scripts/check-packages.mjs packages/@postgres-language-server/*
+        run: node packages/@postgres-language-server/cli/scripts/check-packages.mjs --released packages/@postgres-language-server/*
 
       - name: Publish npm packages as nightly
         if: (github.event_name == 'workflow_dispatch' && needs.validate_tag.outputs.is-prerelease == 'true') || (github.event_name == 'release' && github.event.release.prerelease)

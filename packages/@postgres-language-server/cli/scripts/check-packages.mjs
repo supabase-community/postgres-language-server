@@ -1,6 +1,9 @@
 // Fails if a package wouldn't ship the files its package.json points to, e.g. because it wasn't built.
 //
-// Usage: node check-packages.mjs <package directory>...
+// Usage: node check-packages.mjs [--released] <package directory>...
+//
+// With --released, the files that `files` lists must exist too. generate-packages.mjs only writes some of them for a
+// release, like schema.json.
 
 import { execFile } from "node:child_process";
 import * as fs from "node:fs";
@@ -14,6 +17,10 @@ const BINARIES = ["postgres-language-server", "postgres-language-server.exe"];
 
 const PACK_TIMEOUT_MS = 60_000;
 
+const args = process.argv.slice(2);
+const released = args.includes("--released");
+const packageRoots = args.filter((arg) => arg !== "--released");
+
 /** The paths `npm publish` would put into the tarball. */
 async function packedFiles(packageRoot) {
   const { stdout } = await exec("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
@@ -25,7 +32,7 @@ async function packedFiles(packageRoot) {
   return packed.files.map(({ path }) => path);
 }
 
-/** Every file that `main`, `module`, `types`, `bin`, `exports` and `files` name, with the field it's from. */
+/** Every file that `main`, `module`, `types`, `bin` and `exports` point to, with the field it's from. */
 function entryPoints(manifest) {
   const found = [];
   const pending = ["main", "module", "types", "typings", "bin", "exports"].map((field) => [
@@ -45,14 +52,14 @@ function entryPoints(manifest) {
     }
   }
 
-  // npm leaves out what `files` lists but doesn't exist. Folders and globs are up to the entry points.
-  for (const path of manifest.files ?? []) {
-    if (posix.extname(path) !== "" && !path.includes("*")) {
-      found.push({ field: "files", path: posix.normalize(path) });
-    }
-  }
-
   return found;
+}
+
+/** The files that `files` lists. npm leaves out those that don't exist. Folders and globs are up to the entry points. */
+function listedFiles(manifest) {
+  return (manifest.files ?? [])
+    .filter((path) => posix.extname(path) !== "" && !path.includes("*"))
+    .map((path) => ({ field: "files", path: posix.normalize(path) }));
 }
 
 function isPacked(files, path) {
@@ -80,14 +87,13 @@ async function findProblems(packageRoot) {
       : [`${manifest.name}: has neither an entry point nor a binary`];
   }
 
-  return entries
+  return [...entries, ...(released ? listedFiles(manifest) : [])]
     .filter(({ path }) => !isPacked(files, path))
     .map(({ field, path }) => `${manifest.name}: ${field} points to ${path}, which isn't packed`);
 }
 
-const packageRoots = process.argv.slice(2);
 if (packageRoots.length === 0) {
-  console.error("Usage: node check-packages.mjs <package directory>...");
+  console.error("Usage: node check-packages.mjs [--released] <package directory>...");
   process.exit(1);
 }
 

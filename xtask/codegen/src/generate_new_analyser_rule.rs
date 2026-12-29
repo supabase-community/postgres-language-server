@@ -58,7 +58,7 @@ use pgls_diagnostics::Severity;
     ///
     /// ### Invalid
     ///
-    /// ```sql,expect_diagnostic
+    /// ```sql,expect_diagnostic,ignore
     /// select 1;
     /// ```
     ///

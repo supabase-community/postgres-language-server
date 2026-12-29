@@ -84,12 +84,13 @@ describe("check-packages", () => {
     });
   });
 
-  it("reports a file that `files` lists but that doesn't exist", () => {
+  it("reports a file that `files` lists but that a release doesn't have", () => {
     const manifest = { files: ["bin/tool", "schema.json"], bin: "bin/tool" };
     const complete = writePackage("complete", manifest, ["bin/tool", "schema.json"]);
     const incomplete = writePackage("incomplete", manifest, ["bin/tool"]);
 
-    expect(check(complete, incomplete)).toMatchObject({
+    expect(check(complete, incomplete)).toMatchObject({ status: 0, problems: [] });
+    expect(check("--released", complete, incomplete)).toMatchObject({
       status: 1,
       problems: ["incomplete: files points to schema.json, which isn't packed"],
     });
