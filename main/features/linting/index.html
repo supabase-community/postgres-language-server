@@ -1504,7 +1504,7 @@
 <h1 id="linting">Linting<a class="headerlink" href="#linting" title="Permanent link">&para;</a></h1>
 <p>The language server provides static analysis through linting rules that detect potential issues in your SQL code. The linter analyses SQL statements for safety issues, best practices violations, and problems that could break existing applications.</p>
 <h2 id="rules">Rules<a class="headerlink" href="#rules" title="Permanent link">&para;</a></h2>
-<p>Every rule has a flat name, like <code>banDropColumn</code>, and belongs to a group: <code>correctness</code>, <code>safety</code>, <code>destructive</code>, <code>style</code>, <code>typecheck</code>, or <code>nursery</code>. Rules can be configured individually, and groups in bulk.</p>
+<p>Every rule has a flat name, like <code>banDropColumn</code>, and belongs to a group: <code>correctness</code>, <code>safety</code>, <code>security</code>, <code>destructive</code>, <code>performance</code>, <code>style</code>, <code>typecheck</code>, or <code>nursery</code>. Rules can be configured individually, and groups in bulk.</p>
 <p>See the <a href="../../reference/rules/">Rules Reference</a> for the complete list of available rules and their descriptions.</p>
 <h2 id="configuration">Configuration<a class="headerlink" href="#configuration" title="Permanent link">&para;</a></h2>
 <p>Configure linting behavior in your <code>postgres-language-server.jsonc</code>:</p>

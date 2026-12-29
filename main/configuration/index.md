@@ -68,7 +68,7 @@ Groups let you set a level for all rules in the group at once:
 }
 ```
 
-Available groups: `correctness`, `safety`, `destructive`, `style`, `typecheck`, `nursery`.
+Available groups: `correctness`, `safety`, `security`, `destructive`, `performance`, `style`, `typecheck`, `nursery`.
 
 ### Presets
 
@@ -86,9 +86,8 @@ The rules in the `typecheck` group need the schema of a database, from a connect
 From highest to lowest:
 
 1. `linter.rules.<rule>` — explicit rule setting
-2. `linter.rules.safety.<rule>` — deprecated per-rule setting (see below)
-3. `linter.groups.<group>` — group level
-4. `linter.rules.recommended` / `linter.rules.all` preset (nursery never enabled)
+2. `linter.groups.<group>` — group level
+3. `linter.rules.recommended` / `linter.rules.all` preset (nursery never enabled)
 
 ### Removed `linter.rules.safety` form
 

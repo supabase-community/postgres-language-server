@@ -1741,7 +1741,7 @@
   }
 }
 </code></pre></div>
-<p>Available groups: <code>correctness</code>, <code>safety</code>, <code>destructive</code>, <code>style</code>, <code>typecheck</code>, <code>nursery</code>.</p>
+<p>Available groups: <code>correctness</code>, <code>safety</code>, <code>security</code>, <code>destructive</code>, <code>performance</code>, <code>style</code>, <code>typecheck</code>, <code>nursery</code>.</p>
 <h3 id="presets">Presets<a class="headerlink" href="#presets" title="Permanent link">&para;</a></h3>
 <p><code>linter.rules.recommended</code> (default <code>true</code>) enables all rules marked as recommended. <code>linter.rules.all</code> enables every rule. Nursery rules are never enabled by presets.</p>
 <h3 id="typecheck-group">Typecheck group<a class="headerlink" href="#typecheck-group" title="Permanent link">&para;</a></h3>
@@ -1754,7 +1754,6 @@
 <p>From highest to lowest:</p>
 <ol>
 <li><code>linter.rules.&lt;rule&gt;</code> — explicit rule setting</li>
-<li><code>linter.rules.safety.&lt;rule&gt;</code> — deprecated per-rule setting (see below)</li>
 <li><code>linter.groups.&lt;group&gt;</code> — group level</li>
 <li><code>linter.rules.recommended</code> / <code>linter.rules.all</code> preset (nursery never enabled)</li>
 </ol>

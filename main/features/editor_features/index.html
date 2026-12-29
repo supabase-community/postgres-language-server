@@ -1546,15 +1546,15 @@
 
 
 <h1 id="editor-features">Editor Features<a class="headerlink" href="#editor-features" title="Permanent link">&para;</a></h1>
-<p>When connected to a database, the language server helps you write SQL with autocompletion, hover information, inlay hints, and semantic highlighting.</p>
+<p>When it knows your database schema, the language server helps you write SQL with autocompletion, hover information, inlay hints, and semantic highlighting.</p>
 <p>Hover, inlay hints, and semantic highlighting follow Postgres' name resolution. They see the database schema with the DDL of the current file applied on top of it, so a table created or altered earlier in the file is known, and the search path follows <code>set search_path</code> in the file. They also work in the bodies of <code>LANGUAGE sql</code> functions, where the function's parameters are in scope, and of PL/pgSQL functions and <code>DO</code> blocks, where its parameters and variables are.</p>
 <h2 id="requirements">Requirements<a class="headerlink" href="#requirements" title="Permanent link">&para;</a></h2>
-<p>All these features need:</p>
+<p>All these features need the schema of your database, from one of these:</p>
 <ul>
-<li>A configured database connection. See the <a href="../../guides/configure_database/">database configuration guide</a>.</li>
-<li>A database user that can read the schema.</li>
+<li>A database connection with a user that can read the schema. See the <a href="../../guides/configure_database/">database configuration guide</a>.</li>
+<li>A schema file in <code>db.schemaFile</code>. See <a href="../type_checking/#without-a-database">Type checking without a database</a>.</li>
 </ul>
-<p>Without a database connection, they are not available. The language server caches the schema when it connects. When you open, save or edit a file, it looks whether the schema changed since, e.g. by a migration that ran outside the editor, and loads it again in the background. It looks at most every 3 seconds. The <code>pgls.invalidateSnapshot</code> command loads the schema again at once.</p>
+<p>With a connection, the language server caches the schema when it connects. When you open, save or edit a file, it looks whether the schema changed since, e.g. by a migration that ran outside the editor, and loads it again in the background. It looks at most every 3 seconds. The <code>pgls.invalidateSnapshot</code> command loads the schema again at once. Use it after a migration if the role of the connection may not call functions like <code>pg_current_snapshot()</code>: the language server can't tell then whether the schema changed.</p>
 <h2 id="autocompletion">Autocompletion<a class="headerlink" href="#autocompletion" title="Permanent link">&para;</a></h2>
 <p>As you type SQL, the language server suggests relevant database objects based on your current context:</p>
 <ul>
@@ -1659,7 +1659,7 @@
 <span class="k">select</span><span class="w"> </span><span class="n">u</span><span class="p">.</span><span class="n">id</span><span class="p">,</span><span class="w"> </span><span class="n">u</span><span class="p">.</span><span class="n">name</span><span class="p">,</span><span class="w"> </span><span class="n">p</span><span class="p">.</span><span class="n">id</span><span class="p">,</span><span class="w"> </span><span class="n">p</span><span class="p">.</span><span class="n">user_id</span><span class="p">,</span><span class="w"> </span><span class="n">p</span><span class="p">.</span><span class="n">title</span><span class="w"> </span><span class="k">from</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="n">u</span><span class="w"> </span><span class="k">join</span><span class="w"> </span><span class="n">posts</span><span class="w"> </span><span class="n">p</span><span class="w"> </span><span class="k">on</span><span class="w"> </span><span class="n">p</span><span class="p">.</span><span class="n">user_id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">u</span><span class="p">.</span><span class="n">id</span><span class="p">;</span>
 </code></pre></div>
 <p>Columns are qualified with the name or alias of their table when there are several in <code>FROM</code>, and quoted where needed. Joins with <code>USING</code> or <code>NATURAL</code> expand to the merged columns first, by their bare name, as Postgres orders them. The columns of CTEs, subqueries, and tables created earlier in the file are expanded too. The action is only offered when every column is known and can be referenced unambiguously, so not for tables whose columns are unknown, sources with two columns of the same name, or a merged column whose name another table in <code>FROM</code> has too.</p>
-<p>Like hover, it requires a database connection.</p>
+<p>Like hover, it requires a database connection or a schema file.</p>
 <h2 id="turning-features-off">Turning Features Off<a class="headerlink" href="#turning-features-off" title="Permanent link">&para;</a></h2>
 <p>Inlay hints and semantic highlighting are on by default. Turn them off for a project in <code>postgres-language-server.jsonc</code>:</p>
 <div class="highlight"><pre><span></span><code>{

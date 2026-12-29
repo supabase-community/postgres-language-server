@@ -1935,6 +1935,16 @@ pnpm<span class="w"> </span>add<span class="w"> </span>-D<span class="w"> </span
 <td>No</td>
 </tr>
 <tr>
+<td><code>total_size</code> of a schema and <code>bytes</code> and <code>size</code> of a table, in the schema JSON and the WASM types <code>Schema</code> and <code>Table</code></td>
+<td>Nothing: call <code>pg_total_relation_size(oid)</code> in the database, with the table's <code>id</code> as the <code>oid</code>. Hover still shows sizes. An older schema JSON with them still loads.</td>
+<td>No</td>
+</tr>
+<tr>
+<td>The methods about a file, like <code>openFile</code>, of <code>@postgres-language-server/backend-jsonrpc</code> without a <code>project_key</code></td>
+<td>Pass the key that <code>registerProjectFolder</code> returned</td>
+<td>No</td>
+</tr>
+<tr>
 <td><code>PullFileDiagnosticsParams.databaseChecks</code> and <code>DatabaseChecks</code></td>
 <td>Nothing: the database checks are gone, see below</td>
 <td>No</td>
@@ -1960,7 +1970,7 @@ pnpm<span class="w"> </span>add<span class="w"> </span>-D<span class="w"> </span
 <h2 id="ci-and-editors">CI and editors<a class="headerlink" href="#ci-and-editors" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>GitHub Actions</strong>: <a href="https://github.com/supabase-community/postgres-language-server-cli-action"><code>supabase-community/postgres-language-server-cli-action</code></a> installs 1.0 with <code>version: latest</code>. A pinned <code>version</code> needs <code>1.0.0</code> or later, and a workflow that runs <code>postgrestools</code> has to run <code>postgres-language-server</code>. See <a href="../continuous_integration/">Continuous Integration</a>.</li>
-<li><strong>VS Code and Cursor</strong>: update the extension (its ID is still <code>Supabase.postgrestools</code>) to its latest version. Older versions call <code>pgls.invalidateSchemaCache</code>, which 1.0 removed.</li>
+<li><strong>VS Code and Cursor</strong>: update the extension (its ID is still <code>Supabase.postgrestools</code>) to its latest version.</li>
 <li><strong>Other editors</strong>: run <code>postgres-language-server lsp-proxy</code>. Rename <code>PGT_*</code> variables in the editor's settings. See <a href="../ide_setup/">Use in your IDE</a>.</li>
 </ul>
 
