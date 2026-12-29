@@ -146,22 +146,22 @@ Also, we use other `serde` macros to adjust the JSON configuration:
 - `deny_unknown_fields`: it raises an error if the configuration contains extraneous fields.
 - `default`: it uses the `Default` value when the field is missing from `postgres-language-server.jsonc`. This macro makes the field optional.
 
-You can simply use a derive macros:
+You can simply use derive macros. `pgls_analyse` only has serde and schemars with its features `serde` and `schema`, and the rule reads the fields from another crate, so they are public:
 
 ```rust
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "schemars", derive(JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase", deny_unknown_fields, default))]
 pub struct MyRuleOptions {
-    #[serde(default, skip_serializing_if = "is_default")]
-    main_behavior: Behavior,
-
-    #[serde(default, skip_serializing_if = "is_default")]
-    extra_behaviors: Vec<Behavior>,
+    pub main_behavior: Behavior,
+    pub extra_behaviors: Vec<Behavior>,
 }
 
-#[derive(Debug, Default, Clone)]
-#[cfg_attr(feature = "schemars", derive(JsonSchema))]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub enum Behavior {
     #[default]
     A,

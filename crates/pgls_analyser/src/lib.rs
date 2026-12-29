@@ -69,9 +69,11 @@ pub const TYPECHECK_GROUP: &str = "typecheck";
 
 /// See [`pgls_analyse::replacement_of_removed_id`].
 pub fn replacement_of_removed_id(id: &str) -> Option<String> {
-    pgls_analyse::replacement_of_removed_id(id, &METADATA.groups(), |rule| {
-        METADATA.group_of(rule).is_some()
-    })
+    pgls_analyse::replacement_of_removed_id(
+        id,
+        |group| METADATA.groups().contains(&group),
+        |rule| METADATA.group_of(rule).is_some(),
+    )
 }
 
 #[derive(Default)]

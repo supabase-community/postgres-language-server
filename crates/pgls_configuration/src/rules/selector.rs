@@ -98,7 +98,7 @@ impl FromStr for RuleSelector {
             "safety" => Some("lint".to_string()),
             _ => pgls_analyse::replacement_of_removed_id(
                 selector,
-                crate::linter::LINTER_GROUPS,
+                |name| crate::linter::LINTER_GROUPS.contains(&name),
                 |name| {
                     crate::linter::LINTER_RULES
                         .iter()

@@ -555,16 +555,18 @@ fn linter_rule_options(group: &str, rule: &str) -> Result<TokenStream> {
     ));
     let source = std::fs::read_to_string(&path)?;
     let options = source
-        .lines()
-        .find_map(|line| {
-            line.trim()
-                .strip_prefix("type Options = ")?
-                .strip_suffix(';')
-        })
+        .split_once("impl LinterRule for ")
+        .and_then(|(_, body)| body.split_once("type Options = ")?.1.split_once(';'))
+        .map(|(options, _)| options)
         .ok_or_else(|| anyhow::anyhow!("no `type Options = ...;` in {}", path.display()))?;
     if options == "()" {
         return Ok(quote! { () });
     }
+    anyhow::ensure!(
+        options.chars().all(char::is_alphanumeric),
+        "`type Options = {options};` in {} must be `()` or the name of a type in `pgls_analyse::options`",
+        path.display()
+    );
     let options = Ident::new(options, Span::call_site());
     Ok(quote! { pgls_analyse::options::#options })
 }

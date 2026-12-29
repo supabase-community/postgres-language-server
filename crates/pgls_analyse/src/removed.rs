@@ -20,10 +20,10 @@ pub const REMOVED_RULES: &[(&str, &str)] = &[
 /// Suppression comments and rule selectors that use one are errors that name the replacement,
 /// so that they don't silently select other rules than they used to.
 ///
-/// `groups` are the groups of the linter rules, and `is_rule` tells whether one has a name.
+/// `is_group` and `is_rule` tell whether a linter group or rule has a name.
 pub fn replacement_of_removed_id(
     id: &str,
-    groups: &[&str],
+    is_group: impl Fn(&str) -> bool,
     is_rule: impl Fn(&str) -> bool,
 ) -> Option<String> {
     let merged = |name: &str| {
@@ -32,7 +32,7 @@ pub fn replacement_of_removed_id(
             .find(|(removed, _)| *removed == name)
             .map(|(_, replacement)| *replacement)
     };
-    let is_group = |name: &str| name == "nursery" || groups.contains(&name);
+    let is_group = |name: &str| name == "nursery" || is_group(name);
     match id.split('/').collect::<Vec<_>>().as_slice() {
         ["lint", "safety"] => Some("lint".into()),
         ["lint", name] if is_group(name) => Some((*name).into()),
