@@ -1,7 +1,6 @@
 ---
 source: crates/pgls_completions/src/test_helper.rs
 expression: final_snapshot
-snapshot_kind: text
 ---
 ***Setup***
 
@@ -32,6 +31,7 @@ alter |
 
 Results:
 default - default (Keyword)
+index - index (Keyword)
 table - table (Keyword)
 
 --------------
@@ -157,6 +157,7 @@ alter |
 
 Results:
 default - default (Keyword)
+index - index (Keyword)
 table - table (Keyword)
 
 --------------
@@ -312,6 +313,7 @@ alter |
 
 Results:
 default - default (Keyword)
+index - index (Keyword)
 table - table (Keyword)
 
 --------------
@@ -476,6 +478,7 @@ alter |
 
 Results:
 default - default (Keyword)
+index - index (Keyword)
 table - table (Keyword)
 
 --------------
@@ -618,6 +621,7 @@ alter |
 
 Results:
 default - default (Keyword)
+index - index (Keyword)
 table - table (Keyword)
 
 --------------
@@ -760,6 +764,7 @@ alter |
 
 Results:
 default - default (Keyword)
+index - index (Keyword)
 table - table (Keyword)
 
 --------------
@@ -865,6 +870,7 @@ alter |
 
 Results:
 default - default (Keyword)
+index - index (Keyword)
 table - table (Keyword)
 
 --------------
@@ -979,6 +985,7 @@ alter |
 
 Results:
 default - default (Keyword)
+index - index (Keyword)
 table - table (Keyword)
 
 --------------

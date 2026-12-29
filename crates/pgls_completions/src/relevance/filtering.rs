@@ -549,6 +549,8 @@ impl CompletionFilter<'_> {
                     | WrappingClause::Update
                     | WrappingClause::Delete
                     | WrappingClause::Returning
+                    | WrappingClause::GrantStatement
+                    | WrappingClause::RevokeStatement
             )
         );
         if !scoped_clause
@@ -723,14 +725,16 @@ impl CompletionFilter<'_> {
         }
 
         // After `WHEN [NOT] MATCHED [BY SOURCE | TARGET]` of MERGE, only `AND` and `THEN`
-        // continue the clause.
+        // continue the clause, and after `READ` of a transaction mode, only `ONLY` and `WRITE`.
         if goto_previous_leaf(ctx.node_under_cursor).is_some_and(|leaf| {
+            let clause = leaf.parent().map(|clause| clause.kind());
             matches!(
-                leaf.kind(),
-                "keyword_matched" | "keyword_source" | "keyword_target"
-            ) && leaf
-                .parent()
-                .is_some_and(|clause| clause.kind() == "when_clause")
+                (leaf.kind(), clause),
+                (
+                    "keyword_matched" | "keyword_source" | "keyword_target",
+                    Some("when_clause")
+                ) | ("keyword_read", Some("transaction_mode"))
+            )
         }) {
             return Some(());
         }

@@ -143,7 +143,6 @@ post_id - public.posts.post_id (Column)
 merge into users u using posts p on p.post_id |
 
 Results:
-returning - returning (Keyword)
 when - when (Keyword)
 
 --------------
@@ -177,7 +176,6 @@ id - public.users.id (Column)
 merge into users u using posts p on p.post_id = u.id |
 
 Results:
-returning - returning (Keyword)
 when - when (Keyword)
 
 --------------
@@ -301,7 +299,6 @@ merge into users u using posts p on p.post_id = u.id when matched and p.title <>
 Results:
 delete - delete (Keyword)
 do - do (Keyword)
-insert - insert (Keyword)
 update - update (Keyword)
 
 --------------
@@ -439,10 +436,8 @@ then - then (Keyword)
 merge into users u using posts p on p.post_id = u.id when matched and p.title <> u.name then update set name = p.title when not matched then |
 
 Results:
-delete - delete (Keyword)
 do - do (Keyword)
 insert - insert (Keyword)
-update - update (Keyword)
 
 --------------
 

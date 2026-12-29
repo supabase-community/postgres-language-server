@@ -1,0 +1,35 @@
+---
+source: crates/pgls_treesitter_grammar/tests/grammar_tests.rs
+expression: writer
+---
+grant select (id, name), update (id), delete on users to bob;
+-----------------------
+program [0..61] 'grant select (id, name), update (id), delete on users to bob;'
+  statement [0..60] 'grant select (id, name), update (id), delete on users to bob'
+    grant_statement [0..60] 'grant select (id, name), update (id), delete on users to bob'
+      keyword_grant [0..5] 'grant'
+      grantables [6..53] 'select (id, name), update (id), delete on users'
+        grantable [6..44] 'select (id, name), update (id), delete'
+          keyword_select [6..12] 'select' (@end)
+          privilege_columns [13..23] '(id, name)'
+            ( [13..14] '('
+            column_identifier [14..16] 'id'
+            , [16..17] ','
+            column_identifier [18..22] 'name'
+            ) [22..23] ')' (@end)
+          , [23..24] ','
+          keyword_update [25..31] 'update' (@end)
+          privilege_columns [32..36] '(id)'
+            ( [32..33] '('
+            column_identifier [33..35] 'id'
+            ) [35..36] ')' (@end)
+          , [36..37] ','
+          keyword_delete [38..44] 'delete' (@end)
+        grantable_on_table [45..53] 'on users'
+          keyword_on [45..47] 'on'
+          table_reference [48..53] 'users'
+            any_identifier [48..53] 'users' (@table_reference_1of1)
+      keyword_to [54..56] 'to'
+      role_specification [57..60] 'bob'
+        role_identifier [57..60] 'bob' (@end)
+  ; [60..61] ';'

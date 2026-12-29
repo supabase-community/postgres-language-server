@@ -1,0 +1,36 @@
+---
+source: crates/pgls_treesitter_grammar/tests/grammar_tests.rs
+expression: writer
+---
+select E'it''s', e'it\'s', E'a\\', b from t where c = 'x';
+-----------------------
+program [0..58] 'select E'it''s', e'it\'s', E'a\\', b from t where c = 'x';'
+  statement [0..57] 'select E'it''s', e'it\'s', E'a\\', b from t where c = 'x''
+    select [0..36] 'select E'it''s', e'it\'s', E'a\\', b'
+      keyword_select [0..6] 'select'
+      select_expression [7..36] 'E'it''s', e'it\'s', E'a\\', b' (@end)
+        term [7..15] 'E'it''s'' (@end)
+          literal [7..15] 'E'it''s'' (@end)
+        , [15..16] ',' (@end)
+        term [17..25] 'e'it\'s'' (@end)
+          literal [17..25] 'e'it\'s'' (@end)
+        , [25..26] ',' (@end)
+        term [27..33] 'E'a\\'' (@end)
+          literal [27..33] 'E'a\\'' (@end)
+        , [33..34] ',' (@end)
+        term [35..36] 'b' (@end)
+          object_reference [35..36] 'b' (@end)
+            any_identifier [35..36] 'b' (@object_reference_1of1)
+    from [37..43] 'from t'
+      keyword_from [37..41] 'from'
+      relation [42..43] 't' (@end)
+        table_reference [42..43] 't' (@end)
+          any_identifier [42..43] 't' (@table_reference_1of1)
+    where [44..57] 'where c = 'x''
+      keyword_where [44..49] 'where'
+      binary_expression [50..57] 'c = 'x'' (@end)
+        object_reference [50..51] 'c' (@binary_expr_left)
+          any_identifier [50..51] 'c' (@object_reference_1of1)
+        = [52..53] '=' (@binary_expr_operator)
+        literal [54..57] ''x'' (@end)
+  ; [57..58] ';'

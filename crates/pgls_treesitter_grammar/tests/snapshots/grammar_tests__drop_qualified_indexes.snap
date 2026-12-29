@@ -1,0 +1,20 @@
+---
+source: crates/pgls_treesitter_grammar/tests/grammar_tests.rs
+expression: writer
+---
+drop index s.i, j cascade;
+-----------------------
+program [0..26] 'drop index s.i, j cascade;'
+  statement [0..25] 'drop index s.i, j cascade'
+    drop_index [0..25] 'drop index s.i, j cascade'
+      keyword_drop [0..4] 'drop'
+      keyword_index [5..10] 'index'
+      object_reference [11..14] 's.i' (@end)
+        any_identifier [11..12] 's' (@object_reference_1of2)
+        . [12..13] '.'
+        any_identifier [13..14] 'i' (@object_reference_2of2)
+      , [14..15] ','
+      object_reference [16..17] 'j' (@end)
+        any_identifier [16..17] 'j' (@object_reference_1of1)
+      keyword_cascade [18..25] 'cascade'
+  ; [25..26] ';'

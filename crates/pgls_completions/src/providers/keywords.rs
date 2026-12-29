@@ -1376,6 +1376,103 @@ mod tests {
     }
 
     #[pgls_test_utils::db_test]
+    async fn completes_the_actions_of_each_merge_branch(pool: PgPool) {
+        let cursor = QueryWithCursorPosition::cursor_marker();
+        let merge = "merge into t using s on t.a = s.a";
+        let matched = &["delete", "do", "update"][..];
+        let not_matched = &["do", "insert"][..];
+
+        for (clause, expected) in [
+            // RETURNING follows a WHEN clause.
+            ("{}", &["when"][..]),
+            ("when matched then {}", matched),
+            ("when matched and t.b > 1 then {}", matched),
+            ("when not matched by source then {}", matched),
+            ("when not matched then {}", not_matched),
+            ("when not matched by target then {}", not_matched),
+        ] {
+            let query = format!("{merge} {}", clause.replace("{}", &cursor.to_string()));
+            assert_eq!(keywords_at(&query, &pool).await, expected, "{clause}");
+        }
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn completes_after_sequence_and_index_names(pool: PgPool) {
+        let cursor = QueryWithCursorPosition::cursor_marker();
+
+        for (sql, expected) in [
+            (
+                "alter sequence s no {}",
+                &["cycle", "maxvalue", "minvalue"][..],
+            ),
+            ("alter sequence s minvalue no {}", &[]),
+            ("create sequence s minvalue no {}", &[]),
+            ("drop index s.i {}", &["cascade", "restrict"]),
+            ("drop index i, s.j {}", &["cascade", "restrict"]),
+            ("alter index i {}", &["rename"]),
+            ("alter index s.i {}", &["rename"]),
+            ("alter index s.i rename {}", &["to"]),
+        ] {
+            let query = sql.replace("{}", &cursor.to_string());
+            assert_eq!(keywords_at(&query, &pool).await, expected, "{sql}");
+        }
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn completes_transaction_modes(pool: PgPool) {
+        let cursor = QueryWithCursorPosition::cursor_marker();
+        let modes = &["deferrable", "isolation", "read"][..];
+
+        for (sql, expected) in [
+            (
+                "set transaction isolation level {}",
+                &["read", "repeatable", "serializable"][..],
+            ),
+            (
+                "set transaction isolation level read {}",
+                &["committed", "uncommitted"],
+            ),
+            ("set transaction isolation level serializable {}", modes),
+            ("set transaction read {}", &["only", "write"]),
+            ("set transaction read only, {}", modes),
+        ] {
+            let query = sql.replace("{}", &cursor.to_string());
+            assert_eq!(keywords_at(&query, &pool).await, expected, "{sql}");
+        }
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn completes_after_literals_and_types(pool: PgPool) {
+        let cursor = QueryWithCursorPosition::cursor_marker();
+
+        // The same keywords as after the spelling that the grammar always read.
+        for (sql, reference) in [
+            (
+                "select a from t where b = 1E5 {}",
+                "select a from t where b = 1e5 {}",
+            ),
+            (
+                r"select E'a\\', {} from t where b = 'x'",
+                "select 'a', {} from t where b = 'x'",
+            ),
+            ("select E'it''s', {} from t", "select 'it''s', {} from t"),
+            (
+                "select $$costs $5$$, {} from t",
+                "select $$costs 5$$, {} from t",
+            ),
+            (
+                "create table t (a timestamptz(3), b i{})",
+                "create table t (a timestamp(3), b i{})",
+            ),
+        ] {
+            let sql = sql.replace("{}", &cursor.to_string());
+            let expected = keywords_at(&reference.replace("{}", &cursor.to_string()), &pool).await;
+            assert!(!expected.is_empty(), "{reference}");
+            assert_eq!(keywords_at(&sql, &pool).await, expected, "{sql}");
+        }
+    }
+
+    #[pgls_test_utils::db_test]
     async fn completes_overlaps(pool: PgPool) {
         let cursor = QueryWithCursorPosition::cursor_marker();
 

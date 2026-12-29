@@ -1,0 +1,39 @@
+---
+source: crates/pgls_treesitter_grammar/tests/grammar_tests.rs
+expression: writer
+---
+select 1E5, 1.5E-3, .5E+3 from t where b = 1E5 and c = 2.E3;
+-----------------------
+program [0..60] 'select 1E5, 1.5E-3, .5E+3 from t where b = 1E5 and c = 2.E3;'
+  statement [0..59] 'select 1E5, 1.5E-3, .5E+3 from t where b = 1E5 and c = 2.E3'
+    select [0..25] 'select 1E5, 1.5E-3, .5E+3'
+      keyword_select [0..6] 'select'
+      select_expression [7..25] '1E5, 1.5E-3, .5E+3' (@end)
+        term [7..10] '1E5' (@end)
+          literal [7..10] '1E5' (@end)
+        , [10..11] ',' (@end)
+        term [12..18] '1.5E-3' (@end)
+          literal [12..18] '1.5E-3' (@end)
+        , [18..19] ',' (@end)
+        term [20..25] '.5E+3' (@end)
+          literal [20..25] '.5E+3' (@end)
+    from [26..32] 'from t'
+      keyword_from [26..30] 'from'
+      relation [31..32] 't' (@end)
+        table_reference [31..32] 't' (@end)
+          any_identifier [31..32] 't' (@table_reference_1of1)
+    where [33..59] 'where b = 1E5 and c = 2.E3'
+      keyword_where [33..38] 'where'
+      binary_expression [39..59] 'b = 1E5 and c = 2.E3' (@end)
+        binary_expression [39..46] 'b = 1E5' (@binary_expr_left)
+          object_reference [39..40] 'b' (@binary_expr_left)
+            any_identifier [39..40] 'b' (@object_reference_1of1)
+          = [41..42] '=' (@binary_expr_operator)
+          literal [43..46] '1E5' (@end)
+        keyword_and [47..50] 'and' (@binary_expr_operator)
+        binary_expression [51..59] 'c = 2.E3' (@end)
+          object_reference [51..52] 'c' (@binary_expr_left)
+            any_identifier [51..52] 'c' (@object_reference_1of1)
+          = [53..54] '=' (@binary_expr_operator)
+          literal [55..59] '2.E3' (@end)
+  ; [59..60] ';'

@@ -5,3 +5,7 @@ copy users from stdin with (format csv, header true, delimiter ',');
 copy users to stdout (format csv, force_quote *);
 vacuum (verbose, analyze true, index_cleanup off, parallel 2) only users, posts (id);
 vacuum full verbose users;
+set transaction isolation level repeatable read, read only, not deferrable;
+alter index if exists public.users_idx rename to posts_idx;
+set session characteristics as transaction isolation level read committed read write deferrable;
+drop index concurrently if exists public.users_idx, posts_idx cascade;
