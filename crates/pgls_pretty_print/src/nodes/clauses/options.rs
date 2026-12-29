@@ -245,7 +245,7 @@ pub(crate) fn emit_grant_role_option(e: &mut EventEmitter, n: &DefElem) {
 }
 
 /// Emit role options with proper SQL syntax
-/// Used by CREATE ROLE, ALTER ROLE, CREATE USER, etc.
+/// Used by ALTER ROLE
 /// Role options like SUPERUSER, NOSUPERUSER, etc. use special syntax
 pub(crate) fn emit_role_option(e: &mut EventEmitter, n: &DefElem) {
     emit_with_comments_at(e, n.location, |e| {
@@ -367,8 +367,10 @@ pub(crate) fn emit_role_option(e: &mut EventEmitter, n: &DefElem) {
                     }
                 }
             }
+            // ALTER ROLE only takes `USER role_list`.
+            // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L1239
             "rolemembers" => {
-                e.token(TokenKind::ROLE_KW);
+                e.token(TokenKind::USER_KW);
                 if let Some(ref arg) = n.arg {
                     e.space();
                     emit_node(e, arg);

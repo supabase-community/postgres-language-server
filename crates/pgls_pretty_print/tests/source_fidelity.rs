@@ -713,6 +713,42 @@ fn xml_arguments_keep_the_parentheses_they_need() {
 }
 
 #[test]
+fn transaction_isolation_can_be_set_like_any_setting() {
+    assert_eq!(
+        format("SET transaction_isolation = 'serializable'"),
+        "set transaction_isolation to serializable;"
+    );
+    assert_eq!(
+        format("SET transaction_isolation TO 'read committed'"),
+        "set transaction_isolation to 'read committed';"
+    );
+}
+
+#[test]
+fn alter_role_keeps_its_options_next_to_a_user_list() {
+    assert_eq!(
+        format("ALTER ROLE a SUPERUSER USER b, c"),
+        "alter role a superuser user b, c;"
+    );
+    assert_eq!(
+        format("ALTER GROUP a DROP USER b, c"),
+        "alter group a drop user b, c;"
+    );
+}
+
+#[test]
+fn a_quoted_name_that_reads_like_all_stays_a_name() {
+    for sql in [
+        "deallocate \"ALL\";",
+        "deallocate all;",
+        "unlisten \"*\";",
+        "unlisten *;",
+    ] {
+        assert_eq!(format(sql), sql);
+    }
+}
+
+#[test]
 fn a_locked_operand_of_a_set_operation_keeps_its_parentheses() {
     for sql in [
         "(select a from t for update) union all select b from u;",
