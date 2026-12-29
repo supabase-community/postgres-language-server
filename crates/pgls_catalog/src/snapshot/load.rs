@@ -1177,32 +1177,59 @@ mod tests {
         pool.close().await;
     }
 
+    /// The load fails, or goes on without a connection that was still logging in, but it always ends.
+    #[pgls_test_utils::db_test]
+    async fn a_load_ends_whenever_connections_are_killed(test_db: PgPool) {
+        let name = unique_name(&test_db);
+        // A load of an empty database takes about 60 ms.
+        for delay in (0..60).step_by(4).map(Duration::from_millis) {
+            let pool = client(options(&test_db), &name);
+            let kill = async {
+                tokio::time::sleep(delay).await;
+                sqlx::query(
+                    "select pg_terminate_backend(pid) from pg_stat_activity
+                    where application_name = $1",
+                )
+                .bind(&name)
+                .execute(&test_db)
+                .await
+                .unwrap();
+            };
+            let load = Snapshot::load_marked(&pool, None, LOAD_TIMEOUT);
+            let (loaded, ()) = join(tokio::time::timeout(LOAD_TIMEOUT / 2, load), kill).await;
+            assert!(loaded.is_ok(), "the load hangs after a kill at {delay:?}");
+            pool.close().await;
+        }
+    }
+
     #[pgls_test_utils::db_test]
     async fn a_killed_connection_fails_the_load(test_db: PgPool) {
         let name = unique_name(&test_db);
         let pool = client(options(&test_db), &name);
 
         // The query for the policies waits for the lock, and with it the load.
-        let mut locked = lock(&test_db, "pg_policy").await;
+        let locked = lock(&test_db, "pg_policy").await;
+        // Until the load ends: a query that waits for a lock shows no wait for a moment whenever it
+        // looks again, so a single look can miss it.
         let kill = async {
-            let mut checks = 0;
-            while connections(&mut *locked, &name).await.1 == 0 {
-                checks += 1;
-                assert!(checks < CHECKS_MAX, "no query waits for the lock");
+            loop {
+                sqlx::query(
+                    "select pg_terminate_backend(pid) from pg_stat_activity
+                    where application_name = $1 and wait_event_type = 'Lock'",
+                )
+                .bind(&name)
+                .execute(&test_db)
+                .await
+                .unwrap();
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            sqlx::query(
-                "select pg_terminate_backend(pid) from pg_stat_get_activity(null)
-                where application_name = $1 and wait_event_type = 'Lock'",
-            )
-            .bind(&name)
-            .execute(&mut *locked)
-            .await
-            .unwrap();
         };
-        let load = tokio::time::timeout(LOAD_TIMEOUT, Snapshot::load(&pool));
-        let (loaded, ()) = join(load, kill).await;
-        loaded.expect("the load hangs").unwrap_err();
+        tokio::select! {
+            loaded = tokio::time::timeout(LOAD_TIMEOUT, Snapshot::load(&pool)) => {
+                loaded.expect("the load hangs").unwrap_err();
+            }
+            () = kill => {}
+        }
         locked.commit().await.unwrap();
 
         // The next load opens new connections.
