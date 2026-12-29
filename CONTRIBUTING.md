@@ -79,7 +79,7 @@ The language server runs for hours on files we don't control: `pg_dump` output w
 - **Each crate has its own error type** and doesn't expose the errors of other libraries. Some still do, e.g. `pgls_catalog` returns `sqlx::Error`.
 - **Use flat arrays and indices where speed matters,** instead of hash maps and pointers.
 - **Never edit generated files by hand.** Change the generator and run it again. CI runs `just gen-lint` and fails if that changes a file.
-- **Tests:** unit tests go inline, or in a `tests.rs` submodule once they outgrow the module. Specs, fixtures and their snapshots go in the crate's `tests/`. Database tests use `#[pgls_test_utils::db_test]`, not `#[sqlx::test]`.
+- **Tests:** unit tests go inline, or in a `tests.rs` submodule once they outgrow the module. Specs and fixtures go in the crate's `tests/`, and snapshots next to the test that uses them. Database tests use `#[pgls_test_utils::db_test]`, not `#[sqlx::test]`.
 - **Refactors and behaviour changes go into separate commits or PRs.**
 
 ## Before opening a pull request
