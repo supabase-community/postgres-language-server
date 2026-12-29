@@ -595,9 +595,8 @@ impl WorkspaceServer {
             match state.catalog(&key, now) {
                 CatalogStatus::Unavailable(error) => {
                     // A catalog that is loaded takes no connection, so one that failed since,
-                    // e.g. for the size of a table that a hover shows, doesn't take it away. No
-                    // backoff lasts until then.
-                    if let CatalogStatus::Loaded(catalog) = state.catalog(&key, Duration::MAX) {
+                    // e.g. for the size of a table that a hover shows, doesn't take it away.
+                    if let Some(catalog) = state.loaded_catalog(&key) {
                         return Acquisition::Ready(catalog);
                     }
                     return Acquisition::BackedOff(error);
