@@ -1,86 +1,10 @@
+use super::{CompletionRelevanceData, keyword_parser::KeywordParser};
+use crate::providers::helper::word_at_cursor;
 use pgls_catalog::ProcKind;
 use pgls_treesitter::{
     context::{TreesitterContext, WrappingClause, WrappingNode},
     goto_node_at_position, goto_previous_leaf, previous_sibling_completed,
 };
-use std::ops::Range;
-
-use tree_sitter::{InputEdit, Point, Tree};
-
-use super::CompletionRelevanceData;
-use crate::providers::helper::word_at_cursor;
-
-/// Parses SQL with `keyword` in place of the bytes in `range`, using incremental parsing.
-///
-/// Temporarily edits `shared_tree` to hint tree-sitter about the change location,
-/// then undoes the edit so the tree can be reused for subsequent keywords.
-fn parse_with_replaced_keyword(
-    shared_tree: &mut Tree,
-    text: &str,
-    keyword: &str,
-    range: Range<usize>,
-) -> Option<Tree> {
-    let start_byte = range.start;
-    let start_position = point_at(text, start_byte);
-    let old_end_byte = range.end;
-    let old_end_position = point_at(text, old_end_byte);
-
-    let new_end_byte = start_byte + keyword.len();
-    let new_end_position = Point {
-        row: start_position.row,
-        column: start_position.column + keyword.len(),
-    };
-
-    shared_tree.edit(&InputEdit {
-        new_end_byte,
-        new_end_position,
-        old_end_byte,
-        old_end_position,
-        start_byte,
-        start_position,
-    });
-
-    let mut parser = tree_sitter::Parser::new();
-
-    let replaced_sql = format!(
-        "{}{}{}",
-        &text[..start_byte],
-        keyword,
-        &text[old_end_byte..]
-    );
-
-    // No tree means a cancelled parse; the edit is undone either way.
-    let tree = parser
-        .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
-        .ok()
-        .and_then(|()| parser.parse(replaced_sql, Some(shared_tree)));
-
-    // undo edit so shared_tree can be reused
-    shared_tree.edit(&InputEdit {
-        new_end_byte: old_end_byte,
-        new_end_position: old_end_position,
-        old_end_byte: new_end_byte,
-        old_end_position: new_end_position,
-        start_byte,
-        start_position,
-    });
-
-    tree
-}
-
-/// The row and the byte column of `byte` in `text`. Rows end at `\n` only, as in tree-sitter.
-fn point_at(text: &str, byte: usize) -> Point {
-    let before = text.as_bytes().get(..byte).unwrap_or_default();
-    let line_start = before
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map_or(0, |i| i + 1);
-
-    Point {
-        row: before.iter().filter(|b| **b == b'\n').count(),
-        column: byte - line_start,
-    }
-}
 
 #[derive(Debug)]
 pub(crate) struct CompletionFilter<'a> {
@@ -97,14 +21,22 @@ impl CompletionFilter<'_> {
     pub(crate) fn is_relevant(
         &self,
         ctx: &TreesitterContext,
-        shared_tree: &mut Tree,
+        keyword_parser: &mut KeywordParser,
     ) -> Option<()> {
         if let CompletionRelevanceData::Keyword(kw) = self.data {
             self.check_keyword_requires_prefix(ctx, kw)?;
-            self.valid_keyword(ctx, shared_tree)?;
+            self.valid_keyword(ctx, keyword_parser)?;
+            Some(())
+        } else if let CompletionRelevanceData::NamedArgument(_)
+        | CompletionRelevanceData::PlpgsqlKeyword(_)
+        | CompletionRelevanceData::Type(_) = self.data
+        {
+            // Only offered on the name of a named argument, at the start of a statement of a
+            // PL/pgSQL body and at the type of a declaration.
             Some(())
         } else {
             self.completable_context(ctx)?;
+            self.check_qualifier(ctx)?;
 
             self.check_specific_node_type(ctx)
                 // we want to rely on treesitter more, so checking the clause is a fallback
@@ -114,6 +46,7 @@ impl CompletionFilter<'_> {
             self.check_call_target(ctx)?;
             self.check_mentioned_schema_or_alias(ctx)?;
             self.check_column_in_scope(ctx)?;
+            self.check_sort_clause(ctx)?;
             self.check_merge_visibility(ctx)?;
 
             Some(())
@@ -154,6 +87,7 @@ impl CompletionFilter<'_> {
                     | Some(WrappingClause::Merge)
                     | Some(WrappingClause::MergeWhen)
                     | Some(WrappingClause::Insert)
+                    | Some(WrappingClause::OrderBy | WrappingClause::GroupBy)
                     | Some(WrappingClause::DropColumn)
                     | Some(WrappingClause::AlterColumn)
                     | Some(WrappingClause::RenameColumn) => {
@@ -185,6 +119,7 @@ impl CompletionFilter<'_> {
                 CompletionRelevanceData::Column(_)
                     | CompletionRelevanceData::Function(_)
                     | CompletionRelevanceData::Parameter { .. }
+                    | CompletionRelevanceData::Variable(_)
             )
         {
             return None;
@@ -193,14 +128,17 @@ impl CompletionFilter<'_> {
         // A column that can't be qualified, like the target of `SET col = ...`, is a name and
         // not a value.
         if current_node_kind == "column_identifier"
-            && matches!(self.data, CompletionRelevanceData::Parameter { .. })
+            && matches!(
+                self.data,
+                CompletionRelevanceData::Parameter { .. } | CompletionRelevanceData::Variable(_)
+            )
         {
             return None;
         }
 
         // No autocompletions if there are two identifiers without a separator.
-        if ctx.node_under_cursor.prev_sibling().is_some_and(|p| {
-            (p.kind() == "any_identifier" || p.kind() == "object_reference")
+        if ctx.node_under_cursor_prev_sibling_kind().is_some_and(|p| {
+            (p == "any_identifier" || p == "object_reference")
                 && ctx.node_under_cursor.kind() == "any_identifier"
         }) {
             return None;
@@ -208,13 +146,51 @@ impl CompletionFilter<'_> {
 
         // no completions if we're right after an asterisk:
         // `select * {}`
-        if ctx.node_under_cursor.prev_sibling().is_some_and(|p| {
-            (p.kind() == "all_fields") && ctx.node_under_cursor.kind() == "any_identifier"
-        }) {
+        if ctx
+            .node_under_cursor_prev_sibling_kind()
+            .is_some_and(|p| p == "all_fields" && ctx.node_under_cursor.kind() == "any_identifier")
+        {
             return None;
         }
 
         Some(())
+    }
+
+    /// Right before a dot, a schema qualifies the name of a relation, and a schema, a table or a
+    /// variable that of a value. A function or a column can't, and once the statement has
+    /// relations, neither can a table that isn't one of them.
+    fn check_qualifier(&self, ctx: &TreesitterContext) -> Option<()> {
+        if !ctx.completes_qualifier() {
+            return Some(());
+        }
+        let names_relation = ctx.wrapping_node_kind == Some(WrappingNode::Relation)
+            || matches!(
+                ctx.wrapping_clause_type,
+                Some(
+                    WrappingClause::AlterTable
+                        | WrappingClause::DropTable
+                        | WrappingClause::CreatePolicy
+                        | WrappingClause::AlterPolicy
+                        | WrappingClause::DropPolicy
+                        | WrappingClause::GrantStatement
+                        | WrappingClause::RevokeStatement
+                )
+            );
+        let qualifies = match self.data {
+            CompletionRelevanceData::Function(_) | CompletionRelevanceData::Column(_) => false,
+            CompletionRelevanceData::Table(table) => {
+                let is_mentioned = |schema: Option<String>| {
+                    ctx.get_mentioned_relations(&schema)
+                        .is_some_and(|tables| tables.contains(&table.name))
+                };
+                !names_relation
+                    && (!ctx.has_any_mentioned_relations()
+                        || is_mentioned(None)
+                        || is_mentioned(Some(table.schema.clone())))
+            }
+            _ => true,
+        };
+        qualifies.then_some(())
     }
 
     fn check_specific_node_type(&self, ctx: &TreesitterContext) -> Option<()> {
@@ -229,7 +205,9 @@ impl CompletionFilter<'_> {
             "policy_identifier" => matches!(self.data, CompletionRelevanceData::Policy(_)),
 
             "any_identifier" => match self.data {
-                CompletionRelevanceData::Column(_) | CompletionRelevanceData::Parameter { .. } => {
+                CompletionRelevanceData::Column(_)
+                | CompletionRelevanceData::Parameter { .. }
+                | CompletionRelevanceData::Variable(_) => {
                     let matches_field = ctx.node_under_cursor_is_within_field(&[
                         "object_reference_1of1",
                         "object_reference_2of2",
@@ -357,6 +335,8 @@ impl CompletionFilter<'_> {
                             | WrappingClause::Delete
                             | WrappingClause::Returning
                             | WrappingClause::MergeWhen
+                            | WrappingClause::OrderBy
+                            | WrappingClause::GroupBy
                             | WrappingClause::DropColumn => true,
 
                             // The join condition.
@@ -383,9 +363,11 @@ impl CompletionFilter<'_> {
                                 .as_ref()
                                 .is_some_and(|n| n == &WrappingNode::List),
 
-                            // only autocomplete left side of binary expression
+                            // only autocomplete left side of binary expression, and the
+                            // arguments of a call
                             WrappingClause::Where => {
                                 ctx.before_cursor_matches_kind(&["keyword_and", "keyword_where"])
+                                    || ctx.node_under_cursor_is_within_field(&["parameter"])
                             }
 
                             WrappingClause::CheckOrUsingClause => {
@@ -400,12 +382,15 @@ impl CompletionFilter<'_> {
                     }
 
                     // A value, wherever a column is one, and on both sides of a condition.
-                    CompletionRelevanceData::Parameter { .. } => match clause {
+                    CompletionRelevanceData::Parameter { .. }
+                    | CompletionRelevanceData::Variable(_) => match clause {
                         WrappingClause::Select
                         | WrappingClause::Update
                         | WrappingClause::Delete
                         | WrappingClause::Returning
                         | WrappingClause::MergeWhen
+                        | WrappingClause::OrderBy
+                        | WrappingClause::GroupBy
                         | WrappingClause::Where => true,
 
                         WrappingClause::Merge => !is_merge_relation(ctx),
@@ -430,6 +415,8 @@ impl CompletionFilter<'_> {
                         | WrappingClause::Returning
                         | WrappingClause::MergeWhen
                         | WrappingClause::Where
+                        | WrappingClause::OrderBy
+                        | WrappingClause::GroupBy
                         | WrappingClause::Join { .. } => true,
 
                         WrappingClause::Merge => !is_merge_relation(ctx),
@@ -522,7 +509,10 @@ impl CompletionFilter<'_> {
                         _ => false,
                     },
 
-                    CompletionRelevanceData::Keyword(_) => true,
+                    CompletionRelevanceData::NamedArgument(_)
+                    | CompletionRelevanceData::Keyword(_)
+                    | CompletionRelevanceData::PlpgsqlKeyword(_)
+                    | CompletionRelevanceData::Type(_) => true,
                 }
             })
             .and_then(|is_ok| if is_ok { Some(()) } else { None })
@@ -538,6 +528,18 @@ impl CompletionFilter<'_> {
         let CompletionRelevanceData::Column(column) = self.data else {
             return Some(());
         };
+        if matches!(
+            ctx.wrapping_clause_type,
+            Some(WrappingClause::OrderBy | WrappingClause::GroupBy)
+        ) {
+            // FROM is before these clauses, so the relations are known. An output column has no
+            // relation.
+            return (ctx.has_any_qualifier()
+                || column.table_name.is_empty()
+                || ctx.is_sorted_relation(&column.schema_name, &column.table_name))
+            .then_some(());
+        }
+
         let scoped_clause = matches!(
             ctx.wrapping_clause_type,
             Some(
@@ -562,6 +564,43 @@ impl CompletionFilter<'_> {
                 .is_some_and(|relations| relations.contains(&column.table_name))
         };
         (mentioned_in(None) || mentioned_in(Some(column.schema_name.clone()))).then_some(())
+    }
+
+    /// ORDER BY of a set operation takes only its output columns, and GROUP BY no aggregates and
+    /// window functions. In both, only the relations of FROM qualify a column. Like Postgres' [`transformSetOperationStmt`] and [`check_agglevels_and_constraints`].
+    ///
+    /// [`transformSetOperationStmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L1751
+    /// [`check_agglevels_and_constraints`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_agg.c#L307
+    fn check_sort_clause(&self, ctx: &TreesitterContext) -> Option<()> {
+        if ctx.sorts_set_operation() {
+            return matches!(
+                self.data,
+                CompletionRelevanceData::Column(column) if column.table_name.is_empty()
+            )
+            .then_some(());
+        }
+        let is_grouped = match ctx.wrapping_clause_type {
+            Some(WrappingClause::GroupBy) => true,
+            Some(WrappingClause::OrderBy) => false,
+            _ => return Some(()),
+        };
+        // The type of a cast.
+        if ctx.node_under_cursor_is_within_field(&["custom_type"]) {
+            return None;
+        }
+        let is_allowed = match self.data {
+            CompletionRelevanceData::Function(f) => match f.kind {
+                ProcKind::Aggregate | ProcKind::Window => !is_grouped,
+                ProcKind::Procedure => false,
+                _ => true,
+            },
+            // The qualifier of a column.
+            CompletionRelevanceData::Table(table) => {
+                ctx.is_sorted_relation(&table.schema, &table.name)
+            }
+            _ => true,
+        };
+        is_allowed.then_some(())
     }
 
     /// A `WHEN` clause of MERGE sees only the target, only the source, or both.
@@ -593,7 +632,21 @@ impl CompletionFilter<'_> {
         (is_target == matches!(f.kind, ProcKind::Procedure)).then_some(())
     }
 
+    /// The name of a call, as in `upp|er(name)`, is a function and not a value. The name of a
+    /// named argument, as in `greet(wh| => name)`, is a parameter of the function and neither.
+    /// The grammar has no named arguments, so the `=>` or `:=` after the word tells them apart.
     fn check_invocation(&self, ctx: &TreesitterContext) -> Option<()> {
+        if ctx.named_argument().is_some() {
+            return None;
+        }
+        // Not a named argument, as in `greet((wh| => name))`, but no value either.
+        if ctx.node_under_cursor_is_within_field(&["parameter"]) {
+            let after_word = ctx.text[word_at_cursor(ctx).end..].trim_start();
+            if after_word.starts_with("=>") || after_word.starts_with(":=") {
+                return None;
+            }
+        }
+
         if !ctx.is_invocation {
             return Some(());
         }
@@ -601,7 +654,8 @@ impl CompletionFilter<'_> {
         match self.data {
             CompletionRelevanceData::Table(_)
             | CompletionRelevanceData::Column(_)
-            | CompletionRelevanceData::Parameter { .. } => return None,
+            | CompletionRelevanceData::Parameter { .. }
+            | CompletionRelevanceData::Variable(_) => return None,
             _ => {}
         }
 
@@ -633,11 +687,18 @@ impl CompletionFilter<'_> {
                 function.function_name == tail_qualifier && ctx.head_qualifier_sanitized().is_none()
             }
 
+            // `label.variable`: the provider only offers the variables of the blocks with the
+            // label.
+            CompletionRelevanceData::Variable(_) => ctx.head_qualifier_sanitized().is_none(),
+
             // we should never allow schema suggestions if there already was one.
             CompletionRelevanceData::Schema(_) => false,
             // no policy or row completion if user typed a schema node first.
             CompletionRelevanceData::Policy(_) | CompletionRelevanceData::Role(_) => false,
-            CompletionRelevanceData::Keyword(_) => false,
+            CompletionRelevanceData::NamedArgument(_)
+            | CompletionRelevanceData::Keyword(_)
+            | CompletionRelevanceData::PlpgsqlKeyword(_)
+            | CompletionRelevanceData::Type(_) => false,
         };
 
         if !matches {
@@ -690,8 +751,7 @@ impl CompletionFilter<'_> {
     /// Validates whether a keyword would produce valid SQL at the current cursor position.
     ///
     /// Uses speculative parsing: injects the keyword into the SQL text at the cursor position,
-    /// re-parses, and checks if the result is grammatically valid. The `shared_tree` is
-    /// temporarily edited to enable tree-sitter's incremental parsing optimization.
+    /// re-parses, and checks if the result is grammatically valid, see [`KeywordParser`].
     ///
     /// # Validation rules
     ///
@@ -709,20 +769,19 @@ impl CompletionFilter<'_> {
     ///      - fully replaces the previous unfinished clause
     ///
     ///    See `GRAMMAR_GUIDELINES.md` for how `@end` field markers track clause completion.
-    fn valid_keyword(&self, ctx: &TreesitterContext, shared_tree: &mut Tree) -> Option<()> {
+    fn valid_keyword(
+        &self,
+        ctx: &TreesitterContext,
+        keyword_parser: &mut KeywordParser,
+    ) -> Option<()> {
         let keyword = if let CompletionRelevanceData::Keyword(kw) = self.data {
             kw
         } else {
             return Some(());
         };
 
-        let word = word_at_cursor(ctx);
-        let start_byte = word.start;
-        let tree = parse_with_replaced_keyword(shared_tree, ctx.text, keyword.name, word)?;
-
-        if tree.root_node().has_error() {
-            return None;
-        }
+        let start_byte = keyword_parser.start();
+        let tree = keyword_parser.parse(keyword.name)?;
 
         // The grammar reads some keywords as names in some places, like `usage` in
         // `grant usage to bob`. There, the keyword is a name and no keyword completion.
@@ -906,6 +965,117 @@ mod tests {
             QueryWithCursorPosition::cursor_marker()
         );
         assert_no_complete_results(query.as_str(), None, &pool).await;
+    }
+
+    /// A call's arguments are values: the columns of the statement's relations and functions, in
+    /// calls nested in calls and after the `=>` of a named argument. The name of the function
+    /// and of a named argument aren't values.
+    #[pgls_test_utils::db_test]
+    async fn completes_values_in_call_arguments(pool: PgPool) {
+        let setup = r#"
+            create table users (id int, name text);
+            create function greet(who text, loud bool default false) returns text
+              language sql as 'select who';
+        "#;
+        pool.execute(setup).await.unwrap();
+        let cursor = QueryWithCursorPosition::cursor_marker();
+
+        for query in [
+            format!("select length(n{cursor}) from users"),
+            format!("select upper(lower(n{cursor})) from users"),
+            format!("select greet(id::text, n{cursor}) from users"),
+            format!("select greet(who => n{cursor}) from users"),
+            format!("select * from users where length(n{cursor}) > 1"),
+        ] {
+            assert_complete_results(
+                &query,
+                vec![CompletionAssertion::LabelAndKind(
+                    "name".into(),
+                    crate::CompletionItemKind::Column,
+                )],
+                None,
+                &pool,
+            )
+            .await;
+        }
+
+        // A function in an argument is a call of its own.
+        assert_complete_results(
+            &format!("select length(gree{cursor}) from users"),
+            vec![CompletionAssertion::CompletionTextAndRange(
+                "greet(${1:who}, ${2:loud})".into(),
+                pgls_text_size::TextRange::new(14.into(), 18.into()),
+            )],
+            None,
+            &pool,
+        )
+        .await;
+        for query in [
+            format!("select * from users where length(gree{cursor}) > 1"),
+            format!("call greet(gree{cursor})"),
+        ] {
+            assert_complete_results(
+                &query,
+                vec![CompletionAssertion::LabelAndKind(
+                    "greet".into(),
+                    crate::CompletionItemKind::Function,
+                )],
+                None,
+                &pool,
+            )
+            .await;
+        }
+
+        for query in [
+            format!("select gree{cursor}(name) from users"),
+            format!("select greet(wh{cursor} => name) from users"),
+        ] {
+            assert_complete_results(
+                &query,
+                vec![CompletionAssertion::KindNotExists(
+                    crate::CompletionItemKind::Column,
+                )],
+                None,
+                &pool,
+            )
+            .await;
+        }
+        assert_complete_results(
+            &format!("select greet(wh{cursor} => name) from users"),
+            vec![CompletionAssertion::KindNotExists(
+                crate::CompletionItemKind::Function,
+            )],
+            None,
+            &pool,
+        )
+        .await;
+    }
+
+    /// A value right before a cast or an operator, in a call or not.
+    #[pgls_test_utils::db_test]
+    async fn completes_values_before_a_cast(pool: PgPool) {
+        pool.execute("create table users (id int, name text);")
+            .await
+            .unwrap();
+        let cursor = QueryWithCursorPosition::cursor_marker();
+
+        for query in [
+            format!("select n{cursor}::text from users"),
+            format!("select lower(n{cursor}::text) from users"),
+            format!("select * from users where n{cursor}::text = 'x'"),
+            format!("select * from users where n{cursor}= 'x'"),
+        ] {
+            assert_complete_results(
+                &query,
+                vec![CompletionAssertion::LabelAndKind(
+                    "name".into(),
+                    crate::CompletionItemKind::Column,
+                )],
+                None,
+                &pool,
+            )
+            .await;
+        }
     }
 
     /// Spots where Postgres rejects what was offered there, from the completion harness.

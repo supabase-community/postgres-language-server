@@ -31,7 +31,7 @@ Configure linting behavior in your `postgres-language-server.jsonc`:
 }
 ```
 
-The nested form from before 0.27, `"rules": { "safety": { ... } }`, still works but prints a deprecation warning. See [Upgrading to 0.27](../guides/upgrading_to_0_27.md).
+The nested form from before 0.27, `"rules": { "safety": { ... } }`, is an error since 1.0. See [Upgrading to 0.27](../guides/upgrading_to_0_27.md) for the flat form of each setting.
 
 ## Suppressing Diagnostics
 
@@ -83,14 +83,14 @@ With `--stdin-file-path`, `check` reads the SQL from stdin and prints it to stdo
 cat migration.sql | postgres-language-server check --fix --unsafe --stdin-file-path=migration.sql
 ```
 
-The [rules reference](../reference/rules.md) marks the rules with a fix with 🔧, and the page of each rule says whether its fix is safe. Most rules with fixes, like `requireConcurrentIndexCreation`, `preferRobustStmts` or `preferTimestamptz`, aren't in the recommended preset (✅), so enable them first:
+The [rules reference](../reference/rules.md) marks the rules with a fix with 🔧, and the page of each rule says whether its fix is safe. Most rules with fixes, like `requireConcurrentIndexDeletion`, `preferRobustStmts` or `preferTimestamptz`, aren't in the recommended preset (✅), so enable them first:
 
 ```json
 {
   "linter": {
     "rules": {
-      "requireConcurrentIndexCreation": "warn",
-      "requireConcurrentIndexDeletion": "warn"
+      "requireConcurrentIndexDeletion": "warn",
+      "preferRobustStmts": "warn"
     }
   }
 }

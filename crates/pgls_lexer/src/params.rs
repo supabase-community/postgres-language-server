@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use pgls_text_size::TextRange;
 
-use crate::{SyntaxKind, lex};
+use crate::{Lexed, Lexer, SyntaxKind};
 
 // Keywords that, when preceding a named parameter, indicate that the parameter should be treated
 // as an identifier rather than a positional parameter. `ON` does too, unless it introduces a
@@ -87,187 +87,198 @@ impl NamedParameterConversion {
 ///
 /// Replacements preserve the source byte length so parser diagnostics can be mapped directly
 /// back to the original query. A raw colon inside brackets is left untouched because it may be
-/// PostgreSQL array-slice syntax rather than a named parameter.
+/// PostgreSQL array-slice syntax rather than a named parameter. The query holds no COPY data, see
+/// [`Lexer::without_copy_data`].
 pub fn convert_to_positional_params_with_metadata(text: &str) -> NamedParameterConversion {
-    let mut result = String::with_capacity(text.len());
-    let mut value_params: HashMap<&str, usize> = HashMap::new();
-    let mut value_index = 1;
-    let mut bracket_depth = 0_usize;
-    let mut has_identifier_parameters = false;
+    NamedParameterConversion::of(&Lexer::without_copy_data(text).lex())
+}
 
-    let lexed = lex(text);
+impl NamedParameterConversion {
+    /// [`convert_to_positional_params_with_metadata`] of the text of `lexed`, for a caller that
+    /// has lexed it already.
+    pub fn of(lexed: &Lexed<'_>) -> Self {
+        let text = lexed.text;
+        let mut result = String::with_capacity(text.len());
+        let mut value_params: HashMap<&str, usize> = HashMap::new();
+        let mut value_index = 1;
+        let mut bracket_depth = 0_usize;
+        let mut has_identifier_parameters = false;
 
-    // Identifiers written as such in the source. A placeholder equal to one of them cannot be
-    // told apart from it after formatting, so the conversion is flagged as not restorable.
-    let plain_identifiers: HashSet<&str> = lexed
-        .tokens()
-        .enumerate()
-        .filter(|(idx, kind)| *kind == SyntaxKind::IDENT && !lexed.text(*idx).is_empty())
-        .map(|(idx, _)| lexed.text(idx))
-        .collect();
+        // Identifiers written as such in the source. A placeholder equal to one of them cannot be
+        // told apart from it after formatting, so the conversion is flagged as not restorable.
+        let plain_identifiers: HashSet<&str> = lexed
+            .tokens()
+            .enumerate()
+            .filter(|(idx, kind)| *kind == SyntaxKind::IDENT && !lexed.text(*idx).is_empty())
+            .map(|(idx, _)| lexed.text(idx))
+            .collect();
 
-    // String constants written as such in the source, see `plain_identifiers`.
-    let plain_strings: HashSet<&str> = lexed
-        .tokens()
-        .enumerate()
-        .filter(|(_, kind)| *kind == SyntaxKind::STRING)
-        .map(|(idx, _)| lexed.text(idx))
-        .collect();
+        // String constants written as such in the source, see `plain_identifiers`.
+        let plain_strings: HashSet<&str> = lexed
+            .tokens()
+            .enumerate()
+            .filter(|(_, kind)| *kind == SyntaxKind::STRING)
+            .map(|(idx, _)| lexed.text(idx))
+            .collect();
 
-    let mut identifier_replacements: HashMap<String, String> = HashMap::new();
-    let mut value_replacements: HashMap<usize, String> = HashMap::new();
-    let mut string_replacements: HashMap<String, String> = HashMap::new();
-    let mut psql_variables = Vec::new();
-    let mut restorable = true;
-    let mut from_lists = FromLists::default();
+        let mut identifier_replacements: HashMap<String, String> = HashMap::new();
+        let mut value_replacements: HashMap<usize, String> = HashMap::new();
+        let mut string_replacements: HashMap<String, String> = HashMap::new();
+        let mut psql_variables = Vec::new();
+        let mut restorable = true;
+        let mut from_lists = FromLists::default();
 
-    for (token_idx, kind) in lexed.tokens().enumerate() {
-        if kind == SyntaxKind::EOF {
-            break;
-        }
-        let in_from_list = from_lists.is_open();
-        from_lists.advance(kind);
-
-        let token_text = lexed.text(token_idx);
-
-        if matches!(kind, SyntaxKind::NAMED_PARAM) {
-            let flavor = NamedParamFlavor::from_text(token_text);
-            let previous = previous_non_trivia_kind(&lexed, token_idx);
-            // An `@` after an operand is an operator, like in `a @b` or `jsonb_@path`. So is one
-            // right after a keyword, like in `left@n`: a parameter there would run into it,
-            // `left$1`, one identifier. Right after an operator, like in `@@a`, it is part of it.
-            let is_operator = flavor == Some(NamedParamFlavor::AtPrefix)
-                && (token_idx
-                    .checked_sub(1)
-                    .is_some_and(|before| lexed.kind(before).is_keyword())
-                    || lexed.is_at_param_after_operator(token_idx)
-                    || previous.is_some_and(|kind| {
-                        matches!(
-                            kind,
-                            SyntaxKind::IDENT
-                                | SyntaxKind::INT_NUMBER
-                                | SyntaxKind::FLOAT_NUMBER
-                                | SyntaxKind::STRING
-                                | SyntaxKind::ESC_STRING
-                                | SyntaxKind::BYTE_STRING
-                                | SyntaxKind::BIT_STRING
-                                | SyntaxKind::DOLLAR_QUOTED_STRING
-                                | SyntaxKind::POSITIONAL_PARAM
-                                | SyntaxKind::NAMED_PARAM
-                                | SyntaxKind::R_PAREN
-                                | SyntaxKind::R_BRACK
-                        )
-                    }));
-            if is_operator || flavor == Some(NamedParamFlavor::ColonRaw) && bracket_depth > 0 {
-                result.push_str(token_text);
-                continue;
+        for (token_idx, kind) in lexed.tokens().enumerate() {
+            if kind == SyntaxKind::EOF {
+                break;
             }
-            if flavor.is_some_and(NamedParamFlavor::is_psql) {
-                psql_variables.push(lexed.range(token_idx));
-            }
-            let next = next_non_trivia_kind(&lexed, token_idx);
-            let is_identifier = match flavor {
-                // psql replaces `:'name'` with a string constant, which also goes where `$n`
-                // doesn't parse, like `COPY t FROM :'file'`. Swapping the colon and the quote
-                // makes one of the same length.
-                Some(NamedParamFlavor::ColonString) => {
-                    let placeholder = token_text.replacen(":'", "':", 1);
-                    restorable &= !plain_strings.contains(placeholder.as_str());
-                    result.push_str(&placeholder);
-                    string_replacements.insert(placeholder, token_text.to_string());
+            let in_from_list = from_lists.is_open();
+            from_lists.advance(kind);
+
+            let token_text = lexed.text(token_idx);
+
+            if matches!(kind, SyntaxKind::NAMED_PARAM) {
+                let flavor = NamedParamFlavor::from_text(token_text);
+                let previous = previous_non_trivia_kind(lexed, token_idx);
+                // An `@` after an operand is an operator, like in `a @b` or `jsonb_@path`. So is one
+                // right after a keyword, like in `left@n`: a parameter there would run into it,
+                // `left$1`, one identifier. Right after an operator, like in `@@a`, it is part of it.
+                let is_operator = flavor == Some(NamedParamFlavor::AtPrefix)
+                    && (token_idx
+                        .checked_sub(1)
+                        .is_some_and(|before| lexed.kind(before).is_keyword())
+                        || lexed.is_at_param_after_operator(token_idx)
+                        || previous.is_some_and(|kind| {
+                            matches!(
+                                kind,
+                                SyntaxKind::IDENT
+                                    | SyntaxKind::INT_NUMBER
+                                    | SyntaxKind::FLOAT_NUMBER
+                                    | SyntaxKind::STRING
+                                    | SyntaxKind::ESC_STRING
+                                    | SyntaxKind::BYTE_STRING
+                                    | SyntaxKind::BIT_STRING
+                                    | SyntaxKind::DOLLAR_QUOTED_STRING
+                                    | SyntaxKind::POSITIONAL_PARAM
+                                    | SyntaxKind::NAMED_PARAM
+                                    | SyntaxKind::R_PAREN
+                                    | SyntaxKind::R_BRACK
+                            )
+                        }));
+                if is_operator || flavor == Some(NamedParamFlavor::ColonRaw) && bracket_depth > 0 {
+                    result.push_str(token_text);
                     continue;
                 }
-                // psql replaces `:"name"` with a quoted identifier. Swapping the colon and the
-                // quote makes one of the same length, which no name of the statement collides
-                // with unless it is written that way too.
-                Some(NamedParamFlavor::ColonIdentifier) => {
-                    let placeholder = token_text.replacen(":\"", "\":", 1);
+                if flavor.is_some_and(NamedParamFlavor::is_psql) {
+                    psql_variables.push(lexed.range(token_idx));
+                }
+                let next = next_non_trivia_kind(lexed, token_idx);
+                let is_identifier = match flavor {
+                    // psql replaces `:'name'` with a string constant, which also goes where `$n`
+                    // doesn't parse, like `COPY t FROM :'file'`. Swapping the colon and the quote
+                    // makes one of the same length.
+                    Some(NamedParamFlavor::ColonString) => {
+                        let placeholder = token_text.replacen(":'", "':", 1);
+                        restorable &= !plain_strings.contains(placeholder.as_str());
+                        result.push_str(&placeholder);
+                        string_replacements.insert(placeholder, token_text.to_string());
+                        continue;
+                    }
+                    // psql replaces `:"name"` with a quoted identifier. Swapping the colon and the
+                    // quote makes one of the same length, which no name of the statement collides
+                    // with unless it is written that way too.
+                    Some(NamedParamFlavor::ColonIdentifier) => {
+                        let placeholder = token_text.replacen(":\"", "\":", 1);
+                        has_identifier_parameters = true;
+                        restorable &= !plain_identifiers.contains(placeholder.as_str());
+                        result.push_str(&placeholder);
+                        identifier_replacements.insert(placeholder, token_text.to_string());
+                        continue;
+                    }
+                    Some(NamedParamFlavor::ColonDefined) => false,
+                    _ if next == Some(SyntaxKind::DOT) => true,
+                    // A relation of a FROM list, like `$b` in `from a, $b`.
+                    _ if previous == Some(SyntaxKind::COMMA) && in_from_list => true,
+                    _ if previous == Some(SyntaxKind::ON_KW) => {
+                        !on_introduces_condition(lexed, token_idx)
+                    }
+                    _ if previous == Some(SyntaxKind::EQ) => {
+                        assigns_database_option(lexed, token_idx)
+                    }
+                    _ if previous.is_some_and(|kind| IDENTIFIER_CONTEXT.contains(&kind)) => true,
+                    _ => false,
+                };
+                // A value parameter whose index doesn't fit in its text, like a tenth `:a`, is read
+                // as an identifier instead: the statement still parses, and isn't typechecked.
+                let index = value_params.get(token_text).copied().unwrap_or(value_index);
+                let is_identifier = is_identifier || format!("${index}").len() > token_text.len();
+
+                if is_identifier {
                     has_identifier_parameters = true;
-                    restorable &= !plain_identifiers.contains(placeholder.as_str());
-                    result.push_str(&placeholder);
-                    identifier_replacements.insert(placeholder, token_text.to_string());
-                    continue;
                 }
-                Some(NamedParamFlavor::ColonDefined) => false,
-                _ if next == Some(SyntaxKind::DOT) => true,
-                // A relation of a FROM list, like `$b` in `from a, $b`.
-                _ if previous == Some(SyntaxKind::COMMA) && in_from_list => true,
-                _ if previous == Some(SyntaxKind::ON_KW) => {
-                    !on_introduces_condition(&lexed, token_idx)
-                }
-                _ if previous.is_some_and(|kind| IDENTIFIER_CONTEXT.contains(&kind)) => true,
-                _ => false,
-            };
-            // A value parameter whose index doesn't fit in its text, like a tenth `:a`, is read
-            // as an identifier instead: the statement still parses, and isn't typechecked.
-            let index = value_params.get(token_text).copied().unwrap_or(value_index);
-            let is_identifier = is_identifier || format!("${index}").len() > token_text.len();
 
-            if is_identifier {
-                has_identifier_parameters = true;
-            }
+                let replacement = if is_identifier {
+                    let replacement = identifier_replacement(token_text, token_text.len());
 
-            let replacement = if is_identifier {
-                let replacement = identifier_replacement(token_text, token_text.len());
+                    // Two different parameters landing on the same placeholder, which happens when a
+                    // name yields no usable identifier and both fall back, cannot be told apart on the
+                    // way back.
+                    if plain_identifiers.contains(replacement.as_str())
+                        || identifier_replacements
+                            .get(&replacement)
+                            .is_some_and(|existing| existing != token_text)
+                    {
+                        restorable = false;
+                    }
 
-                // Two different parameters landing on the same placeholder, which happens when a
-                // name yields no usable identifier and both fall back, cannot be told apart on the
-                // way back.
-                if plain_identifiers.contains(replacement.as_str())
-                    || identifier_replacements
-                        .get(&replacement)
-                        .is_some_and(|existing| existing != token_text)
-                {
+                    identifier_replacements.insert(replacement.clone(), token_text.to_string());
+                    replacement
+                } else {
+                    let index = *value_params.entry(token_text).or_insert_with(|| {
+                        let index = value_index;
+                        value_index += 1;
+                        index
+                    });
+                    value_replacements.insert(index, token_text.to_string());
+                    format!("${index}")
+                };
+
+                // The padding of a shorter replacement separates it from a name or a parameter right
+                // after it, like the `:R` of `$t:R`, which the parameter runs into as written: the
+                // conversion reads two tokens where psql writes one name, and can't be undone.
+                let runs_into_next = matches!(
+                    lexed.kind(token_idx + 1),
+                    SyntaxKind::IDENT
+                        | SyntaxKind::INT_NUMBER
+                        | SyntaxKind::FLOAT_NUMBER
+                        | SyntaxKind::NAMED_PARAM
+                        | SyntaxKind::POSITIONAL_PARAM
+                ) || lexed.kind(token_idx + 1).is_keyword();
+                if replacement.len() < token_text.len() && runs_into_next {
                     restorable = false;
                 }
-
-                identifier_replacements.insert(replacement.clone(), token_text.to_string());
-                replacement
+                push_padded_replacement(&mut result, &replacement, token_text.len());
             } else {
-                let index = *value_params.entry(token_text).or_insert_with(|| {
-                    let index = value_index;
-                    value_index += 1;
-                    index
-                });
-                value_replacements.insert(index, token_text.to_string());
-                format!("${index}")
-            };
-
-            // The padding of a shorter replacement separates it from a name or a parameter right
-            // after it, like the `:R` of `$t:R`, which the parameter runs into as written: the
-            // conversion reads two tokens where psql writes one name, and can't be undone.
-            let runs_into_next = matches!(
-                lexed.kind(token_idx + 1),
-                SyntaxKind::IDENT
-                    | SyntaxKind::INT_NUMBER
-                    | SyntaxKind::FLOAT_NUMBER
-                    | SyntaxKind::NAMED_PARAM
-                    | SyntaxKind::POSITIONAL_PARAM
-            ) || lexed.kind(token_idx + 1).is_keyword();
-            if replacement.len() < token_text.len() && runs_into_next {
-                restorable = false;
+                result.push_str(token_text);
             }
-            push_padded_replacement(&mut result, &replacement, token_text.len());
-        } else {
-            result.push_str(token_text);
+
+            match kind {
+                SyntaxKind::L_BRACK => bracket_depth += 1,
+                SyntaxKind::R_BRACK => bracket_depth = bracket_depth.saturating_sub(1),
+                _ => {}
+            }
         }
 
-        match kind {
-            SyntaxKind::L_BRACK => bracket_depth += 1,
-            SyntaxKind::R_BRACK => bracket_depth = bracket_depth.saturating_sub(1),
-            _ => {}
+        debug_assert_eq!(result.len(), text.len());
+        NamedParameterConversion {
+            sql: result,
+            has_identifier_parameters,
+            identifier_replacements,
+            value_replacements,
+            string_replacements,
+            psql_variables,
+            restorable,
         }
-    }
-
-    debug_assert_eq!(result.len(), text.len());
-    NamedParameterConversion {
-        sql: result,
-        has_identifier_parameters,
-        identifier_replacements,
-        value_replacements,
-        string_replacements,
-        psql_variables,
-        restorable,
     }
 }
 
@@ -375,6 +386,26 @@ fn on_introduces_condition(lexed: &crate::Lexed<'_>, token_idx: usize) -> bool {
         first = Some(kind);
     }
     first == Some(SyntaxKind::MERGE_KW)
+}
+
+/// Whether the `=` before the named parameter at `token_idx` assigns an option of CREATE or ALTER
+/// DATABASE, like in `create database d with owner = :owner` or `alter database d set x = :x`. Its
+/// value is a word or a string constant, never an expression, like after `TO`.
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L11405
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L1667
+fn assigns_database_option(lexed: &crate::Lexed<'_>, token_idx: usize) -> bool {
+    let (mut first, mut second) = (None, None);
+    for kind in (0..token_idx)
+        .rev()
+        .map(|idx| lexed.kind(idx))
+        .take_while(|kind| *kind != SyntaxKind::SEMICOLON)
+        .filter(|kind| !kind.is_trivia())
+    {
+        second = first;
+        first = Some(kind);
+    }
+    matches!(first, Some(SyntaxKind::CREATE_KW | SyntaxKind::ALTER_KW))
+        && second == Some(SyntaxKind::DATABASE_KW)
 }
 
 fn previous_non_trivia_kind(lexed: &crate::Lexed<'_>, token_idx: usize) -> Option<SyntaxKind> {
@@ -513,6 +544,26 @@ mod tests {
             assert!(conversion.has_identifier_parameters, "{input}");
             assert!(!conversion.sql.contains('$'), "{}", conversion.sql);
             assert_eq!(conversion.sql.len(), input.len());
+        }
+    }
+
+    #[test]
+    fn database_options_after_an_equals_sign_are_words() {
+        for (input, expected) in [
+            (
+                "create database d with owner = :owner",
+                "create database d with owner = owner_",
+            ),
+            (
+                "alter database d set search_path = $tenant",
+                "alter database d set search_path = tenant ",
+            ),
+            (
+                "select * from t where owner = :owner",
+                "select * from t where owner = $1    ",
+            ),
+        ] {
+            assert_eq!(convert_to_positional_params(input), expected);
         }
     }
 
@@ -761,6 +812,21 @@ mod tests {
             .map(|range| &input[*range])
             .collect();
         assert_eq!(variables, [":a", ":'b'", ":\"e\"", ":{?f}"]);
+    }
+
+    /// A statement holds no COPY data: whether data follows a `COPY … FROM STDIN` depends on
+    /// where psql's statement starts in the whole text. After a `select (` that isn't closed,
+    /// the `;` after `select 1` ends no statement for psql, so the COPY reads none.
+    #[test]
+    fn a_statement_holds_no_copy_data() {
+        let input = "create function f() returns void language sql begin atomic select 1; copy t from stdin;\nselect :x, '\n\\.\n'; end;";
+        let conversion = convert_to_positional_params_with_metadata(input);
+
+        assert_eq!(
+            conversion.value_replacements.get(&1),
+            Some(&":x".to_string())
+        );
+        assert!(pgls_query::parse(&conversion.sql).is_ok());
     }
 
     #[test]

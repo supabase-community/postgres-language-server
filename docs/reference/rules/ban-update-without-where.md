@@ -1,7 +1,7 @@
 # banUpdateWithoutWhere
 
 **Group** [`destructive`](../rules.md#destructive) · **Recommended** · **Since** `0.25.0`  
-**Diagnostic** `lint/banUpdateWithoutWhere` · **Postgres error** `WHERE`
+**Diagnostic** `lint/banUpdateWithoutWhere`
 
 **Sources**: inspired by [`pgfence/update-in-migration`](https://github.com/flvmnt/pgfence)
 

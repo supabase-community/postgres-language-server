@@ -193,7 +193,7 @@ set enable_seqscan = off;
 
 set enable_bitmapscan = off;
 
-create unique index enumtest_btree on enumtest using btree (col);
+create unique index enumtest_btree on enumtest (col);
 
 select * from enumtest where col = 'orange';
 

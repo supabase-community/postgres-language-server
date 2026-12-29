@@ -38,7 +38,7 @@ pub enum WorkspaceError {
     ProtectedFile(ProtectedFile),
     /// Raised when there's an issue around the VCS integration
     Vcs(VcsDiagnostic),
-    /// Error in the async runtime
+    /// An internal error, e.g. a task that panicked or a schema that doesn't parse
     RuntimeError(RuntimeError),
     /// Error during formatting
     FormatError(FormatError),
@@ -199,7 +199,10 @@ pub struct DisabledVcs {}
 #[diagnostic(
     category = "internalError/runtime",
     severity = Error,
-    message = "An error occurred in the async runtime."
+    message(
+        message({self.message}),
+        description = "{message}"
+    )
 )]
 pub struct RuntimeError {
     message: String,
@@ -216,6 +219,36 @@ pub struct RuntimeError {
 )]
 pub struct FormatError {
     pub message: String,
+}
+
+/// A PL/pgSQL body that the formatter leaves as written, and why. An information: the rest of the
+/// statement is formatted.
+#[derive(Debug, Serialize, Deserialize, Diagnostic)]
+#[diagnostic(
+    category = "format",
+    severity = Information,
+    message(
+        message("The PL/pgSQL body is left as written: "{self.reason}"."),
+        description = "The PL/pgSQL body is left as written: {reason}."
+    )
+)]
+pub struct PlpgsqlBodyLeftAsWritten {
+    pub reason: String,
+}
+
+/// A `COPY … FROM STDIN` after which the formatter leaves the rest of the file as written, and
+/// why. An information, like [`PlpgsqlBodyLeftAsWritten`].
+#[derive(Debug, Serialize, Deserialize, Diagnostic)]
+#[diagnostic(
+    category = "format",
+    severity = Information,
+    message(
+        message("The rest of the file is left as written: "{self.reason}"."),
+        description = "The rest of the file is left as written: {reason}."
+    )
+)]
+pub struct RestOfFileLeftAsWritten {
+    pub reason: String,
 }
 
 #[cfg(feature = "db")]
@@ -249,6 +282,10 @@ pub struct DatabaseConnectionError {
     /// the reconnect backoff.
     #[serde(default)]
     pub(crate) connection_failure: bool,
+    /// Whether the connection failure is a refused connection: nothing listens at the address, which
+    /// says so at once. It is tried again sooner than after other failures.
+    #[serde(default)]
+    pub(crate) refused: bool,
 }
 
 impl DatabaseConnectionError {
@@ -262,24 +299,36 @@ impl DatabaseConnectionError {
     pub fn is_connection_failure(&self) -> bool {
         self.connection_failure
     }
+
+    /// Whether the server rejected the login: 28P01 is a wrong password, 28000 e.g. a role that may
+    /// not log in or an address that `pg_hba.conf` doesn't allow.
+    pub(crate) fn is_rejected_login(&self) -> bool {
+        self.connection_failure && matches!(self.code.as_deref(), Some("28P01" | "28000"))
+    }
 }
 
 #[cfg(feature = "db")]
 impl From<sqlx::Error> for WorkspaceError {
     fn from(err: sqlx::Error) -> Self {
         let connection_failure = is_connection_failure(&err);
+        let refused = matches!(
+            &err,
+            sqlx::Error::Io(error) if error.kind() == std::io::ErrorKind::ConnectionRefused
+        );
         let db_err = err.as_database_error();
         if let Some(db_err) = db_err {
             Self::DatabaseConnectionError(DatabaseConnectionError {
                 message: db_err.message().to_string(),
                 code: db_err.code().map(|c| c.to_string()),
                 connection_failure,
+                refused,
             })
         } else {
             Self::DatabaseConnectionError(DatabaseConnectionError {
                 message: err.to_string(),
                 code: None,
                 connection_failure,
+                refused,
             })
         }
     }
@@ -414,5 +463,30 @@ Use the `files.maxSize` configuration to change the maximum size of files proces
 impl From<CantLoadExtendFile> for WorkspaceError {
     fn from(value: CantLoadExtendFile) -> Self {
         WorkspaceError::Configuration(ConfigurationDiagnostic::CantLoadExtendFile(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pgls_console::StdDisplay;
+    use pgls_diagnostics::PrintDiagnostic;
+
+    use super::WorkspaceError;
+
+    /// The CLI prints the message and the WASM build shows the description, so both carry the
+    /// cause the caller passed.
+    #[test]
+    fn a_runtime_error_shows_its_message() {
+        let error = WorkspaceError::runtime("Invalid schema JSON: expected value at line 1");
+
+        let printed = StdDisplay(PrintDiagnostic::simple(&error)).to_string();
+        assert!(
+            printed.contains("Invalid schema JSON: expected value at line 1"),
+            "{printed}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "Invalid schema JSON: expected value at line 1"
+        );
     }
 }

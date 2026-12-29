@@ -1,0 +1,9 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/single/constraint_exclusion_default_method.sql
+---
+create table r (
+  a int,
+  b int,
+  exclude (a with =, b with =)
+);

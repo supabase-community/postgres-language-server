@@ -12,8 +12,12 @@ pub(super) fn emit_notify_stmt(e: &mut EventEmitter, n: &NotifyStmt) {
         emit_identifier_maybe_quoted(e, &n.conditionname);
     }
 
-    // Optional payload
-    if !n.payload.is_empty() {
+    // Optional payload: a string, or a parameter like `$1`
+    if let Some(param) = &n.payload_param {
+        e.token(TokenKind::COMMA);
+        e.line(LineType::SoftOrSpace);
+        emit_node(e, param);
+    } else if !n.payload.is_empty() {
         e.token(TokenKind::COMMA);
         e.line(LineType::SoftOrSpace);
         emit_single_quoted_str(e, &n.payload);

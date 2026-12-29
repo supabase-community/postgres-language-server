@@ -174,6 +174,30 @@ fn can_dollar_quote(value: &str, tag: &str) -> bool {
     format!("{value}{tag}").find(tag) == Some(value.len())
 }
 
+/// Emits a name that PL/pgSQL reads outside the SQL of a function, like a variable or a label,
+/// quoted if it needs quotes there.
+pub(crate) fn emit_plpgsql_name(e: &mut EventEmitter, name: &str) {
+    if NamePosition::Plpgsql.needs_quotes(name) {
+        emit_identifier(e, name);
+    } else {
+        e.token(TokenKind::IDENT(name.to_string()));
+    }
+}
+
+/// Emits text as written, like SQL whose comments its tree doesn't keep. A `--` comment at its end
+/// runs to the end of the line, so a line break follows it.
+pub(crate) fn emit_verbatim(e: &mut EventEmitter, text: &str) {
+    e.token(TokenKind::IDENT(text.to_string()));
+    let ends_in_line_comment = pgls_query::scan(text).ok().is_some_and(|scan| {
+        scan.tokens
+            .last()
+            .is_some_and(|token| token.token() == pgls_query::protobuf::Token::SqlComment)
+    });
+    if ends_in_line_comment {
+        e.line(crate::emitter::LineType::Hard);
+    }
+}
+
 /// Emits the name of a setting (`var_name`), which the parser joins from its parts with `.`, quoting
 /// the parts that need it as a `ColId`. One quoted name would be cut to 63 bytes as a whole.
 /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L1807

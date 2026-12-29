@@ -1,0 +1,24 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noAutomaticVariableAssignment
+-- The TG_ variables of a trigger function, but not NEW and OLD.
+create function t() returns trigger language plpgsql as $$
+begin
+  tg_op := 'INSERT';
+  new.id := 1;
+  return new;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noAutomaticVariableAssignment ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × PL/pgSQL sets the variable tg_op itself.
+  
+  i Its value comes from PL/pgSQL. Assign a variable of your own instead.

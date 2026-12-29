@@ -1,5 +1,8 @@
+use std::collections::{HashMap, HashSet};
+
 use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
 
+use pgls_catalog::{Catalog, Column, Snapshot};
 use pgls_migrations::{History, MigrationTool};
 use pgls_treesitter::context::{TreesitterContext, WrappingClause};
 
@@ -57,6 +60,66 @@ impl TypedInput {
     }
 }
 
+/// What a candidate gets if the statement names its table without a schema.
+const MENTIONED_TABLE_SCORE: i32 = 30;
+
+/// The tables that the statement names without a schema and that several schemas have, like in a
+/// database with a schema per tenant. Each has the schema of the table that the search path finds,
+/// `None` if it finds none.
+#[derive(Default)]
+pub(crate) struct SharedTableNames(HashMap<String, Option<String>>);
+
+impl SharedTableNames {
+    /// Cost: O(tables of the snapshot) lookups of their name, and a lookup in the catalog for
+    /// each name found.
+    pub(crate) fn new(
+        ctx: &TreesitterContext,
+        snapshot: &Snapshot,
+        catalog: Option<&Catalog>,
+        search_path: &[String],
+    ) -> Self {
+        let Some(mentioned) = ctx.get_mentioned_relations(&None) else {
+            return Self::default();
+        };
+        let mut schemas: HashMap<&str, &str> = HashMap::new();
+        let mut shared: HashSet<&str> = HashSet::new();
+        for table in &snapshot.tables {
+            if mentioned.contains(&table.name)
+                && *schemas.entry(&table.name).or_insert(&table.schema) != table.schema
+            {
+                shared.insert(&table.name);
+            }
+        }
+        Self(
+            shared
+                .into_iter()
+                .map(|name| {
+                    let found = catalog
+                        .and_then(|catalog| catalog.relation(None, name, search_path).found());
+                    (name.to_owned(), found.map(|relation| relation.schema))
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether the search path finds none of the tables of some name.
+    pub(crate) fn has_unresolved(&self) -> bool {
+        self.0.values().any(Option::is_none)
+    }
+
+    /// Whether a name that finds a table of another schema hides the table of `column`.
+    fn hides(&self, column: &Column) -> bool {
+        !is_derived(column)
+            && matches!(self.0.get(&column.table_name), Some(Some(schema)) if *schema != column.schema_name)
+    }
+}
+
+/// Whether the column is one of a CTE, a subquery or a record rather than of a table, see
+/// [`crate::providers::DerivedColumns`].
+fn is_derived(column: &Column) -> bool {
+    column.table_oid == 0
+}
+
 #[derive(Debug)]
 pub(crate) struct CompletionScore<'a> {
     score: i32,
@@ -83,7 +146,12 @@ impl CompletionScore<'_> {
         self.score
     }
 
-    pub(crate) fn calc_score(&mut self, ctx: &TreesitterContext, input: &TypedInput) {
+    pub(crate) fn calc_score(
+        &mut self,
+        ctx: &TreesitterContext,
+        input: &TypedInput,
+        shared: &SharedTableNames,
+    ) {
         self.check_is_keyword();
         self.check_is_user_defined();
         self.check_matches_schema(ctx);
@@ -91,20 +159,25 @@ impl CompletionScore<'_> {
         self.check_is_invocation(ctx);
         self.check_matching_clause_type(ctx);
         self.check_without_content(ctx, input);
-        self.check_relations_in_stmt(ctx);
+        self.check_relations_in_stmt(ctx, shared);
         self.check_columns_in_stmt(ctx);
         self.check_is_not_wellknown_migration(ctx);
     }
 
     fn check_is_keyword(&mut self) {
-        if matches!(self.data, CompletionRelevanceData::Keyword(_)) {
+        if matches!(
+            self.data,
+            CompletionRelevanceData::Keyword(_) | CompletionRelevanceData::PlpgsqlKeyword(_)
+        ) {
             self.score -= 10;
         }
     }
 
     fn check_matches_query_input(&mut self, ctx: &TreesitterContext, input: &TypedInput) {
         let typed = match self.data {
-            CompletionRelevanceData::Keyword(_) => input.word.as_deref(),
+            CompletionRelevanceData::Keyword(_)
+            | CompletionRelevanceData::PlpgsqlKeyword(_)
+            | CompletionRelevanceData::Type(_) => input.word.as_deref(),
             _ => input.node.as_deref(),
         };
         let Some(typed) = typed else {
@@ -119,7 +192,13 @@ impl CompletionScore<'_> {
             (Some(_), Some(_)) => None,
 
             // The filter only keeps the parameters qualified with the function's name.
-            (None, Some(_)) if matches!(self.data, CompletionRelevanceData::Parameter { .. }) => {
+            (None, Some(_))
+                if matches!(
+                    self.data,
+                    CompletionRelevanceData::Parameter { .. }
+                        | CompletionRelevanceData::Variable(_)
+                ) =>
+            {
                 None
             }
 
@@ -224,18 +303,22 @@ impl CompletionScore<'_> {
                 _ => -50,
             },
             CompletionRelevanceData::Function(_) => match clause_type {
+                // A call in the arguments of a call, in any clause.
+                _ if ctx.node_under_cursor_is_within_field(&["parameter"]) => 0,
                 WrappingClause::Select if !has_mentioned_tables => 15,
                 WrappingClause::Select if has_mentioned_tables => 0,
                 WrappingClause::From => 0,
                 WrappingClause::Returning => 0,
                 WrappingClause::Merge | WrappingClause::MergeWhen => 0,
                 WrappingClause::CheckOrUsingClause => 0,
+                WrappingClause::OrderBy | WrappingClause::GroupBy => 0,
                 _ => -50,
             },
             CompletionRelevanceData::Column(col) => match clause_type {
                 WrappingClause::Select if has_mentioned_tables => 10,
                 WrappingClause::Select if !has_mentioned_tables => 0,
                 WrappingClause::Where => 10,
+                WrappingClause::OrderBy | WrappingClause::GroupBy => 10,
                 // RETURNING has the target table.
                 WrappingClause::Returning => 10,
                 // MERGE has the target and the source.
@@ -250,17 +333,21 @@ impl CompletionScore<'_> {
                 }
                 _ => -15,
             },
-            CompletionRelevanceData::Parameter { .. } => match clause_type {
-                WrappingClause::Select
-                | WrappingClause::Where
-                | WrappingClause::Returning
-                | WrappingClause::Update
-                | WrappingClause::Delete
-                | WrappingClause::Merge
-                | WrappingClause::MergeWhen
-                | WrappingClause::Join { .. } => 10,
-                _ => -15,
-            },
+            CompletionRelevanceData::Parameter { .. } | CompletionRelevanceData::Variable(_) => {
+                match clause_type {
+                    WrappingClause::Select
+                    | WrappingClause::Where
+                    | WrappingClause::Returning
+                    | WrappingClause::Update
+                    | WrappingClause::Delete
+                    | WrappingClause::Merge
+                    | WrappingClause::MergeWhen
+                    | WrappingClause::OrderBy
+                    | WrappingClause::GroupBy
+                    | WrappingClause::Join { .. } => 10,
+                    _ => -15,
+                }
+            }
             CompletionRelevanceData::Schema(_) => match clause_type {
                 WrappingClause::From if !has_qualifier => 15,
                 WrappingClause::Join { .. } if !has_qualifier => 15,
@@ -282,7 +369,10 @@ impl CompletionScore<'_> {
                 _ => -50,
             },
 
-            CompletionRelevanceData::Keyword(_) => 0,
+            CompletionRelevanceData::NamedArgument(_)
+            | CompletionRelevanceData::Keyword(_)
+            | CompletionRelevanceData::PlpgsqlKeyword(_)
+            | CompletionRelevanceData::Type(_) => 0,
         }
     }
 
@@ -311,7 +401,10 @@ impl CompletionScore<'_> {
 
             "any_identifier" => match self.data {
                 CompletionRelevanceData::Table(table) => {
-                    if table.schema == "public" {
+                    // A CTE, which has no schema, was written to be used.
+                    if table.schema.is_empty() {
+                        self.score += 25;
+                    } else if table.schema == "public" {
                         self.score += 20;
                     }
                 }
@@ -350,8 +443,12 @@ impl CompletionScore<'_> {
 
             CompletionRelevanceData::Schema(_)
             | CompletionRelevanceData::Parameter { .. }
+            | CompletionRelevanceData::Variable(_)
             | CompletionRelevanceData::Role(_)
-            | CompletionRelevanceData::Keyword(_) => None,
+            | CompletionRelevanceData::NamedArgument(_)
+            | CompletionRelevanceData::Keyword(_)
+            | CompletionRelevanceData::PlpgsqlKeyword(_)
+            | CompletionRelevanceData::Type(_) => None,
         };
 
         let Some(schema_from_qualifier) = schema_from_qualifier else {
@@ -378,10 +475,14 @@ impl CompletionScore<'_> {
             CompletionRelevanceData::Parameter { param, .. } => {
                 param.name.as_deref().unwrap_or_default()
             }
+            CompletionRelevanceData::Variable(name) => name,
             CompletionRelevanceData::Schema(s) => s.name.as_str(),
             CompletionRelevanceData::Policy(p) => p.name.as_str(),
             CompletionRelevanceData::Role(r) => r.name.as_str(),
+            CompletionRelevanceData::NamedArgument(arg) => arg.name.as_str(),
             CompletionRelevanceData::Keyword(k) => k.name,
+            CompletionRelevanceData::PlpgsqlKeyword(k) => k,
+            CompletionRelevanceData::Type(t) => t.name.as_str(),
         }
     }
 
@@ -393,8 +494,12 @@ impl CompletionScore<'_> {
             CompletionRelevanceData::Schema(s) => Some(s.name.as_str()),
             CompletionRelevanceData::Policy(p) => Some(p.schema_name.as_str()),
             CompletionRelevanceData::Parameter { .. } => None,
+            CompletionRelevanceData::Variable(_) => None,
             CompletionRelevanceData::Role(_) => None,
+            CompletionRelevanceData::NamedArgument(_) => None,
             CompletionRelevanceData::Keyword(_) => None,
+            CompletionRelevanceData::PlpgsqlKeyword(_) => None,
+            CompletionRelevanceData::Type(t) => Some(t.schema.as_str()),
         }
     }
 
@@ -407,11 +512,12 @@ impl CompletionScore<'_> {
         }
     }
 
-    fn check_relations_in_stmt(&mut self, ctx: &TreesitterContext) {
+    fn check_relations_in_stmt(&mut self, ctx: &TreesitterContext, shared: &SharedTableNames) {
         match self.data {
             CompletionRelevanceData::Table(_) | CompletionRelevanceData::Function(_) => return,
-            // The parameters are in scope like the columns of the relations of the statement.
-            CompletionRelevanceData::Parameter { .. } => {
+            // The parameters and variables are in scope like the columns of the relations of the
+            // statement.
+            CompletionRelevanceData::Parameter { .. } | CompletionRelevanceData::Variable(_) => {
                 self.score += 45;
                 return;
             }
@@ -436,8 +542,29 @@ impl CompletionScore<'_> {
             .get_mentioned_relations(&None)
             .is_some_and(|tables| tables.contains(table_name))
         {
-            self.score += 30;
+            if matches!(self.data, CompletionRelevanceData::Column(column) if shared.hides(column))
+            {
+                return;
+            }
+            self.score += MENTIONED_TABLE_SCORE;
         }
+    }
+
+    /// The table of the column, if the statement names it without a schema, several schemas have
+    /// a table of that name, and the search path finds none of them.
+    pub(crate) fn unresolved_table(&self, shared: &SharedTableNames) -> Option<&str> {
+        match self.data {
+            CompletionRelevanceData::Column(column) if !is_derived(column) => {
+                matches!(shared.0.get(&column.table_name), Some(None))
+                    .then_some(column.table_name.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// Takes back what the candidate got for its table being named in the statement.
+    pub(crate) fn rank_as_not_mentioned(&mut self) {
+        self.score -= MENTIONED_TABLE_SCORE;
     }
 
     fn check_is_user_defined(&mut self) {

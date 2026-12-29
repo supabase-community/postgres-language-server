@@ -13,7 +13,9 @@ select
   format_type (t.oid, null) as "format!",
   coalesce(t_enums.enums, '[]') as enums,
   coalesce(t_attributes.attributes, '[]') as attributes,
-  obj_description (t.oid, 'pg_type') as comment
+  -- keep the `?`: `description` is `not null`, and sqlx can miss that the left join makes it
+  -- nullable, depending on the plan. every load would then fail with `UnexpectedNullError`
+  descr.description as "comment?"
 from
   pg_type t
   -- inner join skips orphaned types whose namespace is gone
@@ -49,6 +51,9 @@ from
     group by
       c.oid
   ) as t_attributes on t_attributes.oid = t.typrelid
+  left join pg_catalog.pg_description descr on descr.objoid = t.oid
+  and descr.classoid = 'pg_catalog.pg_type'::regclass
+  and descr.objsubid = 0
 where
   (
     t.typrelid = 0

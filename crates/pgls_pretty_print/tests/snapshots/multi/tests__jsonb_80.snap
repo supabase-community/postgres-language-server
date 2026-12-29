@@ -2073,7 +2073,7 @@ drop index jidx;
 
 drop index jidx_array;
 
-create index jidx on testjsonb using btree (j);
+create index jidx on testjsonb (j);
 
 set enable_seqscan = off;
 

@@ -1,7 +1,6 @@
 ---
 source: crates/pgls_pretty_print/tests/tests.rs
 input_file: crates/pgls_pretty_print/tests/data/multi/bitmapops.sql
-snapshot_kind: text
 ---
 create table bmscantest (
   a int,
@@ -18,9 +17,9 @@ select
 from
   generate_series(1, 70000) as r;
 
-create index i_bmtest_a on bmscantest using btree (a);
+create index i_bmtest_a on bmscantest (a);
 
-create index i_bmtest_b on bmscantest using btree (b);
+create index i_bmtest_b on bmscantest (b);
 
 set enable_indexscan = 'false';
 

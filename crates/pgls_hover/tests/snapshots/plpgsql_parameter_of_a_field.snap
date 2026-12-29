@@ -1,0 +1,23 @@
+---
+source: crates/pgls_hover/tests/plpgsql_hover_tests.rs
+expression: "FunctionHover ::\nnew(\"create function f(p pg_class) returns name language plpgsql as $$\nbegin\n  return p{}.relname;\nend $$\").snapshot()"
+---
+# Input
+```sql
+create function f(p pg_class) returns name language plpgsql as $$
+begin
+  return p↑.relname;
+end $$
+```
+
+# Hover Results
+**`p`**  
+```plain  
+pg_class - parameter
+  
+```  
+---    
+```plain  
+$1 of function f
+  
+```

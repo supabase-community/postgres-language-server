@@ -1,0 +1,21 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noCompositeOutParameter
+-- The row type of a table that only the database has, here a system catalog.
+create function f(out c pg_catalog.pg_class, out n int) language plpgsql as $$
+begin
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noCompositeOutParameter ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The composite parameter c is one of several OUT parameters.
+  
+  i Callers can't assign the result with a simple expression, which makes calling the function slow. Make it the only OUT parameter, or return its fields as parameters.

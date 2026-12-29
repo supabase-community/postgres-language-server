@@ -1,0 +1,5 @@
+{
+  "$schema": "https://pg-language-server.com/latest/schema.json",
+  "db": { "searchPath": ["app"] },
+  "linter": { "rules": { "banDropColumn": "off" } }
+}

@@ -60,7 +60,11 @@ impl<K: Eq + Hash + Clone, V: Clone> JournaledMap<K, V> {
         previous
     }
 
-    pub(super) fn remove(&mut self, key: &K) -> Option<V> {
+    pub(super) fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let (key, value) = self.map.remove_entry(key)?;
         if self.recording {
             self.undo.push((key, Some(value.clone())));
@@ -93,6 +97,48 @@ impl<K: Eq + Hash + Clone, V: Clone> JournaledMap<K, V> {
     }
 }
 
+#[cfg(debug_assertions)]
+impl<K: std::fmt::Debug, V: std::fmt::Debug> JournaledMap<K, V> {
+    /// The writes that a rollback undoes, for [`super::Catalog::debug_state`].
+    pub(super) fn undo_log(&self) -> Vec<String> {
+        self.undo.iter().map(|write| format!("{write:?}")).collect()
+    }
+}
+
+#[cfg(debug_assertions)]
+impl<K: std::fmt::Debug> JournaledSet<K> {
+    pub(super) fn undo_log(&self) -> Vec<String> {
+        self.map.undo_log()
+    }
+}
+
+#[cfg(debug_assertions)]
+impl JournaledChildren {
+    pub(super) fn undo_log(&self) -> Vec<String> {
+        self.undo.iter().map(|edit| format!("{edit:?}")).collect()
+    }
+}
+
+impl<V: Clone> JournaledMap<Key, V> {
+    /// Moves the entries of schema `from` to schema `to`, for a schema rename. `change` updates
+    /// the schema of an entry's value. O(entries).
+    pub(super) fn move_schema(&mut self, from: &str, to: &str, change: impl Fn(&mut V)) {
+        let moved: Vec<Key> = self
+            .map
+            .keys()
+            .filter(|(schema, _)| schema == from)
+            .cloned()
+            .collect();
+        for key in moved {
+            let Some(mut value) = self.remove(&key) else {
+                continue;
+            };
+            change(&mut value);
+            self.insert((to.to_owned(), key.1), value);
+        }
+    }
+}
+
 /// A set of the overlay, recorded like [`JournaledMap`].
 #[derive(Debug, Clone, Default)]
 pub(super) struct JournaledSet<K> {
@@ -108,6 +154,10 @@ impl<K: Eq + Hash + Clone> JournaledSet<K> {
         self.map.contains_key(key)
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     /// Whether the set didn't contain `key`.
     pub(super) fn insert(&mut self, key: K) -> bool {
         self.map.insert(key, ()).is_none()
@@ -116,6 +166,22 @@ impl<K: Eq + Hash + Clone> JournaledSet<K> {
     /// Whether the set contained `key`.
     pub(super) fn remove(&mut self, key: &K) -> bool {
         self.map.remove(key).is_some()
+    }
+}
+
+impl JournaledSet<Key> {
+    /// Moves the keys of schema `from` to schema `to`, for a schema rename. O(keys).
+    pub(super) fn move_schema(&mut self, from: &str, to: &str) {
+        let moved: Vec<Key> = self
+            .map
+            .keys()
+            .filter(|(schema, _)| schema == from)
+            .cloned()
+            .collect();
+        for key in moved {
+            self.remove(&key);
+            self.insert((to.to_owned(), key.1));
+        }
     }
 }
 
@@ -277,6 +343,38 @@ impl JournaledChildren {
                     continue;
                 }
                 let child = std::mem::replace(child, new.clone());
+                if self.recording {
+                    self.undo.push(ChildEdit::Renamed {
+                        parent: parent.clone(),
+                        index,
+                        child,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Moves the parents and children in schema `from` to schema `to`, for a schema rename.
+    /// O(edges).
+    pub(super) fn move_schema(&mut self, from: &str, to: &str) {
+        let moved = |(schema, name): &Key| (schema == from).then(|| (to.to_owned(), name.clone()));
+        let parents: Vec<Key> = self
+            .map
+            .keys()
+            .filter(|key| key.0 == from)
+            .cloned()
+            .collect();
+        for parent in parents {
+            if let Some(new) = moved(&parent) {
+                self.move_list(&parent, new);
+            }
+        }
+        for (parent, children) in &mut self.map {
+            for (index, child) in children.iter_mut().enumerate() {
+                let Some(new) = moved(child) else {
+                    continue;
+                };
+                let child = std::mem::replace(child, new);
                 if self.recording {
                     self.undo.push(ChildEdit::Renamed {
                         parent: parent.clone(),

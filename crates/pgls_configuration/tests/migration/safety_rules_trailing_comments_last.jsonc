@@ -1,0 +1,11 @@
+{
+  "linter": {
+    "rules": {
+      "recommended": true,
+      "safety": {
+        "banDropColumn": "off"
+        // Revisit after the release.
+      }
+    }
+  }
+}

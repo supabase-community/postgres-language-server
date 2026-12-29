@@ -1,0 +1,44 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- The elements of a VARIADIC array literal are the arguments.
+-- expect_lint/invalidFormatString
+select format('%s %s', variadic array['a']);
+-- expect_lint/invalidFormatString
+select format('%1$s %3$s', variadic array[1, 2]);
+-- expect_lint/invalidFormatString
+select format('%s %s %s', variadic array[null, 'b']);
+
+```
+
+# Diagnostics
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Too few arguments for format(): specifier %s reads argument 2, but the call passes 1.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i Pass an argument for each specifier.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Too few arguments for format(): specifier %3$s reads argument 3, but the call passes 2.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i Pass an argument for each specifier.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Too few arguments for format(): specifier %s reads argument 3, but the call passes 2.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i Pass an argument for each specifier.

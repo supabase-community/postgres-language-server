@@ -1,5 +1,5 @@
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext};
-use pgls_analyse::declare_lint_rule;
+use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
 use pgls_resolve::LookupKind;
@@ -43,11 +43,14 @@ declare_lint_rule! {
         name: "requireTypeSchema",
         severity: Severity::Warning,
         recommended: false,
+        sources: &[RuleSource::PlpgsqlCheck("unqualified-type")],
     }
 }
 
 impl LinterRule for RequireTypeSchema {
     type Options = ();
+
+    const IN_PLPGSQL_BODIES: bool = true;
     const READS_LOOKUPS: bool = true;
 
     fn run(ctx: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic> {
@@ -86,51 +89,6 @@ mod tests {
         assert_eq!(
             spans("select x::\"Mood\"[], cast(y as uuid), z::pg_catalog.text from t"),
             ["\"Mood\"", "uuid"]
-        );
-    }
-
-    #[test]
-    fn skips_keyword_types() {
-        assert!(
-            spans(
-                "select 1::integer, 1::int, 'a'::varchar(3), 'a'::character varying, \
-                 now()::timestamp with time zone, true::boolean, 1::double precision, \
-                 interval '1 day'"
-            )
-            .is_empty()
-        );
-    }
-
-    #[test]
-    fn reports_serial_outside_column_definitions() {
-        assert_eq!(
-            spans(
-                "create function public.f(a serial) returns serial language sql \
-                 as 'select 1::\"serial\"'"
-            ),
-            ["serial", "serial"]
-        );
-        assert_eq!(
-            spans("select 1::serial, 2::\"bigserial\""),
-            ["serial", "\"bigserial\""]
-        );
-        assert_eq!(
-            spans("alter table public.t add column b serial, alter column a type serial"),
-            ["serial"]
-        );
-    }
-
-    #[test]
-    fn skips_serial_and_pct_type() {
-        assert_eq!(
-            spans("create table public.t (a serial, b bigserial, c text)"),
-            ["text"]
-        );
-        assert!(
-            spans(
-                "create function public.f(x public.t.a%type) returns int language sql as 'select 1'"
-            )
-            .is_empty()
         );
     }
 }

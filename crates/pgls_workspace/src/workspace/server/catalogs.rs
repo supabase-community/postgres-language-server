@@ -2,6 +2,8 @@ use std::sync::Arc;
 #[cfg(feature = "db")]
 use std::{collections::HashMap, time::Duration};
 
+#[cfg(feature = "db")]
+use pgls_catalog::CatalogMark;
 use pgls_catalog::Snapshot;
 
 #[cfg(feature = "db")]
@@ -12,7 +14,7 @@ use super::{
 };
 #[cfg(feature = "db")]
 use crate::diagnostics::DatabaseConnectionError;
-use crate::workspace::SchemaCacheScope;
+use crate::workspace::SnapshotScope;
 
 /// How long the catalog of a connection may stay unused before it is dropped. A catalog of a
 /// large database takes megabytes (see the snapshot memory test), and one that nobody looks at
@@ -27,6 +29,25 @@ const CATALOG_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 #[cfg(feature = "db")]
 pub(super) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+/// How many times as long as a look, and the load after it, the pause before the next one is. So they
+/// take at most about a tenth of a connection's time, however large the schema is.
+#[cfg(feature = "db")]
+const LOOK_PAUSE_FACTOR: u32 = 10;
+
+/// The longest pause between two looks. The pause doubles with each one in a row that found a change or
+/// failed, for databases whose schema changes all the time, or whose pooler spreads the connections
+/// over servers that differ.
+#[cfg(feature = "db")]
+const LOOK_PAUSE_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// How often in a row a schema that a request had to do without is loaded again without another
+/// request that needs it. The backoffs start at 5 seconds and double up to a minute, so the retries of
+/// a database that doesn't answer cover about five minutes. One that refuses the connection is retried
+/// for as long as a client uses it: that costs little, and it is usually about to start. After a rejected login the workspace waits 10
+/// minutes each time. A database that stays down longer is tried again on the next request.
+#[cfg(feature = "db")]
+pub(super) const RETRIES_MAX: u32 = 8;
+
 /// The catalogs of the database connections and their health, part of the core, see
 /// [`super::state::WorkspaceState::step`]. Plain data: the shell loads the catalogs and holds the
 /// pools, and steps what it learns back in.
@@ -36,6 +57,15 @@ pub(super) struct Catalogs {
     /// The connections that a request used and that some settings use, by database.
     #[cfg(feature = "db")]
     connections: HashMap<ConnectionKey, Connection>,
+
+    /// What the clients know of the schemas of the connections that some settings use. Kept while the
+    /// connection is idle, so that they notice a change then too.
+    #[cfg(feature = "db")]
+    schemas: HashMap<ConnectionKey, Schema>,
+
+    /// The version of the next change of a schema, unique across all of them.
+    #[cfg(feature = "db")]
+    next_version: u64,
 
     /// How long a connection or a catalog that failed isn't tried again.
     #[cfg(feature = "db")]
@@ -54,6 +84,71 @@ pub(super) struct Catalogs {
 #[cfg(feature = "db")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct LoadId(u64);
+
+/// See [`Catalogs::schemas`].
+#[cfg(feature = "db")]
+#[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
+struct Schema {
+    /// See [`crate::workspace::maintenance::SchemaVersion`].
+    version: u64,
+    /// Its first version.
+    first: u64,
+    /// Whether a request had to do without the catalog since it was last available. It is loaded
+    /// again, and then has a new version.
+    missed: bool,
+    /// The retries since the last request that missed it, at most [`RETRIES_MAX`].
+    retries: u32,
+    /// Whether a retry is in flight.
+    retrying: bool,
+    /// Whether a client got an early answer and waits for the end of the load that it caused, see
+    /// [`Catalogs::answer_early`].
+    early: bool,
+    /// Whether the last load failed.
+    failed: bool,
+    /// Whether a client asked for a look whether the schema changed.
+    look_wanted: bool,
+    /// Whether a look is in flight.
+    looking: bool,
+    /// When the next look may start.
+    next_look_at: Duration,
+    /// The looks in a row that found a change or failed.
+    looks_in_vain: u32,
+}
+
+/// A catalog with the state of the database that it is from.
+#[cfg(feature = "db")]
+#[derive(Clone, Debug)]
+pub(super) struct LoadedCatalog {
+    pub(super) snapshot: Arc<Snapshot>,
+    /// `None` if the server doesn't tell it, or no client looks for changes.
+    pub(super) mark: Option<CatalogMark>,
+}
+
+/// What a look at a database found, see [`Catalogs::end_look`].
+#[cfg(feature = "db")]
+pub(super) enum Looked {
+    /// The schema is the same, with the mark for it now.
+    Unchanged(CatalogMark),
+    /// The schema may have changed, so it was loaded again.
+    Reloaded {
+        mark: Option<CatalogMark>,
+        /// `None` if the schema turned out to be the same.
+        replacement: Option<Arc<Snapshot>>,
+    },
+    Failed,
+}
+
+#[cfg(feature = "db")]
+impl Looked {
+    /// `reloaded` was loaded after a look that may have found a change of `previous`. O(n log n) in the
+    /// objects, so not for under the lock.
+    pub(super) fn reloaded(previous: &Snapshot, reloaded: LoadedCatalog) -> Self {
+        let LoadedCatalog { snapshot, mark } = reloaded;
+        let replacement = (!previous.has_same_schema(&snapshot)).then_some(snapshot);
+        Self::Reloaded { mark, replacement }
+    }
+}
 
 /// Why a catalog didn't load.
 #[cfg(feature = "db")]
@@ -100,9 +195,7 @@ struct Connection {
 enum Health {
     #[default]
     Healthy,
-    /// `fingerprint` is the one of the settings it failed with: a request with others, e.g. a
-    /// corrected password, connects right away.
-    Failing { fingerprint: u64, failure: Failure },
+    Failing(Failure),
 }
 
 #[cfg(feature = "db")]
@@ -116,16 +209,15 @@ enum Catalog {
     /// failure before it, whose backoff a failure of this load continues.
     Loading {
         load: LoadId,
-        fingerprint: u64,
         invalidated: bool,
         failed: Option<Failure>,
     },
     Loaded {
-        catalog: Arc<Snapshot>,
+        catalog: LoadedCatalog,
         used_at: Duration,
     },
-    /// Its queries failed with the settings of `fingerprint`, see [`CatalogError::Query`].
-    Failed { fingerprint: u64, failure: Failure },
+    /// Its queries failed, see [`CatalogError::Query`].
+    Failed(Failure),
 }
 
 #[cfg(feature = "db")]
@@ -144,6 +236,19 @@ impl Failure {
         now: Duration,
     ) -> Backoff {
         Backoff::after_failure(previous.map(|failure| &failure.backoff), durations, now)
+    }
+}
+
+#[cfg(feature = "db")]
+impl Schema {
+    /// Makes every result with the schema so far outdated. Their requests ask again, so nothing is
+    /// missed any more.
+    fn change(&mut self, next_version: &mut u64) {
+        *next_version += 1;
+        self.version = *next_version;
+        self.missed = false;
+        self.early = false;
+        self.retries = 0;
     }
 }
 
@@ -201,16 +306,22 @@ impl Catalogs {
     }
 
     /// Drops the catalogs of `scope`. A load in flight finishes, but doesn't install what it
-    /// loaded.
-    pub(super) fn invalidate(&mut self, scope: SchemaCacheScope) {
+    /// loaded. The user asked for it, so it also ends the backoffs: the next request connects.
+    pub(super) fn invalidate(&mut self, scope: SnapshotScope) {
         // DB completions take precedence when a connection is available, so clearing the JSON
         // schema with the others keeps the behavior consistent. Without a database there are no
         // others to clear.
-        if scope == SchemaCacheScope::All || cfg!(not(feature = "db")) {
+        if scope == SnapshotScope::All || cfg!(not(feature = "db")) {
             self.json = None;
         }
         #[cfg(feature = "db")]
+        for schema in self.schemas.values_mut() {
+            schema.change(&mut self.next_version);
+            schema.failed = false;
+        }
+        #[cfg(feature = "db")]
         for connection in self.connections.values_mut() {
+            connection.health = Health::Healthy;
             connection.invalidate();
         }
         #[cfg(feature = "db")]
@@ -218,38 +329,28 @@ impl Catalogs {
             .retain(|_, connection| !connection.is_empty());
     }
 
-    /// A request at `now` uses the connection of `key` with the settings of `fingerprint`, and
-    /// its catalog if `catalog`. Unless the connection is backed off, that's a use that keeps its
+    /// A request at `now` uses the connection of `key`, and its catalog if `catalog`. Unless the connection is backed off, that's a use that keeps its
     /// pools, and a catalog that isn't loaded and isn't backed off starts loading:
     /// [`Effect::LoadCatalog`]. A catalog that loads already isn't loaded again; the request
     /// waits for that load.
-    ///
-    /// A failure with other settings says nothing about these, so it ends.
     #[cfg(feature = "db")]
     pub(super) fn connect(
         &mut self,
         now: Duration,
         key: ConnectionKey,
-        fingerprint: u64,
         catalog: bool,
         effects: &mut Vec<Effect>,
     ) {
         let connection = self.connections.entry(key.clone()).or_default();
-        if let Health::Failing {
-            fingerprint: failed_with,
-            failure,
-        } = &connection.health
+        if let Health::Failing(failure) = &connection.health
+            && failure.backoff.is_active(now)
         {
-            if *failed_with != fingerprint {
-                connection.health = Health::Healthy;
-            } else if failure.backoff.is_active(now) {
-                tracing::debug!(
-                    "Skipping database connection retry during backoff until {:?} after the start: {}",
-                    failure.backoff.next_retry_at(),
-                    failure.error.message
-                );
-                return;
-            }
+            tracing::debug!(
+                "Skipping database connection retry during backoff until {:?} after the start: {}",
+                failure.backoff.next_retry_at(),
+                failure.error.message
+            );
+            return;
         }
         connection.used_at = Some(connection.used_at.map_or(now, |used_at| used_at.max(now)));
         if !catalog {
@@ -269,26 +370,16 @@ impl Catalogs {
                 connection.catalog = loading;
                 return;
             }
-            Catalog::Failed {
-                fingerprint: failed_with,
-                failure,
-            } if failed_with == fingerprint && failure.backoff.is_active(now) => {
+            Catalog::Failed(failure) if failure.backoff.is_active(now) => {
                 tracing::debug!(
                     "Skipping the schema snapshot during backoff until {:?} after the start: {}",
                     failure.backoff.next_retry_at(),
                     failure.error.message
                 );
-                connection.catalog = Catalog::Failed {
-                    fingerprint,
-                    failure,
-                };
+                connection.catalog = Catalog::Failed(failure);
                 return;
             }
-            // A failure with other settings doesn't say anything about these.
-            Catalog::Failed {
-                fingerprint: failed_with,
-                failure,
-            } => (failed_with == fingerprint).then_some(failure),
+            Catalog::Failed(failure) => Some(failure),
             Catalog::Absent => None,
         };
 
@@ -296,7 +387,6 @@ impl Catalogs {
         self.next_load += 1;
         connection.catalog = Catalog::Loading {
             load,
-            fingerprint,
             invalidated: false,
             failed,
         };
@@ -314,7 +404,7 @@ impl Catalogs {
         now: Duration,
         key: &ConnectionKey,
         load: LoadId,
-        result: Result<Arc<Snapshot>, CatalogError>,
+        result: Result<LoadedCatalog, CatalogError>,
     ) {
         let Some(connection) = self
             .connections
@@ -324,7 +414,6 @@ impl Catalogs {
             return;
         };
         let Catalog::Loading {
-            fingerprint,
             invalidated,
             failed,
             ..
@@ -333,6 +422,7 @@ impl Catalogs {
             return;
         };
 
+        let is_installed = !invalidated && result.is_ok();
         connection.catalog = match result {
             _ if invalidated => Catalog::Absent,
             Ok(catalog) => Catalog::Loaded {
@@ -346,29 +436,261 @@ impl Catalogs {
                     backoff.delay(),
                     error.message
                 );
-                Catalog::Failed {
-                    fingerprint,
-                    failure: Failure { error, backoff },
-                }
+                Catalog::Failed(Failure { error, backoff })
             }
             // The previous failure stays, so that a failure after it continues its backoff.
             Err(CatalogError::Unavailable) => match failed {
-                Some(failure) => Catalog::Failed {
-                    fingerprint,
-                    failure,
-                },
+                Some(failure) => Catalog::Failed(failure),
                 None => Catalog::Absent,
             },
         };
         if connection.is_empty() {
             self.connections.remove(key);
         }
+        if invalidated {
+            return;
+        }
+        if is_installed {
+            // The first request may be one that knows no version, like a completion.
+            self.schema_version(key);
+        }
+        if let Some(schema) = self.schemas.get_mut(key) {
+            // An early answer left out what a complete one has also without the database.
+            if schema.early || (is_installed && schema.missed) {
+                schema.change(&mut self.next_version);
+            }
+            schema.failed = !is_installed;
+        }
     }
 
-    /// An operation on the connection of `key` with the settings of `fingerprint` returned
-    /// `result` at `now`: a connection failure holds back the next connection attempt, a success
+    /// A client asks for the catalog of `key` and doesn't wait for it. Whether it answers without: the
+    /// catalog is then loaded at once, as a retry that is due, and the schema has a new version when
+    /// that ends. Not after a load that failed. Otherwise each failure could cause the next load.
+    #[cfg(feature = "db")]
+    pub(super) fn answer_early(&mut self, key: &ConnectionKey) -> bool {
+        self.schema_version(key);
+        let Some(schema) = self.schemas.get_mut(key).filter(|schema| !schema.failed) else {
+            return false;
+        };
+        schema.missed = true;
+        schema.early = true;
+        schema.retries = 0;
+        true
+    }
+
+    /// The load that an early answer asked for didn't bring the catalog of `key`: the clients ask
+    /// again, and then get complete answers without it.
+    #[cfg(feature = "db")]
+    pub(super) fn end_early_answer(&mut self, key: &ConnectionKey) {
+        if let Some(schema) = self.schemas.get_mut(key).filter(|schema| schema.early) {
+            schema.change(&mut self.next_version);
+            schema.failed = true;
+        }
+    }
+
+    /// Whether a client got an early answer without the catalog of `key`.
+    #[cfg(feature = "db")]
+    pub(super) fn is_answered_early(&self, key: &ConnectionKey) -> bool {
+        self.schemas.get(key).is_some_and(|schema| schema.early)
+    }
+
+    /// The version of the schema of `key`, which gets one if it has none.
+    #[cfg(feature = "db")]
+    pub(super) fn schema_version(&mut self, key: &ConnectionKey) -> u64 {
+        if let Some(schema) = self.schemas.get(key) {
+            return schema.version;
+        }
+        let mut schema = Schema::default();
+        schema.change(&mut self.next_version);
+        schema.first = schema.version;
+        let version = schema.version;
+        self.schemas.insert(key.clone(), schema);
+        version
+    }
+
+    /// Whether the schema of `key` still has its first version.
+    #[cfg(feature = "db")]
+    pub(super) fn is_first_version(&self, key: &ConnectionKey) -> bool {
+        self.schemas
+            .get(key)
+            .is_none_or(|schema| schema.version == schema.first)
+    }
+
+    /// Whether the last load of the catalog of `key` failed.
+    #[cfg(feature = "db")]
+    pub(super) fn is_failed(&self, key: &ConnectionKey) -> bool {
+        self.schemas.get(key).is_some_and(|schema| schema.failed)
+    }
+
+    /// A request answered without the catalog of `key`. If it was loaded since the request asked for
+    /// it, the answer is outdated already.
+    #[cfg(feature = "db")]
+    pub(super) fn missed(&mut self, key: &ConnectionKey) {
+        self.schema_version(key);
+        let is_loaded = self
+            .connections
+            .get(key)
+            .is_some_and(|connection| matches!(connection.catalog, Catalog::Loaded { .. }));
+        if let Some(schema) = self.schemas.get_mut(key) {
+            schema.missed = true;
+            schema.retries = 0;
+            if is_loaded {
+                schema.change(&mut self.next_version);
+            }
+        }
+    }
+
+    /// Lets the catalog of `key` be retried again if a request missed it, and asks for a look whether
+    /// it changed. Returns whether that wasn't asked for already, so that a client has to poll.
+    #[cfg(feature = "db")]
+    pub(super) fn recheck(&mut self, key: &ConnectionKey) -> bool {
+        let Some(schema) = self.schemas.get_mut(key) else {
+            return false;
+        };
+        let has_retried = std::mem::take(&mut schema.retries) > 0;
+        !std::mem::replace(&mut schema.look_wanted, true) || has_retried
+    }
+
+    /// When the next look at the database of `key` starts, `now` if at once. Not while its connection is
+    /// backed off. `None` if no client asked for one, one is in flight, or there is nothing to compare
+    /// with.
+    #[cfg(feature = "db")]
+    pub(super) fn next_look(&self, key: &ConnectionKey, now: Duration) -> Option<Duration> {
+        let schema = self.schemas.get(key)?;
+        let Catalog::Loaded { catalog, .. } = &self.connections.get(key)?.catalog else {
+            return None;
+        };
+        let is_due = schema.look_wanted && !schema.looking && catalog.mark.is_some();
+        let backed_off_until = self.retry_at(key, now).unwrap_or(now);
+        is_due.then(|| schema.next_look_at.max(backed_off_until))
+    }
+
+    /// A look at the database of `key` starts. Returns the loaded catalog and the state it is from.
+    #[cfg(feature = "db")]
+    pub(super) fn start_look(
+        &mut self,
+        key: &ConnectionKey,
+    ) -> Option<(Arc<Snapshot>, CatalogMark)> {
+        let schema = self.schemas.get_mut(key)?;
+        let Catalog::Loaded { catalog, .. } = &self.connections.get(key)?.catalog else {
+            return None;
+        };
+        let LoadedCatalog { snapshot, mark } = catalog.clone();
+        let mark = mark?;
+        schema.looking = true;
+        schema.look_wanted = false;
+        Some((snapshot, mark))
+    }
+
+    /// The look at the database of `key` that started with `catalog` ended at `now` after `took`. What it
+    /// found is kept unless `catalog` was dropped or loaded again meanwhile. Only a replacement makes
+    /// results outdated.
+    #[cfg(feature = "db")]
+    pub(super) fn end_look(
+        &mut self,
+        now: Duration,
+        key: &ConnectionKey,
+        catalog: &Arc<Snapshot>,
+        looked: Looked,
+        took: Duration,
+    ) {
+        let Some(schema) = self.schemas.get_mut(key) else {
+            return;
+        };
+        schema.looking = false;
+        schema.looks_in_vain = match &looked {
+            Looked::Unchanged(_) => 0,
+            Looked::Reloaded { .. } | Looked::Failed => schema.looks_in_vain.saturating_add(1),
+        };
+        let doublings = schema.looks_in_vain.saturating_sub(1);
+        let pause = took
+            .saturating_mul(LOOK_PAUSE_FACTOR)
+            .max(self.backoff.look)
+            .saturating_mul(1u32.checked_shl(doublings).unwrap_or(u32::MAX))
+            .min(LOOK_PAUSE_MAX);
+        schema.next_look_at = now.saturating_add(pause);
+        let (mark, replacement) = match looked {
+            Looked::Unchanged(mark) => (Some(mark), None),
+            Looked::Reloaded { mark, replacement } => (mark, replacement),
+            Looked::Failed => {
+                // The change that the user made may be one that nobody saw yet.
+                schema.look_wanted = true;
+                return;
+            }
+        };
+        if let Some(connection) = self.connections.get_mut(key)
+            && let Catalog::Loaded {
+                catalog: loaded, ..
+            } = &mut connection.catalog
+            && Arc::ptr_eq(&loaded.snapshot, catalog)
+        {
+            loaded.mark = mark;
+            if let Some(replacement) = replacement {
+                loaded.snapshot = replacement;
+                schema.change(&mut self.next_version);
+                schema.failed = false;
+            }
+        }
+    }
+
+    /// A look at the database of `key` ended without a result, as its thread didn't run it or panicked.
+    #[cfg(feature = "db")]
+    pub(super) fn abort_look(&mut self, key: &ConnectionKey) {
+        if let Some(schema) = self.schemas.get_mut(key).filter(|schema| schema.looking) {
+            schema.looking = false;
+            schema.look_wanted = true;
+        }
+    }
+
+    /// When the catalog of `key` is loaded again without a request that needs it, `now` if at once.
+    /// `None` if no request missed it, it loads, or its retries ended.
+    #[cfg(feature = "db")]
+    pub(super) fn next_retry(&self, key: &ConnectionKey, now: Duration) -> Option<Duration> {
+        let schema = self.schemas.get(key)?;
+        let is_loading = self
+            .connections
+            .get(key)
+            .is_some_and(|connection| matches!(connection.catalog, Catalog::Loading { .. }));
+        let has_retries = schema.retries < RETRIES_MAX || self.is_refused(key);
+        let is_due = schema.missed && !schema.retrying && has_retries;
+        (is_due && !is_loading).then(|| self.retry_at(key, now).unwrap_or(now))
+    }
+
+    /// Whether the last attempt to connect to the database of `key` was refused.
+    #[cfg(feature = "db")]
+    fn is_refused(&self, key: &ConnectionKey) -> bool {
+        self.connections.get(key).is_some_and(
+            |connection| matches!(&connection.health, Health::Failing(failure) if failure.error.refused),
+        )
+    }
+
+    /// A retry of the catalog of `key` starts, or ends. One after a refusal doesn't count.
+    #[cfg(feature = "db")]
+    pub(super) fn set_retrying(&mut self, key: &ConnectionKey, retrying: bool) {
+        let is_counted = retrying && !self.is_refused(key);
+        if let Some(schema) = self.schemas.get_mut(key) {
+            schema.retrying = retrying;
+            schema.retries = schema.retries.saturating_add(u32::from(is_counted));
+        }
+    }
+
+    /// Whether a schema change or an invalidation overtook the load `load` of `key` in flight, so that
+    /// [`Self::loaded`] won't install its result.
+    #[cfg(feature = "db")]
+    pub(super) fn is_overtaken(&self, key: &ConnectionKey, load: LoadId) -> bool {
+        self.connections.get(key).is_some_and(|connection| {
+            connection.is_loading(load)
+                && matches!(connection.catalog, Catalog::Loading { invalidated, .. } if invalidated)
+        })
+    }
+
+    /// An operation on the connection of `key` returned `result` at `now`: a connection failure holds back the next connection attempt, a success
     /// ends that. A query that fails, e.g. on a division by zero, says nothing about the
     /// connection.
+    ///
+    /// A rejected login also drops the pools, which keep the password they were created with: the
+    /// next attempt reads the password file again. What still runs on them ends without changing
+    /// the health, so it neither ends nor shortens the wait.
     ///
     /// The pools of a connection that is no longer kept, because no settings use it or it was
     /// idle, may have been created again by a request that used it meanwhile: they are dropped.
@@ -377,7 +699,6 @@ impl Catalogs {
         &mut self,
         now: Duration,
         key: ConnectionKey,
-        fingerprint: u64,
         result: Result<(), DatabaseConnectionError>,
         effects: &mut Vec<Effect>,
     ) {
@@ -393,11 +714,23 @@ impl Catalogs {
             Ok(()) => connection.health = Health::Healthy,
             Err(error) if error.connection_failure => {
                 let previous = match &connection.health {
-                    Health::Failing { failure, .. } => Some(failure),
+                    Health::Failing(failure) => Some(failure),
                     Health::Healthy => None,
                 };
-                let backoff = Failure::next_backoff(previous, self.backoff, now);
-                if previous.is_some() {
+                let backoff = if error.is_rejected_login() {
+                    connection.used_at = None;
+                    effects.push(Effect::ForgetPools { key });
+                    Backoff::after_rejected_login(now)
+                } else if error.refused {
+                    let previous = previous.map(|failure| &failure.backoff);
+                    Backoff::after_refusal(previous, self.backoff, now)
+                } else {
+                    Failure::next_backoff(previous, self.backoff, now)
+                };
+                if error.refused && previous.is_some_and(|failure| failure.error.refused) {
+                    // Every 2 seconds for as long as the database is down.
+                    tracing::trace!("Database connection refused again.");
+                } else if previous.is_some() {
                     tracing::debug!(
                         "Database connection failed again. Retrying after {:?}: {}",
                         backoff.delay(),
@@ -410,10 +743,7 @@ impl Catalogs {
                         error.message
                     );
                 }
-                connection.health = Health::Failing {
-                    fingerprint,
-                    failure: Failure { error, backoff },
-                };
+                connection.health = Health::Failing(Failure { error, backoff });
             }
             Err(_) => {}
         }
@@ -421,15 +751,22 @@ impl Catalogs {
 
     /// A statement on the connection of `key` may have changed its schema, e.g. created a table:
     /// its catalog is loaded again on the next use, so that diagnostics, completions and hover
-    /// see it.
+    /// see it. So are those of the connections to the same database with other settings.
+    ///
+    /// Cost: O(connections), a handful.
     #[cfg(feature = "db")]
     pub(super) fn schema_may_have_changed(&mut self, key: &ConnectionKey) {
-        if let Some(connection) = self.connections.get_mut(key) {
-            connection.invalidate();
-            if connection.is_empty() {
-                self.connections.remove(key);
+        for (other, schema) in &mut self.schemas {
+            if key.may_share_database(other) {
+                schema.change(&mut self.next_version);
             }
         }
+        self.connections.retain(|other, connection| {
+            if key.may_share_database(other) {
+                connection.invalidate();
+            }
+            !connection.is_empty()
+        });
     }
 
     /// Drops the pools of the connections that weren't used for [`POOL_IDLE_TIMEOUT`] at `now`,
@@ -462,7 +799,7 @@ impl Catalogs {
                 );
                 connection.used_at = None;
                 // The failure was with the closed pools; the next ones may load it.
-                if matches!(connection.catalog, Catalog::Failed { .. }) {
+                if matches!(connection.catalog, Catalog::Failed(_)) {
                     connection.catalog = Catalog::Absent;
                 }
                 effects.push(Effect::DropConnection { key: key.clone() });
@@ -492,6 +829,7 @@ impl Catalogs {
         is_used: impl Fn(&ConnectionKey) -> bool,
         effects: &mut Vec<Effect>,
     ) {
+        self.schemas.retain(|key, _| is_used(key));
         self.connections.retain(|key, connection| {
             if is_used(key) {
                 return true;
@@ -518,17 +856,17 @@ impl Catalogs {
         let Some(connection) = self.connections.get(key) else {
             return CatalogStatus::Loading;
         };
-        if let Health::Failing { failure, .. } = &connection.health
+        if let Health::Failing(failure) = &connection.health
             && failure.backoff.is_active(now)
         {
             return CatalogStatus::Unavailable(failure.error.clone());
         }
         match &connection.catalog {
-            Catalog::Loaded { catalog, .. } => CatalogStatus::Loaded(Arc::clone(catalog)),
-            Catalog::Failed { failure, .. } if failure.backoff.is_active(now) => {
+            Catalog::Loaded { catalog, .. } => CatalogStatus::Loaded(Arc::clone(&catalog.snapshot)),
+            Catalog::Failed(failure) if failure.backoff.is_active(now) => {
                 CatalogStatus::Failed(failure.error.clone())
             }
-            Catalog::Absent | Catalog::Loading { .. } | Catalog::Failed { .. } => {
+            Catalog::Absent | Catalog::Loading { .. } | Catalog::Failed(_) => {
                 CatalogStatus::Loading
             }
         }
@@ -540,11 +878,11 @@ impl Catalogs {
     pub(super) fn retry_at(&self, key: &ConnectionKey, now: Duration) -> Option<Duration> {
         let connection = self.connections.get(key)?;
         let health = match &connection.health {
-            Health::Failing { failure, .. } => Some(failure),
+            Health::Failing(failure) => Some(failure),
             Health::Healthy => None,
         };
         let catalog = match &connection.catalog {
-            Catalog::Failed { failure, .. } => Some(failure),
+            Catalog::Failed(failure) => Some(failure),
             _ => None,
         };
         health
@@ -568,7 +906,7 @@ impl Catalogs {
     ) -> impl Iterator<Item = (&ConnectionKey, Option<&Arc<Snapshot>>)> {
         self.connections.iter().map(|(key, connection)| {
             let catalog = match &connection.catalog {
-                Catalog::Loaded { catalog, .. } => Some(catalog),
+                Catalog::Loaded { catalog, .. } => Some(&catalog.snapshot),
                 _ => None,
             };
             (key, catalog)
@@ -602,10 +940,7 @@ impl Catalogs {
                 (key, connection.used_at).hash(&mut hasher);
                 match &connection.health {
                     Health::Healthy => None,
-                    Health::Failing {
-                        fingerprint,
-                        failure: failed,
-                    } => Some((fingerprint, failure(failed))),
+                    Health::Failing(failed) => Some(failure(failed)),
                 }
                 .hash(&mut hasher);
                 std::mem::discriminant(&connection.catalog).hash(&mut hasher);
@@ -613,19 +948,15 @@ impl Catalogs {
                     Catalog::Absent => {}
                     Catalog::Loading {
                         load,
-                        fingerprint,
                         invalidated,
                         failed,
                     } => {
                         let load = loads.iter().position(|live| live == load);
-                        (load, fingerprint, invalidated).hash(&mut hasher);
+                        (load, invalidated).hash(&mut hasher);
                         failed.as_ref().map(failure).hash(&mut hasher);
                     }
                     Catalog::Loaded { used_at, .. } => used_at.hash(&mut hasher),
-                    Catalog::Failed {
-                        fingerprint,
-                        failure: failed,
-                    } => (fingerprint, failure(failed)).hash(&mut hasher),
+                    Catalog::Failed(failed) => failure(failed).hash(&mut hasher),
                 }
                 hasher.finish()
             })
@@ -637,25 +968,26 @@ impl Catalogs {
 
 #[cfg(all(test, feature = "db"))]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{path::PathBuf, sync::Arc, time::Duration};
 
     use pgls_catalog::Snapshot;
     use pgls_configuration::{PartialConfiguration, database::PartialDatabaseConfiguration};
 
     use super::super::{
-        backoff::BackoffDurations,
+        backoff::{BackoffDurations, REJECTED_LOGIN_RETRY},
         connection_key::ConnectionKey,
         state::{Effect, Event, WorkspaceState},
     };
-    use super::{CATALOG_IDLE_TIMEOUT, CatalogError, CatalogStatus, LoadId, POOL_IDLE_TIMEOUT};
+    use super::{
+        CATALOG_IDLE_TIMEOUT, CatalogError, CatalogStatus, LoadId, LoadedCatalog, POOL_IDLE_TIMEOUT,
+    };
     use crate::{
         diagnostics::DatabaseConnectionError,
-        settings::DatabaseSettings,
-        workspace::{ProjectKey, SchemaCacheScope, UpdateSettingsParams},
+        settings::{DatabaseSettings, SchemaFiles},
+        workspace::{ProjectKey, SnapshotScope, UpdateSettingsParams},
     };
 
     const START: Duration = Duration::ZERO;
-    const FINGERPRINT: u64 = 1;
 
     fn secs(secs: u64) -> Duration {
         Duration::from_secs(secs)
@@ -666,11 +998,18 @@ mod tests {
     }
 
     fn key() -> ConnectionKey {
-        ConnectionKey {
-            host: "127.0.0.1".to_string(),
-            port: 5432,
-            username: "postgres".to_string(),
-            database: "postgres".to_string(),
+        ConnectionKey::from(&DatabaseSettings::from(Core::database()))
+    }
+
+    /// The connection to the same database with another password.
+    fn other_key() -> ConnectionKey {
+        ConnectionKey::from(&DatabaseSettings::from(Core::other_database()))
+    }
+
+    fn empty() -> LoadedCatalog {
+        LoadedCatalog {
+            snapshot: Arc::new(Snapshot::default()),
+            mark: None,
         }
     }
 
@@ -679,14 +1018,25 @@ mod tests {
             message: "permission denied for table pg_proc".to_string(),
             code: Some("42501".to_string()),
             connection_failure: false,
+            refused: false,
         })
     }
 
     fn connection_failed() -> DatabaseConnectionError {
         DatabaseConnectionError {
-            message: "password authentication failed".to_string(),
-            code: Some("28P01".to_string()),
+            message: "database \"postgres\" does not exist".to_string(),
+            code: Some("3D000".to_string()),
             connection_failure: true,
+            refused: false,
+        }
+    }
+
+    fn login_rejected(code: &str) -> DatabaseConnectionError {
+        DatabaseConnectionError {
+            message: "password authentication failed".to_string(),
+            code: Some(code.to_string()),
+            connection_failure: true,
+            refused: false,
         }
     }
 
@@ -712,26 +1062,62 @@ mod tests {
             }
         }
 
+        /// The configuration of the database of [`other_key`].
+        fn other_database() -> PartialDatabaseConfiguration {
+            PartialDatabaseConfiguration {
+                password: Some("changed".to_string()),
+                ..Self::database()
+            }
+        }
+
+        /// The settings of the project change to those of `database`.
+        fn configure(&mut self, database: Option<PartialDatabaseConfiguration>) -> Vec<Effect> {
+            self.configure_project(self.project_key, database)
+        }
+
+        fn configure_project(
+            &mut self,
+            project_key: ProjectKey,
+            database: Option<PartialDatabaseConfiguration>,
+        ) -> Vec<Effect> {
+            let mut effects = Vec::new();
+            let params = UpdateSettingsParams {
+                project_key,
+                configuration: PartialConfiguration {
+                    db: database,
+                    ..Default::default()
+                },
+                gitignore_matches: vec![],
+                vcs_base_path: None,
+                workspace_directory: None,
+                replace: true,
+            };
+            let updated =
+                (self.state).update_settings(params, &SchemaFiles::default(), &mut effects);
+            assert!(updated.is_ok(), "valid settings: {:?}", updated.err());
+            effects
+        }
+
         fn step(&mut self, now: Duration, event: Event) -> Vec<Effect> {
             let mut effects = Vec::new();
             self.state.step(now, event, &mut effects);
             effects
         }
 
-        /// A request at `now` with the settings of `fingerprint` that needs the catalog. Returns
-        /// the load it starts.
-        fn connect(&mut self, now: Duration, fingerprint: u64) -> Option<LoadId> {
-            let effects = self.step(
-                now,
-                Event::Connect {
-                    key: key(),
-                    fingerprint,
-                    catalog: true,
-                },
-            );
+        /// A request at `now` that needs the catalog of [`key`]. Returns the load it starts.
+        fn connect(&mut self, now: Duration) -> Option<LoadId> {
+            self.connect_to(now, key())
+        }
+
+        fn connect_to(&mut self, now: Duration, key: ConnectionKey) -> Option<LoadId> {
+            let connect = Event::Connect {
+                key: key.clone(),
+                catalog: true,
+            };
+            let effects = self.step(now, connect);
             match effects.as_slice() {
                 [] => None,
-                [Effect::LoadCatalog { key: loaded, load }] if *loaded == key() => Some(*load),
+                [Effect::LoadCatalog { key: loaded, load }] if *loaded == key => Some(*load),
                 effects => panic!("unexpected effects {effects:?}"),
             }
         }
@@ -740,7 +1126,7 @@ mod tests {
             &mut self,
             now: Duration,
             load: LoadId,
-            result: Result<Arc<Snapshot>, CatalogError>,
+            result: Result<LoadedCatalog, CatalogError>,
         ) {
             let loaded = Event::CatalogLoaded {
                 key: key(),
@@ -753,14 +1139,9 @@ mod tests {
         fn connection_result(
             &mut self,
             now: Duration,
-            fingerprint: u64,
             result: Result<(), DatabaseConnectionError>,
         ) -> Vec<Effect> {
-            let event = Event::ConnectionResult {
-                key: key(),
-                fingerprint,
-                result,
-            };
+            let event = Event::ConnectionResult { key: key(), result };
             self.step(now, event)
         }
 
@@ -781,21 +1162,26 @@ mod tests {
     #[test]
     fn concurrent_requests_load_a_catalog_once() {
         let mut core = Core::new();
-        let load = core.connect(START, FINGERPRINT).expect("a load");
-        assert_eq!(core.connect(START, FINGERPRINT), None);
-        // Also with other settings of the same database.
-        assert_eq!(core.connect(START, FINGERPRINT + 1), None);
+        let load = core.connect(START).expect("a load");
+        assert_eq!(core.connect(START), None);
         assert!(matches!(core.status(START), CatalogStatus::Loading));
 
         let catalog = Arc::new(Snapshot::default());
-        core.loaded(secs(1), load, Ok(Arc::clone(&catalog)));
-        assert_eq!(core.connect(secs(2), FINGERPRINT), None);
+        core.loaded(
+            secs(1),
+            load,
+            Ok(LoadedCatalog {
+                snapshot: Arc::clone(&catalog),
+                mark: None,
+            }),
+        );
+        assert_eq!(core.connect(secs(2)), None);
         assert!(
             core.catalog(secs(2))
                 .is_some_and(|got| Arc::ptr_eq(&got, &catalog))
         );
         // The result of a load that isn't in flight is ignored.
-        core.loaded(secs(3), load, Ok(Arc::new(Snapshot::default())));
+        core.loaded(secs(3), load, Ok(empty()));
         assert!(
             core.catalog(secs(3))
                 .is_some_and(|got| Arc::ptr_eq(&got, &catalog))
@@ -808,39 +1194,36 @@ mod tests {
     #[test]
     fn failing_catalog_queries_are_backed_off_from_the_failure() {
         let mut core = Core::new();
-        let load = core.connect(START, FINGERPRINT).expect("a load");
+        let load = core.connect(START).expect("a load");
         let failed_at = secs(20);
         core.loaded(failed_at, load, Err(query_failed()));
 
         // A request that came in before the failure returned doesn't load it either.
         for now in [START, failed_at, failed_at + millis(4999)] {
-            assert_eq!(core.connect(now, FINGERPRINT), None, "{now:?}");
+            assert_eq!(core.connect(now), None, "{now:?}");
             assert!(
                 matches!(core.status(now), CatalogStatus::Failed(_)),
                 "{now:?}"
             );
         }
         let retry_at = failed_at + secs(5);
-        let load = core.connect(retry_at, FINGERPRINT).expect("a retry");
+        let load = core.connect(retry_at).expect("a retry");
         core.loaded(retry_at, load, Err(query_failed()));
-        assert_eq!(core.connect(retry_at + millis(9999), FINGERPRINT), None);
+        assert_eq!(core.connect(retry_at + millis(9999)), None);
         let load = core
-            .connect(retry_at + secs(10), FINGERPRINT)
+            .connect(retry_at + secs(10))
             .expect("a retry after twice the delay");
 
         // A connection failure of the retry keeps the backoff that the next failure continues.
         core.loaded(retry_at + secs(10), load, Err(CatalogError::Unavailable));
-        let load = core
-            .connect(retry_at + secs(10), FINGERPRINT)
-            .expect("a retry");
+        let load = core.connect(retry_at + secs(10)).expect("a retry");
         core.loaded(retry_at + secs(10), load, Err(query_failed()));
-        assert_eq!(core.connect(retry_at + millis(29_999), FINGERPRINT), None);
+        assert_eq!(core.connect(retry_at + millis(29_999)), None);
 
-        let load = core
-            .connect(retry_at + secs(10), FINGERPRINT + 1)
-            .expect("other settings load right away");
-        core.loaded(retry_at + secs(11), load, Ok(Arc::new(Snapshot::default())));
-        assert!(core.catalog(retry_at + secs(11)).is_some());
+        assert!(
+            core.connect_to(retry_at + secs(10), other_key()).is_some(),
+            "other settings load right away"
+        );
     }
 
     /// A connection that failed isn't used until its backoff, from when it failed, ends; each
@@ -849,7 +1232,7 @@ mod tests {
     #[test]
     fn failed_connections_are_backed_off_from_the_failure() {
         let mut core = Core::new();
-        assert!(core.connect(START, FINGERPRINT).is_some());
+        assert!(core.connect(START).is_some());
         let unavailable = |core: &Core, now| {
             matches!(
                 core.status(now),
@@ -858,40 +1241,97 @@ mod tests {
         };
 
         let failed_at = secs(10);
-        core.connection_result(failed_at, FINGERPRINT, Err(connection_failed()));
+        core.connection_result(failed_at, Err(connection_failed()));
         assert!(unavailable(&core, failed_at));
         assert!(unavailable(&core, failed_at + millis(4999)));
         assert!(!unavailable(&core, failed_at + secs(5)));
 
         let failed_again_at = failed_at + secs(5);
-        core.connection_result(failed_again_at, FINGERPRINT, Err(connection_failed()));
+        core.connection_result(failed_again_at, Err(connection_failed()));
         assert!(unavailable(&core, failed_again_at + millis(9999)));
         assert!(!unavailable(&core, failed_again_at + secs(10)));
 
-        core.connection_result(failed_again_at, FINGERPRINT, Ok(()));
+        core.connection_result(failed_again_at, Ok(()));
         assert!(!unavailable(&core, failed_again_at));
 
         let query_failed = DatabaseConnectionError {
             connection_failure: false,
+            refused: false,
             ..connection_failed()
         };
-        core.connection_result(failed_again_at, FINGERPRINT, Err(query_failed));
+        core.connection_result(failed_again_at, Err(query_failed));
         assert!(!unavailable(&core, failed_again_at));
 
         // During the backoff, a request neither loads the catalog nor counts as a use.
-        core.connection_result(failed_again_at, FINGERPRINT, Err(connection_failed()));
+        core.connection_result(failed_again_at, Err(connection_failed()));
         let in_flight = Event::CatalogLoaded {
             key: key(),
             load: LoadId(0),
             result: Err(CatalogError::Unavailable),
         };
         core.step(failed_again_at, in_flight);
-        assert_eq!(core.connect(failed_again_at + secs(1), FINGERPRINT), None);
+        assert_eq!(core.connect(failed_again_at + secs(1)), None);
         assert_eq!(core.state.next_deadline(), Some(START + POOL_IDLE_TIMEOUT));
 
-        // A corrected password connects right away.
-        assert!(core.connect(failed_again_at, FINGERPRINT + 1).is_some());
-        assert!(!unavailable(&core, failed_again_at));
+        // Changed settings connect right away.
+        assert!(core.connect_to(failed_again_at, other_key()).is_some());
+    }
+
+    /// A rejected login isn't tried again for [`REJECTED_LOGIN_RETRY`], each time, and its pools
+    /// are dropped with their password. What still ran on them doesn't change that. Changed
+    /// settings and an invalidation, the explicit retry, connect right away.
+    #[test]
+    fn rejected_logins_wait_for_a_correction() {
+        for code in ["28P01", "28000"] {
+            let mut core = Core::new();
+            let rejected = |core: &mut Core, now, load| {
+                core.loaded(now, load, Err(CatalogError::Unavailable));
+                assert_eq!(
+                    core.connection_result(now, Err(login_rejected(code))),
+                    [Effect::ForgetPools { key: key() }]
+                );
+            };
+
+            let load = core.connect(START).expect("a load");
+            rejected(&mut core, START, load);
+            core.connection_result(secs(1), Err(connection_failed()));
+            core.connection_result(secs(1), Ok(()));
+            let retry_at = START + REJECTED_LOGIN_RETRY;
+            assert_eq!(core.connect(retry_at - millis(1)), None);
+            assert!(matches!(
+                core.status(retry_at - millis(1)),
+                CatalogStatus::Unavailable(error) if error.code.as_deref() == Some(code)
+            ));
+
+            let load = core.connect(retry_at).expect("a retry");
+            rejected(&mut core, retry_at, load);
+            let now = retry_at + REJECTED_LOGIN_RETRY - millis(1);
+            assert_eq!(core.connect(now), None);
+
+            let mut changed = Core {
+                state: core.state.clone(),
+                project_key: core.project_key,
+            };
+            assert!(changed.connect_to(now, other_key()).is_some());
+
+            let scope = SnapshotScope::All;
+            assert_eq!(core.step(now, Event::InvalidateCatalog { scope }), []);
+            assert!(core.connect(now).is_some());
+        }
+    }
+
+    /// The explicit retry also ends the backoff of a database that is down.
+    #[test]
+    fn an_invalidation_ends_the_backoff_of_a_failed_connection() {
+        let mut core = Core::new();
+        let load = core.connect(START).expect("a load");
+        core.loaded(START, load, Err(CatalogError::Unavailable));
+        core.connection_result(START, Err(connection_failed()));
+        assert_eq!(core.connect(secs(1)), None);
+
+        let scope = SnapshotScope::All;
+        core.step(secs(1), Event::InvalidateCatalog { scope });
+        assert!(core.connect(secs(1)).is_some());
     }
 
     /// The pools of a connection are dropped [`POOL_IDLE_TIMEOUT`] after its last use, and its
@@ -899,15 +1339,15 @@ mod tests {
     #[test]
     fn idle_pools_and_catalogs_are_dropped_at_their_deadlines() {
         let mut core = Core::new();
-        let load = core.connect(START, FINGERPRINT).expect("a load");
+        let load = core.connect(START).expect("a load");
         let loaded_at = secs(1);
-        core.loaded(loaded_at, load, Ok(Arc::new(Snapshot::default())));
+        core.loaded(loaded_at, load, Ok(empty()));
         assert_eq!(core.state.next_deadline(), Some(START + POOL_IDLE_TIMEOUT));
 
         // A use moves the deadline; a request that came in earlier doesn't move it back.
         let used_at = secs(60);
-        assert_eq!(core.connect(used_at, FINGERPRINT), None);
-        assert_eq!(core.connect(START, FINGERPRINT), None);
+        assert_eq!(core.connect(used_at), None);
+        assert_eq!(core.connect(START), None);
         let pools_idle_at = used_at + POOL_IDLE_TIMEOUT;
         assert_eq!(core.state.next_deadline(), Some(pools_idle_at));
 
@@ -936,24 +1376,24 @@ mod tests {
         let changes = [
             Event::SchemaMayHaveChanged { key: key() },
             Event::InvalidateCatalog {
-                scope: SchemaCacheScope::Connections,
+                scope: SnapshotScope::Connections,
             },
         ];
         for change in changes {
             let mut core = Core::new();
-            let load = core.connect(START, FINGERPRINT).expect("a load");
+            let load = core.connect(START).expect("a load");
             assert_eq!(core.step(START, change), []);
-            assert_eq!(core.connect(START, FINGERPRINT), None);
+            assert_eq!(core.connect(START), None);
 
-            core.loaded(secs(1), load, Ok(Arc::new(Snapshot::default())));
+            core.loaded(secs(1), load, Ok(empty()));
             assert!(core.catalog(secs(1)).is_none());
-            let load = core.connect(secs(1), FINGERPRINT).expect("a new load");
-            core.loaded(secs(2), load, Ok(Arc::new(Snapshot::default())));
+            let load = core.connect(secs(1)).expect("a new load");
+            core.loaded(secs(2), load, Ok(empty()));
             assert!(core.catalog(secs(2)).is_some());
 
             // A loaded catalog is dropped right away.
             core.step(secs(2), Event::SchemaMayHaveChanged { key: key() });
-            assert!(core.connect(secs(2), FINGERPRINT).is_some());
+            assert!(core.connect(secs(2)).is_some());
         }
     }
 
@@ -963,36 +1403,21 @@ mod tests {
     /// creates are dropped when it returns.
     #[test]
     fn connections_that_no_settings_use_are_dropped() {
-        assert_eq!(
-            ConnectionKey::from(&DatabaseSettings::from(Core::database())),
-            key()
-        );
         let mut core = Core::new();
-        let load = core.connect(START, FINGERPRINT).expect("a load");
+        let load = core.connect(START).expect("a load");
 
-        let mut effects = Vec::new();
-        let without_database = UpdateSettingsParams {
-            project_key: core.project_key,
-            configuration: PartialConfiguration::default(),
-            gitignore_matches: vec![],
-            vcs_base_path: None,
-            workspace_directory: None,
-            replace: true,
-        };
-        core.state
-            .update_settings(without_database, &mut effects)
-            .expect("valid settings");
+        let effects = core.configure(None);
         assert_eq!(effects, [Effect::DropConnection { key: key() }]);
         // The load in flight is kept until it returns, so that a request with the settings from
         // before the change waits for it instead of starting a second one.
         assert_eq!(core.state.connection_count(), 1);
-        assert_eq!(core.connect(START, FINGERPRINT), None);
+        assert_eq!(core.connect(START), None);
 
         // It installs nothing, and the use of that request ends with it.
         let loaded = Event::CatalogLoaded {
             key: key(),
             load,
-            result: Ok(Arc::new(Snapshot::default())),
+            result: Ok(empty()),
         };
         assert_eq!(
             core.step(secs(1), loaded),
@@ -1000,18 +1425,18 @@ mod tests {
         );
         assert_eq!(core.state.connection_count(), 0);
         assert_eq!(
-            core.connection_result(secs(1), FINGERPRINT, Ok(())),
+            core.connection_result(secs(1), Ok(())),
             [Effect::DropConnection { key: key() }]
         );
         assert_eq!(core.state.connection_count(), 0);
 
         // A request with the settings from before the change loads the catalog again. Neither
         // the catalog nor the pools are kept once it returns.
-        let load = core.connect(secs(1), FINGERPRINT).expect("a load");
+        let load = core.connect(secs(1)).expect("a load");
         let loaded = Event::CatalogLoaded {
             key: key(),
             load,
-            result: Ok(Arc::new(Snapshot::default())),
+            result: Ok(empty()),
         };
         assert_eq!(
             core.step(secs(2), loaded),
@@ -1019,9 +1444,91 @@ mod tests {
         );
         assert_eq!(core.state.connection_count(), 0);
         assert_eq!(
-            core.connection_result(secs(2), FINGERPRINT, Err(connection_failed())),
+            core.connection_result(secs(2), Err(connection_failed())),
             [Effect::DropConnection { key: key() }]
         );
         assert_eq!(core.state.connection_count(), 0);
+    }
+
+    /// The catalog of a connection isn't used for one with other settings, which can be to another
+    /// server, e.g. with another `hostaddr` in the connection string. A load with the settings from
+    /// before a change installs nothing, and doesn't hold back the one with the new ones.
+    #[test]
+    fn other_settings_load_their_own_catalog() {
+        for load_returns_first in [true, false] {
+            let mut core = Core::new();
+            let before = core.connect(START).expect("a load");
+            let mut old_load = Some(before);
+            if load_returns_first {
+                core.loaded(START, before, Ok(empty()));
+                assert!(core.catalog(START).is_some());
+                old_load = None;
+            }
+
+            assert_eq!(
+                core.configure(Some(Core::other_database())),
+                [Effect::DropConnection { key: key() }]
+            );
+            let load = core.connect_to(START, other_key()).expect("its own load");
+            if let Some(load) = old_load {
+                core.loaded(START, load, Ok(empty()));
+            }
+            assert!(core.catalog(START).is_none());
+
+            let catalog = Arc::new(Snapshot::default());
+            let loaded = Event::CatalogLoaded {
+                key: other_key(),
+                load,
+                result: Ok(LoadedCatalog {
+                    snapshot: Arc::clone(&catalog),
+                    mark: None,
+                }),
+            };
+            assert_eq!(core.step(secs(1), loaded), []);
+            assert!(matches!(
+                core.state.catalog(&other_key(), secs(1)),
+                CatalogStatus::Loaded(got) if Arc::ptr_eq(&got, &catalog)
+            ));
+            assert_eq!(core.state.connection_count(), 1);
+        }
+    }
+
+    /// Two projects can use the same database with other settings: a statement executed with those of
+    /// one also changes the schema of the other.
+    #[test]
+    fn a_schema_change_reaches_the_connections_with_other_settings() {
+        let databases = [
+            Core::database(),
+            Core::other_database(),
+            PartialDatabaseConfiguration {
+                database: Some("elsewhere".to_string()),
+                ..Core::database()
+            },
+        ];
+        for (is_changed, expected) in [(false, [true; 3]), (true, [false, false, true])] {
+            let mut core = Core::new();
+            for (index, database) in databases.iter().enumerate() {
+                let folder = PathBuf::from(format!("project-{index}"));
+                let project_key = core.state.register_project(folder, None);
+                core.configure_project(project_key, Some(database.clone()));
+            }
+            let keys = databases.clone().map(|database| {
+                let key = ConnectionKey::from(&DatabaseSettings::from(database));
+                let load = core.connect_to(START, key.clone()).expect("a load");
+                let loaded = Event::CatalogLoaded {
+                    key: key.clone(),
+                    load,
+                    result: Ok(empty()),
+                };
+                assert_eq!(core.step(START, loaded), []);
+                key
+            });
+            if is_changed {
+                core.step(START, Event::SchemaMayHaveChanged { key: key() });
+            }
+            let is_loaded =
+                keys.map(|key| matches!(core.state.catalog(&key, START), CatalogStatus::Loaded(_)));
+            assert_eq!(is_loaded, expected, "changed: {is_changed}");
+        }
     }
 }

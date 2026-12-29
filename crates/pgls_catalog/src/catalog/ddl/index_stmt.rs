@@ -34,7 +34,7 @@ pub(super) fn apply_index_stmt(c: &mut Catalog, n: &IndexStmt, search_path: &[St
     // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/index.c#L894
     // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/indexcmds.c#L1276
     let taken = if n.if_not_exists {
-        c.relation_or_index_in(&index_key.0, &index_key.1)
+        c.class_in(&index_key.0, &index_key.1).map(|_| ())
     } else {
         Lookup::Missing
     };

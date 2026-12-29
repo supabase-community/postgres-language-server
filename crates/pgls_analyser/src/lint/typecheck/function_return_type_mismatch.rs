@@ -51,6 +51,8 @@ declare_lint_rule! {
 impl LinterRule for FunctionReturnTypeMismatch {
     type Options = ();
 
+    const IN_PLPGSQL_BODIES: bool = true;
+
     fn run(ctx: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic> {
         if !ctx.session().check_function_bodies() {
             return Vec::new();

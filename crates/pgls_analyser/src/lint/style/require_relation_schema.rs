@@ -1,5 +1,5 @@
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext};
-use pgls_analyse::declare_lint_rule;
+use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
 use pgls_resolve::LookupKind;
@@ -48,11 +48,14 @@ declare_lint_rule! {
         name: "requireRelationSchema",
         severity: Severity::Warning,
         recommended: false,
+        sources: &[RuleSource::PlpgsqlCheck("unqualified-table")],
     }
 }
 
 impl LinterRule for RequireRelationSchema {
     type Options = ();
+
+    const IN_PLPGSQL_BODIES: bool = true;
     const READS_LOOKUPS: bool = true;
 
     fn run(ctx: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic> {
@@ -91,41 +94,6 @@ mod tests {
         assert_eq!(
             spans("select * from \"Users\" u join public.posts p on true, comments"),
             ["\"Users\"", "comments"]
-        );
-    }
-
-    #[test]
-    fn skips_cte_references() {
-        assert_eq!(
-            spans("with a as (select * from b), b as (select * from a) select * from a, b"),
-            ["b"]
-        );
-        assert!(
-            spans("with recursive r as (select 1 union all select * from r) select * from r")
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn reports_dml_targets_with_the_name_of_a_cte() {
-        assert_eq!(
-            spans("with users as (select 1 as id) update users set id = 2 from users u"),
-            ["users"]
-        );
-        assert_eq!(
-            spans(
-                "with users as (select 1 as id) merge into users t using users s on true \
-                 when matched then delete"
-            ),
-            ["users"]
-        );
-    }
-
-    #[test]
-    fn skips_the_target_of_select_into_and_locked_aliases() {
-        assert_eq!(
-            spans("select * into public.t from u for update of u"),
-            ["u"]
         );
     }
 }

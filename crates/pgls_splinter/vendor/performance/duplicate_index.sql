@@ -45,6 +45,7 @@ from
         and n.oid = c.relnamespace
     left join pg_catalog.pg_depend dep
         on c.oid = dep.objid
+        and dep.classid = 'pg_catalog.pg_class'::regclass
         and dep.deptype = 'e'
 where
     c.relkind in ('r', 'm') -- tables and materialized views

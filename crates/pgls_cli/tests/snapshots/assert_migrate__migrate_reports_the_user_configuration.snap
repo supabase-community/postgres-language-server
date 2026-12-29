@@ -1,0 +1,24 @@
+---
+source: crates/pgls_cli/tests/assert_migrate.rs
+expression: sort_diagnostics(&output)
+---
+Processed 1 file in <duration>. No fixes applied.
+Found 1 error.
+Found 1 info.
+Using the user configuration at <user>/postgres-language-server/postgres-language-server.jsonc
+
+<user>/postgres-language-server/postgres-language-server.jsonc migrate ━━━
+
+  × The configuration file is outside the project, so `migrate` doesn't write it: other projects may use it with a release before 1.0. Migrate it where it is maintained, or with `postgres-language-server migrate --write --config-path <user>/postgres-language-server/postgres-language-server.jsonc`
+  
+    2 │ ··"linter":·{·"rules":·{·"safety":·{·"banDropColumn":·"off"·}·}·}
+      │                           ------------                     --    
+
+migrate ━━━
+
+  i `migrate` doesn't rewrite the scripts that run the CLI. 1.0 removed the flags `--section-markers` (use `--migration-tool`), `--search_path` (use `--search-path`), `--conn_timeout_secs` (use `--conn-timeout-secs`), `--allow_statement_executions_against` (use `--allow-statement-executions-against`); they fail with an error that names their replacement.
+  
+
+migrate ━━━
+
+  × Some errors were emitted while running checks.

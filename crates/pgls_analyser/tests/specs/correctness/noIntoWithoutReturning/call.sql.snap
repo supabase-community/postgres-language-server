@@ -1,0 +1,84 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- A CALL of a procedure without output parameters returns no rows, so a cursor and RETURN QUERY
+-- can't run it.
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+-- expect_lint/noIntoWithoutReturning
+create procedure log_event(msg text) language sql as $$ select 1 $$;
+create procedure touch() language sql as $$ select 1 $$;
+create procedure touch(n int) language sql as $$ select 1 $$;
+create function f() returns setof int language plpgsql as $$
+declare
+  r record;
+  c refcursor;
+begin
+  open c for call log_event('a');
+  for r in call log_event('a') loop
+    null;
+  end loop;
+  for r in execute 'call touch()' loop
+    null;
+  end loop;
+  -- No overload has output parameters.
+  return query call public.touch(1);
+  return query execute 'call log_event($1)' using 'a';
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This OPEN opens a cursor over a statement that returns no rows.
+  
+  i Postgres fails with "cannot open CALL query as cursor" when it runs it.
+  
+  i Open the cursor over a query, and run the statement on its own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This FOR loop opens a cursor over a statement that returns no rows.
+  
+  i Postgres fails with "cannot open CALL query as cursor" when it runs it.
+  
+  i Open the cursor over a query, and run the statement on its own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This FOR loop opens a cursor over a statement that returns no rows.
+  
+  i Postgres fails with "cannot open CALL query as cursor" when it runs it.
+  
+  i Open the cursor over a query, and run the statement on its own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This RETURN QUERY runs a statement that returns no rows.
+  
+  i Postgres fails with "CALL query does not return tuples" when it runs it.
+  
+  i Return the rows of a query, and run the statement on its own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This RETURN QUERY runs a statement that returns no rows.
+  
+  i Postgres fails with "CALL query does not return tuples" when it runs it.
+  
+  i Return the rows of a query, and run the statement on its own.

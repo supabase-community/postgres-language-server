@@ -37,9 +37,11 @@ fn to_params<'a>(
         schema: cache,
         catalog: None,
         search_path: &[],
+        session_search_path: &[],
         text,
         tree,
         function: None,
+        plpgsql_slot: None,
     }
 }
 

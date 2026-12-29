@@ -1,13 +1,11 @@
 //! Drives the real [`WorkspaceState`] through the orders in which the shell can step a workspace's
 //! events. The client's changes (opens, edits, closes, a settings change), requests, schema
 //! changes and time passing happen in any order, and so do the returns of what requests do
-//! without the lock: catalog loads (loaded, failed queries, failed connections) and database
-//! checks (results, failed connections). A request steps the core as `WorkspaceServer`, the
-//! shell, does, one choice each time it takes the lock: its snapshot, [`Event::Check`], the catalog
-//! ([`Event::Connect`] and its status, or waiting for another request's load), the load's return,
-//! and the check's return. What the shell's I/O returns is small fixed data, an empty catalog per
-//! load and a result per checked statement: the core never looks into either, so only when they
-//! arrive varies.
+//! without the lock: catalog loads (loaded, failed queries, failed connections). A request steps
+//! the core as `WorkspaceServer`, the shell, does, one choice each time it takes the lock: its
+//! snapshot, the catalog ([`Event::Connect`] and its status, or waiting for another request's
+//! load), and the load's return. What the shell's I/O returns is small fixed data, an empty
+//! catalog per load: the core never looks into it, so only when it arrives varies.
 //!
 //! [`World::explore`] tries every order within [`Bounds`], with a set of 64-bit fingerprints of
 //! the core, the requests and the shell's pools. Checked after every step:
@@ -16,11 +14,12 @@
 //!   and every snapshot keeps the settings it took, whose migration tool its document has. A
 //!   read pinned to the content of the last open or edit works on it, whatever settings changed
 //!   since, and one pinned to an older content doesn't (#1538).
-//! - W2: at most one catalog load is in flight. None starts while the connection, or the
-//!   catalog's queries, failed with the same settings and their backoff holds.
+//! - W2: at most one catalog load of each connection is in flight. None starts while the
+//!   connection, or its catalog's queries, are backed off after a failure.
 //! - W3: the core's catalog was loaded by a load that started after the last schema change or
-//!   invalidation, and a request never reads one whose load started before the request did.
-//! - W4: a check's results are kept exactly if the document is still of the checked generation.
+//!   invalidation, and a request never reads one whose load started before the request did. Nor
+//!   does it use one that it loaded itself if a schema change overtook the load, unless no settings
+//!   use the connection any more.
 //! - W5, whenever no request has anything left to do: no request waits, no load is stuck in
 //!   `Loading`, a connection that no settings use has neither state in the core nor pools, and
 //!   pools that are kept have a deadline. Catalogs load on a request's first use (#1535), so a
@@ -48,20 +47,19 @@ use pgls_fs::PgLSPath;
 use pgls_migrations::MigrationTool;
 use rustc_hash::{FxHashSet, FxHasher};
 
-use super::StatementId;
 use super::backoff::BackoffDurations;
-use super::catalogs::{CatalogError, CatalogStatus, LoadId};
+use super::catalogs::{CatalogError, CatalogStatus, LoadId, LoadedCatalog};
 use super::connection_key::ConnectionKey;
-use super::document_cache::{DatabaseResults, StatementDatabaseResult};
 use super::state::{Effect, Event, FileSnapshot, WorkspaceState};
 use crate::diagnostics::DatabaseConnectionError;
-use crate::workspace::{ProjectKey, SchemaCacheScope, UpdateSettingsParams};
+use crate::settings::{DatabaseSettings, SchemaFiles};
+use crate::workspace::{ProjectKey, SnapshotScope, UpdateSettingsParams};
 
 /// The most states an exploration visits; the bounds of the tests stay below.
 const STATES_MAX: usize = 4_000_000;
 
 /// The text of each version of a document: an edit adds a statement, the next one removes the
-/// first, so that the results of a check move with the statement they belong to, or are dropped.
+/// first.
 const TEXTS: [&str; 3] = ["select 1;\n", "select 1;\nselect 2;\n", "select 2;\n"];
 
 /// What the client and the shell do at most: open each of `documents` documents `opens` times
@@ -85,8 +83,7 @@ enum Configuration {
     Initial,
     /// The same database, and plain migrations.
     Migrations,
-    /// Another password for the same database: the connection is the same, with settings of
-    /// another fingerprint.
+    /// Another password for the same database: another connection.
     Password,
     /// No database, and plain migrations: no settings use the connection.
     NoDatabase,
@@ -130,6 +127,8 @@ enum Load {
     /// A query failed on a working connection.
     QueryFailed,
     ConnectionFailed,
+    /// The server rejected the login.
+    LoginRejected,
 }
 
 impl Load {
@@ -147,6 +146,7 @@ impl Load {
                     message: "permission denied for table pg_proc".to_string(),
                     code: Some("42501".to_string()),
                     connection_failure: false,
+                    refused: false,
                 };
                 (Err(CatalogError::Query(error.clone())), Err(error))
             }
@@ -154,6 +154,15 @@ impl Load {
                 Err(CatalogError::Unavailable),
                 Err(Self::connection_failure()),
             ),
+            Self::LoginRejected => {
+                let error = DatabaseConnectionError {
+                    message: "password authentication failed".to_string(),
+                    code: Some("28P01".to_string()),
+                    connection_failure: true,
+                    refused: false,
+                };
+                (Err(CatalogError::Unavailable), Err(error))
+            }
         }
     }
 
@@ -162,6 +171,7 @@ impl Load {
             message: "connection refused".to_string(),
             code: None,
             connection_failure: true,
+            refused: false,
         }
     }
 }
@@ -169,9 +179,7 @@ impl Load {
 /// Where a request is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
-    /// It took its snapshot, and steps [`Event::Check`] next.
-    Started,
-    /// The core let it check its document: it reads the catalog next.
+    /// It took its snapshot: it reads the catalog next.
     Checking,
     /// It waits for the catalog that another request loads, and reads it again once that load
     /// returns.
@@ -181,14 +189,10 @@ enum Phase {
         load: LoadId,
         changes: u32,
     },
-    /// It checks its document, against the database if `database`.
-    Running {
-        database: bool,
-    },
     Done,
 }
 
-/// A pull of a document's diagnostics that runs the database checks.
+/// A pull of a document's diagnostics, which reads the catalog.
 #[derive(Clone)]
 struct Request {
     doc: usize,
@@ -201,23 +205,9 @@ struct Request {
     /// The settings version and migration tool of its snapshot.
     settings_version: u64,
     tool: MigrationTool,
-    /// The fingerprint of the settings of the connection, if its settings use one.
-    fingerprint: Option<u64>,
+    /// The connection that its settings use, an index of [`World::keys`].
+    connection: Option<usize>,
     phase: Phase,
-}
-
-impl Request {
-    /// What the checks find: a result for each statement of the document it read.
-    fn results(&self) -> DatabaseResults {
-        let doc = self.snapshot.document(None).unwrap();
-        DatabaseResults::new(doc.top_level_statements().map(|(text, range)| {
-            let result = StatementDatabaseResult {
-                diagnostics: Vec::new(),
-                plpgsql_checked: true,
-            };
-            (StatementId::new(text), range, result)
-        }))
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -233,14 +223,10 @@ enum Choice {
     Retry,
     /// Time passes to the core's next deadline, and a use of a database steps [`Event::Timer`].
     Timer,
-    /// The request steps [`Event::Check`].
-    Check(usize),
     /// The request reads the catalog.
     Catalog(usize),
     /// The request's catalog load returns.
     Loaded(usize, Load),
-    /// The request's check returns, its connection working or not.
-    Returned(usize, bool),
 }
 
 /// The core, what the requests do, the pools of the shell, and what the checks need to know.
@@ -248,8 +234,9 @@ enum Choice {
 struct World {
     state: WorkspaceState,
     project_key: ProjectKey,
-    /// The connection of the initial settings, the only one.
-    key: ConnectionKey,
+    /// The connections of the initial settings and of [`Configuration::Password`], to the same
+    /// database.
+    keys: [ConnectionKey; 2],
     now: Duration,
     configuration: Configuration,
     configured: u32,
@@ -263,16 +250,12 @@ struct World {
     /// The schema changes and invalidations so far.
     changes: u32,
     waits: u32,
-    /// Whether the shell holds pools of the connection.
-    pools: bool,
+    /// Whether the shell holds pools of each connection.
+    pools: [bool; 2],
     /// The newest settings version each document had (W1).
     settings_versions: HashMap<PgLSPath, u64>,
     /// The catalogs that loads returned, with the schema changes before each load started (W3).
     catalogs: Vec<(Arc<Snapshot>, u32)>,
-    /// The fingerprint of the settings that the connection last failed with, until it works (W2).
-    connection_failed_with: Option<u64>,
-    /// The fingerprint of the settings that the catalog's queries last failed with (W2).
-    query_failed_with: Option<u64>,
     /// The choices so far, for the report of a failure.
     trace: Vec<Choice>,
 }
@@ -282,13 +265,20 @@ impl World {
         let mut state = WorkspaceState::with_backoff(BackoffDurations::default());
         let project_key = state.register_project(PathBuf::new(), None);
         state
-            .update_settings(Configuration::Initial.params(project_key), &mut Vec::new())
+            .update_settings(
+                Configuration::Initial.params(project_key),
+                &SchemaFiles::default(),
+                &mut Vec::new(),
+            )
             .expect("valid settings");
-        let key = ConnectionKey::from(&state.settings().get_settings(project_key).unwrap().db);
+        let keys = [Configuration::Initial, Configuration::Password].map(|configuration| {
+            let database = configuration.params(project_key).configuration.db;
+            ConnectionKey::from(&DatabaseSettings::from(database.unwrap()))
+        });
         Self {
             state,
             project_key,
-            key,
+            keys,
             now: Duration::ZERO,
             configuration: Configuration::Initial,
             configured: 0,
@@ -298,11 +288,9 @@ impl World {
             requests: Vec::new(),
             changes: 0,
             waits: 0,
-            pools: false,
+            pools: [false; 2],
             settings_versions: HashMap::new(),
             catalogs: Vec::new(),
-            connection_failed_with: None,
-            query_failed_with: None,
             trace: Vec::new(),
         }
     }
@@ -318,7 +306,9 @@ impl World {
     fn fingerprint(&self) -> u64 {
         // Loads and generations are only compared for equality: each is hashed as the index of
         // its first appearance.
-        let mut loads: Vec<LoadId> = self.state.loading(&self.key).into_iter().collect();
+        let mut loads: Vec<LoadId> = (self.keys.iter())
+            .filter_map(|key| self.state.loading(key))
+            .collect();
         let mut generations: Vec<u64> = Vec::new();
         generations.extend(
             (0..self.opens.len())
@@ -344,11 +334,9 @@ impl World {
             let version = request.snapshot.document(None).unwrap().version();
             (request.doc, request.now, request.changes, version).hash(&mut state);
             (rank(request.generation), request.settings_version).hash(&mut state);
-            (std::mem::discriminant(&request.tool), request.fingerprint).hash(&mut state);
-            match request.phase {
-                Phase::Loading { load, changes } => (load_rank(load), changes).hash(&mut state),
-                Phase::Running { database } => database.hash(&mut state),
-                _ => {}
+            (std::mem::discriminant(&request.tool), request.connection).hash(&mut state);
+            if let Phase::Loading { load, changes } = request.phase {
+                (load_rank(load), changes).hash(&mut state);
             }
             std::mem::discriminant(&request.phase).hash(&mut state);
         }
@@ -357,7 +345,6 @@ impl World {
         let mut settings_versions: Vec<_> = self.settings_versions.iter().collect();
         settings_versions.sort_unstable();
         (self.pools, settings_versions).hash(&mut state);
-        (self.connection_failed_with, self.query_failed_with).hash(&mut state);
         state.finish()
     }
 
@@ -366,18 +353,16 @@ impl World {
         let mut choices = Vec::new();
         for (r, request) in self.requests.iter().enumerate() {
             match request.phase {
-                Phase::Started => choices.push(Choice::Check(r)),
                 Phase::Checking => choices.push(Choice::Catalog(r)),
                 Phase::Loading { .. } => choices.extend(
-                    [Load::Loaded, Load::QueryFailed, Load::ConnectionFailed]
-                        .map(|load| Choice::Loaded(r, load)),
+                    [
+                        Load::Loaded,
+                        Load::QueryFailed,
+                        Load::ConnectionFailed,
+                        Load::LoginRejected,
+                    ]
+                    .map(|load| Choice::Loaded(r, load)),
                 ),
-                Phase::Running { database } => {
-                    choices.push(Choice::Returned(r, true));
-                    if database {
-                        choices.push(Choice::Returned(r, false));
-                    }
-                }
                 Phase::Waiting | Phase::Done => {}
             }
         }
@@ -410,10 +395,12 @@ impl World {
         }
         if self.waits < bounds.waits {
             // Time passing without a backoff only moves the deadlines, which `Timer` reaches.
-            if matches!(
-                self.state.catalog(&self.key, self.now),
-                CatalogStatus::Unavailable(_) | CatalogStatus::Failed(_)
-            ) {
+            if self.keys.iter().any(|key| {
+                matches!(
+                    self.state.catalog(key, self.now),
+                    CatalogStatus::Unavailable(_) | CatalogStatus::Failed(_)
+                )
+            }) {
                 choices.push(Choice::Retry);
             }
             if self.state.next_deadline().is_some() {
@@ -470,14 +457,19 @@ impl World {
                 self.configuration = configuration;
                 let mut effects = Vec::new();
                 self.state
-                    .update_settings(configuration.params(self.project_key), &mut effects)
+                    .update_settings(
+                        configuration.params(self.project_key),
+                        &SchemaFiles::default(),
+                        &mut effects,
+                    )
                     .expect("valid settings");
                 assert!(self.run(effects).is_none());
             }
             Choice::Request(doc) => self.request(doc),
             Choice::SchemaChanged => {
                 self.changes += 1;
-                let key = self.key.clone();
+                // For the other connection too, as it's to the same database.
+                let key = self.keys[0].clone();
                 assert!(
                     self.step(self.now, Event::SchemaMayHaveChanged { key })
                         .is_none()
@@ -485,7 +477,7 @@ impl World {
             }
             Choice::Invalidate => {
                 self.changes += 1;
-                let scope = SchemaCacheScope::Connections;
+                let scope = SnapshotScope::Connections;
                 assert!(
                     self.step(self.now, Event::InvalidateCatalog { scope })
                         .is_none()
@@ -500,10 +492,8 @@ impl World {
                 self.now = self.now.max(self.state.next_deadline().unwrap());
                 assert!(self.step(self.now, Event::Timer).is_none());
             }
-            Choice::Check(r) => self.check_document(r),
             Choice::Catalog(r) => self.catalog(r),
             Choice::Loaded(r, load) => self.loaded(r, load),
-            Choice::Returned(r, ok) => self.returned(r, ok),
         }
     }
 
@@ -519,7 +509,10 @@ impl World {
         let mut request = None;
         for effect in effects {
             match effect {
-                Effect::DropConnection { .. } => self.pools = false,
+                Effect::DropConnection { key } | Effect::ForgetPools { key } => {
+                    let connection = self.keys.iter().position(|k| *k == key).unwrap();
+                    self.pools[connection] = false;
+                }
                 effect => {
                     assert!(request.is_none(), "two effects for a request");
                     request = Some(effect);
@@ -560,9 +553,9 @@ impl World {
             .as_ref()
             .map(|migrations| migrations.tool)
             .unwrap_or_default();
-        let fingerprint = settings.db.enable_connection.then(|| {
-            assert_eq!(ConnectionKey::from(&settings.db), self.key);
-            ConnectionKey::fingerprint(&settings.db)
+        let connection = settings.db.enable_connection.then(|| {
+            let key = ConnectionKey::from(&settings.db);
+            self.keys.iter().position(|k| *k == key).unwrap()
         });
         self.requests.push(Request {
             doc,
@@ -571,36 +564,21 @@ impl World {
             generation,
             settings_version: self.state.settings_version(),
             tool,
-            fingerprint,
+            connection,
             snapshot,
-            phase: Phase::Started,
+            phase: Phase::Checking,
         });
-    }
-
-    /// The request `r` steps [`Event::Check`].
-    fn check_document(&mut self, r: usize) {
-        let request = &self.requests[r];
-        let now = request.now;
-        let check = Event::Check {
-            path: Self::path(request.doc),
-            generation: request.generation,
-        };
-        self.requests[r].phase = match self.step(now, check) {
-            Some(Effect::CheckDatabase { .. }) => Phase::Checking,
-            None => Phase::Done,
-            Some(effect) => panic!("unexpected {effect:?}"),
-        };
     }
 
     /// The request `r` reads the catalog: it steps [`Event::Connect`] at its time, after
     /// [`Event::Timer`] if a deadline passed, and reads the status, under one lock.
     fn catalog(&mut self, r: usize) {
         let (now, changes) = (self.requests[r].now, self.requests[r].changes);
-        let Some(fingerprint) = self.requests[r].fingerprint else {
-            self.requests[r].phase = Phase::Running { database: false };
+        let Some(connection) = self.requests[r].connection else {
+            self.requests[r].phase = Phase::Done;
             return;
         };
-        let key = self.key.clone();
+        let key = self.keys[connection].clone();
         if self
             .state
             .next_deadline()
@@ -611,7 +589,6 @@ impl World {
         let before = self.state.catalog(&key, now);
         let connect = Event::Connect {
             key: key.clone(),
-            fingerprint,
             catalog: true,
         };
         let load = match self.step(now, connect) {
@@ -619,20 +596,18 @@ impl World {
                 assert!(
                     self.requests
                         .iter()
+                        .filter(|request| request.connection == Some(connection))
                         .all(|request| !matches!(request.phase, Phase::Loading { .. })),
                     "W2: a second load of the catalog in flight"
                 );
-                let failed_with = match before {
-                    CatalogStatus::Unavailable(_) => self.connection_failed_with,
-                    CatalogStatus::Failed(_) => self.query_failed_with,
-                    _ => None,
-                };
-                assert_ne!(
-                    failed_with,
-                    Some(fingerprint),
+                assert!(
+                    !matches!(
+                        before,
+                        CatalogStatus::Unavailable(_) | CatalogStatus::Failed(_)
+                    ),
                     "W2: a load during the backoff of the settings it failed with"
                 );
-                self.pools = true;
+                self.pools[connection] = true;
                 Some(load)
             }
             None => None,
@@ -643,9 +618,7 @@ impl World {
                 load,
                 changes: self.changes,
             },
-            (CatalogStatus::Unavailable(_) | CatalogStatus::Failed(_), None) => {
-                Phase::Running { database: false }
-            }
+            (CatalogStatus::Unavailable(_) | CatalogStatus::Failed(_), None) => Phase::Done,
             (CatalogStatus::Loaded(catalog), None) => {
                 let started = self
                     .catalogs
@@ -656,9 +629,7 @@ impl World {
                     started.is_some_and(|started| started >= changes),
                     "W3: a request read a catalog whose load started before the schema changes before it"
                 );
-                // The checks take the pools.
-                self.pools = true;
-                Phase::Running { database: true }
+                Phase::Done
             }
             (CatalogStatus::Loading, None) => Phase::Waiting,
             (status, load) => panic!("unexpected {status:?} with {load:?}"),
@@ -671,87 +642,44 @@ impl World {
         let Phase::Loading { load, changes } = self.requests[r].phase else {
             unreachable!("only a loading request's load returns");
         };
-        let fingerprint = self.requests[r].fingerprint.unwrap();
-        let (result, connection) = outcome.results();
+        let key = self.keys[self.requests[r].connection.unwrap()].clone();
+        let (result, connection_result) = outcome.results();
+        let is_overtaken = self.state.is_overtaken(&key, load);
+        assert!(
+            is_overtaken || changes == self.changes || !self.state.uses(&key),
+            "W3: a request uses a catalog whose load a schema change overtook"
+        );
+        let is_loaded_again = is_overtaken && result.is_ok();
         if let Ok(catalog) = &result {
             self.catalogs.push((Arc::clone(catalog), changes));
         }
-        if let Err(CatalogError::Query(_)) = &result {
-            self.query_failed_with = Some(fingerprint);
-        }
-        let key = self.key.clone();
-        let loaded = Event::CatalogLoaded { key, load, result };
+        let loaded = Event::CatalogLoaded {
+            key: key.clone(),
+            load,
+            result: result.map(|snapshot| LoadedCatalog {
+                snapshot,
+                mark: None,
+            }),
+        };
         assert!(self.step(self.now, loaded).is_none());
-        self.connection_result(fingerprint, connection);
+        let returned = Event::ConnectionResult {
+            key,
+            result: connection_result,
+        };
+        assert!(self.step(self.now, returned).is_none());
 
         for request in &mut self.requests {
             if request.phase == Phase::Waiting {
                 request.phase = Phase::Checking;
             }
         }
-        // The request that loaded it checks with what it loaded, also if the core dropped it.
-        self.requests[r].phase = Phase::Running {
-            database: matches!(outcome, Load::Loaded),
-        };
-    }
-
-    /// Steps the result of an operation on the connection with the settings of `fingerprint`.
-    fn connection_result(&mut self, fingerprint: u64, result: Result<(), DatabaseConnectionError>) {
-        match &result {
-            Ok(()) => self.connection_failed_with = None,
-            Err(error) if error.connection_failure => {
-                self.connection_failed_with = Some(fingerprint);
-            }
-            Err(_) => {}
-        }
-        let key = self.key.clone();
-        let event = Event::ConnectionResult {
-            key,
-            fingerprint,
-            result,
-        };
-        assert!(self.step(self.now, event).is_none());
-    }
-
-    /// The check of the request `r` returns. The connection's result and the results are two
-    /// steps in the shell, but they change disjoint parts of the core (the connections, and the
-    /// document), so any step between them is equivalent to one before both.
-    fn returned(&mut self, r: usize, ok: bool) {
-        let Phase::Running { database } = self.requests[r].phase else {
-            unreachable!("only a running request's check returns");
-        };
-        if database {
-            let fingerprint = self.requests[r].fingerprint.unwrap();
-            let result = if ok {
-                Ok(())
-            } else {
-                Err(Load::connection_failure())
-            };
-            self.connection_result(fingerprint, result);
-        }
-        let request = &self.requests[r];
-        let results = if database && ok {
-            request.results()
+        // The request that loaded it uses what it loaded, unless a schema change overtook the load.
+        // The shell limits how often it loads again, here the bounds limit the changes.
+        self.requests[r].phase = if is_loaded_again {
+            Phase::Checking
         } else {
-            DatabaseResults::default()
+            Phase::Done
         };
-        let (now, generation, path) = (request.now, request.generation, Self::path(request.doc));
-        // Held across the step, so that a change copies the document.
-        let before = self.state.document(&path);
-        let checked = Event::DatabaseChecked {
-            path: path.clone(),
-            generation,
-            results,
-        };
-        assert!(self.step(now, checked).is_none());
-        if let (Some(before), Some(after)) = (before, self.state.document(&path)) {
-            assert_eq!(
-                !Arc::ptr_eq(&before, &after),
-                before.generation() == generation,
-                "W4: results kept for another generation, or dropped for their own"
-            );
-        }
-        self.requests[r].phase = Phase::Done;
     }
 
     /// W1: the open document `doc` has the current settings.
@@ -797,12 +725,11 @@ impl World {
                 .all(|request| request.phase == Phase::Done),
             "W5: a request waits for a load that isn't in flight"
         );
-        let pools = if self.pools {
-            std::slice::from_ref(&self.key)
-        } else {
-            &[]
-        };
-        self.state.check_quiescent(pools);
+        let pools: Vec<_> = (self.keys.iter().zip(self.pools))
+            .filter(|(_, is_held)| *is_held)
+            .map(|(key, _)| key.clone())
+            .collect();
+        self.state.check_quiescent(&pools);
     }
 
     /// Explores every order within `bounds`. Returns the states visited.

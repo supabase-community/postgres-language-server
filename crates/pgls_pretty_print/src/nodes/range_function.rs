@@ -5,9 +5,11 @@ use super::prelude::*;
 /// Emits a function of a `FROM` item. A cast there must keep the `CAST(...)` spelling.
 fn emit_function(e: &mut EventEmitter, node: &pgls_query::Node) {
     match node.node.as_ref() {
-        Some(pgls_query::NodeEnum::TypeCast(type_cast)) => {
+        // Printed without emit_node, so this is the only place that can emit the comments
+        // written next to the cast.
+        Some(pgls_query::NodeEnum::TypeCast(type_cast)) => emit_node_with(e, node, |e, _| {
             super::emit_type_cast_as(e, type_cast, super::CastSpelling::Call)
-        }
+        }),
         _ => emit_node(e, node),
     }
 }

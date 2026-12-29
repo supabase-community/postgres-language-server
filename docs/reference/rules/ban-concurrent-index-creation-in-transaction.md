@@ -10,7 +10,9 @@ Concurrent index operations are not allowed within a transaction.
 
 `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`, `REINDEX CONCURRENTLY` and
 `ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY` cannot be used within a transaction
-block, or in the body of a function. This will cause an error in Postgres.
+block, or in the body of a function, procedure or `DO` block, also as a constant string of
+`EXECUTE`. This will cause an error in Postgres, in a body even when the caller runs
+outside of a transaction block.
 
 Migration tools usually run each migration in a transaction, so using `CONCURRENTLY` will fail in such tools.
 

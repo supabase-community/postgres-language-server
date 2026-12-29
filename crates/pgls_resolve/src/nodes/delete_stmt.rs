@@ -21,7 +21,6 @@ pub(super) fn resolve_delete_stmt(r: &mut Resolver, n: &DeleteStmt) -> Option<Qu
 
 fn resolve_delete(r: &mut Resolver, n: &DeleteStmt) -> Option<QueryOutput> {
     let Some(relation) = &n.relation else {
-        r.depends_on_file();
         return None;
     };
     let target = resolve_target_relation(r, relation);

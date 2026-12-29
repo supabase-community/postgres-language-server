@@ -21,7 +21,12 @@ pub(super) fn emit_type_name(e: &mut EventEmitter, n: &TypeName) {
 /// `type 'literal'`, a constant of a type. An interval's fields follow the literal: `interval '1'
 /// hour`, but `interval(3) '1'`.
 /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L17417
-pub(super) fn emit_typed_literal(e: &mut EventEmitter, n: &TypeName, literal: &str) {
+pub(super) fn emit_typed_literal(
+    e: &mut EventEmitter,
+    n: &TypeName,
+    literal: &str,
+    literal_location: i32,
+) {
     let name_parts = collect_name_parts(n);
     let fields_follow = is_interval_type(&name_parts)
         && n.typmods
@@ -39,7 +44,9 @@ pub(super) fn emit_typed_literal(e: &mut EventEmitter, n: &TypeName, literal: &s
     } else {
         emit_type_name(e, n);
         e.space();
-        emit_single_quoted_str(e, literal);
+        // The literal is printed without emit_node, so this is the only place that can emit the
+        // comments written next to it.
+        emit_with_comments_at(e, literal_location, |e| emit_single_quoted_str(e, literal));
     }
 }
 
@@ -321,16 +328,35 @@ fn emit_interval_type_modifiers(e: &mut EventEmitter, n: &TypeName) -> bool {
         None => return false,
     };
 
+    // The modifiers are written as words rather than through emit_node, so this is the only place
+    // that can emit the comments written next to them. The range is at its first field, and a
+    // comment after that field stays before the word it was written before, as in `day /* x */ to
+    // second`.
     if !field_words.is_empty() {
+        let location = match n.typmods.first().and_then(|range| range.node.as_ref()) {
+            Some(pgls_query::NodeEnum::AConst(range)) => range.location,
+            _ => -1,
+        };
         e.space();
-        emit_keyword_sequence(e, field_words);
+        emit_with_comments_at(e, location, |e| {
+            for (index, word) in field_words.iter().enumerate() {
+                if index > 0 {
+                    e.take_trailing_comments_before_keyword_at(location, word);
+                    e.space();
+                }
+                e.token(TokenKind::TYPE_IDENT((*word).to_string()));
+            }
+        });
     }
 
-    if let Some(precision) = precision_value
+    if let Some(precision_node) = n.typmods.get(1)
+        && let Some(precision) = precision_value
         && precision != INTERVAL_FULL_PRECISION
     {
         e.token(TokenKind::L_PAREN);
-        e.token(TokenKind::IDENT(precision.to_string()));
+        emit_node_with(e, precision_node, |e, _| {
+            e.token(TokenKind::IDENT(precision.to_string()))
+        });
         e.token(TokenKind::R_PAREN);
     }
 

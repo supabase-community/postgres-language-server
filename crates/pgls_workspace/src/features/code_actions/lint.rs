@@ -126,23 +126,15 @@ pub(crate) fn fix_file(
     let mut fixes_applied = 0;
     let mut skipped_suggested_fixes = 0;
     let mut converged = false;
-    // Not the open document itself: it shares its cache with its clones, and the passes would
-    // drop what the cache keeps for the open content.
+    // The first pass lints the open document, whose cache keeps the analysis of its content for
+    // the diagnostics that usually follow, like those `check --fix` pulls when nothing was fixed.
+    // The later passes lint a copy: the open document shares its cache with its clones, and
+    // changing it would drop what the cache keeps for the open content.
     let mut generations = Generations::default();
-    let mut doc = Document::open(
-        DocumentSettings {
-            project_key: open.project_key(),
-            settings_version: open.settings_version(),
-            migration_tool: open.migration_tool(),
-            template: open.template(),
-            max_size: open.max_size(),
-        },
-        code,
-        0,
-        &mut generations,
-    );
+    let mut fixed: Option<Document> = None;
     for pass in 1..=MAX_PASSES {
-        let diagnostics = lint(&doc);
+        let doc = fixed.as_ref().unwrap_or(open);
+        let diagnostics = lint(doc);
 
         skipped_suggested_fixes = 0;
         let mut fixes: Vec<&RuleFix> = Vec::new();
@@ -195,8 +187,25 @@ pub(crate) fn fix_file(
         fixes_applied += applied;
         // `pass` is at most `MAX_PASSES`.
         let version = i32::try_from(pass).unwrap_or(i32::MAX);
-        doc.update_content(code, version, &mut generations)
-            .drop_in_background();
+        match &mut fixed {
+            Some(fixed) => fixed
+                .update_content(code, version, &mut generations)
+                .drop_in_background(),
+            None => {
+                fixed = Some(Document::open(
+                    DocumentSettings {
+                        project_key: open.project_key(),
+                        settings_version: open.settings_version(),
+                        migration_tool: open.migration_tool(),
+                        template: open.template(),
+                        max_size: open.max_size(),
+                    },
+                    code,
+                    version,
+                    &mut generations,
+                ));
+            }
+        }
     }
     if !converged {
         warn!(
@@ -206,7 +215,7 @@ pub(crate) fn fix_file(
     }
 
     FixFileResult {
-        code: doc.get_document_content().to_owned(),
+        code: fixed.map_or(code, |fixed| fixed.get_document_content().to_owned()),
         fixes_applied,
         skipped_suggested_fixes,
     }

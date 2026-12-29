@@ -457,7 +457,7 @@ comment on foreign table ft1 is 'ft1';
 
 comment on column ft1.c1 is 'ft1.c1';
 
-create index id_ft1_c2 on ft1 using btree (c2);
+create index id_ft1_c2 on ft1 (c2);
 
 select * from ft1;
 
@@ -468,9 +468,9 @@ partition by range(a);
 
 create foreign table ft_part1 partition of lt1 for values from (0) to (1000) server s0;
 
-create index on lt1 using btree (a);
+create index on lt1 (a);
 
-create unique index on lt1 using btree (a);
+create unique index on lt1 (a);
 
 alter table lt1
   add primary key (a);
@@ -480,7 +480,7 @@ drop table lt1;
 create table lt1 (a int)
 partition by range(a);
 
-create index on lt1 using btree (a);
+create index on lt1 (a);
 
 create foreign table ft_part1 partition of lt1 for values from (0) to (1000) server s0;
 
@@ -492,7 +492,7 @@ alter table lt1
 
 drop foreign table ft_part1, ft_part2;
 
-create unique index on lt1 using btree (a);
+create unique index on lt1 (a);
 
 alter table lt1
   add primary key (a);
@@ -512,7 +512,7 @@ drop foreign table ft_part2;
 create table lt1 (a int)
 partition by range(a);
 
-create index on lt1 using btree (a);
+create index on lt1 (a);
 
 create table lt1_part1 partition of lt1 for values from (0) to (1000) partition by range(a);
 
@@ -524,14 +524,14 @@ alter table lt1_part1
   attach partition
   ft_part_1_2 for values from (100) to (200);
 
-create unique index on lt1 using btree (a);
+create unique index on lt1 (a);
 
 alter table lt1
   add primary key (a);
 
 drop foreign table ft_part_1_1, ft_part_1_2;
 
-create unique index on lt1 using btree (a);
+create unique index on lt1 (a);
 
 alter table lt1
   add primary key (a);

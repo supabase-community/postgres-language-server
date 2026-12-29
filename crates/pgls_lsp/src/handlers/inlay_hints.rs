@@ -11,7 +11,8 @@ use crate::{
     session::Session,
 };
 
-/// The hints of the range of `params`, `None` if the database can't be reached.
+/// The hints of the range of `params`, `None` if the database can't be reached, or its schema
+/// is still loading and the client is asked again.
 #[tracing::instrument(level = "debug", skip(session, doc))]
 pub(crate) fn pull_inlay_hints(
     session: &Session,
@@ -23,6 +24,10 @@ pub(crate) fn pull_inlay_hints(
     let project_key = session.project_key(&path);
     let range = from_lsp::text_range(&doc.line_index, params.range, session.position_encoding())?;
 
+    let can_refresh = session.refresh_support().inlay_hints;
+    if session.answers_later(doc, project_key, &path, can_refresh) {
+        return Ok(None);
+    }
     match session.workspace.pull_inlay_hints(PullInlayHintsParams {
         project_key,
         path,
@@ -30,10 +35,8 @@ pub(crate) fn pull_inlay_hints(
         generation: doc.generation,
     }) {
         Ok(result) => Ok(Some(result)),
-        Err(WorkspaceError::DatabaseConnectionError(_)) => {
-            session.answered_without_database(&url);
-            Ok(None)
-        }
+        // The client is asked to request them again once the database is back.
+        Err(WorkspaceError::DatabaseConnectionError(_)) => Ok(None),
         Err(e) => Err(e.into()),
     }
 }

@@ -1,0 +1,17 @@
+---
+source: crates/pgls_configuration/tests/migration.rs
+expression: snapshot
+---
+{
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "banTruncate": "warn",
+      "recommended": true,
+      // Off until the backfill is done.
+      "banDropColumn": "off",
+      "preferBigInt": { "level": "error", "options": { "checkInt": false, "checkSmallint": true } },
+      "requireConcurrentRefreshMatview": "warn"
+    }
+  }
+}

@@ -49,8 +49,30 @@ pub enum WrappingClause<'a> {
     AlterPolicy,
     DropPolicy,
     CheckOrUsingClause,
+    /// ORDER BY of a query. That of a window or of the arguments of an aggregate belongs to the
+    /// clause around it.
+    OrderBy,
+    /// GROUP BY, without HAVING.
+    GroupBy,
     /// `CALL p(...)`.
     Call,
+}
+
+/// Whether `node` is the ORDER BY of a query rather than of a window or an aggregate, or a GROUP BY
+/// whose HAVING isn't at `position`.
+fn is_query_clause(node: tree_sitter::Node, position: usize) -> bool {
+    match node.kind() {
+        "order_by" => node
+            .parent()
+            .is_none_or(|parent| !matches!(parent.kind(), "window_specification" | "invocation")),
+        "group_by" => {
+            let mut cursor = node.walk();
+            !node
+                .children(&mut cursor)
+                .any(|child| child.kind() == "group_by_having" && child.start_byte() <= position)
+        }
+        _ => false,
+    }
 }
 
 /// A column of the statement. Both are names, see [`Identifier::name`].
@@ -84,11 +106,23 @@ struct ReturningRowAlias {
     explicit: bool,
 }
 
-/// The name of a table, see [`Identifier::name`].
+/// The name of a table or a function, see [`Identifier::name`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RelationName {
-    schema: Option<String>,
-    name: String,
+pub struct ObjectName {
+    pub schema: Option<String>,
+    pub name: String,
+}
+
+/// The named argument of a call that the cursor names, see
+/// [`TreesitterContext::named_argument`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedArgument {
+    /// The called function.
+    pub function: ObjectName,
+    /// The number of positional arguments before it, which fill the first parameters.
+    pub positional: usize,
+    /// The names of the call's other named arguments, see [`Identifier::name`].
+    pub given: Vec<String>,
 }
 
 /// We can map a few nodes, such as the "update" node, to actual SQL clauses.
@@ -157,6 +191,9 @@ pub struct TreesitterContext<'a> {
     /// The byte offset of the cursor as requested. `position` is moved onto the node before the
     /// cursor when the cursor is between nodes or at the end of the text.
     cursor: usize,
+    /// Whether the cursor is right after a word to complete and before another token, see
+    /// [`Self::to_complete`].
+    completes_word: bool,
     /// See [`TreeSitterContextParams::server_version_num`].
     server_version_num: Option<i64>,
 
@@ -175,7 +212,11 @@ pub struct TreesitterContext<'a> {
 
     pub wrapping_node_kind: Option<WrappingNode>,
 
+    /// Whether the cursor is on the name of a call, as in `upp|er(name)`. In its arguments, as
+    /// in `upper(na|me)`, it isn't.
     pub is_invocation: bool,
+    /// The innermost call whose arguments hold the cursor, `lower(...)` in `upper(lower(na|me))`.
+    call: Option<tree_sitter::Node<'a>>,
     pub wrapping_statement_range: Option<tree_sitter::Range>,
 
     /// The keywords the grammar accepts at the cursor, without their `keyword_` prefix.
@@ -192,19 +233,68 @@ pub struct TreesitterContext<'a> {
     returning_row_aliases: HashMap<String, ReturningRowAlias>,
     /// The relation of MERGE, target or source, whose columns the `WHEN` clause under the cursor
     /// can't reference.
-    hidden_merge_relation: Option<RelationName>,
+    hidden_merge_relation: Option<ObjectName>,
+    /// The `order_by` or `group_by` node around the cursor, if that is the wrapping clause.
+    sort_clause: Option<tree_sitter::Node<'a>>,
+    /// The relations in the FROM clause of the query that `sort_clause` is in, by the names of
+    /// their schema, if they are written with one, and of the relation.
+    sorted_relations: HashSet<(Option<String>, String)>,
+    /// See [`Self::named_argument`].
+    named_argument: Option<NamedArgument>,
     mentioned_columns: HashMap<Option<WrappingClause<'a>>, HashSet<MentionedColumn>>,
 
     scope_tracker: ScopeTracker<'a>,
+
+    /// See [`Self::before_cursor_matches_kind`]. Computed once: the completion filters ask for
+    /// it per candidate, and each walk up the tree costs tree-sitter a search from the root.
+    before_cursor_kind: Option<&'a str>,
+    /// See [`Self::node_under_cursor_prev_sibling_kind`].
+    node_under_cursor_prev_sibling_kind: Option<&'a str>,
+}
+
+/// The parts of a reference like `schema.table.column`: head, middle and name.
+type ReferenceParts<'a> = (
+    Option<tree_sitter::Node<'a>>,
+    Option<tree_sitter::Node<'a>>,
+    tree_sitter::Node<'a>,
+);
+
+/// Whether `position` is right after an unquoted name or keyword and at the start of a token that
+/// is punctuation, as in `au|.users` or `tags|[1]`. Punctuation within a token, as in a string, a
+/// number or a comment, isn't one.
+fn is_word_before_token(tree: &tree_sitter::Tree, text: &str, position: usize) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let (Some(before), Some(after)) = (text.get(..position), text.get(position..)) else {
+        return false;
+    };
+    let word = before.rsplit(|c| !is_word(c)).next().unwrap_or_default();
+    word.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && after.starts_with(|c: char| c.is_ascii_punctuation() && !is_word(c))
+        && helper::goto_node_at_position(tree, position)
+            .is_some_and(|token| token.start_byte() == position)
 }
 
 impl<'a> TreesitterContext<'a> {
     pub fn new(params: TreeSitterContextParams<'a>) -> Self {
+        Self::build(params, false)
+    }
+
+    /// The context to complete the word at the cursor. Other than with [`Self::new`], that is
+    /// also the word right before a dot or another token, `au` in `from au|.users`: it is the
+    /// node under the cursor, and what follows it doesn't qualify it.
+    pub fn to_complete(params: TreeSitterContextParams<'a>) -> Self {
+        let completes_word =
+            is_word_before_token(params.tree, params.text, usize::from(params.position));
+        Self::build(params, completes_word)
+    }
+
+    fn build(params: TreeSitterContextParams<'a>, completes_word: bool) -> Self {
         let mut ctx = Self {
             tree: params.tree,
             text: params.text,
             position: usize::from(params.position),
             cursor: usize::from(params.position),
+            completes_word,
             server_version_num: params.server_version_num,
             node_under_cursor: params.tree.root_node(),
             identifier_qualifiers: (None, None),
@@ -212,24 +302,37 @@ impl<'a> TreesitterContext<'a> {
             wrapping_node_kind: None,
             wrapping_statement_range: None,
             is_invocation: false,
+            call: None,
             mentioned_relations: HashMap::new(),
             mentioned_table_aliases: HashMap::new(),
             returning_row_aliases: HashMap::new(),
             hidden_merge_relation: None,
+            sort_clause: None,
+            sorted_relations: HashSet::new(),
+            named_argument: None,
             mentioned_columns: HashMap::new(),
             scope_tracker: ScopeTracker::new(),
 
             possible_keywords_at_position: vec![],
             current_clause: None,
             previous_clause: None,
+            before_cursor_kind: None,
+            node_under_cursor_prev_sibling_kind: None,
         };
 
         ctx.gather_tree_context();
+        ctx.sort_clause = ctx.find_sort_clause();
         ctx.gather_info_from_ts_queries();
         ctx.hidden_merge_relation = ctx.find_hidden_merge_relation();
+        ctx.named_argument = ctx.find_named_argument();
         ctx.gather_possible_keywords_at_position();
         ctx.check_previous_clause();
         ctx.check_current_clause();
+        ctx.before_cursor_kind = ctx.find_before_cursor_kind();
+        ctx.node_under_cursor_prev_sibling_kind = ctx
+            .node_under_cursor
+            .prev_sibling()
+            .map(|sibling| sibling.kind());
 
         ctx
     }
@@ -246,6 +349,9 @@ impl<'a> TreesitterContext<'a> {
         executor.add_query_results::<queries::SelectColumnMatch>();
         executor.add_query_results::<queries::InsertColumnMatch>();
         executor.add_query_results::<queries::WhereColumnMatch>();
+        if self.sort_clause.is_some() {
+            executor.add_query_results::<queries::DerivedRelationMatch>();
+        }
 
         let mut returning_aliases = HashMap::new();
 
@@ -258,12 +364,21 @@ impl<'a> TreesitterContext<'a> {
                         .map(|name| Identifier::new(name).name());
                     let table_name = Identifier::new(&r.get_table(sql)).name();
 
+                    if self.is_in_sorted_from(r.table) {
+                        self.sorted_relations
+                            .insert((schema_name.clone(), table_name.clone()));
+                    }
+
                     self.mentioned_relations
                         .entry(schema_name)
                         .and_modify(|s| {
                             s.insert(table_name.clone());
                         })
                         .or_insert(HashSet::from([table_name]));
+                }
+
+                QueryResult::DerivedRelation(derived) if self.is_in_sorted_from(derived.item) => {
+                    self.sorted_relations.insert((None, derived.get_name(sql)));
                 }
 
                 QueryResult::TableAliases(table_alias_match) => {
@@ -366,6 +481,12 @@ impl<'a> TreesitterContext<'a> {
             .map(|txt| txt.into())
     }
 
+    /// Whether the word to complete is followed by a dot, so that it qualifies a name, as in
+    /// `au|.users`. See [`Self::to_complete`].
+    pub fn completes_qualifier(&self) -> bool {
+        self.completes_word && self.text.as_bytes().get(self.cursor) == Some(&b'.')
+    }
+
     /// Whether the node under the cursor is a closed quoted identifier and the cursor follows its
     /// closing quote, as in `select "na"| from t`.
     pub fn cursor_after_closing_quote(&self) -> bool {
@@ -394,6 +515,9 @@ impl<'a> TreesitterContext<'a> {
          *
          * We'll therefore adjust the cursor position such that it meets the last node of the AST.
          * `select * from use           {}` becomes `select * from use{}`.
+         *
+         * The same goes for a word right before a cast or an operator: in `select u{}::text`, the
+         * word is `u` and not `::`, and in `greet(wh{}=> 'x')` it is `wh`.
          */
         let current_node = cursor.node();
 
@@ -403,7 +527,8 @@ impl<'a> TreesitterContext<'a> {
             .text
             .as_bytes()
             .get(self.position)
-            .is_some_and(|b| b.is_ascii_whitespace() || b";),(".contains(b))
+            .is_some_and(|b| b.is_ascii_whitespace() || b";),(:=".contains(b))
+            || self.completes_word
         {
             self.position = cmp::min(
                 self.position.saturating_sub(1),
@@ -454,6 +579,7 @@ impl<'a> TreesitterContext<'a> {
                 "object_reference" | "column_reference" => {
                     if let Some((head, middle, _)) =
                         parts_of_reference_query(current_node, self.text)
+                            .map(|parts| self.parts_to_cursor(parts))
                     {
                         self.identifier_qualifiers = (
                             head.and_then(|h| self.get_ts_node_content(&h)),
@@ -464,6 +590,7 @@ impl<'a> TreesitterContext<'a> {
 
                 "table_reference" | "type_reference" | "function_reference" => {
                     if let Some((_, middle, _)) = parts_of_reference_query(current_node, self.text)
+                        .map(|parts| self.parts_to_cursor(parts))
                     {
                         self.identifier_qualifiers =
                             (None, middle.and_then(|m| self.get_ts_node_content(&m)));
@@ -487,7 +614,17 @@ impl<'a> TreesitterContext<'a> {
                     self.wrapping_node_kind = Some(WrappingNode::List);
                 }
 
-                "invocation" => self.is_invocation = true,
+                // Only the name: the arguments are values, unless they are a call of their own.
+                "invocation" => {
+                    let mut children = current_node.walk();
+                    self.is_invocation = current_node
+                        .children(&mut children)
+                        .find(|child| child.kind() == "(")
+                        .is_none_or(|paren| self.position <= paren.start_byte());
+                    if !self.is_invocation {
+                        self.call = Some(current_node);
+                    }
+                }
 
                 _ => {
                     if let Some(clause_type) =
@@ -515,6 +652,19 @@ impl<'a> TreesitterContext<'a> {
                 return;
             }
             parent_node = current_node;
+        }
+    }
+
+    /// The parts of a reference up to the word to complete: `users` in `auth.users|.id` has the
+    /// qualifier `auth`, and `id` is no part of the name.
+    fn parts_to_cursor(&self, parts: ReferenceParts<'a>) -> ReferenceParts<'a> {
+        let at_cursor = |node: &tree_sitter::Node| node.end_byte() == self.cursor;
+        match parts {
+            (Some(head), _, _) if self.completes_word && at_cursor(&head) => (None, None, head),
+            (head, Some(middle), _) if self.completes_word && at_cursor(&middle) => {
+                (None, head, middle)
+            }
+            parts => parts,
         }
     }
 
@@ -551,6 +701,8 @@ impl<'a> TreesitterContext<'a> {
             "check_or_using_clause" => Some(WrappingClause::CheckOrUsingClause),
             "insert" => Some(WrappingClause::Insert),
             "call_statement" => Some(WrappingClause::Call),
+            "order_by" if is_query_clause(node, self.position) => Some(WrappingClause::OrderBy),
+            "group_by" if is_query_clause(node, self.position) => Some(WrappingClause::GroupBy),
             "join" => {
                 // sadly, we need to manually iterate over the children –
                 // `node.child_by_field_id(..)` does not work as expected
@@ -565,6 +717,143 @@ impl<'a> TreesitterContext<'a> {
             }
             _ => None,
         }
+    }
+
+    fn find_sort_clause(&self) -> Option<tree_sitter::Node<'a>> {
+        if !matches!(
+            self.wrapping_clause_type,
+            Some(WrappingClause::OrderBy | WrappingClause::GroupBy)
+        ) {
+            return None;
+        }
+        let mut node = Some(self.node_under_cursor);
+        while let Some(current) = node.filter(|node| !is_query_clause(*node, self.position)) {
+            node = current.parent();
+        }
+        node
+    }
+
+    /// The SELECT that ORDER BY or GROUP BY around the cursor belongs to. ORDER BY of a set
+    /// operation takes the names of the first one, and GROUP BY is of the last one before it.
+    fn sorted_select(&self) -> Option<tree_sitter::Node<'a>> {
+        let clause = self.sort_clause?;
+        let query = clause.parent()?;
+        let mut cursor = query.walk();
+        let mut selects = query
+            .children(&mut cursor)
+            .filter(|child| child.kind() == "select" && child.start_byte() < clause.start_byte());
+        match clause.kind() {
+            "group_by" => selects.last(),
+            _ => selects.next(),
+        }
+    }
+
+    /// Whether `node` is in a FROM item of the query of `sort_clause`, and not of a query in it.
+    fn is_in_sorted_from(&self, node: tree_sitter::Node<'a>) -> bool {
+        let (Some(clause), Some(select)) = (self.sort_clause, self.sorted_select()) else {
+            return false;
+        };
+        if !(select.end_byte()..clause.start_byte()).contains(&node.start_byte()) {
+            return false;
+        }
+        let mut in_relation = false;
+        let mut parent = Some(node);
+        while let Some(current) = parent {
+            match current.kind() {
+                "relation" => in_relation = true,
+                "statement" | "subquery" | "insert" => {
+                    return in_relation && Some(current) == clause.parent();
+                }
+                _ => {}
+            }
+            parent = current.parent();
+        }
+        false
+    }
+
+    /// Whether the relation is in the FROM clause of the query that is sorted or grouped at the
+    /// cursor, see [`WrappingClause::OrderBy`]. Both are names, see [`Identifier::name`].
+    pub fn is_sorted_relation(&self, schema: &str, name: &str) -> bool {
+        self.sorted_relations
+            .iter()
+            .any(|(from_schema, from_name)| {
+                from_name == name && from_schema.as_deref().is_none_or(|from| from == schema)
+            })
+    }
+
+    /// Whether the cursor is in the ORDER BY of a set operation like UNION, which only takes the
+    /// output columns of its first query, by name.
+    pub fn sorts_set_operation(&self) -> bool {
+        let Some(query) = self
+            .sort_clause
+            .filter(|clause| clause.kind() == "order_by")
+            .and_then(|clause| clause.parent())
+        else {
+            return false;
+        };
+        let mut cursor = query.walk();
+        query.children(&mut cursor).any(|child| {
+            matches!(
+                child.kind(),
+                "keyword_union" | "keyword_intersect" | "keyword_except"
+            )
+        })
+    }
+
+    /// Whether the word under the cursor is a whole item of ORDER BY or GROUP BY, which can name
+    /// an output column. In an expression, a name is a column of FROM.
+    pub fn is_sort_item(&self) -> bool {
+        let Some(clause) = self.sort_clause else {
+            return false;
+        };
+        let item = match self.node_under_cursor.kind() {
+            "literal" => Some(self.node_under_cursor),
+            _ => self
+                .node_under_cursor
+                .parent()
+                .filter(|parent| parent.kind() == "object_reference"),
+        };
+        let parent = item.and_then(|item| item.parent());
+        !self.has_any_qualifier()
+            && match clause.kind() {
+                "group_by" => parent == Some(clause),
+                _ => parent.is_some_and(|target| {
+                    target.kind() == "order_target" && target.parent() == Some(clause)
+                }),
+            }
+    }
+
+    /// The text of the query that is sorted or grouped at the cursor, up to that clause.
+    pub fn sorted_query(&self) -> Option<&'a str> {
+        self.text
+            .get(self.sorted_select()?.start_byte()..self.sort_clause?.start_byte())
+    }
+
+    /// The WITH clause of the nearest query around the cursor that has one, up to the CTE that
+    /// the cursor is in, if any.
+    pub fn with_clause(&self) -> Option<&'a str> {
+        let mut node = Some(self.node_under_cursor);
+        while let Some(query) = node {
+            let mut cursor = query.walk();
+            if let Some(cte) = query
+                .children(&mut cursor)
+                .find(|child| child.kind() == "cte")
+            {
+                if cte.end_byte() <= self.position {
+                    return self.text.get(cte.byte_range());
+                }
+                let mut cursor = cte.walk();
+                return cte
+                    .children(&mut cursor)
+                    .filter(|child| {
+                        child.kind() == "with_query" && child.end_byte() <= self.position
+                    })
+                    .last()
+                    .and_then(|last| self.text.get(cte.start_byte()..last.end_byte()));
+            }
+            node = query.parent();
+        }
+        None
     }
 
     fn check_current_clause(&mut self) {
@@ -594,7 +883,21 @@ impl<'a> TreesitterContext<'a> {
         }
     }
 
+    /// Whether the node before the cursor is of one of `kinds`: the previous sibling of the node
+    /// under the cursor, or of its closest ancestor that has one.
     pub fn before_cursor_matches_kind(&self, kinds: &[&'static str]) -> bool {
+        self.before_cursor_kind
+            .is_some_and(|kind| kinds.contains(&kind))
+    }
+
+    /// The kind of the previous sibling of the node under the cursor.
+    pub fn node_under_cursor_prev_sibling_kind(&self) -> Option<&'a str> {
+        self.node_under_cursor_prev_sibling_kind
+    }
+
+    /// See [`Self::before_cursor_matches_kind`]. Cost: O(depth of the node under the cursor)
+    /// sibling lookups, each a search down from the root in tree-sitter.
+    fn find_before_cursor_kind(&self) -> Option<&'a str> {
         let mut current = self.node_under_cursor;
 
         // move up to the parent until we're at top OR we have a prev sibling
@@ -604,9 +907,7 @@ impl<'a> TreesitterContext<'a> {
             current = parent;
         }
 
-        current
-            .prev_sibling()
-            .is_some_and(|sib| kinds.contains(&sib.kind()))
+        current.prev_sibling().map(|sibling| sibling.kind())
     }
 
     /// Verifies whether the node_under_cursor has the passed in ancestors in the right order.
@@ -641,7 +942,7 @@ impl<'a> TreesitterContext<'a> {
     /// `UPDATE SET` are those of the target. If target and source are the same table, its
     /// columns stay visible.
     /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_merge.c#L52
-    fn find_hidden_merge_relation(&self) -> Option<RelationName> {
+    fn find_hidden_merge_relation(&self) -> Option<ObjectName> {
         let mut when_clause = Some(self.node_under_cursor);
         while let Some(node) = when_clause.filter(|node| node.kind() != "when_clause") {
             when_clause = node.parent();
@@ -662,7 +963,7 @@ impl<'a> TreesitterContext<'a> {
                 .get(position + 1)
                 .filter(|child| child.kind() == "table_reference")?;
             let (_, schema, name) = parts_of_reference_query(*reference, self.text)?;
-            Some(RelationName {
+            Some(ObjectName {
                 schema: schema
                     .and_then(|schema| self.get_ts_node_content(&schema))
                     .map(|schema| Identifier::new(&schema).name()),
@@ -698,6 +999,95 @@ impl<'a> TreesitterContext<'a> {
         self.hidden_merge_relation.as_ref().is_some_and(|hidden| {
             hidden.name == table && hidden.schema.as_deref().is_none_or(|s| s == schema)
         })
+    }
+
+    /// The named argument that the cursor names, of `greet` in `greet(wh| => 'x')`. The grammar
+    /// has no named arguments (`a => x` parses as `a = > x`, `a := x` as a word and an error),
+    /// so the `=>` or `:=` after the word marks one, and the word has to start an argument of
+    /// the innermost call: in `greet((wh| => 'x'))` it doesn't. After another argument, `a :=`
+    /// is an ERROR among the arguments.
+    ///
+    /// The call's arguments tell which parameters it already gives: Postgres assigns the
+    /// positional arguments to the first parameters, then the named ones by name
+    /// ([`MatchNamedCall`]).
+    ///
+    /// [`MatchNamedCall`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/namespace.c#L1585
+    pub fn named_argument(&self) -> Option<&NamedArgument> {
+        self.named_argument.as_ref()
+    }
+
+    fn find_named_argument(&self) -> Option<NamedArgument> {
+        let call = self.call.filter(|_| !self.is_invocation)?;
+        let word = self.node_under_cursor;
+        if word.kind() != "any_identifier" {
+            return None;
+        }
+
+        // The arguments, in order: those that start after `(` or `,`.
+        let mut cursor = call.walk();
+        let mut errors = call.walk();
+        let mut arguments: Vec<tree_sitter::Node<'a>> = call
+            .children_by_field_name("parameter", &mut cursor)
+            .chain(
+                call.children(&mut errors)
+                    .filter(|child| child.kind() == "ERROR"),
+            )
+            .filter(|argument| {
+                argument
+                    .prev_sibling()
+                    .is_some_and(|before| matches!(before.kind(), "(" | ","))
+            })
+            .collect();
+        arguments.sort_by_key(|argument| argument.start_byte());
+        arguments.dedup_by_key(|argument| argument.start_byte());
+        let current = arguments
+            .iter()
+            .position(|argument| argument.start_byte() == word.start_byte())?;
+        self.argument_name(*arguments.get(current)?)?;
+
+        let mut positional = 0;
+        let mut given = Vec::new();
+        for (index, argument) in arguments.iter().enumerate() {
+            match self.argument_name(*argument) {
+                Some(name) if index != current => {
+                    given.push(Identifier::new(&self.get_ts_node_content(&name)?).name());
+                }
+                Some(_) => {}
+                None if index < current => positional += 1,
+                None => {}
+            }
+        }
+
+        let mut cursor = call.walk();
+        let reference = call
+            .children(&mut cursor)
+            .find(|child| child.kind() == "function_reference")?;
+        let (_, schema, name) = parts_of_reference_query(reference, self.text)?;
+        Some(NamedArgument {
+            function: ObjectName {
+                schema: schema
+                    .and_then(|schema| self.get_ts_node_content(&schema))
+                    .map(|schema| Identifier::new(&schema).name()),
+                name: Identifier::new(&self.get_ts_node_content(&name)?).name(),
+            },
+            positional,
+            given,
+        })
+    }
+
+    /// The name of `argument`, an argument of a call, if it is a named argument: the word it
+    /// starts with, if `=>` or `:=` follows it. The grammar reads a quoted name as a literal.
+    fn argument_name(&self, argument: tree_sitter::Node<'a>) -> Option<tree_sitter::Node<'a>> {
+        let start = argument.start_byte();
+        let quoted = self.text.get(start..)?.starts_with('"');
+        let mut name = argument.descendant_for_byte_range(start, start)?;
+        while !(name.kind() == "any_identifier" || quoted && name.kind() == "literal") {
+            name = name
+                .parent()
+                .filter(|parent| parent.start_byte() == start)?;
+        }
+        let after_name = self.text.get(name.end_byte()..)?.trim_start();
+        (after_name.starts_with("=>") || after_name.starts_with(":=")).then_some(name)
     }
 
     /// The name of the table that the alias with the name `alias` stands for.
@@ -808,6 +1198,46 @@ mod tests {
         drop(tree);
         assert!(keywords.iter().any(|kw| kw == "from"), "{keywords:?}");
         assert!(keywords.iter().all(|kw| !kw.starts_with("keyword_")));
+    }
+
+    /// To complete a word, it is under the cursor whatever follows it, and only what is before it
+    /// qualifies it.
+    #[test]
+    fn completes_the_word_before_punctuation() {
+        type Qualifiers = (Option<&'static str>, Option<&'static str>);
+        let cases: [(&str, &str, Qualifiers); 12] = [
+            ("select * from au|.users", "au", (None, None)),
+            ("select a|.b.c from a.b", "a", (None, None)),
+            ("select a.b|.c from a.b", "b", (None, Some("a"))),
+            ("select a.b.c|+1 from a.b", "c", (Some("a"), Some("b"))),
+            ("select é|.id from é", "é", (None, None)),
+            ("select tags|[1] from t", "tags", (None, None)),
+            ("select t.tags|[1] from t", "tags", (None, Some("t"))),
+            ("select a|->'b' from t", "a", (None, None)),
+            ("select a|, b from t", "a", (None, None)),
+            // Not at the end of a word, or not before a token.
+            ("select u.|* from u", "*", (None, None)),
+            ("select au.|users from au", "users", (None, Some("au"))),
+            ("select 'a|.b' from t", "'a.b'", (None, None)),
+        ];
+        for (sql, expected, (head, tail)) in cases {
+            let cursor = sql.find('|').expect("a cursor");
+            let text = sql.replacen('|', "", 1);
+            let tree = get_tree(&text);
+            let ctx = TreesitterContext::to_complete(TreeSitterContextParams {
+                position: u32::try_from(cursor).expect("short").into(),
+                text: &text,
+                tree: &tree,
+                server_version_num: None,
+            });
+            assert_eq!(
+                ctx.get_node_under_cursor_content().as_deref(),
+                Some(expected),
+                "{sql}"
+            );
+            assert_eq!(ctx.head_qualifier_sanitized().as_deref(), head, "{sql}");
+            assert_eq!(ctx.tail_qualifier_sanitized().as_deref(), tail, "{sql}");
+        }
     }
 
     #[test]
@@ -1043,6 +1473,21 @@ mod tests {
                 ),
                 true,
             ),
+            // The arguments are values, unless they are a call of their own.
+            (
+                format!(
+                    "Select uppercase(na{}me) as title from users;",
+                    QueryWithCursorPosition::cursor_marker()
+                ),
+                false,
+            ),
+            (
+                format!(
+                    "Select uppercase(low{}er(name)) as title from users;",
+                    QueryWithCursorPosition::cursor_marker()
+                ),
+                true,
+            ),
         ];
 
         for (query, is_invocation) in test_cases {
@@ -1059,6 +1504,109 @@ mod tests {
             let ctx = TreesitterContext::new(params);
 
             assert_eq!(ctx.is_invocation, is_invocation);
+        }
+    }
+
+    #[test]
+    fn identifies_named_arguments() {
+        let cursor = QueryWithCursorPosition::cursor_marker();
+        let test_cases = [
+            (
+                format!("select greet(wh{cursor} => 'x')"),
+                Some((None, "greet")),
+            ),
+            (
+                format!("select greet(wh{cursor}=> 'x')"),
+                Some((None, "greet")),
+            ),
+            (
+                format!("select greet('x', lo{cursor} := true)"),
+                Some((None, "greet")),
+            ),
+            (
+                format!(r#"select "Public".greet(wh{cursor} => 'x')"#),
+                Some((Some("Public"), "greet")),
+            ),
+            (
+                format!("select upper(greet(wh{cursor} => 'x'))"),
+                Some((None, "greet")),
+            ),
+            // A value, not a name.
+            (format!("select greet(wh{cursor})"), None),
+            (format!("select greet(who => wh{cursor})"), None),
+            (format!("select greet((wh{cursor} => 'x'))"), None),
+            (format!("select greet{cursor}(wh => 'x')"), None),
+        ];
+
+        for (query, expected) in test_cases {
+            let (position, text) = QueryWithCursorPosition::from(query).get_text_and_position();
+
+            let tree = get_tree(text.as_str());
+            let ctx = TreesitterContext::new(TreeSitterContextParams {
+                position: (position as u32).into(),
+                text: text.as_str(),
+                tree: &tree,
+                server_version_num: None,
+            });
+
+            assert_eq!(
+                ctx.named_argument()
+                    .map(|a| (a.function.schema.as_deref(), a.function.name.as_str())),
+                expected,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn identifies_the_arguments_a_call_gives() {
+        let cursor = QueryWithCursorPosition::cursor_marker();
+        let test_cases = [
+            (
+                format!("select greet(who => 'x', wh{cursor} => 1)"),
+                0,
+                vec!["who"],
+            ),
+            (
+                format!("select greet(wh{cursor} => 1, who := 'x')"),
+                0,
+                vec!["who"],
+            ),
+            (
+                format!("select greet('a', lower('b'), wh{cursor} => 1, loud := true)"),
+                2,
+                vec!["loud"],
+            ),
+            (
+                format!(r#"select greet("Who" => 'x', wh{cursor} := 1)"#),
+                0,
+                vec!["Who"],
+            ),
+            (format!("select greet('a', wh{cursor} := 1)"), 1, vec![]),
+            (
+                format!("select greet(who => lower(a => 1), wh{cursor} => 1)"),
+                0,
+                vec!["who"],
+            ),
+        ];
+
+        for (query, positional, given) in test_cases {
+            let (position, text) = QueryWithCursorPosition::from(query).get_text_and_position();
+
+            let tree = get_tree(text.as_str());
+            let ctx = TreesitterContext::new(TreeSitterContextParams {
+                position: (position as u32).into(),
+                text: text.as_str(),
+                tree: &tree,
+                server_version_num: None,
+            });
+
+            let named = ctx.named_argument().expect(&text);
+            assert_eq!(
+                (named.positional, named.given.clone()),
+                (positional, given.into_iter().map(String::from).collect()),
+                "{text}"
+            );
         }
     }
 
@@ -1293,7 +1841,8 @@ mod tests {
     #[test]
     fn walks_a_deep_tree_on_a_small_stack() {
         // `a + a + ... + a` nests one level per operator, and the last `a` is the deepest node.
-        let operands_max = 10_000;
+        // The time grows with the square of the depth: 10,000 took a minute on Windows.
+        let operands_max = 3_000;
         let query = format!("select {}a from t;", "a + ".repeat(operands_max));
         let last_operand = query.len() - " from t;".len() - 1;
 

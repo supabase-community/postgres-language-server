@@ -1,6 +1,6 @@
-use std::{panic::RefUnwindSafe, path::Path, sync::Arc, time::Duration};
+use std::{cell::Cell, panic::RefUnwindSafe, path::Path, sync::Arc, time::Duration};
 #[cfg(feature = "db")]
-use std::{path::PathBuf, sync::atomic::Ordering, time::Instant};
+use std::{collections::HashSet, path::PathBuf, time::Instant};
 
 #[cfg(feature = "db")]
 use crate::diagnostics::DatabaseConnectionError;
@@ -10,33 +10,21 @@ use crate::features::code_actions::execute_statement::{
     running::{RUNNING_STATEMENTS_MAX, RunningStatements},
 };
 #[cfg(feature = "db")]
-use crate::features::diagnostics::DatabaseChecks;
-#[cfg(feature = "db")]
 use analyser::AnalyserVisitorBuilder;
 use analysis::AnalysisRequest;
-#[cfg(feature = "db")]
-use analysis::DocumentAnalysis;
 #[cfg(feature = "db")]
 use catalogs::{CatalogError, CatalogStatus, LoadId};
 #[cfg(feature = "db")]
 use database::Database;
 use document::Document;
-use document_cache::{CacheBudget, CacheKey};
+use document_cache::{CacheBudget, CacheKey, ResolvedStatement};
 pub use document_cache::{DOCUMENT_CACHE_ENTRIES_MAX, DocumentCacheStats};
-#[cfg(feature = "db")]
-use document_cache::{DatabaseDiagnostics, DatabaseResults, StatementDatabaseResult};
-#[cfg(feature = "db")]
-use futures::{StreamExt, TryStreamExt, stream};
 use parking_lot::Mutex;
 #[cfg(feature = "db")]
 use parking_lot::{Condvar, MutexGuard};
 #[cfg(feature = "db")]
-use pgls_analyse::AnalysisFilter;
+use pgls_analyse::{AnalysisFilter, RuleCategories, RuleFilter};
 use pgls_catalog::CatalogBase;
-#[cfg(feature = "db")]
-use pgls_lexer::convert_to_positional_params_with_metadata;
-#[cfg(feature = "db")]
-use sqlx::PgPool;
 
 use pgls_analyser::FileKind;
 use pgls_catalog::Snapshot;
@@ -45,11 +33,7 @@ use pgls_diagnostics::{
     Diagnostic, DiagnosticExt, Error, Severity, serde::Diagnostic as SDiagnostic,
 };
 use pgls_fs::{ConfigName, PgLSPath};
-#[cfg(not(feature = "db"))]
-use pgls_suppressions::PendingDiagnostic;
 use pgls_text_size::{TextRange, TextSize};
-#[cfg(feature = "db")]
-use pgls_typecheck::TypecheckParams;
 use pgls_workspace_macros::ignored_path;
 use tracing::{debug, info};
 
@@ -66,15 +50,17 @@ use crate::{
             PullFileDiagnosticsParams,
         },
         format::{PullFileFormattingParams, PullFormattingResult},
+        goto_definition::{GoToDefinitionParams, GoToDefinitionResult},
         inlay_hints::{InlayHint, PullInlayHintsParams, PullInlayHintsResult},
         on_hover::{OnHoverParams, OnHoverResult},
+        references::{FindReferencesParams, FindReferencesResult},
         semantic_tokens::{PullSemanticTokensParams, PullSemanticTokensResult, SemanticToken},
     },
-    settings::{Settings, WorkspaceSettings},
+    settings::{FormatterSettings, SchemaFiles, Settings, WorkspaceSettings},
 };
 
 use super::{
-    ChangeFileResult, FindProjectParams, GetFileContentParams, InvalidateSchemaCacheParams,
+    ChangeFileResult, FindProjectParams, GetFileContentParams, InvalidateSnapshotParams,
     IsPathIgnoredParams, OpenFileParams, OpenFileResult, ProjectKey, RegisterProjectFolderParams,
     ServerInfo, UnregisterProjectFolderParams, UpdateNestedSettingsParams,
     UpdateNestedSettingsResult, UpdateSettingsParams, Workspace,
@@ -82,7 +68,8 @@ use super::{
 
 pub use statement_identifier::StatementId;
 
-mod analyser;
+mod acquisition;
+pub(crate) mod analyser;
 mod analysis;
 #[cfg(feature = "db")]
 mod backoff;
@@ -90,6 +77,8 @@ mod backoff;
 pub use backoff::BackoffDurations;
 #[cfg(feature = "db")]
 mod connection_key;
+#[cfg(feature = "db")]
+use crate::features::diagnostics::CONNECTION_CHECK_PATHS_MAX;
 #[cfg(feature = "db")]
 use crate::settings::DatabaseSettings;
 #[cfg(feature = "db")]
@@ -105,9 +94,17 @@ mod document_cache;
 mod explore;
 mod formatting;
 #[cfg(feature = "db")]
+mod maintenance;
+#[cfg(feature = "db")]
 mod pgpass;
 #[cfg(feature = "db")]
+mod refusal;
+#[cfg(feature = "db")]
+mod relation_sizes;
+#[cfg(feature = "db")]
 mod runtime;
+#[cfg(debug_assertions)]
+mod self_check;
 #[cfg(all(feature = "db", feature = "testing"))]
 pub mod simulated;
 mod sql_function;
@@ -115,13 +112,33 @@ mod state;
 mod statement_identifier;
 mod walk;
 
+use acquisition::Acquisition;
 use state::{Effect, Event, FileSnapshot, WorkspaceState};
+
+/// How often a formatting request starts again because the document or its settings changed while it
+/// ran. The configuration is loaded a few times at most in a row, so more means that something
+/// keeps changing it.
+const FORMATTING_RUNS_MAX: usize = 8;
+
+/// How often the check of a file starts without the catalog and again because a load ended. More than
+/// once means that the schema changes meanwhile; the last one finishes, and is outdated then.
+const EARLY_ANALYSES_MAX: usize = 3;
 
 /// How long a request waits for the catalog that another request loads, in connection timeouts
 /// of its settings. A load's connections time out after one; its queries take a fraction of that
 /// on a reachable database.
 #[cfg(feature = "db")]
 const CATALOG_WAIT_CONNECTION_TIMEOUTS_MAX: u32 = 2;
+
+/// How often a request that waits for another request's load checks whether it was cancelled. The
+/// wait holds a thread, and a cancel can't wake it.
+#[cfg(feature = "db")]
+const CATALOG_WAIT_CANCEL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How often one request loads the catalog, because the schema changed while it loaded. Statements
+/// executed in the editor change it, so more means that something keeps changing it.
+#[cfg(feature = "db")]
+const CATALOG_LOADS_MAX: usize = 3;
 
 pub struct WorkspaceServer {
     /// The settings, the open documents and the catalogs. Every change holds the lock for the
@@ -134,8 +151,13 @@ pub struct WorkspaceServer {
     #[cfg(feature = "db")]
     catalog_loaded: Condvar,
 
-    /// The indexed database snapshot the catalog starts from
-    catalog_base: Mutex<Option<Arc<CatalogBase>>>,
+    /// Woken whenever the state of a database may have changed.
+    #[cfg(feature = "db")]
+    clients: maintenance::Clients,
+
+    /// The indexed database snapshots that catalogs start from, the most recently used last, see
+    /// [`WorkspaceServer::catalog_base`].
+    catalog_bases: Mutex<Vec<Arc<CatalogBase>>>,
 
     /// What the caches of the open documents keep together, see
     /// [`DOCUMENT_CACHE_ENTRIES_MAX`].
@@ -158,10 +180,18 @@ pub struct WorkspaceServer {
     #[cfg(feature = "db")]
     running_statements: RunningStatements,
 
+    /// The sizes of tables and schemas that hover looked up recently
+    #[cfg(feature = "db")]
+    relation_sizes: relation_sizes::RelationSizeCache,
+
     /// The statements that the editor walks visited, to test that they resume from
     /// checkpoints.
     #[cfg(test)]
     walked_statements: std::sync::atomic::AtomicUsize,
+
+    /// The statements that the analyses visited, to test that they resume from checkpoints.
+    #[cfg(test)]
+    analysed_statements: std::sync::atomic::AtomicUsize,
 }
 
 /// The time of a [`WorkspaceServer::with_clock`], shared with the test that advances it.
@@ -197,6 +227,31 @@ impl Default for WorkspaceServer {
     }
 }
 
+/// Why the database of `db` can't be used until its backoff ends, and how to try again before.
+/// `error` is what the server or the connection attempt returned, which never has the password.
+#[cfg(feature = "db")]
+fn unavailable_message(db: &DatabaseSettings, error: &DatabaseConnectionError) -> String {
+    let database = format!("{}@{}:{}/{}", db.username, db.host, db.port, db.database);
+    let reason = error.message();
+    let retry = "run the command \"Invalidate Snapshot\" (`pgls.invalidateSnapshot`) to try again";
+    if error.is_rejected_login() {
+        format!(
+            "The login to {database} was rejected: {reason}. Correct the password or the connection settings, then {retry}."
+        )
+    } else {
+        format!("Could not connect to {database}: {reason}. Once the database is up, {retry}.")
+    }
+}
+
+/// Tests wait for the caches that the workspace dropped in the background, so that the test
+/// process doesn't exit while a thread frees them.
+#[cfg(all(feature = "testing", not(target_family = "wasm")))]
+impl Drop for WorkspaceServer {
+    fn drop(&mut self) {
+        document_cache::StaleEntries::join_drop_threads();
+    }
+}
+
 impl WorkspaceServer {
     /// Create a new [Workspace]. Its database queries run on a runtime of its own, which it
     /// creates on first use.
@@ -212,15 +267,19 @@ impl WorkspaceServer {
         Self {
             state: Mutex::new(WorkspaceState::with_backoff(backoff)),
             catalog_loaded: Condvar::new(),
-            catalog_base: Mutex::default(),
+            clients: Default::default(),
+            catalog_bases: Mutex::default(),
             document_caches: CacheBudget::new(DOCUMENT_CACHE_ENTRIES_MAX),
             database: Database::default(),
             started: Instant::now(),
             #[cfg(feature = "testing")]
             clock: None,
             running_statements: RunningStatements::default(),
+            relation_sizes: Default::default(),
             #[cfg(test)]
             walked_statements: Default::default(),
+            #[cfg(test)]
+            analysed_statements: Default::default(),
         }
     }
 
@@ -229,10 +288,9 @@ impl WorkspaceServer {
     /// waiting, at the times the test chooses.
     #[cfg(all(feature = "db", feature = "testing"))]
     pub fn with_clock(backoff: BackoffDurations, clock: Clock) -> Self {
-        Self {
-            clock: Some(clock),
-            ..Self::with_backoff(backoff)
-        }
+        let mut workspace = Self::with_backoff(backoff);
+        workspace.clock = Some(clock);
+        workspace
     }
 
     /// Create a new [Workspace] like [`Self::with_clock`], with the backoffs and the clock of
@@ -250,10 +308,12 @@ impl WorkspaceServer {
     pub fn new() -> Self {
         Self {
             state: Mutex::default(),
-            catalog_base: Mutex::default(),
+            catalog_bases: Mutex::default(),
             document_caches: CacheBudget::new(DOCUMENT_CACHE_ENTRIES_MAX),
             #[cfg(test)]
             walked_statements: Default::default(),
+            #[cfg(test)]
+            analysed_statements: Default::default(),
         }
     }
 
@@ -288,7 +348,7 @@ impl WorkspaceServer {
     }
 
     /// The open document at `path`. The lock is only held to look it up.
-    #[cfg(any(test, all(feature = "db", feature = "testing")))]
+    #[cfg(test)]
     fn document(&self, path: &PgLSPath) -> Result<Arc<Document>, WorkspaceError> {
         self.state
             .lock()
@@ -352,18 +412,63 @@ impl WorkspaceServer {
     }
 
     /// The database snapshot of the database in `settings` for a request that came in at `now`,
-    /// if it is reachable or a snapshot was loaded from JSON.
+    /// if it is reachable, or else the one of `db.schemaFile` or the one loaded from JSON.
     fn database_snapshot(&self, settings: &Settings, now: Duration) -> Option<Arc<Snapshot>> {
-        #[cfg(feature = "db")]
-        let snapshot = self.catalog(&settings.db, now).and_then(Result::ok);
+        self.request_catalog(Some(settings), now)
+            .skipping_backoff()
+            .ok()
+            .flatten()
+    }
 
+    /// The catalog that a request at `now` with `settings` works with: the one of their database,
+    /// which takes precedence, or else the one of their `db.schemaFile`. Without a database
+    /// build, the one loaded from JSON takes precedence.
+    fn request_catalog(&self, settings: Option<&Settings>, now: Duration) -> Acquisition {
+        #[cfg(feature = "db")]
+        let acquired = settings.map_or(Acquisition::Disabled, |settings| {
+            self.acquire_catalog(&settings.db, now)
+        });
         #[cfg(not(feature = "db"))]
-        let snapshot = {
-            let _ = (settings, now);
+        let acquired = {
+            let _ = now;
             self.get_schema()
+                .map_or(Acquisition::Disabled, Acquisition::Ready)
         };
 
-        snapshot
+        let schema_file = settings
+            .and_then(|settings| settings.db.schema_file.as_ref())
+            .map(|schema_file| Arc::clone(&schema_file.catalog));
+        acquired.or_schema_file(schema_file)
+    }
+
+    /// Like [`Self::request_catalog`], but if the catalog isn't loaded, it doesn't wait for it, and
+    /// returns true: a client then loads it, see [`super::maintenance`]. The `db.schemaFile` doesn't
+    /// stand in meanwhile, since the database can refute what is found with it.
+    fn request_early_catalog(&self, settings: &Settings, now: Duration) -> (Acquisition, bool) {
+        #[cfg(feature = "db")]
+        if self.answers_early(&settings.db, now) {
+            return (Acquisition::Loading, true);
+        }
+        (self.request_catalog(Some(settings), now), false)
+    }
+
+    /// Whether a client answers at `now` without the catalog of the database of `settings`, because it
+    /// isn't loaded. The client then loads it.
+    #[cfg(feature = "db")]
+    fn answers_early(&self, settings: &DatabaseSettings, now: Duration) -> bool {
+        if !settings.enable_connection {
+            return false;
+        }
+        let key = ConnectionKey::from(settings);
+        let mut state = self.lock_state(now);
+        // Under the same lock, so that no load ends in between.
+        let is_early = matches!(state.catalog(&key, now), CatalogStatus::Loading)
+            && state.catalogs_mut().answer_early(&key);
+        drop(state);
+        if is_early {
+            self.clients.wake();
+        }
+        is_early
     }
 
     /// Steps `event` at `now` into the locked `state`, and does its effects, see [`Self::run`].
@@ -383,17 +488,16 @@ impl WorkspaceServer {
 
     /// Does the effects of a step while the state is still locked. A [`Effect::DropConnection`]
     /// closes the pools then, which doesn't wait for anything, so that no request takes the pools
-    /// of a connection the state dropped. A [`Effect::LoadCatalog`] or [`Effect::CheckDatabase`]
-    /// is returned, for the request that stepped it to do without the lock.
+    /// of a connection the state dropped. A [`Effect::LoadCatalog`] is returned, for the request
+    /// that stepped it to do without the lock.
     #[cfg(feature = "db")]
     fn run(&self, effects: Vec<Effect>) -> Option<Effect> {
         let mut request = None;
         for effect in effects {
             match effect {
                 Effect::DropConnection { key } => self.database.drop_connection(&key),
-                Effect::LoadCatalog { .. } | Effect::CheckDatabase { .. } => {
-                    request = Some(effect);
-                }
+                Effect::ForgetPools { key } => self.database.forget_pools(&key),
+                Effect::LoadCatalog { .. } => request = Some(effect),
             }
         }
         request
@@ -405,6 +509,15 @@ impl WorkspaceServer {
         if let Some(effect) = effects.into_iter().next() {
             match effect {}
         }
+    }
+
+    /// Without a database there is no schema that changes on its own.
+    #[cfg(not(feature = "db"))]
+    fn schema_version(
+        &self,
+        _settings: &crate::settings::DatabaseSettings,
+    ) -> Option<super::maintenance::SchemaVersion> {
+        None
     }
 
     /// Locks the state, after stepping [`Event::Timer`] if one of its deadlines passed at `now`.
@@ -423,112 +536,133 @@ impl WorkspaceServer {
 
     /// The catalog of the database of `settings` for a request that came in at `now`. `None` if
     /// connections are disabled or the connection failed recently.
-    ///
-    /// Only one request loads the catalog of a connection: the others wait for it, at most
-    /// [`CATALOG_WAIT_CONNECTION_TIMEOUTS_MAX`] connection timeouts.
     #[cfg(feature = "db")]
     fn catalog(
         &self,
         settings: &DatabaseSettings,
         now: Duration,
     ) -> Option<Result<Arc<Snapshot>, WorkspaceError>> {
-        self.catalog_or_backoff(settings, now, false)
+        self.acquire_catalog(settings, now)
+            .skipping_backoff()
+            .transpose()
     }
 
-    /// Like [`Self::catalog`], but returns the error of a connection that failed recently instead
-    /// of skipping it during the backoff.
+    /// Gets the catalog of the database of `settings` for a request that came in at `now`, and
+    /// loads it if needed.
+    ///
+    /// Only one request loads the catalog of a connection: the others wait for it, at most
+    /// [`CATALOG_WAIT_CONNECTION_TIMEOUTS_MAX`] connection timeouts, or until they are cancelled.
+    /// A load that a schema change overtook is no answer: the request loads the catalog again, at
+    /// most [`CATALOG_LOADS_MAX`] times.
+    ///
+    /// A request that has to do without the catalog is remembered: once the catalog is there, the
+    /// schema has a new version, and the clients ask again.
     #[cfg(feature = "db")]
-    fn try_catalog(
-        &self,
-        settings: &DatabaseSettings,
-        now: Duration,
-    ) -> Option<Result<Arc<Snapshot>, WorkspaceError>> {
-        self.catalog_or_backoff(settings, now, true)
+    fn acquire_catalog(&self, settings: &DatabaseSettings, now: Duration) -> Acquisition {
+        let acquired = self.load_or_wait(settings, now);
+        let is_missed = !matches!(acquired, Acquisition::Ready(_) | Acquisition::Disabled);
+        // Nobody reads the answer of a cancelled request.
+        if is_missed && !crate::cancellation::is_cancelled() {
+            let key = ConnectionKey::from(settings);
+            self.state.lock().catalogs_mut().missed(&key);
+            self.clients.wake();
+        }
+        acquired
     }
 
+    /// See [`Self::acquire_catalog`].
     #[cfg(feature = "db")]
-    fn catalog_or_backoff(
-        &self,
-        settings: &DatabaseSettings,
-        now: Duration,
-        report_backoff: bool,
-    ) -> Option<Result<Arc<Snapshot>, WorkspaceError>> {
+    fn load_or_wait(&self, settings: &DatabaseSettings, now: Duration) -> Acquisition {
         if !settings.enable_connection {
             tracing::info!("Database connection disabled.");
-            return None;
+            return Acquisition::Disabled;
         }
         let key = ConnectionKey::from(settings);
-        let fingerprint = ConnectionKey::fingerprint(settings);
         let wait_max = settings
             .conn_timeout_secs
             .saturating_mul(CATALOG_WAIT_CONNECTION_TIMEOUTS_MAX);
-        // The wait is bounded on the clock, but decides nothing in the state.
-        let waiting_since = Instant::now();
+        // The waits are bounded on the clock, but decide nothing in the state.
+        let mut waited = Duration::ZERO;
+        let mut loads = 0;
 
         let mut state = self.lock_state(now);
         loop {
             let connect = Event::Connect {
                 key: key.clone(),
-                fingerprint,
                 catalog: true,
             };
             let load = self.step(&mut state, now, connect);
             match state.catalog(&key, now) {
                 CatalogStatus::Unavailable(error) => {
-                    return report_backoff
-                        .then_some(Err(WorkspaceError::DatabaseConnectionError(error)));
+                    // A catalog that is loaded takes no connection, so one that failed since,
+                    // e.g. for the size of a table that a hover shows, doesn't take it away. No
+                    // backoff lasts until then.
+                    if let CatalogStatus::Loaded(catalog) = state.catalog(&key, Duration::MAX) {
+                        return Acquisition::Ready(catalog);
+                    }
+                    return Acquisition::BackedOff(error);
                 }
-                CatalogStatus::Loaded(catalog) => return Some(Ok(catalog)),
+                CatalogStatus::Loaded(catalog) => return Acquisition::Ready(catalog),
                 CatalogStatus::Failed(error) => {
-                    return Some(Err(WorkspaceError::DatabaseConnectionError(error)));
+                    return Acquisition::Failed(WorkspaceError::DatabaseConnectionError(error));
                 }
                 CatalogStatus::Loading => {}
             }
-            if let Some(Effect::LoadCatalog { key, load }) = load {
+            if let Some(Effect::LoadCatalog { key: loading, load }) = load {
                 drop(state);
-                return self.load_catalog(settings, key, fingerprint, load);
+                if let Some(acquired) = self.load_catalog(settings, loading, load) {
+                    return acquired;
+                }
+                loads += 1;
+                if loads == CATALOG_LOADS_MAX {
+                    tracing::warn!(
+                        "The schema of {}:{}/{} changed during {CATALOG_LOADS_MAX} loads",
+                        key.host,
+                        key.port,
+                        key.database
+                    );
+                    return Acquisition::Loading;
+                }
+                state = self.lock_state(now);
+                continue;
             }
 
             // Another request loads it.
-            let remaining = wait_max.saturating_sub(waiting_since.elapsed());
-            if remaining.is_zero()
-                || self
-                    .catalog_loaded
-                    .wait_for(&mut state, remaining)
-                    .timed_out()
-            {
+            if crate::cancellation::is_cancelled() {
+                return Acquisition::Loading;
+            }
+            let remaining = wait_max.saturating_sub(waited);
+            if remaining.is_zero() {
                 tracing::warn!(
                     "Waited {wait_max:?} for another request to load the catalog of {}:{}/{}",
                     key.host,
                     key.port,
                     key.database
                 );
-                return Some(Err(WorkspaceError::DatabaseConnectionError(
-                    DatabaseConnectionError {
-                        message: "The database schema is still loading.".to_string(),
-                        code: None,
-                        connection_failure: false,
-                    },
-                )));
+                return Acquisition::Loading;
             }
+            let waiting_since = Instant::now();
+            self.catalog_loaded
+                .wait_for(&mut state, remaining.min(CATALOG_WAIT_CANCEL_INTERVAL));
+            waited = waited.saturating_add(waiting_since.elapsed());
         }
     }
 
     /// Does the [`Effect::LoadCatalog`] `load` that a request for the database of `settings`
-    /// stepped, steps its result, and wakes the requests that wait for it. The request that loaded
-    /// it gets what it loaded, also if the state doesn't install it.
+    /// stepped, steps its result, and wakes the requests that wait for it. `None` if the schema may
+    /// have changed since the load started: its queries may have read the one from before.
     #[cfg(feature = "db")]
     fn load_catalog(
         &self,
         settings: &DatabaseSettings,
         key: ConnectionKey,
-        fingerprint: u64,
         load: LoadId,
-    ) -> Option<Result<Arc<Snapshot>, WorkspaceError>> {
-        let loaded = self
-            .database
-            .pools(settings)
-            .map(|pools| pools.map(|pools| self.database.load_catalog(&pools).map(Arc::new)));
+    ) -> Option<Acquisition> {
+        let loaded = self.database.pools(settings).map(|pools| {
+            // Only a client looks for changes, and the mark takes time.
+            let with_mark = !self.clients.is_empty();
+            pools.map(|pools| self.database.load_catalog(settings, &pools, with_mark))
+        });
         #[cfg(feature = "testing")]
         let loaded = match &self.database.simulated {
             Some(simulated) => Ok(Some(simulated.load_catalog(settings))),
@@ -539,9 +673,8 @@ impl WorkspaceServer {
             Ok(None) => None,
             Err(err) => Some(Err(err)),
         };
-
         let result = match &loaded {
-            Some(Ok(catalog)) => Ok(Arc::clone(catalog)),
+            Some(Ok(catalog)) => Ok(catalog.clone()),
             Some(Err(WorkspaceError::DatabaseConnectionError(error)))
                 if !error.connection_failure =>
             {
@@ -553,6 +686,7 @@ impl WorkspaceServer {
         // backoffs start when the load returned.
         let now = self.now();
         let mut state = self.state.lock();
+        let is_overtaken = state.is_overtaken(&key, load);
         self.step(
             &mut state,
             now,
@@ -563,15 +697,20 @@ impl WorkspaceServer {
             },
         );
         if let Some(loaded) = &loaded {
-            self.record_result(&mut state, now, key, fingerprint, loaded);
+            self.record_result(&mut state, now, key, loaded);
         }
         drop(state);
         self.catalog_loaded.notify_all();
-        loaded
+        self.clients.wake();
+        match loaded {
+            Some(Ok(_)) if is_overtaken => None,
+            Some(Ok(catalog)) => Some(Acquisition::Ready(catalog.snapshot)),
+            Some(Err(error)) => Some(Acquisition::Failed(error)),
+            None => Some(Acquisition::Disabled),
+        }
     }
 
-    /// Steps the result of an operation on the connection of `key` with the settings of
-    /// `fingerprint` that returned at `now`: a connection failure holds back the next connection
+    /// Steps the result of an operation on the connection of `key` that returned at `now`: a connection failure holds back the next connection
     /// attempt, a success ends that.
     #[cfg(feature = "db")]
     fn record_result<T>(
@@ -579,7 +718,6 @@ impl WorkspaceServer {
         state: &mut WorkspaceState,
         now: Duration,
         key: ConnectionKey,
-        fingerprint: u64,
         result: &Result<T, WorkspaceError>,
     ) {
         let result = match result {
@@ -588,30 +726,11 @@ impl WorkspaceServer {
             // Not a result of the database, e.g. the runtime didn't start.
             Err(_) => return,
         };
-        self.step(
-            state,
-            now,
-            Event::ConnectionResult {
-                key,
-                fingerprint,
-                result,
-            },
-        );
+        self.step(state, now, Event::ConnectionResult { key, result });
     }
 
-    /// Runs `operation` with the pool of the database in `settings` for a request that came in
+    /// Runs `operation` with the pools of the database in `settings` for a request that came in
     /// at `now`. `None` if connections are disabled or the connection failed recently.
-    #[cfg(feature = "db")]
-    fn with_pool<T>(
-        &self,
-        settings: &DatabaseSettings,
-        now: Duration,
-        operation: impl FnOnce(&PgPool) -> Result<T, WorkspaceError>,
-    ) -> Option<Result<T, WorkspaceError>> {
-        self.with_pools(settings, now, |pools| operation(&pools.pool))
-    }
-
-    /// Like [`Self::with_pool`], but passes the pool for executed statements as well.
     #[cfg(feature = "db")]
     fn with_pools<T>(
         &self,
@@ -628,7 +747,7 @@ impl WorkspaceServer {
 
     /// Runs `operation` on the connection of the database in `settings` for a request that came
     /// in at `now`, and steps its result. `None` if connections are disabled, the connection
-    /// failed recently, or `operation` didn't run.
+    /// failed recently, or `operation` has no result yet or didn't run.
     #[cfg(feature = "db")]
     fn with_connection<T>(
         &self,
@@ -641,12 +760,10 @@ impl WorkspaceServer {
             return None;
         }
         let key = ConnectionKey::from(settings);
-        let fingerprint = ConnectionKey::fingerprint(settings);
         {
             let mut state = self.lock_state(now);
             let connect = Event::Connect {
                 key: key.clone(),
-                fingerprint,
                 catalog: false,
             };
             self.step(&mut state, now, connect);
@@ -659,13 +776,7 @@ impl WorkspaceServer {
         // A connection fails when its timeout ends, which can be after the first backoff, so the
         // backoff starts when the operation returned.
         let returned_at = self.now();
-        self.record_result(
-            &mut self.state.lock(),
-            returned_at,
-            key,
-            fingerprint,
-            &result,
-        );
+        self.record_result(&mut self.state.lock(), returned_at, key, &result);
         Some(result)
     }
 
@@ -687,8 +798,7 @@ impl WorkspaceServer {
     /// Load schema from JSON string.
     /// This allows setting a database snapshot without a database connection.
     pub fn set_schema_json(&self, json: &str) -> Result<(), WorkspaceError> {
-        let schema: Snapshot = serde_json::from_str(json)
-            .map_err(|e| WorkspaceError::runtime(&format!("Invalid schema JSON: {e}")))?;
+        let schema = Snapshot::from_json(json).map_err(|e| WorkspaceError::runtime(&e))?;
         let now = self.now();
         self.step(
             &mut self.state.lock(),
@@ -702,6 +812,29 @@ impl WorkspaceServer {
     pub fn clear_schema(&self) {
         let now = self.now();
         self.step(&mut self.state.lock(), now, Event::SchemaJson(None));
+    }
+
+    /// Formats a file with `formatter`, whatever its own formatter settings are, their paths
+    /// included. The settings don't change, so the open documents keep their caches, which
+    /// [`Workspace::update_settings`] followed by [`Workspace::pull_file_formatting`] drops.
+    #[ignored_path(project=params.project_key, path=&params.path)]
+    pub fn format_file_with(
+        &self,
+        params: PullFileFormattingParams,
+        formatter: &FormatterSettings,
+    ) -> Result<PullFormattingResult, WorkspaceError> {
+        let snapshot = self.snapshot(params.project_key, &params.path);
+        let doc: &Document = snapshot.document(params.generation)?;
+        let should_stop = self.should_stop(&params.path, doc);
+        let result = formatting::format_document(
+            doc,
+            formatter,
+            params.range,
+            &params.path.as_path().display().to_string(),
+            &should_stop,
+        );
+        self.charge_document_caches(&params.path, doc);
+        Ok(result.unwrap_or_default())
     }
 
     /// Split raw SQL into byte ranges of individual statements.
@@ -731,6 +864,185 @@ impl WorkspaceServer {
             || is_ignored_by_migration_settings(&settings, path)
     }
 
+    /// See [`Workspace::pull_file_diagnostics`], and [`Workspace::pull_early_file_diagnostics`] with
+    /// `may_be_early`.
+    #[ignored_path(project=params.project_key, path=&params.path)]
+    fn file_diagnostics(
+        &self,
+        params: PullFileDiagnosticsParams,
+        may_be_early: bool,
+    ) -> Result<PullDiagnosticsResult, WorkspaceError> {
+        let now = self.now();
+        let snapshot = self.snapshot(params.project_key, &params.path);
+
+        let settings = match snapshot.settings_for(params.project_key, params.path.as_path()) {
+            Some(settings) => settings,
+            None => {
+                // return an empty result if no settings are available
+                // we might want to return an error here in the future
+                return Ok(PullDiagnosticsResult::default());
+            }
+        };
+
+        let doc: &Document = snapshot.document(None)?;
+
+        /*
+         * The statements in the document might already have associated diagnostics,
+         * e.g. if they contain syntax errors that surfaced while parsing/splitting the statements
+         */
+        let mut diagnostics: Vec<SDiagnostic> = doc.document_diagnostics().to_vec();
+        let path = params.path.as_path().display().to_string();
+
+        diagnostics.extend(
+            doc.migration_script()
+                .marker_diagnostics(doc.statement_ranges())
+                .into_iter()
+                .map(|diagnostic| SDiagnostic::new(Error::from(diagnostic).with_file_path(&path))),
+        );
+        if self.file_kind(&settings, &params.path) == FileKind::Migration {
+            diagnostics.extend(
+                doc.psql_diagnostics().into_iter().map(|diagnostic| {
+                    SDiagnostic::new(Error::from(diagnostic).with_file_path(&path))
+                }),
+            );
+        }
+
+        let is_outdated = self.should_stop(&params.path, doc);
+        let mut runs = 0;
+        let mut waited = Duration::ZERO;
+        let (schema, early, analysis) = loop {
+            // Before the catalog is read, so that a change during the pull makes the result outdated.
+            let schema = self.schema_version(&settings.db);
+            let asked_at = self.now();
+            let (acquired, early) = if may_be_early {
+                self.request_early_catalog(&settings, now)
+            } else {
+                (self.request_catalog(Some(&settings), now), false)
+            };
+            waited = waited.saturating_add(self.now().saturating_sub(asked_at));
+            runs += 1;
+            // An early analysis of a large file takes longer than many loads. It starts again once the
+            // catalog is there rather than being thrown away when it is done.
+            let load_ended = Cell::new(false);
+            let should_stop = || {
+                if early && runs < EARLY_ANALYSES_MAX && self.schema_version(&settings.db) != schema
+                {
+                    load_ended.set(true);
+                }
+                load_ended.get() || is_outdated()
+            };
+            let request = AnalysisRequest {
+                categories: params.categories,
+                only: &params.only,
+                skip: &params.skip,
+                should_stop: &should_stop,
+                now,
+            };
+            let analysis = self.analyse_document_with(
+                params.project_key,
+                &settings,
+                &params.path,
+                doc,
+                acquired.skipping_backoff().ok().flatten(),
+                &request,
+            );
+            match analysis {
+                Some(analysis) => break (schema, early, analysis),
+                None if load_ended.get() && !is_outdated() => {}
+                // The document changed or the request was cancelled. The diagnostics would be
+                // outdated anyway.
+                None => return Ok(PullDiagnosticsResult::stopped()),
+            }
+        };
+
+        let lint_diagnostics: Vec<SDiagnostic> = analysis
+            .lint_diagnostics()
+            .iter()
+            // The others could show an error that disappears once the catalog is there.
+            .filter(|diagnostic| !(early && diagnostic.needs_database()))
+            .cloned()
+            .map(Error::from)
+            .map(|d| {
+                let severity = d
+                    .category()
+                    .and_then(|category| settings.get_severity_from_rule_code(category))
+                    .unwrap_or(Severity::Warning);
+
+                let span = d.location().span;
+                SDiagnostic::new(
+                    d.with_file_path(path.clone())
+                        .with_file_span(span)
+                        .with_severity(severity),
+                )
+            })
+            .collect();
+
+        // Ignore a syntax error if we already have more specialized diagnostics for the same
+        // statement. The spans are sorted
+        // by their start, so that each syntax error only looks at the diagnostics that start in
+        // it. The syntax errors are of different statements and don't overlap, so the ones added
+        // below don't cover each other.
+        let mut covering: Vec<TextRange> = diagnostics
+            .iter()
+            .filter_map(|d| d.location().span)
+            .collect();
+        covering.sort_unstable_by_key(|span| (span.start(), span.end()));
+        for diagnostic in analysis.syntax_diagnostics() {
+            // That a statement isn't checked is no less true with other diagnostics in it.
+            let covered = !diagnostic.is_too_deep()
+                && diagnostic.location().span.is_some_and(|syntax_span| {
+                    let first = covering.partition_point(|span| span.start() < syntax_span.start());
+                    covering
+                        .get(first..)
+                        .unwrap_or_default()
+                        .iter()
+                        .take_while(|span| span.start() <= syntax_span.end())
+                        .any(|span| span.end() <= syntax_span.end())
+                });
+            if !covered {
+                diagnostics.push(SDiagnostic::new(
+                    diagnostic.clone().with_file_path(path.clone()),
+                ));
+            }
+        }
+
+        diagnostics.extend(lint_diagnostics);
+
+        let suppressions = analysis.suppressions(doc);
+
+        let disabled_suppression_errors =
+            suppressions.get_disabled_diagnostic_suppressions_as_errors(analysis.disabled_rules());
+
+        let mut unused_suppression_errors =
+            suppressions.get_unused_suppressions_as_errors(&diagnostics);
+        // An early analysis can't tell: what a suppression is for may need the catalog.
+        unused_suppression_errors
+            .retain(|error| !early && !analysis.is_skipped(error.span.start()));
+
+        let suppression_errors: Vec<Error> = suppressions
+            .diagnostics
+            .iter()
+            .chain(disabled_suppression_errors.iter())
+            .chain(unused_suppression_errors.iter())
+            .cloned()
+            .map(Error::from)
+            .collect::<Vec<pgls_diagnostics::Error>>();
+
+        diagnostics.retain(|d| !suppressions.is_suppressed(d));
+        diagnostics.extend(suppression_errors.into_iter().map(SDiagnostic::new));
+
+        self.charge_document_caches(&params.path, doc);
+        info!("Pulled {:?} diagnostic(s)", diagnostics.len());
+        Ok(PullDiagnosticsResult {
+            version: Some(doc.version()),
+            without_database: settings.db.enable_connection && !analysis.with_database(),
+            schema,
+            early,
+            waited,
+            ..PullDiagnosticsResult::limited(diagnostics, params.max_diagnostics)
+        })
+    }
+
     /// The refactors offered at `position`: expanding a `*` into its columns. `settings` are the
     /// ones of the file.
     fn refactor_code_actions(
@@ -749,324 +1061,18 @@ impl WorkspaceServer {
             return Vec::new();
         }
 
-        #[cfg(feature = "db")]
-        let snapshot =
-            settings.and_then(|settings| self.catalog(&settings.db, now).and_then(Result::ok));
-
-        #[cfg(not(feature = "db"))]
-        let snapshot = {
-            let _ = now;
-            self.get_schema()
-        };
-
-        let Some(snapshot) = snapshot else {
+        let Some(snapshot) = self
+            .request_catalog(settings, now)
+            .skipping_backoff()
+            .ok()
+            .flatten()
+        else {
             return Vec::new();
         };
         let request = self.editor_request(project_key, path, settings, snapshot, doc);
-        let (stmt_start, references) = self.references_at(&request, doc, position);
-        references
-            .iter()
-            .filter_map(|reference| {
-                code_actions::expand_star::expand_star_action(reference, content, stmt_start)
-            })
-            .collect()
-    }
-
-    /// Diagnostics from the database: EXPLAIN for top-level statements whose references are all
-    /// unchanged database objects, and plpgsql_check. With [`DatabaseChecks::Run`] it steps
-    /// [`Event::Check`], does the core's [`Effect::CheckDatabase`] (see [`Self::check_database`])
-    /// and steps its results back, which the core keeps in the document unless it changed
-    /// meanwhile. With [`DatabaseChecks::Reuse`] it returns what the last run found for the
-    /// statements that are unchanged since.
-    ///
-    /// `None` if the document changed or the request's `should_stop` stopped it.
-    #[cfg(feature = "db")]
-    fn database_diagnostics(
-        &self,
-        settings: &Settings,
-        path: &PgLSPath,
-        doc: &Document,
-        analysis: &DocumentAnalysis,
-        checks: DatabaseChecks,
-        request: &AnalysisRequest,
-    ) -> Result<Option<DatabaseDiagnostics>, WorkspaceError> {
-        // The statements that a run checks: the top-level ones outside the migration sections
-        // that aren't linted. A reuse reads the results of the same ones, so that the occurrences
-        // of a statement match and the current sections apply.
-        let checked_statements = || {
-            doc.top_level_statements()
-                .filter(|(_, range)| !analysis.is_skipped(range.start()))
-        };
-        if checks == DatabaseChecks::Reuse {
-            return Ok(Some(doc.database_results().reuse(checked_statements())));
-        }
-
-        let check = Event::Check {
-            path: path.clone(),
-            generation: doc.generation(),
-        };
-        let Some(Effect::CheckDatabase { path, generation }) =
-            self.step(&mut self.state.lock(), request.now, check)
-        else {
-            return Ok(None);
-        };
-        let Some(results) = self.check_database(settings, &path, doc, analysis, request)? else {
-            return Ok(None);
-        };
-        // The diagnostics of this pull are the results it keeps, at the statements' places.
-        let diagnostics = results.reuse(checked_statements());
-        let checked = Event::DatabaseChecked {
-            path,
-            generation,
-            results,
-        };
-        self.step(&mut self.state.lock(), request.now, checked);
-        Ok(Some(diagnostics))
-    }
-
-    /// Does an [`Effect::CheckDatabase`] of `doc` at `path`: checks its statements, reusing
-    /// plpgsql_check's diagnostics of the functions the last run checked with the same snapshot
-    /// and settings. No results if the checks are disabled or the database is unavailable.
-    ///
-    /// `None` if the request's `should_stop` stopped it: no new check starts then, and the ones
-    /// that run finish, since a query can't be stopped half way through.
-    #[cfg(feature = "db")]
-    fn check_database(
-        &self,
-        settings: &Settings,
-        path: &PgLSPath,
-        doc: &Document,
-        analysis: &DocumentAnalysis,
-        request: &AnalysisRequest,
-    ) -> Result<Option<DatabaseResults>, WorkspaceError> {
-        let AnalysisRequest {
-            should_stop, now, ..
-        } = *request;
-        let typecheck_enabled = settings.typecheck.enabled;
-        let plpgsql_check = settings.plpgsql_check.clone();
-        if !typecheck_enabled && !plpgsql_check.enabled {
-            return Ok(Some(DatabaseResults::default()));
-        }
-
-        let snapshot = match self.catalog(&settings.db, now) {
-            Some(Ok(snapshot)) => snapshot,
-            Some(Err(err)) if !matches!(err, WorkspaceError::DatabaseConnectionError(_)) => {
-                return Err(err);
-            }
-            unavailable => {
-                if let Some(Err(err)) = unavailable {
-                    debug!("Skipping database-backed diagnostics: {err}");
-                }
-                return Ok(Some(DatabaseResults::default()));
-            }
-        };
-        #[cfg(feature = "testing")]
-        if let Some(simulated) = &self.database.simulated {
-            let statements = doc
-                .statements()
-                .filter(|stmt| !stmt.id().is_child() && !analysis.is_skipped(stmt.range().start()))
-                .map(|stmt| (stmt.id().clone(), stmt.range()))
-                .collect();
-            let checked = self.with_connection(&settings.db, now, || {
-                Some(simulated.check(&settings.db, statements))
-            });
-            return match checked {
-                Some(Ok(checked)) => {
-                    let mut results = DatabaseResults::new(checked);
-                    results.checked_with = Some((Arc::downgrade(&snapshot), plpgsql_check));
-                    Ok(Some(results))
-                }
-                None | Some(Err(WorkspaceError::DatabaseConnectionError(_))) => {
-                    Ok(Some(DatabaseResults::default()))
-                }
-                Some(Err(err)) => Err(err),
-            };
-        }
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let db_diagnostics = self.with_pools(&settings.db, now, |pools| {
-            let pool = &pools.pool;
-            // plpgsql_check finds the same for an unchanged function with the same snapshot and
-            // settings, so the last run's diagnostics are reused.
-            let reuse_plpgsql_check =
-                doc.database_results()
-                    .checked_with
-                    .as_ref()
-                    .is_some_and(|(checked, settings)| {
-                        std::sync::Weak::ptr_eq(checked, &Arc::downgrade(&snapshot))
-                            && *settings == plpgsql_check
-                    });
-            // Only top-level statements are checked: the static typecheck rules cover the
-            // statements of SQL function bodies, whose parameters they resolve.
-            let input = doc
-                .statements()
-                .filter(|stmt| !stmt.id().is_child() && !analysis.is_skipped(stmt.range().start()))
-                .map(|stmt| {
-                    let range = stmt.range();
-                    let ast = doc.parse(&stmt).as_ref().as_ref().ok().cloned();
-                    let cst = doc.tree(&stmt);
-                    let statement = analysis.statement(range).cloned();
-                    let reused = reuse_plpgsql_check
-                        .then(|| doc.database_results().plpgsql_check_diagnostics(stmt.id()))
-                        .flatten();
-                    (stmt.id().clone(), range, ast, cst, statement, reused)
-                })
-                .collect::<Vec<_>>();
-            let checked_with = (Arc::downgrade(&snapshot), plpgsql_check.clone());
-            let pool = pool.clone();
-            // The typecheck prepares statements, which the statement pool's connections don't
-            // cache, see `TypecheckParams::conn`.
-            let statement_pool = pools.statement_pool.clone();
-            let path = path.clone();
-            let stopped = Arc::clone(&stop);
-
-            self.database
-                .runtime
-                .run_until(
-                    async move {
-                        stream::iter(input)
-                            .take_while(move |_| {
-                                std::future::ready(!stopped.load(Ordering::Relaxed))
-                            })
-                            .map(|(id, range, ast, cst, statement, reused)| {
-                                let pool = pool.clone();
-                                let statement_pool = statement_pool.clone();
-                                let path = path.clone();
-                                let snapshot = Arc::clone(&snapshot);
-                                let plpgsql_check = plpgsql_check.clone();
-
-                                async move {
-                                    let mut result = StatementDatabaseResult::default();
-                                    // The spans are relative to the statement, see `DatabaseResults`.
-                                    let relative = |span: TextRange| {
-                                        span.checked_sub(range.start())
-                                            .unwrap_or(TextRange::up_to(range.len()))
-                                    };
-                                    let path = path.as_path().display().to_string();
-                                    let Some(ast) = ast else {
-                                        return Ok((id, range, result));
-                                    };
-
-                                    let statement = statement.filter(|statement| {
-                                        typecheck_enabled && statement.database_only
-                                    });
-                                    if let Some(statement) = statement {
-                                        let conversion = convert_to_positional_params_with_metadata(
-                                            id.content(),
-                                        );
-
-                                        if !conversion.has_identifier_parameters {
-                                            let typecheck =
-                                                pgls_typecheck::check_sql(TypecheckParams {
-                                                    conn: &statement_pool,
-                                                    sql: conversion.sql.as_str(),
-                                                    ast: &ast,
-                                                    tree: &cst,
-                                                    search_path: &statement.search_path,
-                                                    duplicate_assignments_reported: statement
-                                                        .reported_database_error,
-                                                })
-                                                .await?;
-
-                                            if let Some(diagnostic) = typecheck {
-                                                let span = database_span(
-                                                    diagnostic.location().span,
-                                                    id.content(),
-                                                    range,
-                                                );
-                                                result.diagnostics.push(SDiagnostic::new(
-                                                    diagnostic
-                                                        .with_file_path(path.clone())
-                                                        .with_file_span(relative(span)),
-                                                ));
-                                            }
-                                        }
-                                    }
-
-                                    if let Some(diagnostics) = reused {
-                                        result.plpgsql_checked = true;
-                                        result.diagnostics.extend(diagnostics);
-                                    } else if plpgsql_check.enabled {
-                                        let checked = pgls_plpgsql_check::check(
-                                            pgls_plpgsql_check::PlPgSqlCheckParams {
-                                                conn: &pool,
-                                                sql: id.content(),
-                                                ast: &ast,
-                                                snapshot: snapshot.as_ref(),
-                                                fatal_errors: plpgsql_check.fatal_errors,
-                                                other_warnings: plpgsql_check.other_warnings,
-                                                extra_warnings: plpgsql_check.extra_warnings,
-                                                performance_warnings: plpgsql_check
-                                                    .performance_warnings,
-                                                security_warnings: plpgsql_check.security_warnings,
-                                                compatibility_warnings: plpgsql_check
-                                                    .compatibility_warnings,
-                                                without_warnings: plpgsql_check.without_warnings,
-                                                all_warnings: plpgsql_check.all_warnings,
-                                                use_incomment_options: plpgsql_check
-                                                    .use_incomment_options,
-                                                incomment_options_usage_warning: plpgsql_check
-                                                    .incomment_options_usage_warning,
-                                                constant_tracing: plpgsql_check.constant_tracing,
-                                            },
-                                        )
-                                        .await;
-                                        let diagnostics = match checked {
-                                            Ok(Some(diagnostics)) => {
-                                                result.plpgsql_checked = true;
-                                                diagnostics
-                                            }
-                                            Ok(None) => Vec::new(),
-                                            Err(err) => {
-                                                debug!("plpgsql_check failed: {err}");
-                                                Vec::new()
-                                            }
-                                        };
-
-                                        for diagnostic in diagnostics {
-                                            let span =
-                                                database_span(diagnostic.span, id.content(), range);
-                                            result.diagnostics.push(SDiagnostic::new(
-                                                diagnostic
-                                                    .with_file_path(path.clone())
-                                                    .with_file_span(relative(span)),
-                                            ));
-                                        }
-                                    }
-
-                                    Ok::<_, sqlx::Error>((id, range, result))
-                                }
-                            })
-                            // In document order, for `DatabaseResults`.
-                            .buffered(10)
-                            .try_collect::<Vec<_>>()
-                            .await
-                    },
-                    &stop,
-                    should_stop,
-                )?
-                .map(|checked| (checked_with, checked))
-                .map_err(WorkspaceError::from)
-        });
-        if stop.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
-
-        match db_diagnostics {
-            None => Ok(Some(DatabaseResults::default())),
-            Some(Ok((checked_with, checked))) => {
-                let mut results = DatabaseResults::new(checked);
-                results.checked_with = Some(checked_with);
-                Ok(Some(results))
-            }
-            Some(Err(err @ WorkspaceError::DatabaseConnectionError(_))) => {
-                // Database-backed diagnostics are best-effort. If the connection is
-                // unreachable, keep publishing parser/static diagnostics instead of
-                // failing the whole edit-triggered diagnostics request.
-                debug!("Skipping database-backed diagnostics: {err}");
-                Ok(Some(DatabaseResults::default()))
-            }
-            Some(Err(err)) => Err(err),
-        }
+        self.references_at(&request, doc, position, |stmt, reference| {
+            code_actions::expand_star::expand_star_action(reference, stmt, content)
+        })
     }
 
     /// Check whether a file is a configuration file
@@ -1092,6 +1098,19 @@ fn is_ignored_by_migration_settings(settings: &Settings, path: &Path) -> bool {
             Some(version <= after)
         })
         .unwrap_or(false)
+}
+
+/// The filter for the enabled and the disabled `rules` of splinter or pglinter.
+#[cfg(feature = "db")]
+fn database_lint_filter<'a>(
+    categories: RuleCategories,
+    (enabled_rules, disabled_rules): &'a (Vec<RuleFilter<'static>>, Vec<RuleFilter<'static>>),
+) -> AnalysisFilter<'a> {
+    AnalysisFilter {
+        categories,
+        enabled_rules: Some(enabled_rules),
+        disabled_rules,
+    }
 }
 
 impl Workspace for WorkspaceServer {
@@ -1126,9 +1145,12 @@ impl Workspace for WorkspaceServer {
     /// Update the root settings of a project
     #[tracing::instrument(level = "trace", skip(self), err)]
     fn update_settings(&self, params: UpdateSettingsParams) -> Result<(), WorkspaceError> {
+        // Before taking the lock, which requests wait for.
+        let schema_files =
+            SchemaFiles::load([(&params.configuration, params.workspace_directory.as_deref())]);
         let mut effects = Vec::new();
         let mut state = self.state.lock();
-        state.update_settings(params, &mut effects)?;
+        state.update_settings(params, &schema_files, &mut effects)?;
         self.run(effects);
         Ok(())
     }
@@ -1138,23 +1160,39 @@ impl Workspace for WorkspaceServer {
         &self,
         params: UpdateNestedSettingsParams,
     ) -> Result<UpdateNestedSettingsResult, WorkspaceError> {
+        // Before taking the lock, which requests wait for.
+        let schema_files = SchemaFiles::load(
+            params
+                .nested
+                .iter()
+                .map(|entry| (&entry.configuration, Some(entry.directory.as_path()))),
+        );
         let mut effects = Vec::new();
         let mut state = self.state.lock();
-        let result = state.update_nested_settings(params, &mut effects)?;
+        let result = state.update_nested_settings(params, &schema_files, &mut effects)?;
         self.run(effects);
         Ok(result)
     }
 
     /// Add a new file to the workspace
-    #[ignored_path(project=params.project_key, path=&params.path)]
+    ///
+    /// Also if the settings ignore the file, like [`Self::change_file`], [`Self::close_file`] and
+    /// [`Self::get_file_content`]: they may stop ignoring it while it is open, and the text has
+    /// to be the client's then. Only the requests that work on the text skip an ignored file.
     #[tracing::instrument(level = "info", skip_all, fields(path = params.path.as_path().as_os_str().to_str()), err)]
     fn open_file(&self, params: OpenFileParams) -> Result<OpenFileResult, WorkspaceError> {
-        let (generation, replaced) = self.state.lock().open(
-            params.project_key,
-            params.path.clone(),
-            params.content,
-            params.version,
-        );
+        // The content is split without the lock, which every request waits for: O(content), as
+        // long as the splitter takes on the file. A change of the settings in between makes
+        // `open_read` read it again under the lock.
+        let settings = self
+            .state
+            .lock()
+            .document_settings(params.project_key, &params.path);
+        let document = Document::read_content(settings, params.content, params.version);
+        let (generation, replaced) =
+            self.state
+                .lock()
+                .open_read(params.project_key, params.path.clone(), document);
         self.document_caches.remove(&params.path);
         drop(replaced);
 
@@ -1164,13 +1202,15 @@ impl Workspace for WorkspaceServer {
     }
 
     /// Remove a file from the workspace
-    #[ignored_path(project=params.project_key, path=&params.path)]
     fn close_file(&self, params: super::CloseFileParams) -> Result<(), WorkspaceError> {
-        let closed = self
-            .state
-            .lock()
-            .close(&params.path)
-            .ok_or_else(WorkspaceError::not_found)?;
+        let closed = self.state.lock().close(&params.path);
+        let Some(closed) = closed else {
+            // Nothing works on an ignored file, so a client may close one that it didn't open.
+            if self.is_ignored(params.project_key, &params.path) {
+                return Ok(());
+            }
+            return Err(WorkspaceError::not_found());
+        };
         self.document_caches.remove(&params.path);
         drop(closed);
 
@@ -1182,7 +1222,6 @@ impl Workspace for WorkspaceServer {
         path = params.path.as_os_str().to_str(),
         version = params.version
     ), err)]
-    #[ignored_path(project=params.project_key, path=&params.path)]
     fn change_file(
         &self,
         params: super::ChangeFileParams,
@@ -1206,7 +1245,14 @@ impl Workspace for WorkspaceServer {
         None
     }
 
-    #[ignored_path(project=params.project_key, path=&params.path)]
+    #[cfg(feature = "db")]
+    fn maintenance(
+        self: Arc<Self>,
+        on_change: super::maintenance::OnChange,
+    ) -> Option<Box<dyn super::maintenance::Driver>> {
+        Some(self.connect_client(on_change))
+    }
+
     fn get_file_content(&self, params: GetFileContentParams) -> Result<String, WorkspaceError> {
         let snapshot = self.state.lock().snapshot(&params.path);
         let document = snapshot.document(params.generation)?;
@@ -1247,7 +1293,7 @@ impl Workspace for WorkspaceServer {
                 &AnalysisRequest::all(&params.only, &params.skip, &should_stop, now),
             ) {
                 // Only the diagnostics at the cursor, before the suppressions look at them.
-                let suppressions = doc.suppressions();
+                let suppressions = analysis.suppressions(doc);
                 actions.extend(code_actions::lint::lint_actions(
                     analysis
                         .lint_diagnostics()
@@ -1280,13 +1326,8 @@ impl Workspace for WorkspaceServer {
 
         #[cfg(feature = "db")]
         let invalidate_disabled_reason = match settings {
-            Some(settings)
-                if self
-                    .with_pool(&settings.db, now, |_| Ok::<(), WorkspaceError>(()))
-                    .is_some() =>
-            {
-                None
-            }
+            // Also during a backoff, which the command ends.
+            Some(settings) if settings.db.enable_connection => None,
             _ => Some("No database connection available.".into()),
         };
 
@@ -1294,7 +1335,7 @@ impl Workspace for WorkspaceServer {
         let invalidate_disabled_reason: Option<String> =
             Some("Database support not enabled.".into());
 
-        actions.push(code_actions::schema_cache::invalidate_schema_cache_action(
+        actions.push(code_actions::snapshot::invalidate_snapshot_action(
             invalidate_disabled_reason,
         ));
 
@@ -1303,7 +1344,7 @@ impl Workspace for WorkspaceServer {
     }
 
     #[ignored_path(project=params.project_key, path=&params.path)]
-    fn fix_file(&self, params: FixFileParams) -> Result<FixFileResult, WorkspaceError> {
+    fn fix_file(&self, params: FixFileParams) -> Result<Option<FixFileResult>, WorkspaceError> {
         let now = self.now();
         let snapshot = self.snapshot(params.project_key, &params.path);
         let document = snapshot.document(params.generation)?;
@@ -1311,14 +1352,14 @@ impl Workspace for WorkspaceServer {
 
         let Some(settings) = snapshot.settings_for(params.project_key, params.path.as_path())
         else {
-            return Ok(FixFileResult {
+            return Ok(Some(FixFileResult {
                 code,
                 fixes_applied: 0,
                 skipped_suggested_fixes: 0,
-            });
+            }));
         };
 
-        Ok(code_actions::lint::fix_file(
+        let result = code_actions::lint::fix_file(
             &params.path,
             document,
             code,
@@ -1329,11 +1370,15 @@ impl Workspace for WorkspaceServer {
                     &settings,
                     &params.path,
                     doc,
-                    // `fix_file` analyses documents of its own, which nobody else changes.
+                    // Each pass works on a version of its own, the open document of the
+                    // snapshot or a copy, which a change doesn't make outdated.
                     &AnalysisRequest::all(&params.only, &params.skip, &|| false, now),
                 )
             },
-        ))
+        );
+        // The first pass analysed the open document.
+        self.charge_document_caches(&params.path, document);
+        Ok(Some(result))
     }
 
     #[cfg(feature = "db")]
@@ -1348,7 +1393,7 @@ impl Workspace for WorkspaceServer {
         let doc: &Document = document;
 
         let stmt = doc.statement(&params.statement_id).map(|stmt| {
-            let ast = doc.parse(&stmt).as_ref().as_ref().ok().cloned();
+            let ast = doc.parse(&stmt).as_ref().clone();
             (stmt.range(), doc.sql(&stmt).to_owned(), ast)
         });
         // Finding the statement parsed it, or the statement it is embedded in.
@@ -1367,11 +1412,19 @@ impl Workspace for WorkspaceServer {
             });
         };
 
-        let Some(ast) = ast else {
-            return Ok(ExecuteStatementResult {
-                message: "Statement is invalid.".into(),
-                ..Default::default()
-            });
+        let ast = match ast {
+            Ok(ast) => ast,
+            Err(error) => {
+                let message = if error.is_too_deep() {
+                    "Statement is nested too deeply for us to read, so it can't be executed from here."
+                } else {
+                    "Statement is invalid."
+                };
+                return Ok(ExecuteStatementResult {
+                    message: message.into(),
+                    ..Default::default()
+                });
+            }
         };
 
         if touches_placeholder {
@@ -1442,12 +1495,26 @@ impl Workspace for WorkspaceServer {
         });
 
         let Some(result) = result else {
-            return Ok(no_connection);
+            let status = self.state.lock().catalog(&ConnectionKey::from(&db), now);
+            return Ok(match status {
+                CatalogStatus::Unavailable(error) => ExecuteStatementResult {
+                    message: unavailable_message(&db, &error),
+                    ..Default::default()
+                },
+                _ => no_connection,
+            });
         };
 
         let mut result = result?;
-        // Diagnostics, completions and hover should see the objects the statement created.
-        if result.error.is_none() && execution::may_change_schema(&ast) {
+        // Diagnostics, completions and hover should see the objects the statement created, also if it
+        // failed after it committed them.
+        let schema_may_have_changed = match &result.error {
+            Some(error) if error.code != execution::OUTCOME_UNKNOWN => {
+                execution::can_commit_partway(&ast)
+            }
+            _ => execution::may_change_schema(&ast),
+        };
+        if schema_may_have_changed {
             let key = ConnectionKey::from(&db);
             let now = self.now();
             self.step(
@@ -1455,6 +1522,7 @@ impl Workspace for WorkspaceServer {
                 now,
                 Event::SchemaMayHaveChanged { key },
             );
+            self.clients.wake();
         }
         if let Some(position) = result
             .error
@@ -1495,11 +1563,10 @@ impl Workspace for WorkspaceServer {
         Ok(())
     }
 
-    fn invalidate_schema_cache(
-        &self,
-        params: InvalidateSchemaCacheParams,
-    ) -> Result<(), WorkspaceError> {
+    fn invalidate_snapshot(&self, params: InvalidateSnapshotParams) -> Result<(), WorkspaceError> {
         let now = self.now();
+        #[cfg(feature = "db")]
+        self.relation_sizes.forget_failures();
         self.step(
             &mut self.state.lock(),
             now,
@@ -1507,189 +1574,36 @@ impl Workspace for WorkspaceServer {
                 scope: params.scope,
             },
         );
+        #[cfg(feature = "db")]
+        self.clients.wake();
         Ok(())
     }
 
-    #[ignored_path(project=params.project_key, path=&params.path)]
     fn pull_file_diagnostics(
         &self,
         params: PullFileDiagnosticsParams,
     ) -> Result<PullDiagnosticsResult, WorkspaceError> {
-        let now = self.now();
-        let snapshot = self.snapshot(params.project_key, &params.path);
+        self.file_diagnostics(params, false)
+    }
 
-        let settings = match snapshot.settings_for(params.project_key, params.path.as_path()) {
-            Some(settings) => settings,
-            None => {
-                // return an empty result if no settings are available
-                // we might want to return an error here in the future
-                return Ok(PullDiagnosticsResult::default());
-            }
-        };
+    fn pull_early_file_diagnostics(
+        &self,
+        params: PullFileDiagnosticsParams,
+    ) -> Result<PullDiagnosticsResult, WorkspaceError> {
+        self.file_diagnostics(params, true)
+    }
 
-        let doc: &Document = snapshot.document(None)?;
-
-        /*
-         * The statements in the document might already have associated diagnostics,
-         * e.g. if they contain syntax errors that surfaced while parsing/splitting the statements
-         */
-        let mut diagnostics: Vec<SDiagnostic> = doc.document_diagnostics().to_vec();
-        let path = params.path.as_path().display().to_string();
-
-        diagnostics.extend(
-            doc.migration_script()
-                .marker_diagnostics(doc.statement_ranges())
-                .into_iter()
-                .map(|diagnostic| SDiagnostic::new(Error::from(diagnostic).with_file_path(&path))),
-        );
-        if self.file_kind(&settings, &params.path) == FileKind::Migration {
-            diagnostics.extend(
-                doc.psql_diagnostics().into_iter().map(|diagnostic| {
-                    SDiagnostic::new(Error::from(diagnostic).with_file_path(&path))
-                }),
-            );
+    #[cfg(feature = "db")]
+    fn is_schema_ready(&self, project_key: ProjectKey, path: &PgLSPath) -> bool {
+        if self.is_ignored(project_key, path.as_path()) {
+            return true;
         }
-
-        let should_stop = self.should_stop(&params.path, doc);
-        let request = AnalysisRequest {
-            categories: params.categories,
-            only: &params.only,
-            skip: &params.skip,
-            should_stop: &should_stop,
-            now,
-        };
-        let Some(analysis) =
-            self.analyse_document(params.project_key, &settings, &params.path, doc, &request)
-        else {
-            // The document changed or the request was cancelled. The diagnostics would be
-            // outdated anyway.
-            return Ok(PullDiagnosticsResult::stopped());
-        };
-
-        let lint_diagnostics: Vec<SDiagnostic> = analysis
-            .lint_diagnostics()
-            .iter()
-            .cloned()
-            .map(Error::from)
-            .map(|d| {
-                let severity = d
-                    .category()
-                    .and_then(|category| settings.get_severity_from_rule_code(category))
-                    .unwrap_or(Severity::Warning);
-
-                let span = d.location().span;
-                SDiagnostic::new(
-                    d.with_file_path(path.clone())
-                        .with_file_span(span)
-                        .with_severity(severity),
-                )
-            })
-            .collect();
-
-        /*
-         * Checks against the database: statements that reference only objects that exist
-         * unchanged in the database are typechecked with EXPLAIN, and PL/pgSQL functions with
-         * plpgsql_check.
-         */
-        #[cfg(feature = "db")]
-        let (plpgsql_checked, pending_diagnostics) = {
-            let Some(database) = self.database_diagnostics(
-                &settings,
-                &params.path,
-                doc,
-                &analysis,
-                params.database_checks,
-                &request,
-            )?
-            else {
-                // The document changed or the request was cancelled.
-                return Ok(PullDiagnosticsResult::stopped());
-            };
-            // A statement that the checks haven't checked since an edit may still need its
-            // suppressions of them.
-            let pending = database.pending();
-            diagnostics.extend(database.diagnostics);
-            (database.plpgsql_checked, pending)
-        };
-        #[cfg(not(feature = "db"))]
-        let (plpgsql_checked, pending_diagnostics): (
-            Vec<TextRange>,
-            Vec<PendingDiagnostic>,
-        ) = (Vec::new(), Vec::new());
-
-        // Ignore a syntax error if we already have more specialized diagnostics for the same
-        // statement, e.g. from plpgsql_check for CREATE FUNCTION statements. The spans are sorted
-        // by their start, so that each syntax error only looks at the diagnostics that start in
-        // it. The syntax errors are of different statements and don't overlap, so the ones added
-        // below don't cover each other.
-        let mut covering: Vec<TextRange> = diagnostics
-            .iter()
-            .filter_map(|d| d.location().span)
-            .collect();
-        covering.sort_unstable_by_key(|span| (span.start(), span.end()));
-        // The PL/pgSQL functions that plpgsql_check checked, which don't overlap.
-        let mut plpgsql_checked = plpgsql_checked;
-        plpgsql_checked.sort_unstable_by_key(|range| range.start());
-        for diagnostic in analysis.syntax_diagnostics() {
-            let covered = diagnostic.location().span.is_some_and(|syntax_span| {
-                let first = covering.partition_point(|span| span.start() < syntax_span.start());
-                covering
-                    .get(first..)
-                    .unwrap_or_default()
-                    .iter()
-                    .take_while(|span| span.start() <= syntax_span.end())
-                    .any(|span| span.end() <= syntax_span.end())
-            });
-            // plpgsql_check compiles the function with the PL/pgSQL compiler and locates its
-            // syntax errors, while the error of libpg_query spans the whole function body. Only
-            // the last function that starts before the error can contain it.
-            let checked = diagnostic.location().span.is_some_and(|syntax_span| {
-                plpgsql_checked
-                    .partition_point(|range| range.start() <= syntax_span.start())
-                    .checked_sub(1)
-                    .and_then(|last| plpgsql_checked.get(last))
-                    .is_some_and(|range| range.contains_range(syntax_span))
-            });
-            if !covered && !checked {
-                diagnostics.push(SDiagnostic::new(
-                    diagnostic
-                        .clone()
-                        .with_file_path(path.clone())
-                        .with_severity(Severity::Error),
-                ));
-            }
-        }
-
-        diagnostics.extend(lint_diagnostics);
-
-        let suppressions = doc.suppressions();
-
-        let disabled_suppression_errors =
-            suppressions.get_disabled_diagnostic_suppressions_as_errors(analysis.disabled_rules());
-
-        let mut unused_suppression_errors =
-            suppressions.get_unused_suppressions_as_errors(&diagnostics, &pending_diagnostics);
-        unused_suppression_errors.retain(|error| !analysis.is_skipped(error.span.start()));
-
-        let suppression_errors: Vec<Error> = suppressions
-            .diagnostics
-            .iter()
-            .chain(disabled_suppression_errors.iter())
-            .chain(unused_suppression_errors.iter())
-            .cloned()
-            .map(Error::from)
-            .collect::<Vec<pgls_diagnostics::Error>>();
-
-        diagnostics.retain(|d| !suppressions.is_suppressed(d));
-        diagnostics.extend(suppression_errors.into_iter().map(SDiagnostic::new));
-
-        self.charge_document_caches(&params.path, doc);
-        info!("Pulled {:?} diagnostic(s)", diagnostics.len());
-        Ok(PullDiagnosticsResult {
-            version: Some(doc.version()),
-            without_database: settings.db.enable_connection && !analysis.with_catalog(),
-            ..PullDiagnosticsResult::limited(diagnostics, params.max_diagnostics)
-        })
+        let settings = self.settings();
+        settings
+            .get_settings_for_path(project_key, path.as_path())
+            // If the database can't be used, `db.schemaFile` stands in. The client isn't told of that.
+            .filter(|settings| settings.db.schema_file.is_none())
+            .is_none_or(|settings| !self.answers_early(&settings.db, self.now()))
     }
 
     #[cfg(feature = "db")]
@@ -1710,44 +1624,66 @@ impl Workspace for WorkspaceServer {
             debug!("Splinter and pglinter are disabled. Skipping database linting.");
             return Ok(PullDiagnosticsResult::default());
         }
+        if !settings.db.enable_connection && settings.db.schema_file.is_some() {
+            return Err(WorkspaceError::DatabaseConnectionError(
+                DatabaseConnectionError {
+                    message: format!(
+                        "Database linting {}",
+                        crate::settings::SCHEMA_FILE_NEEDS_DATABASE
+                    ),
+                    code: None,
+                    connection_failure: false,
+                    refused: false,
+                },
+            ));
+        }
 
         // A filter per tool, each from its own registry and configuration.
-        let (splinter_enabled_rules, splinter_disabled_rules) =
-            AnalyserVisitorBuilder::new(settings)
-                .with_splinter_rules(&params.only, &params.skip)
-                .finish();
-        let (pglinter_enabled_rules, pglinter_disabled_rules) =
-            AnalyserVisitorBuilder::new(settings)
-                .with_pglinter_rules(&params.only, &params.skip)
-                .finish();
+        let splinter_rules = AnalyserVisitorBuilder::new(settings)
+            .with_splinter_rules(&params.only, &params.skip)
+            .finish();
+        let pglinter_rules = AnalyserVisitorBuilder::new(settings)
+            .with_pglinter_rules(&params.only, &params.skip)
+            .finish();
 
         let categories = params.categories;
+        let run_splinter = splinter_enabled
+            && pgls_splinter::has_enabled_rules(&database_lint_filter(categories, &splinter_rules));
+        let run_pglinter = pglinter_enabled
+            && pgls_pglinter::has_enabled_rules(&database_lint_filter(categories, &pglinter_rules));
+        if !run_splinter && !run_pglinter {
+            debug!("No database lint rule is enabled. Skipping database linting.");
+            return Ok(PullDiagnosticsResult::default());
+        }
+
         let splinter_config = settings.splinter.to_configuration();
-        let snapshot = match self.catalog(&settings.db, now) {
-            None => {
-                debug!("No database connection available. Skipping database linting.");
-                return Ok(PullDiagnosticsResult::default());
+        let pglinter_levels = settings.pglinter.rules.clone();
+        // Only pglinter needs the snapshot, to name the objects it reports. Loading it opens a
+        // connection per query and reads the whole catalog, so splinter runs without it.
+        let snapshot = if run_pglinter {
+            match self.catalog(&settings.db, now) {
+                None => {
+                    debug!("No database connection available. Skipping database linting.");
+                    return Ok(PullDiagnosticsResult::default());
+                }
+                Some(Ok(snapshot)) => Some(snapshot),
+                Some(Err(err @ WorkspaceError::DatabaseConnectionError(_))) => return Err(err),
+                Some(Err(err)) => {
+                    debug!("Unable to load the database snapshot. Skipping pglinter: {err}");
+                    None
+                }
             }
-            Some(Ok(snapshot)) => Some(snapshot),
-            Some(Err(err @ WorkspaceError::DatabaseConnectionError(_))) => return Err(err),
-            Some(Err(err)) => {
-                debug!("Unable to load the database snapshot for database linting: {err}");
-                None
-            }
+        } else {
+            None
         };
-        let Some(database_diagnostics) = self.with_pool(&settings.db, now, |pool| {
-            let pool = pool.clone();
-            let result = self.database.runtime.run(async move {
+        let Some(database_diagnostics) = self.with_pools(&settings.db, now, |pools| {
+            let DatabasePools { pool, address, .. } = pools.clone();
+            let lint = async move {
                 let mut splinter_diagnostics = Vec::new();
-                if splinter_enabled {
-                    let filter = AnalysisFilter {
-                        categories,
-                        enabled_rules: Some(splinter_enabled_rules.as_slice()),
-                        disabled_rules: &splinter_disabled_rules,
-                    };
+                if run_splinter {
+                    let filter = database_lint_filter(categories, &splinter_rules);
                     let splinter_params = pgls_splinter::SplinterParams {
                         conn: &pool,
-                        snapshot: snapshot.as_deref(),
                         config: Some(&splinter_config),
                     };
                     splinter_diagnostics =
@@ -1755,32 +1691,25 @@ impl Workspace for WorkspaceServer {
                 }
 
                 let mut pglinter_diagnostics = Vec::new();
-                match snapshot.as_deref() {
-                    Some(snapshot) if pglinter_enabled => {
-                        let filter = AnalysisFilter {
-                            categories,
-                            enabled_rules: Some(pglinter_enabled_rules.as_slice()),
-                            disabled_rules: &pglinter_disabled_rules,
-                        };
-                        let pglinter_params = pgls_pglinter::PglinterParams {
-                            conn: &pool,
-                            snapshot,
-                        };
-                        // Each run reads the rules and the messages of the extension again, so
-                        // that changes to them show on the next run.
-                        pglinter_diagnostics =
-                            pgls_pglinter::run_pglinter(pglinter_params, &filter).await?;
-                    }
-                    None if pglinter_enabled => {
-                        debug!("pglinter needs the database snapshot. Skipping pglinter checks.");
-                    }
-                    _ => {}
+                if let Some(snapshot) = snapshot.as_deref() {
+                    let filter = database_lint_filter(categories, &pglinter_rules);
+                    let pglinter_params = pgls_pglinter::PglinterParams {
+                        conn: &pool,
+                        snapshot,
+                        rules: pglinter_levels.as_ref(),
+                    };
+                    // Each run reads the rules and the messages of the extension again, so
+                    // that changes to them show on the next run.
+                    pglinter_diagnostics =
+                        pgls_pglinter::run_pglinter(pglinter_params, &filter).await?;
                 }
 
                 Ok::<_, sqlx::Error>((splinter_diagnostics, pglinter_diagnostics))
-            })?;
-
-            result.map_err(WorkspaceError::from)
+            };
+            self.database
+                .runtime
+                .run(async move { address.unless_refused(lint).await })?
+                .map_err(WorkspaceError::from)
         }) else {
             debug!("No database connection available. Skipping database linting.");
             return Ok(PullDiagnosticsResult::default());
@@ -1797,38 +1726,53 @@ impl Workspace for WorkspaceServer {
         ))
     }
 
-    #[ignored_path(project=params.project_key, path=&params.path)]
     fn pull_file_formatting(
         &self,
         params: PullFileFormattingParams,
     ) -> Result<PullFormattingResult, WorkspaceError> {
-        let snapshot = self.snapshot(params.project_key, &params.path);
+        // New settings, like when the configuration is loaded right after the file was opened,
+        // stop a formatting that runs with the previous ones. The text is the same, so it starts
+        // again with the new ones: without edits, a save would leave the file as it is.
+        for _ in 0..FORMATTING_RUNS_MAX {
+            let snapshot = self.snapshot(params.project_key, &params.path);
 
-        let settings = match snapshot.settings_for(params.project_key, params.path.as_path()) {
-            Some(settings) => settings,
-            None => {
-                return Ok(PullFormattingResult::default());
+            // An ignored file may not be open.
+            if self.is_ignored(params.project_key, &params.path) {
+                return Ok(snapshot
+                    .document(params.generation)
+                    .map(|doc| PullFormattingResult::unchanged(doc.get_document_content()))
+                    .unwrap_or_default());
             }
-        };
 
-        if !settings.formatter.is_formatted(settings.path()) {
-            return Ok(PullFormattingResult::default());
+            // Fails if the text changed since the request.
+            let doc: &Document = snapshot.document(params.generation)?;
+            let unchanged = || PullFormattingResult::unchanged(doc.get_document_content());
+            let settings = match snapshot.settings_for(params.project_key, params.path.as_path()) {
+                Some(settings) if settings.formatter.is_formatted(settings.path()) => settings,
+                _ => return Ok(unchanged()),
+            };
+
+            let should_stop = self.should_stop(&params.path, doc);
+            let result = formatting::format_document(
+                doc,
+                &settings.formatter,
+                params.range,
+                &params.path.as_path().display().to_string(),
+                &should_stop,
+            );
+            self.charge_document_caches(&params.path, doc);
+            match result {
+                Some(result) => return Ok(result),
+                // Nobody reads the result of a cancelled request. The text as it is has no edits.
+                None if crate::cancellation::is_cancelled() => return Ok(unchanged()),
+                None => debug!("The document or its settings changed, formatting it again"),
+            }
         }
-
-        let doc: &Document = snapshot.document(params.generation)?;
-
-        let should_stop = self.should_stop(&params.path, doc);
-        let result = formatting::format_document(
-            doc,
-            &settings.formatter,
-            params.range,
-            &params.path.as_path().display().to_string(),
-            &should_stop,
+        tracing::warn!(
+            "Not formatting {}: it or its settings changed during {FORMATTING_RUNS_MAX} runs",
+            params.path.display()
         );
-        self.charge_document_caches(&params.path, doc);
-        // The document changed or the request was cancelled, so the result would be discarded.
-        // An empty result has no edits.
-        Ok(result.unwrap_or_default())
+        Err(WorkspaceError::document_changed())
     }
 
     #[cfg(feature = "db")]
@@ -1837,11 +1781,42 @@ impl Workspace for WorkspaceServer {
         params: CheckDatabaseConnectionParams,
     ) -> Result<CheckDatabaseConnectionResult, WorkspaceError> {
         let now = self.now();
+        let all_settings = self.settings();
+        // The settings of the configuration files that the paths use, or `None` for all of them.
+        let paths_count = params.paths.as_ref().map_or(0, Vec::len);
+        let used_settings: Option<HashSet<*const Settings>> = if params.path.is_none()
+            && params.paths.is_none()
+        {
+            None
+        } else if paths_count > CONNECTION_CHECK_PATHS_MAX {
+            tracing::warn!(
+                "Checking every database of the project: the connection check got more than {CONNECTION_CHECK_PATHS_MAX} paths."
+            );
+            None
+        } else {
+            Some(
+                params
+                    .path
+                    .iter()
+                    .chain(params.paths.iter().flatten())
+                    .filter_map(|path| {
+                        all_settings.get_settings_for_path(params.project_key, path.as_path())
+                    })
+                    .map(|settings| std::ptr::from_ref(settings.settings()))
+                    .collect(),
+            )
+        };
         // Every configuration file of the project can have its own database, so check each of
         // them once, with the folders that use it.
         let mut connections: Vec<(DatabaseSettings, Vec<PathBuf>)> = Vec::new();
         let mut errors = Vec::new();
-        for (folder, settings) in self.settings().get_all_settings(params.project_key) {
+        for (folder, settings) in all_settings.get_all_settings(params.project_key) {
+            if used_settings
+                .as_ref()
+                .is_some_and(|used| !used.contains(&std::ptr::from_ref(settings)))
+            {
+                continue;
+            }
             // An invalid connection string disables the connection, so say why.
             if let Some(error) = &settings.db.connection_string_error {
                 if !errors.contains(error) {
@@ -1852,12 +1827,10 @@ impl Workspace for WorkspaceServer {
             if !settings.db.enable_connection {
                 continue;
             }
-            let existing = connections.iter_mut().find(|(db, _)| {
-                ConnectionKey::from(db) == ConnectionKey::from(&settings.db)
-                    && db.connection_string == settings.db.connection_string
-                    && db.password == settings.db.password
-                    && db.conn_timeout_secs == settings.db.conn_timeout_secs
-            });
+            let key = ConnectionKey::from(&settings.db);
+            let existing = connections
+                .iter_mut()
+                .find(|(db, _)| ConnectionKey::from(db) == key);
             match existing {
                 Some((_, folders)) => folders.push(folder.to_path_buf()),
                 None => connections.push((settings.db.clone(), vec![folder.to_path_buf()])),
@@ -1866,8 +1839,11 @@ impl Workspace for WorkspaceServer {
 
         // Concurrently, so that unreachable databases time out together rather than one after
         // the other.
-        let check =
-            |db: &DatabaseSettings| self.try_catalog(db, now).map(|catalog| catalog.map(|_| ()));
+        let check = |db: &DatabaseSettings| {
+            self.acquire_catalog(db, now)
+                .reporting_backoff()
+                .map(|_| ())
+        };
         // The simulated database answers at once, and in the order of the connections.
         #[cfg(feature = "testing")]
         let simulated = self.database.simulated.is_some();
@@ -1885,7 +1861,7 @@ impl Workspace for WorkspaceServer {
                     .into_iter()
                     .map(|check| {
                         check.join().unwrap_or_else(|_| {
-                            Some(Err(WorkspaceError::runtime("A connection check panicked.")))
+                            Err(WorkspaceError::runtime("A connection check panicked."))
                         })
                     })
                     .collect()
@@ -1894,10 +1870,15 @@ impl Workspace for WorkspaceServer {
 
         // The earliest end of the backoffs of the databases that can't be used.
         let mut retry_after: Option<Duration> = None;
+        let mut rejected_logins = Vec::new();
         for ((db, folders), result) in connections.iter().zip(results) {
             match result {
-                None | Some(Ok(())) => {}
-                Some(Err(err @ WorkspaceError::DatabaseConnectionError(_))) => {
+                Ok(()) => {}
+                Err(WorkspaceError::DatabaseConnectionError(error)) => {
+                    if error.is_rejected_login() {
+                        rejected_logins.push(unavailable_message(db, &error));
+                    }
+                    let err = WorkspaceError::DatabaseConnectionError(error);
                     // A check that failed just now started the backoff, one during it found it.
                     let checked_at = self.now();
                     let retry = self
@@ -1924,13 +1905,14 @@ impl Workspace for WorkspaceServer {
                         db.username, db.host, db.port, db.database
                     ));
                 }
-                Some(Err(err)) => return Err(err),
+                Err(err) => return Err(err),
             }
         }
         Ok(CheckDatabaseConnectionResult {
             errors,
             retry_after_ms: retry_after
                 .map(|retry| u64::try_from(retry.as_millis()).unwrap_or(u64::MAX)),
+            rejected_logins,
         })
     }
 
@@ -1968,21 +1950,13 @@ impl Workspace for WorkspaceServer {
             .settings_for(params.project_key, params.path.as_path())
             .map(|settings| settings.settings());
 
-        #[cfg(feature = "db")]
-        let Some(snapshot) = settings
-            .and_then(|settings| {
-                let now = self.now();
-                self.catalog(&settings.db, now)
-            })
-            .transpose()?
+        let Some(snapshot) = self
+            .request_catalog(settings, self.now())
+            .skipping_backoff()?
         else {
-            tracing::debug!("No database connection available. Skipping completions.");
-            return Ok(CompletionsResult::default());
-        };
-
-        #[cfg(not(feature = "db"))]
-        let Some(snapshot) = self.get_schema() else {
-            tracing::debug!("No schema loaded. Skipping completions.");
+            tracing::debug!(
+                "No database connection or schema file available. Skipping completions."
+            );
             return Ok(CompletionsResult::default());
         };
 
@@ -1991,24 +1965,28 @@ impl Workspace for WorkspaceServer {
                 tracing::debug!("No statement found.");
                 Ok(CompletionsResult::default())
             }
-            Some((stmt, cst)) => {
+            Some((stmt, cst, plpgsql_slot)) => {
                 let position = stmt.statement_offset(params.position);
                 let request =
                     self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
                 let (snapshot, catalog) = self.catalog_before(&request, doc, &stmt);
                 let search_path = settings
-                    .map(|settings| settings.typecheck.search_path.as_slice())
+                    .map(|settings| settings.db.search_path.as_slice())
                     .unwrap_or_default();
-                let function = doc.function(stmt.id());
+                let (catalog, session_search_path) = catalog
+                    .map(|session| (session.catalog, session.search_path))
+                    .unzip();
 
                 let items = pgls_completions::complete(pgls_completions::CompletionParams {
                     position,
                     schema: snapshot.as_ref(),
                     catalog: catalog.as_deref(),
                     search_path,
+                    session_search_path: session_search_path.as_deref().unwrap_or_default(),
                     tree: &cst,
                     text: doc.sql(&stmt).to_string(),
-                    function: function.as_ref(),
+                    function: stmt.function(),
+                    plpgsql_slot,
                 });
 
                 self.charge_document_caches(&params.path, doc);
@@ -2031,33 +2009,51 @@ impl Workspace for WorkspaceServer {
             .settings_for(params.project_key, params.path.as_path())
             .map(|settings| settings.settings());
 
-        #[cfg(feature = "db")]
-        let Some(snapshot) = settings
-            .and_then(|settings| {
-                let now = self.now();
-                self.catalog(&settings.db, now)
-            })
-            .transpose()?
+        let Some(snapshot) = self
+            .request_catalog(settings, self.now())
+            .skipping_backoff()?
         else {
-            tracing::debug!("No database connection available. Skipping hover.");
+            tracing::debug!("No database connection or schema file available. Skipping hover.");
             return Ok(OnHoverResult::default());
         };
 
-        #[cfg(not(feature = "db"))]
-        let Some(snapshot) = self.get_schema() else {
-            tracing::debug!("No schema loaded. Skipping hover.");
-            return Ok(OnHoverResult::default());
-        };
-
-        // The innermost statement: the body of a SQL function rather than its `CREATE FUNCTION`.
-        match doc.statements_at(params.position).last() {
-            Some(stmt) => {
+        let request =
+            self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
+        match self.hover_references(&request, doc, params.position) {
+            Some(walk::HoverReferences {
+                stmt,
+                references,
+                snapshot,
+                function,
+            }) => {
                 let ts_tree = doc.tree(&stmt);
                 let position_in_stmt = stmt.statement_offset(params.position);
-                let request =
-                    self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
-                let (references, snapshot) =
-                    self.hover_references(&request, doc, &stmt, params.position);
+                // The column of a field of a record needs the catalog.
+                let catalog = references
+                    .iter()
+                    .any(|reference| matches!(reference, pgls_resolve::Reference::Field { .. }))
+                    .then(|| self.catalog_before(&request, doc, &stmt).1)
+                    .flatten()
+                    .map(|session| session.catalog);
+                let search_path = settings
+                    .map(|settings| settings.db.search_path.as_slice())
+                    .unwrap_or_default();
+                // The sizes come from the database, if hover can reach it: one small query for
+                // each table or schema it shows that isn't cached, which hover waits for only
+                // shortly, see `relation_sizes`.
+                #[cfg(feature = "db")]
+                let database_sizes = settings.map(|settings| relation_sizes::DatabaseSizes {
+                    workspace: self,
+                    settings: &settings.db,
+                    now: self.now(),
+                });
+                #[cfg(feature = "db")]
+                let sizes: &dyn pgls_hover::RelationSizes = match &database_sizes {
+                    Some(sizes) => sizes,
+                    None => &pgls_hover::NoRelationSizes,
+                };
+                #[cfg(not(feature = "db"))]
+                let sizes = &pgls_hover::NoRelationSizes;
 
                 let markdown_blocks = pgls_hover::on_hover(pgls_hover::OnHoverParams {
                     ts_tree: &ts_tree,
@@ -2065,6 +2061,10 @@ impl Workspace for WorkspaceServer {
                     position: position_in_stmt,
                     stmt_sql: doc.sql(&stmt),
                     references: &references,
+                    function: function.as_ref(),
+                    catalog: catalog.as_deref(),
+                    search_path,
+                    sizes,
                 })
                 .unwrap_or_default();
 
@@ -2073,6 +2073,87 @@ impl Workspace for WorkspaceServer {
             }
             None => Ok(OnHoverResult::default()),
         }
+    }
+
+    /// Only variables, parameters and labels of PL/pgSQL functions, which are declared in the same
+    /// file.
+    #[ignored_path(project=params.project_key, path=&params.path)]
+    #[tracing::instrument(level = "debug", skip_all, fields(
+        path = params.path.as_os_str().to_str(),
+        position = params.position.to_string()
+    ), err)]
+    fn go_to_definition(
+        &self,
+        params: GoToDefinitionParams,
+    ) -> Result<GoToDefinitionResult, WorkspaceError> {
+        let snapshot = self.snapshot(params.project_key, &params.path);
+        let document = snapshot.document(params.generation)?;
+        let doc: &Document = document;
+
+        let settings = snapshot
+            .settings_for(params.project_key, params.path.as_path())
+            .map(|settings| settings.settings());
+
+        let Some(snapshot) = self
+            .request_catalog(settings, self.now())
+            .skipping_backoff()?
+        else {
+            tracing::debug!(
+                "No database connection or schema file available. Skipping go to definition."
+            );
+            return Ok(GoToDefinitionResult::default());
+        };
+
+        let request =
+            self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
+        let Some(symbol) = self.plpgsql_symbol_at(&request, doc, params.position) else {
+            return Ok(GoToDefinitionResult::default());
+        };
+        let ranges = symbol.declaration.into_iter().collect();
+
+        self.charge_document_caches(&params.path, doc);
+        Ok(GoToDefinitionResult { ranges })
+    }
+
+    /// Only variables, parameters and labels of PL/pgSQL functions, which are used in their
+    /// function.
+    #[ignored_path(project=params.project_key, path=&params.path)]
+    #[tracing::instrument(level = "debug", skip_all, fields(
+        path = params.path.as_os_str().to_str(),
+        position = params.position.to_string()
+    ), err)]
+    fn find_references(
+        &self,
+        params: FindReferencesParams,
+    ) -> Result<FindReferencesResult, WorkspaceError> {
+        let snapshot = self.snapshot(params.project_key, &params.path);
+        let document = snapshot.document(params.generation)?;
+        let doc: &Document = document;
+
+        let settings = snapshot
+            .settings_for(params.project_key, params.path.as_path())
+            .map(|settings| settings.settings());
+
+        let Some(snapshot) = self
+            .request_catalog(settings, self.now())
+            .skipping_backoff()?
+        else {
+            tracing::debug!(
+                "No database connection or schema file available. Skipping find references."
+            );
+            return Ok(FindReferencesResult::default());
+        };
+
+        let request =
+            self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
+        let Some(symbol) = self.plpgsql_symbol_at(&request, doc, params.position) else {
+            return Ok(FindReferencesResult::default());
+        };
+        let declaration = symbol.declaration.filter(|_| params.include_declaration);
+        let ranges = declaration.into_iter().chain(symbol.references).collect();
+
+        self.charge_document_caches(&params.path, doc);
+        Ok(FindReferencesResult { ranges })
     }
 
     #[ignored_path(project=params.project_key, path=&params.path)]
@@ -2102,23 +2183,16 @@ impl Workspace for WorkspaceServer {
             Some(ParameterNameHints::None) | None => return Ok(PullInlayHintsResult::default()),
         };
 
-        // During the reconnect backoff this returns the connection error too, so that the client
-        // is asked to request them again once the database is reachable.
-        #[cfg(feature = "db")]
-        let Some(snapshot) = settings
-            .and_then(|settings| {
-                let now = self.now();
-                self.try_catalog(&settings.db, now)
-            })
-            .transpose()?
+        // During the reconnect backoff this returns the connection error too, unless a schema
+        // file stands in, so that the client is asked to request them again once the database is
+        // reachable.
+        let Some(snapshot) = self
+            .request_catalog(settings, self.now())
+            .reporting_backoff()?
         else {
-            tracing::debug!("No database connection available. Skipping inlay hints.");
-            return Ok(PullInlayHintsResult::default());
-        };
-
-        #[cfg(not(feature = "db"))]
-        let Some(snapshot) = self.get_schema() else {
-            tracing::debug!("No schema loaded. Skipping inlay hints.");
+            tracing::debug!(
+                "No database connection or schema file available. Skipping inlay hints."
+            );
             return Ok(PullInlayHintsResult::default());
         };
 
@@ -2175,23 +2249,16 @@ impl Workspace for WorkspaceServer {
             return Ok(PullSemanticTokensResult::default());
         }
 
-        // During the reconnect backoff this returns the connection error too, so that the client
-        // is asked to request them again once the database is reachable.
-        #[cfg(feature = "db")]
-        let Some(snapshot) = settings
-            .and_then(|settings| {
-                let now = self.now();
-                self.try_catalog(&settings.db, now)
-            })
-            .transpose()?
+        // During the reconnect backoff this returns the connection error too, unless a schema
+        // file stands in, so that the client is asked to request them again once the database is
+        // reachable.
+        let Some(snapshot) = self
+            .request_catalog(settings, self.now())
+            .reporting_backoff()?
         else {
-            tracing::debug!("No database connection available. Skipping semantic tokens.");
-            return Ok(PullSemanticTokensResult::default());
-        };
-
-        #[cfg(not(feature = "db"))]
-        let Some(snapshot) = self.get_schema() else {
-            tracing::debug!("No schema loaded. Skipping semantic tokens.");
+            tracing::debug!(
+                "No database connection or schema file available. Skipping semantic tokens."
+            );
             return Ok(PullSemanticTokensResult::default());
         };
 
@@ -2202,6 +2269,35 @@ impl Workspace for WorkspaceServer {
             self.editor_request(params.project_key, &params.path, settings, snapshot, doc);
         let mut tokens = Vec::new();
         for statements in self.resolved_statements(&request, doc, range) {
+            // The variables that a PL/pgSQL function declares, in the statement that creates it,
+            // and the names that its statements name without an expression for them, like
+            // `x := ...` and `INTO x`, also where the query of a statement blanks them.
+            if let (Some(top), Some(function)) = (
+                statements.first(),
+                ResolvedStatement::plpgsql_function(&statements),
+            ) && top.stmt.function.is_none()
+                && top.stmt.range.intersect(range).is_some()
+            {
+                let sql = top.stmt.sql.as_deref().unwrap_or_default();
+                tokens.extend(
+                    function
+                        .plpgsql
+                        .iter()
+                        .flat_map(|scope| {
+                            pgls_semantic_tokens::semantic_tokens_of_declarations(&scope.names)
+                                .into_iter()
+                                .chain(pgls_semantic_tokens::semantic_tokens_of_targets(
+                                    &scope.names,
+                                    sql,
+                                ))
+                        })
+                        .map(|token| SemanticToken {
+                            range: top.stmt.document_range(token.range),
+                            kind: token.kind.into(),
+                            default_library: token.default_library,
+                        }),
+                );
+            }
             for resolved in statements.iter() {
                 let stmt = &resolved.stmt;
                 let Some(sql) = stmt.sql.as_deref() else {
@@ -2235,21 +2331,6 @@ impl Workspace for WorkspaceServer {
         self.charge_document_caches(&params.path, doc);
         Ok(PullSemanticTokensResult { tokens })
     }
-}
-
-/// Moves the span of a diagnostic from the database, which is relative to the text of the
-/// statement at `range`, into the file. The span is computed from positions that the database
-/// reports, so it may not fit the statement as we have it, e.g. after the file changed. A span
-/// that isn't inside the statement or not on char boundaries of its text becomes the statement.
-#[cfg(feature = "db")]
-fn database_span(span: Option<TextRange>, statement: &str, range: TextRange) -> TextRange {
-    span.filter(|span| {
-        span.end() <= range.len()
-            && statement
-                .get(std::ops::Range::<usize>::from(*span))
-                .is_some()
-    })
-    .map_or(range, |span| span + range.start())
 }
 
 // Two attributes, because clippy only exempts tests from the panic lints under a plain `cfg(test)`.

@@ -1,7 +1,6 @@
 ---
 source: crates/pgls_pretty_print/tests/tests.rs
 input_file: crates/pgls_pretty_print/tests/data/multi/tsearch.sql
-snapshot_kind: text
 ---
 select
   oid,
@@ -868,7 +867,7 @@ select count(*) from test_tsquery where keyword >= 'new <-> york';
 
 select count(*) from test_tsquery where keyword > 'new <-> york';
 
-create unique index bt_tsq on test_tsquery using btree (keyword);
+create unique index bt_tsq on test_tsquery (keyword);
 
 set enable_seqscan = off;
 

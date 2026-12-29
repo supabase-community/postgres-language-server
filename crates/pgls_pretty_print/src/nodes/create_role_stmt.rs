@@ -36,166 +36,168 @@ pub(super) fn emit_create_role_stmt(e: &mut EventEmitter, n: &CreateRoleStmt) {
 }
 
 fn format_role_option(e: &mut EventEmitter, d: &pgls_query::protobuf::DefElem) {
-    let defname_lower = d.defname.to_lowercase();
+    emit_with_comments_at(e, d.location, |e| {
+        let defname_lower = d.defname.to_lowercase();
 
-    match defname_lower.as_str() {
-        "canlogin" => {
-            if let Some(ref arg) = d.arg
-                && let Some(pgls_query::NodeEnum::Boolean(b)) = &arg.node
-            {
-                if b.boolval {
-                    e.token(TokenKind::IDENT("login".to_string()));
-                } else {
-                    e.token(TokenKind::IDENT("nologin".to_string()));
+        match defname_lower.as_str() {
+            "canlogin" => {
+                if let Some(ref arg) = d.arg
+                    && let Some(pgls_query::NodeEnum::Boolean(b)) = &arg.node
+                {
+                    if b.boolval {
+                        e.token(TokenKind::IDENT("login".to_string()));
+                    } else {
+                        e.token(TokenKind::IDENT("nologin".to_string()));
+                    }
+                    return;
                 }
-                return;
             }
-        }
-        "inherit" => {
-            if let Some(ref arg) = d.arg
-                && let Some(pgls_query::NodeEnum::Boolean(b)) = &arg.node
-            {
-                if b.boolval {
-                    e.token(TokenKind::INHERIT_KW);
-                } else {
-                    e.token(TokenKind::IDENT("noinherit".to_string()));
+            "inherit" => {
+                if let Some(ref arg) = d.arg
+                    && let Some(pgls_query::NodeEnum::Boolean(b)) = &arg.node
+                {
+                    if b.boolval {
+                        e.token(TokenKind::INHERIT_KW);
+                    } else {
+                        e.token(TokenKind::IDENT("noinherit".to_string()));
+                    }
+                    return;
                 }
-                return;
             }
-        }
-        "createrole" => {
-            if let Some(ref arg) = d.arg
-                && let Some(pgls_query::NodeEnum::Boolean(b)) = &arg.node
-            {
-                if b.boolval {
-                    e.token(TokenKind::IDENT("createrole".to_string()));
-                } else {
-                    e.token(TokenKind::IDENT("nocreaterole".to_string()));
+            "createrole" => {
+                if let Some(ref arg) = d.arg
+                    && let Some(pgls_query::NodeEnum::Boolean(b)) = &arg.node
+                {
+                    if b.boolval {
+                        e.token(TokenKind::IDENT("createrole".to_string()));
+                    } else {
+                        e.token(TokenKind::IDENT("nocreaterole".to_string()));
+                    }
+                    return;
                 }
-                return;
             }
-        }
-        "createdb" => {
-            if let Some(ref arg) = d.arg
-                && let Some(pgls_query::NodeEnum::Boolean(b)) = &arg.node
-            {
-                if b.boolval {
-                    e.token(TokenKind::IDENT("createdb".to_string()));
-                } else {
-                    e.token(TokenKind::IDENT("nocreatedb".to_string()));
+            "createdb" => {
+                if let Some(ref arg) = d.arg
+                    && let Some(pgls_query::NodeEnum::Boolean(b)) = &arg.node
+                {
+                    if b.boolval {
+                        e.token(TokenKind::IDENT("createdb".to_string()));
+                    } else {
+                        e.token(TokenKind::IDENT("nocreatedb".to_string()));
+                    }
+                    return;
                 }
-                return;
             }
-        }
-        "isreplication" => {
-            if let Some(ref arg) = d.arg
-                && let Some(pgls_query::NodeEnum::Boolean(b)) = &arg.node
-            {
-                if b.boolval {
-                    e.token(TokenKind::IDENT("replication".to_string()));
-                } else {
-                    e.token(TokenKind::IDENT("noreplication".to_string()));
+            "isreplication" => {
+                if let Some(ref arg) = d.arg
+                    && let Some(pgls_query::NodeEnum::Boolean(b)) = &arg.node
+                {
+                    if b.boolval {
+                        e.token(TokenKind::IDENT("replication".to_string()));
+                    } else {
+                        e.token(TokenKind::IDENT("noreplication".to_string()));
+                    }
+                    return;
                 }
-                return;
             }
-        }
-        "issuperuser" | "superuser" => {
-            if let Some(ref arg) = d.arg
-                && let Some(pgls_query::NodeEnum::Boolean(b)) = &arg.node
-            {
-                if b.boolval {
-                    e.token(TokenKind::IDENT("superuser".to_string()));
-                } else {
-                    e.token(TokenKind::IDENT("nosuperuser".to_string()));
+            "issuperuser" | "superuser" => {
+                if let Some(ref arg) = d.arg
+                    && let Some(pgls_query::NodeEnum::Boolean(b)) = &arg.node
+                {
+                    if b.boolval {
+                        e.token(TokenKind::IDENT("superuser".to_string()));
+                    } else {
+                        e.token(TokenKind::IDENT("nosuperuser".to_string()));
+                    }
+                    return;
                 }
-                return;
             }
-        }
-        "bypassrls" => {
-            if let Some(ref arg) = d.arg
-                && let Some(pgls_query::NodeEnum::Boolean(b)) = &arg.node
-            {
-                if b.boolval {
-                    e.token(TokenKind::IDENT("bypassrls".to_string()));
-                } else {
-                    e.token(TokenKind::IDENT("nobypassrls".to_string()));
+            "bypassrls" => {
+                if let Some(ref arg) = d.arg
+                    && let Some(pgls_query::NodeEnum::Boolean(b)) = &arg.node
+                {
+                    if b.boolval {
+                        e.token(TokenKind::IDENT("bypassrls".to_string()));
+                    } else {
+                        e.token(TokenKind::IDENT("nobypassrls".to_string()));
+                    }
+                    return;
                 }
-                return;
             }
-        }
-        "connectionlimit" => {
-            if let Some(ref arg) = d.arg {
-                e.token(TokenKind::CONNECTION_KW);
-                e.space();
-                e.token(TokenKind::LIMIT_KW);
-                e.space();
-                emit_node(e, arg);
-                return;
-            }
-        }
-        "validuntil" => {
-            if let Some(ref arg) = d.arg {
-                e.token(TokenKind::VALID_KW);
-                e.space();
-                e.token(TokenKind::UNTIL_KW);
-                e.space();
-                // The timestamp is a string literal, not an identifier
-                if let Some(pgls_query::NodeEnum::String(s)) = &arg.node {
-                    emit_string_literal(e, s);
-                } else {
+            "connectionlimit" => {
+                if let Some(ref arg) = d.arg {
+                    e.token(TokenKind::CONNECTION_KW);
+                    e.space();
+                    e.token(TokenKind::LIMIT_KW);
+                    e.space();
                     emit_node(e, arg);
+                    return;
+                }
+            }
+            "validuntil" => {
+                if let Some(ref arg) = d.arg {
+                    e.token(TokenKind::VALID_KW);
+                    e.space();
+                    e.token(TokenKind::UNTIL_KW);
+                    e.space();
+                    // The timestamp is a string literal, not an identifier
+                    if let Some(pgls_query::NodeEnum::String(s)) = &arg.node {
+                        emit_string_literal(e, s);
+                    } else {
+                        emit_node(e, arg);
+                    }
+                    return;
+                }
+            }
+            "addroleto" => {
+                if let Some(ref arg) = d.arg {
+                    e.token(TokenKind::IN_KW);
+                    e.space();
+                    e.token(TokenKind::ROLE_KW);
+                    e.space();
+                    emit_node(e, arg);
+                    return;
+                }
+            }
+            "rolemembers" => {
+                if let Some(ref arg) = d.arg {
+                    e.token(TokenKind::ROLE_KW);
+                    e.space();
+                    emit_node(e, arg);
+                    return;
+                }
+            }
+            "adminmembers" => {
+                if let Some(ref arg) = d.arg {
+                    e.token(TokenKind::ADMIN_KW);
+                    e.space();
+                    emit_node(e, arg);
+                    return;
+                }
+            }
+            "password" => {
+                e.token(TokenKind::PASSWORD_KW);
+                e.space();
+                if let Some(ref arg) = d.arg {
+                    // Password must be a string literal with single quotes
+                    if let Some(pgls_query::NodeEnum::String(s)) = &arg.node {
+                        emit_string_literal(e, s);
+                    } else {
+                        emit_node(e, arg);
+                    }
+                } else {
+                    e.token(TokenKind::NULL_KW);
                 }
                 return;
             }
+            _ => {}
         }
-        "addroleto" => {
-            if let Some(ref arg) = d.arg {
-                e.token(TokenKind::IN_KW);
-                e.space();
-                e.token(TokenKind::ROLE_KW);
-                e.space();
-                emit_node(e, arg);
-                return;
-            }
-        }
-        "rolemembers" => {
-            if let Some(ref arg) = d.arg {
-                e.token(TokenKind::ROLE_KW);
-                e.space();
-                emit_node(e, arg);
-                return;
-            }
-        }
-        "adminmembers" => {
-            if let Some(ref arg) = d.arg {
-                e.token(TokenKind::ADMIN_KW);
-                e.space();
-                emit_node(e, arg);
-                return;
-            }
-        }
-        "password" => {
-            e.token(TokenKind::PASSWORD_KW);
+
+        // Default formatting for other options
+        emit_keyword(e, &d.defname);
+        if let Some(ref arg) = d.arg {
             e.space();
-            if let Some(ref arg) = d.arg {
-                // Password must be a string literal with single quotes
-                if let Some(pgls_query::NodeEnum::String(s)) = &arg.node {
-                    emit_string_literal(e, s);
-                } else {
-                    emit_node(e, arg);
-                }
-            } else {
-                e.token(TokenKind::NULL_KW);
-            }
-            return;
+            emit_node(e, arg);
         }
-        _ => {}
-    }
-
-    // Default formatting for other options
-    emit_keyword(e, &d.defname);
-    if let Some(ref arg) = d.arg {
-        e.space();
-        emit_node(e, arg);
-    }
+    });
 }

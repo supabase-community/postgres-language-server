@@ -19,16 +19,26 @@ mod os;
 pub struct ConfigName;
 
 impl ConfigName {
+    /// The name of the configuration file, and the name it had before 1.0. The search for a
+    /// configuration file still finds the former name, so that loading it fails with an error
+    /// instead of ignoring it.
     const PGLS_JSONC: [&'static str; 2] = ["postgres-language-server.jsonc", "postgrestools.jsonc"];
 
-    pub fn is_deprecated(file_name: &str) -> bool {
-        file_name == Self::PGLS_JSONC[1]
+    /// Whether `file_name` is the name the configuration file had before 1.0.
+    pub fn is_removed(file_name: &str) -> bool {
+        file_name == Self::removed_jsonc()
     }
 
     pub const fn pgls_jsonc() -> &'static str {
         Self::PGLS_JSONC[0]
     }
 
+    /// The name the configuration file had before 1.0.
+    pub const fn removed_jsonc() -> &'static str {
+        Self::PGLS_JSONC[1]
+    }
+
+    /// The names that the search for a configuration file finds, in order of precedence.
     pub const fn file_names() -> [&'static str; 2] {
         Self::PGLS_JSONC
     }
@@ -261,6 +271,8 @@ fn skips_directory(
 #[derive(Debug, Default)]
 pub struct FoundFiles {
     pub files: Vec<PathBuf>,
+    /// The symbolic links the search came across, which it doesn't follow.
+    pub links: Vec<PathBuf>,
     /// Whether the search stopped at [FindFiles::max_depth] or [FindFiles::max_entries], so that
     /// it may have missed files.
     pub truncated: bool,
@@ -403,6 +415,15 @@ pub trait TraversalContext: Sync {
     /// an optimization to bail out of scheduling a file handler if it wouldn't
     /// be able to process the file anyway
     fn can_handle(&self, path: &PgLSPath) -> bool;
+
+    /// Whether [TraversalContext::can_handle] may accept a regular file with the name of `path`.
+    ///
+    /// The traversal asks this first for the regular files of a directory, whose type it knows
+    /// from reading the directory, and skips those it returns `false` for. It must not access the
+    /// file system: a repository holds many more files of other types than SQL files.
+    fn can_handle_file_name(&self, _path: &Path) -> bool {
+        true
+    }
 
     /// This method will be called by the traversal for each file it finds
     /// where [TraversalContext::can_handle] returned true

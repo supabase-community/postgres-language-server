@@ -1,0 +1,1 @@
+MERGE INTO summary s USING data d ON s.id = d.id WHEN MATCHED THEN UPDATE SET a.* = ROW(1) WHEN NOT MATCHED THEN INSERT (a.*, b[1].*) VALUES (1, 2);

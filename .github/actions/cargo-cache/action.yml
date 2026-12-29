@@ -1,5 +1,5 @@
 name: Cargo Cache
-description: Keep a Cargo target directory and the crates it was built from on a Blacksmith sticky disk
+description: Keep a Cargo target directory, the crates it was built from and mbx's store on a Blacksmith sticky disk
 
 inputs:
   name:
@@ -13,11 +13,21 @@ inputs:
   commit:
     description: Whether this job may commit the disk on main, e.g. only one job of a matrix that builds the same
     default: "true"
+  toolchain-key:
+    description: >-
+      A hash of the files that define the toolchain besides rust-toolchain.toml, e.g. flake.lock for a job that builds
+      in the Nix shell: its linker writes the Nix glibc into every build script, so a new store needs a new disk.
+    default: ""
   max-gb:
     description: >-
       The most the disk may hold before a run on main starts it again from empty. Builds of older lockfiles stay on
-      the disk until then.
-    default: "30"
+      the disk until then. It holds the target directory and mbx's store (`mbx-gb`), so keep it above their sum.
+    default: "40"
+  mbx-gb:
+    description: >-
+      The budget of mbx's store on the disk. mbx collects the results used least recently down to it after a build;
+      its default, a share of the disk's 590 GB, would take the disk past `max-gb` and empty it on every run on main.
+    default: "10"
 
 runs:
   using: composite
@@ -38,7 +48,7 @@ runs:
     - name: Mount the target directory
       uses: useblacksmith/stickydisk@v1.8.0
       with:
-        key: ${{ github.repository }}-cargo-2-${{ inputs.name }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
+        key: ${{ github.repository }}-cargo-2-${{ inputs.name }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}${{ inputs.toolchain-key && format('-{0}', inputs.toolchain-key) || '' }}
         path: ${{ inputs.path }}
         commit: ${{ steps.disk.outputs.commit }}
 
@@ -54,6 +64,8 @@ runs:
         used_gb=$(( $(df --block-size=1 --output=used "$TARGET" | tail -n 1) / 1024 / 1024 / 1024 ))
         if [ "$COMMIT" != false ] && [ "$used_gb" -gt "$MAX_GB" ]; then
           echo "::notice::The $TARGET disk holds ${used_gb} GB, over its limit of ${MAX_GB} GB: building from empty"
+          # mbx's store keeps its outputs in directories without write permission, which `rm` can't empty.
+          find "$TARGET" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w {} +
           find "$TARGET" -mindepth 1 -maxdepth 1 ! -name lost+found -exec rm -rf {} +
         fi
         mkdir -p "$TARGET/.cargo-home/registry" "$TARGET/.cargo-home/git" ~/.cargo
@@ -61,6 +73,48 @@ runs:
         ln -s "$(realpath "$TARGET")/.cargo-home/registry" ~/.cargo/registry
         ln -s "$(realpath "$TARGET")/.cargo-home/git" ~/.cargo/git
         df -h "$TARGET"
+
+    # mbx (mr boxington) caches every compilation, build-script run and link by its inputs, so a build that Cargo
+    # thinks is stale, e.g. after a lockfile or toolchain-key change or a touched build script, restores what it
+    # built before instead of compiling it again. Its store goes on the same disk, so restores hard link instead of
+    # copying and the store is committed with the target directory. The disk is the cache already: `local` backend,
+    # and no GitHub Actions cache for an empty disk. CI leaves an existing target directory where it is.
+    - name: Keep mbx's store on the disk
+      shell: bash
+      env:
+        TARGET: ${{ inputs.path }}
+        MBX_GB: ${{ inputs.mbx-gb }}
+      run: |
+        echo "MBX_CACHE_DIR=$(realpath "$TARGET")/.mbx" >> "$GITHUB_ENV"
+        echo "MBX_GC_MAX_TOTAL_SIZE=${MBX_GB}GiB" >> "$GITHUB_ENV"
+
+    - name: Install mbx
+      uses: jdx/mr-boxington-action@v1
+      with:
+        backend: local
+        # The version of flake.nix (`mbxVersion`), which the jobs that build in the Nix shell run instead.
+        version: 2.6.0
+        empty-volume-fallback: "false"
+
+    # The action leaves `cargo` alone; the shim on the PATH runs every `cargo` of the job, `just`'s included, through
+    # mbx. The Nix shell puts its own mbx's shim first (flake.nix). mbx collects on its own only once an hour, in the
+    # background after a build, which a job rarely outlives, so the runs that commit the disk collect first: what they
+    # commit stays within `mbx-gb` plus one run's results.
+    - name: Run Cargo through mbx
+      shell: bash
+      env:
+        COMMIT: ${{ steps.disk.outputs.commit }}
+      run: |
+        shim=$(mbx setup </dev/null 2>&1 | sed -n -E 's/^(installed|refreshed) the Cargo shim at //p' | head -n 1)
+        if [ -z "$shim" ]; then
+          echo "::error::mbx setup reported no Cargo shim"
+          exit 1
+        fi
+        dirname "$shim" >> "$GITHUB_PATH"
+        PATH="$(dirname "$shim"):$PATH" mbx doctor || true
+        if [ "$COMMIT" != false ]; then
+          mbx gc
+        fi
 
     - name: Restore the source mtimes
       uses: ./.github/actions/source-mtimes

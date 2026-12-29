@@ -3,7 +3,8 @@
 use std::borrow::Cow;
 
 use crate::Behavior;
-use crate::typing::{CoercionContext, Decision, Type, TypeId, TypedColumn};
+use crate::Catalog;
+use crate::typing::{CoercionContext, Decision, Type, TypeId, TypedColumn, format_type};
 use crate::{Generated, Identity};
 
 /// The result of a catalog lookup.
@@ -67,6 +68,41 @@ pub enum RelationKind {
     Other,
 }
 
+impl RelationKind {
+    /// The kind as a noun with its article, e.g. "a view", for diagnostic messages.
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Table => "a table",
+            Self::PartitionedTable => "a partitioned table",
+            Self::View => "a view",
+            Self::MaterializedView => "a materialized view",
+            Self::ForeignTable => "a foreign table",
+            Self::Other => "a relation",
+        }
+    }
+}
+
+/// What a name of the namespace of relations (`pg_class`) names. Relations, indexes and
+/// composite types share their names in a schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassKind {
+    Relation(RelationKind),
+    Index,
+    /// A composite type, or a relation that only its row type is known of.
+    CompositeType,
+}
+
+impl ClassKind {
+    /// The kind as a noun with its article, e.g. "an index", for diagnostic messages.
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Relation(kind) => kind.noun(),
+            Self::Index => "an index",
+            Self::CompositeType => "a composite type",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnInfo {
     pub name: String,
@@ -116,6 +152,25 @@ pub struct RelationInfo {
 }
 
 impl RelationInfo {
+    /// The row type of the relation, whose attributes are its columns, without a type identity:
+    /// the catalog gives it one when it defines the relation.
+    pub fn row_type(&self) -> TypeInfo {
+        TypeInfo {
+            schema: self.schema.clone(),
+            name: self.name.clone(),
+            attributes: self.columns.clone(),
+            origin: self.origin,
+            id: None,
+            kind: Some(crate::TypeKind::Composite),
+            category: Some('C'),
+            preferred: Some(false),
+            element: None,
+            array: None,
+            base: None,
+            relation: None,
+        }
+    }
+
     /// The column with the name. [`Lookup::Unknown`] if the columns of the relation aren't known.
     pub fn column(&self, name: &str) -> Lookup<&ColumnInfo> {
         let Some(columns) = &self.columns else {
@@ -334,6 +389,62 @@ impl FunctionSignature {
         Cow::Owned(all)
     }
 
+    /// The arguments as `pg_get_function_arguments` writes them, like `IN msg text, INOUT n
+    /// integer` for a procedure, without their defaults, which the catalog doesn't keep. Port of
+    /// [`print_function_arguments`]. The columns of `RETURNS TABLE` are written as output
+    /// arguments: the signature doesn't tell them apart. `None` without arguments, or if the
+    /// type of one is unknown.
+    ///
+    /// [`print_function_arguments`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ruleutils.c#L3300
+    pub(crate) fn arguments_text(&self, c: &Catalog, procedure: bool) -> Option<String> {
+        let mut text = String::new();
+        for argument in self.call_arguments(true).iter() {
+            if !text.is_empty() {
+                text.push_str(", ");
+            }
+            text.push_str(match argument.mode {
+                FunctionArgumentMode::In if procedure => "IN ",
+                FunctionArgumentMode::In => "",
+                FunctionArgumentMode::InOut => "INOUT ",
+                FunctionArgumentMode::Out => "OUT ",
+                FunctionArgumentMode::Variadic => "VARIADIC ",
+            });
+            if let Some(name) = &argument.name {
+                text.push_str(name);
+                text.push(' ');
+            }
+            text.push_str(&format_type(c, &Type::Named(argument.ty.clone()?))?);
+        }
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// The result of a function as `pg_get_function_result` writes it, like `SETOF text`. Port
+    /// of [`print_function_rettype`], with the result type that output arguments give a function
+    /// ([`interpret_function_parameter_list`]): the type of the only one, or else `record`.
+    /// `None` for a procedure, which has none, or if the type is unknown.
+    ///
+    /// [`print_function_rettype`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ruleutils.c#L3262
+    /// [`interpret_function_parameter_list`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/functioncmds.c#L475
+    pub(crate) fn result_text(&self, c: &Catalog, procedure: bool) -> Option<String> {
+        if procedure {
+            return None;
+        }
+        let arguments = self.call_arguments(true);
+        let mut outputs = arguments
+            .iter()
+            .filter(|argument| argument.mode.is_output());
+        let result = match (outputs.next(), outputs.next()) {
+            (None, _) => format_type(c, &Type::Named(self.return_type.clone()?))?,
+            (Some(output), None) => format_type(c, &Type::Named(output.ty.clone()?))?,
+            (Some(_), Some(_)) => "record".to_owned(),
+        };
+        Some(if self.returns_set {
+            format!("SETOF {result}")
+        } else {
+            result
+        })
+    }
+
     /// The types of the input arguments, or `None` if any of them is unknown.
     pub(crate) fn input_types(&self) -> Option<Vec<&TypeId>> {
         self.arguments
@@ -353,7 +464,49 @@ pub struct OperatorInfo {
     pub kind: OperatorKind,
     pub left: Option<TypeId>,
     pub right: Option<TypeId>,
+    /// `None` for a shell operator, which has no function yet. Postgres rejects its use.
     pub result: Option<TypeId>,
+    /// The volatility of the operator's function. `None` when unknown.
+    pub volatility: Option<Behavior>,
+}
+
+impl OperatorInfo {
+    /// Whether the operator has exactly these argument types. `left` is `None` for a prefix
+    /// operator.
+    pub(crate) fn has_arguments(&self, left: Option<&TypeId>, right: &TypeId) -> bool {
+        self.left.as_ref() == left && self.right.as_ref() == Some(right)
+    }
+
+    /// Whether both have the same schema, name and argument types, the `OPERNAMENSP` key that
+    /// Postgres looks operators up by. A schema has one operator for each.
+    pub(crate) fn is_same_operator(&self, other: &Self) -> bool {
+        self.schema == other.schema
+            && self.name == other.name
+            && self.left == other.left
+            && self.right == other.right
+    }
+
+    /// A shell operator, made by [`OperatorShellMake`] for a commutator or negator that doesn't
+    /// exist.
+    ///
+    /// [`OperatorShellMake`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_operator.c#L193
+    pub(crate) fn shell(schema: String, name: String, left: Option<TypeId>, right: TypeId) -> Self {
+        Self {
+            // Not an oid of a built-in operator.
+            oid: 0,
+            schema,
+            name,
+            kind: if left.is_some() {
+                OperatorKind::Infix
+            } else {
+                OperatorKind::Prefix
+            },
+            left,
+            right: Some(right),
+            result: None,
+            volatility: None,
+        }
+    }
 }
 
 /// A cast implementation from pg_cast.

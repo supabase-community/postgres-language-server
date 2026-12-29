@@ -1,0 +1,33 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noReservedKeywordNames
+-- expect_lint/noReservedKeywordNames
+do $$
+<<user>>
+declare
+  limit int := 10;
+begin
+  null;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noReservedKeywordNames ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The name of the variable limit is a reserved keyword.
+  
+  i SQL reads the name as the keyword unless it is quoted. Choose another name.
+  
+
+
+lint/noReservedKeywordNames ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The name of the label user is a reserved keyword.
+  
+  i SQL reads the name as the keyword unless it is quoted. Choose another name.

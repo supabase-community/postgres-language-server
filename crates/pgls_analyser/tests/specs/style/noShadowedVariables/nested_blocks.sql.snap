@@ -1,0 +1,87 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noShadowedVariables
+-- expect_lint/noShadowedVariables
+-- expect_lint/noShadowedVariables
+-- expect_lint/noShadowedVariables
+-- expect_lint/noShadowedVariables
+-- A block's variable, an integer FOR loop's variable, PL/pgSQL's FOUND and an exception handler's
+-- SQLERRM, and the argument of a cursor.
+create function f() returns int language plpgsql as $$
+declare
+  total int := 0;
+  found boolean;
+begin
+  <<inner>>
+  declare
+    total int := 1;
+    cur cursor (found boolean) for select found;
+  begin
+    for total in 1..2 loop
+      null;
+    end loop;
+  end;
+  return total;
+exception when others then
+  declare
+    sqlerrm text;
+  begin
+    return 0;
+  end;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noShadowedVariables ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The variable found shadows a variable of an enclosing block.
+  
+  i PL/pgSQL declares the variable found itself.
+  
+  i Where the variable is in scope, the outer one can only be read qualified with the label of its block. Rename the variable.
+  
+
+
+lint/noShadowedVariables ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The variable total shadows a variable of an enclosing block.
+  
+  i The shadowed variable is declared here.
+  
+  i Where the variable is in scope, the outer one can only be read qualified with the label of its block. Rename the variable.
+  
+
+
+lint/noShadowedVariables ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The variable total shadows a variable of an enclosing block.
+  
+  i The shadowed variable is declared here.
+  
+  i Where the variable is in scope, the outer one can only be read qualified with the label of its block. Rename the variable.
+  
+
+
+lint/noShadowedVariables ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The variable sqlerrm shadows a variable of an enclosing block.
+  
+  i PL/pgSQL declares the variable sqlerrm itself.
+  
+  i Where the variable is in scope, the outer one can only be read qualified with the label of its block. Rename the variable.
+  
+
+
+lint/noShadowedVariables ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The variable found shadows a variable of an enclosing block.
+  
+  i The shadowed variable is declared here.
+  
+  i Where the variable is in scope, the outer one can only be read qualified with the label of its block. Rename the variable.

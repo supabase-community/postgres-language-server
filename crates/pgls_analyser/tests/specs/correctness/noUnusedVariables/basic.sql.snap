@@ -1,0 +1,23 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- expect_lint/noUnusedVariables
+create function total(a int, b int) returns int language plpgsql as $$
+declare
+  result int;
+begin
+  return a + b;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noUnusedVariables ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The variable result is never used.
+  
+  i Remove its declaration.

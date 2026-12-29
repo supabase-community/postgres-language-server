@@ -1,20 +1,18 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-#[cfg(feature = "db")]
-use sqlx::PgPool;
 
-#[cfg(feature = "db")]
-use super::SnapshotItem;
 use super::code::Code;
+#[cfg(feature = "db")]
+use super::{SnapshotItem, load::Rows};
 use crate::TypeKind;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TypeAttributes {
     pub attrs: Vec<PostgresTypeAttribute>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PostgresTypeAttribute {
     pub name: String,
@@ -37,7 +35,7 @@ impl From<Option<JsonValue>> for TypeAttributes {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Enums {
     pub values: Vec<String>,
@@ -59,7 +57,7 @@ impl From<Option<JsonValue>> for Enums {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PostgresType {
     pub id: i64,
@@ -92,9 +90,11 @@ pub struct PostgresType {
 impl SnapshotItem for PostgresType {
     type Item = PostgresType;
 
-    async fn load(pool: &PgPool) -> Result<Vec<PostgresType>, sqlx::Error> {
-        sqlx::query_file_as!(PostgresType, "src/snapshot/queries/types.sql")
-            .fetch_all(pool)
-            .await
+    async fn load(rows: &mut Rows<'_>) -> Result<Vec<PostgresType>, sqlx::Error> {
+        rows.fetch_all(sqlx::query_file_as!(
+            PostgresType,
+            "src/snapshot/queries/types.sql"
+        ))
+        .await
     }
 }

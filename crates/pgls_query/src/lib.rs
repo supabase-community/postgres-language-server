@@ -2,6 +2,7 @@ mod ast_impl;
 mod deparse;
 mod error;
 mod fingerprint;
+mod format_string;
 #[cfg(feature = "testing")]
 mod grammar;
 mod identifier;
@@ -15,13 +16,16 @@ mod node_structs;
 mod normalize;
 mod parse;
 mod plpgsql;
+mod plpgsql_check_option;
 mod scan;
 mod split;
+mod unknown_types;
 
-pub use ast_impl::{AlterDomainKind, ConstraintSite};
+pub use ast_impl::{AlterDomainKind, ConstraintSite, FoldedConstant, ForiRuns, PLpgSqlExprSql};
 pub use deparse::*;
 pub use error::*;
 pub use fingerprint::*;
+pub use format_string::{FormatCheck, FormatError, FormatErrorKind, FormatString};
 #[cfg(feature = "testing")]
 pub use grammar::{LrParser, RuleCoverage, RuleSentence};
 pub use identifier::Identifier;
@@ -34,8 +38,10 @@ pub use node_ref::*;
 pub use normalize::*;
 pub use parse::*;
 pub use plpgsql::*;
+pub use plpgsql_check_option::PlpgsqlCheckOption;
 pub use scan::*;
 pub use split::*;
+pub use unknown_types::UnknownTypes;
 
 pub use protobuf::Node;
 
@@ -62,7 +68,8 @@ mod bindings {
     reason = "prost's output for libpg_query's protobuf definitions"
 )]
 pub mod protobuf {
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/protobuf.rs"));
+    // Relative to this file, not `CARGO_MANIFEST_DIR`, which would tie the build to the checkout's path.
+    include!("protobuf.rs");
 }
 
 #[cfg(test)]

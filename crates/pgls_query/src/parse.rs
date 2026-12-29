@@ -26,7 +26,7 @@ pub fn parse(statement: &str) -> Result<ParseResult> {
         let message = unsafe { CStr::from_ptr((*result.error).message) }
             .to_string_lossy()
             .to_string();
-        Err(Error::Parse(message))
+        Err(Error::too_deep(&message).unwrap_or(Error::Parse(message)))
     } else {
         let data = unsafe {
             std::slice::from_raw_parts(result.parse_tree.data as *const u8, result.parse_tree.len)
@@ -35,22 +35,41 @@ pub fn parse(statement: &str) -> Result<ParseResult> {
             .to_string_lossy()
             .to_string();
         protobuf::ParseResult::decode(data)
-            .map_err(decode_error)
+            .map_err(Error::from)
             .map(|result| ParseResult::new(result, stderr))
     };
     unsafe { pg_query_free_protobuf_parse_result(result) };
     parse_result
 }
 
-/// prost reports a tree deeper than its recursion limit of 100 messages like a malformed message,
-/// "failed to decode Protobuf message: ...: recursion limit reached". prost has no other way to
-/// tell, so this looks at the message.
-fn decode_error(err: prost::DecodeError) -> Error {
-    if err.to_string().ends_with("recursion limit reached") {
-        Error::TooDeep
+/// The message of the error that the parser raises on `statement` and where its cursor points,
+/// as a byte offset into `statement`: the start of the token it rejects, or the end for an error
+/// at the end of the input ([`scanner_yyerror`]). `None` if `statement` parses, or the error has
+/// no position.
+///
+/// [`scanner_yyerror`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l#L1222
+pub fn syntax_error(statement: &str) -> Option<(String, usize)> {
+    let input = CString::new(statement).ok()?;
+    let result = unsafe { pg_query_parse_protobuf(input.as_ptr()) };
+    let error = if result.error.is_null() {
+        None
     } else {
-        Error::Decode(err)
-    }
+        let message = unsafe { CStr::from_ptr((*result.error).message) }
+            .to_string_lossy()
+            .to_string();
+        let cursorpos = unsafe { (*result.error).cursorpos };
+        Some((message, cursorpos))
+    };
+    unsafe { pg_query_free_protobuf_parse_result(result) };
+    let (message, cursorpos) = error?;
+    // The cursor counts characters from 1.
+    let chars = usize::try_from(cursorpos).ok()?.checked_sub(1)?;
+    let offset = statement
+        .char_indices()
+        .map(|(offset, _)| offset)
+        .chain([statement.len()])
+        .nth(chars)?;
+    Some((message, offset))
 }
 
 /// The result of parsing a SQL query
@@ -172,9 +191,42 @@ mod tests {
         assert!(parse(&format!("select 1{};", " + 1".repeat(40))).is_ok());
         let err = parse(&format!("select 1{};", " + 1".repeat(60))).unwrap_err();
         assert_eq!(err, crate::Error::TooDeep);
+        assert!(err.is_too_deep());
         assert_eq!(
             err.to_string(),
-            "The statement is nested too deeply to parse"
+            "The statement is valid as far as we know, but nested too deeply for us to read"
         );
+    }
+
+    /// libpg_query runs out of its stack, or of the depth of its encoder, before prost sees such
+    /// a tree. On a thread with tokio's and rayon's default stack, which is smaller than those of
+    /// the workspace.
+    #[test]
+    fn statements_nested_deeper_than_the_stack_are_too_deep() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                for depth in [60, 1_000, 2_000, 3_000, 5_000, 100_000] {
+                    let operators = format!("select 1{}", " + 1".repeat(depth));
+                    assert_eq!(
+                        parse(&operators).unwrap_err(),
+                        crate::Error::TooDeep,
+                        "{depth}"
+                    );
+                    // Postgres' grammar rejects these at a depth of its stack of 10,000 symbols.
+                    if depth <= 2_000 {
+                        let queries =
+                            format!("select {}1{}", "(select ".repeat(depth), ")".repeat(depth));
+                        assert_eq!(
+                            parse(&queries).unwrap_err(),
+                            crate::Error::TooDeep,
+                            "{depth}"
+                        );
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

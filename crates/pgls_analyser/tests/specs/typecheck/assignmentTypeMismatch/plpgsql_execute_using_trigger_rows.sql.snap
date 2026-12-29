@@ -1,0 +1,31 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- The $n of constant dynamic SQL have the types of the values of USING that read NEW and OLD,
+-- rows of the table of the function's triggers.
+create table orders (id int, total numeric, created date);
+create function orders_check() returns trigger language plpgsql as $$
+declare
+  n int;
+begin
+  -- expect_lint/assignmentTypeMismatch
+  execute 'select $1' using new.created into n;
+  execute 'select $1' using old.id into n;
+  return new;
+end
+$$;
+create trigger orders_check before update on orders for each row execute function orders_check();
+
+```
+
+# Diagnostics
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable n is of type integer but the value is of type date.
+  
+  i There is no assignment cast from date to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable or of the result.

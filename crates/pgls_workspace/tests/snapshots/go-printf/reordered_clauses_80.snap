@@ -24,4 +24,4 @@ as 'select %d';
 diagnostics:
   `select * from t offset %d limit %d;`: Format error: Placeholders could not be restored after formatting, the statement was left untouched
   `select * from t offset '%d' limit '%d';`: Format error: Placeholders could not be restored after formatting, the statement was left untouched
-  `create function f() returns int language sql as 'select %v' immutable /* %v */ strict;`: Format error: Formatter: 1 comment(s) could not be placed, the statement was left as written
+  `create function f() returns int language sql as 'select %v' immutable /* %v */ strict;`: Format error: Placeholders could not be restored after formatting, the statement was left untouched

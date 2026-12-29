@@ -25,7 +25,6 @@ pub(super) fn resolve_update_stmt(r: &mut Resolver, n: &UpdateStmt) -> Option<Qu
 
 fn resolve_update(r: &mut Resolver, n: &UpdateStmt) -> Option<QueryOutput> {
     let Some(relation) = &n.relation else {
-        r.depends_on_file();
         return None;
     };
     let target = resolve_target_relation(r, relation);

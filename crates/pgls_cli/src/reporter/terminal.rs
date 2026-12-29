@@ -1,7 +1,7 @@
 use crate::diagnostics::CliDiagnostic;
 use crate::reporter::{Report, ReportConfig, ReportWriter, TraversalData};
 use pgls_console::fmt::Formatter;
-use pgls_console::{Console, ConsoleExt, fmt, markup};
+use pgls_console::{Console, ConsoleExt, LogLevel, fmt, markup};
 use pgls_diagnostics::advice::ListAdvice;
 use pgls_diagnostics::{Diagnostic, Error, PrintDiagnostic};
 use pgls_fs::PgLSPath;
@@ -19,6 +19,9 @@ impl ReportWriter for TerminalReportWriter {
         config: &ReportConfig,
     ) -> Result<(), CliDiagnostic> {
         log_diagnostics(console, config, &report.diagnostics);
+        if !report.rendered.is_empty() {
+            console.write_bytes(LogLevel::Error, &report.rendered);
+        }
 
         if let Some(traversal) = &report.traversal {
             console.log(markup! {
@@ -48,6 +51,29 @@ fn log_diagnostics(console: &mut dyn Console, config: &ReportConfig, diagnostics
         } else {
             console.error(markup! {{PrintDiagnostic::simple(diagnostic)}});
         }
+    }
+}
+
+/// Renders `diagnostic` to `bytes` as [log_diagnostics] prints it, for a console whose
+/// [Console::byte_colors] is `colors`.
+pub(crate) fn render_diagnostic(bytes: &mut Vec<u8>, colors: bool, diagnostic: &Error) {
+    let rendered = if diagnostic.tags().is_verbose() {
+        pgls_console::render_line(
+            bytes,
+            colors,
+            markup! {{PrintDiagnostic::verbose(diagnostic)}},
+        )
+    } else {
+        pgls_console::render_line(
+            bytes,
+            colors,
+            markup! {{PrintDiagnostic::simple(diagnostic)}},
+        )
+    };
+    // Writing to a `Vec` only fails if a `Display` implementation of the diagnostic fails, which
+    // the console would have turned into a panic.
+    if let Err(error) = rendered {
+        tracing::error!("failed to render a diagnostic: {error}");
     }
 }
 
@@ -192,6 +218,26 @@ impl fmt::Display for Found<'_> {
     }
 }
 
+/// The diagnostics that `--max-diagnostics` kept from being printed.
+struct NotShown<'a>(&'a Report);
+
+impl fmt::Display for NotShown<'_> {
+    fn fmt(&self, fmt: &mut Formatter) -> std::io::Result<()> {
+        let not_shown = self.0.skipped_diagnostics;
+        if not_shown == 0 {
+            return Ok(());
+        }
+        let noun = if not_shown == 1 {
+            "diagnostic"
+        } else {
+            "diagnostics"
+        };
+        fmt.write_markup(markup! {
+            "\n"<Info>{not_shown}" "{noun}" not shown. Rerun with "<Emphasis>"--max-diagnostics=none"</Emphasis>" to show all of them."</Info>
+        })
+    }
+}
+
 pub(crate) struct ConsoleTraversalSummary<'a>(pub &'a str, pub &'a Report, pub &'a TraversalData);
 
 impl fmt::Display for ConsoleTraversalSummary<'_> {
@@ -205,6 +251,7 @@ impl fmt::Display for ConsoleTraversalSummary<'_> {
         ))?;
 
         fmt.write_markup(markup!({ Found(self.1) }))?;
+        fmt.write_markup(markup!({ NotShown(self.1) }))?;
         fmt.write_markup(markup!({ FixesLeft(self.2) }))
     }
 }
@@ -220,7 +267,8 @@ impl fmt::Display for ConsoleDiagnosticSummary<'_> {
             </Info>
         })?;
 
-        fmt.write_markup(markup!({ Found(self.1) }))
+        fmt.write_markup(markup!({ Found(self.1) }))?;
+        fmt.write_markup(markup!({ NotShown(self.1) }))
     }
 }
 

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use pgls_query::protobuf::{ScanToken, Token};
 
 /// The text of a statement and its tokens, scanned once per formatting pass. Comment attachment
@@ -16,6 +18,49 @@ impl<'a> Source<'a> {
             .map(|scan| scan.tokens)
             .unwrap_or_default();
         Self { sql, tokens }
+    }
+
+    /// Where the statement ends: the end of its last token, and the start of the `;` after it, or
+    /// the end of `sql` when there is none. Comments between the two end the statement.
+    pub(crate) fn statement_end(&self) -> Option<(usize, usize)> {
+        let is_terminator = |token: &ScanToken| Token::try_from(token.token) == Ok(Token::Ascii59);
+        let last = self.tokens.iter().rposition(|token| {
+            !is_terminator(token)
+                && !matches!(
+                    Token::try_from(token.token),
+                    Ok(Token::SqlComment | Token::CComment)
+                )
+        })?;
+        let last_token_end = usize::from(self.tokens.get(last)?.range()?.end());
+        let terminator_start = self
+            .tokens
+            .iter()
+            .skip(last + 1)
+            .find(|token| is_terminator(token))
+            .and_then(ScanToken::range)
+            .map_or(self.sql.len(), |range| usize::from(range.start()));
+        Some((last_token_end, terminator_start))
+    }
+
+    /// The start of the `[` that each `]` closes, by the end of the `]`.
+    pub(crate) fn bracket_starts(&self) -> HashMap<usize, usize> {
+        let mut open = Vec::new();
+        let mut starts = HashMap::new();
+        for token in &self.tokens {
+            let Some(range) = token.range() else {
+                continue;
+            };
+            match Token::try_from(token.token) {
+                Ok(Token::Ascii91) => open.push(usize::from(range.start())),
+                Ok(Token::Ascii93) => {
+                    if let Some(start) = open.pop() {
+                        starts.insert(usize::from(range.end()), start);
+                    }
+                }
+                _ => {}
+            }
+        }
+        starts
     }
 
     /// How many string constants of `sql` are empty, like `''`, `E''` or `$$$$`.

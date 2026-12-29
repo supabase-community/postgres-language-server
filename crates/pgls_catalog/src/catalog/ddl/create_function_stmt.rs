@@ -1,10 +1,11 @@
-use pgls_query::QualifiedName;
+use pgls_query::{NameParts, QualifiedName};
 use pgls_query::{
     NodeEnum,
-    protobuf::{CreateFunctionStmt, FunctionParameterMode as Mode},
+    protobuf::{
+        CreateFunctionStmt, DropStmt, FunctionParameterMode as Mode, Node, ObjectType, TypeName,
+    },
 };
 
-use super::alter_function_stmt::volatility_option;
 use crate::Behavior;
 use crate::catalog::{Catalog, overlay::function_info};
 use crate::lookup::{ColumnInfo, FunctionKind};
@@ -107,7 +108,7 @@ pub(super) fn apply_create_function_stmt(
         return_type
             .and_then(QualifiedName::of_type_name)
             .and_then(|name| c.type_(name.schema, name.name, search_path).found())
-            .and_then(|type_info| type_info.attributes)
+            .and_then(|type_info| type_info.attributes.clone())
     } else {
         Some(outputs)
     };
@@ -128,14 +129,14 @@ pub(super) fn apply_create_function_stmt(
     function.return_columns = return_columns;
     // Functions are volatile unless they say otherwise (`CreateFunction`):
     // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/functioncmds.c#L1083
-    function.volatility = Some(volatility_option(&n.options).unwrap_or(Behavior::Volatile));
+    function.volatility = Some(Behavior::of_options(&n.options).unwrap_or(Behavior::Volatile));
     let return_type = if n.is_procedure {
         // Procedures return `record` with output parameters and `void` without (`CreateFunction`):
         // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/functioncmds.c#L1188
         let name = if has_outputs { "record" } else { "void" };
         c.type_(Some("pg_catalog"), name, search_path)
             .found()
-            .and_then(|type_info| type_info.id)
+            .and_then(|type_info| type_info.id.clone())
     } else if !has_outputs {
         n.return_type
             .as_ref()
@@ -187,6 +188,74 @@ pub(super) fn apply_create_function_stmt(
     c.add_function(function);
 }
 
+impl Catalog {
+    /// Whether the function `name` of the kind `kind`, with the input argument types `inputs`, is
+    /// the one that `create` creates, both looked up with `search_path`, like a later
+    /// `ALTER FUNCTION` or `CREATE OR REPLACE FUNCTION` finds it ([`LookupFuncWithArgs`]): of
+    /// that kind (see [`ObjectType::finds_routine`]; `CREATE OR REPLACE` can't change it either,
+    /// [`ProcedureCreate`]), the same schema and name, and the same input types, like `int` and
+    /// `integer`. `function` is the name the function has by then: that of `create`, or the one
+    /// a `RENAME TO` or `SET SCHEMA` gave it. `inputs` is `None` for a statement that doesn't list
+    /// them, like `ALTER FUNCTION f`, which Postgres only accepts if the name is unique. An
+    /// unqualified name is taken to be in the schema that `create` creates in, and a type the
+    /// catalog doesn't know only matches a type with the same name.
+    ///
+    /// [`LookupFuncWithArgs`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c#L2259
+    /// [`ProcedureCreate`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_proc.c#L412
+    pub fn is_function_of<'t>(
+        &self,
+        create: &CreateFunctionStmt,
+        function: QualifiedName,
+        kind: ObjectType,
+        name: &[Node],
+        inputs: Option<impl Iterator<Item = &'t TypeName> + Clone>,
+        search_path: &[String],
+    ) -> bool {
+        let Some(named) = QualifiedName::of(name) else {
+            return false;
+        };
+        if !kind.finds_routine(create.is_procedure) {
+            return false;
+        }
+        if function.name != named.name
+            || self.creation_schema(function.schema, search_path)
+                != self.creation_schema(named.schema, search_path)
+        {
+            return false;
+        }
+        let Some(inputs) = inputs else {
+            return true;
+        };
+        let normalize = |ty: &TypeName| crate::typing::normalize_type_name(self, ty, search_path).0;
+        create.input_types().count() == inputs.clone().count()
+            && create.input_types().zip(inputs).all(|(created, named)| {
+                match (normalize(created), normalize(named)) {
+                    (Some(created), Some(named)) => created == named,
+                    _ => {
+                        !created.pct_type
+                            && !named.pct_type
+                            && created.array_bounds.len() == named.array_bounds.len()
+                            && NameParts::of(&created.names)
+                                .is_some_and(|created| NameParts::of(&named.names) == Some(created))
+                    }
+                }
+            })
+    }
+
+    /// Whether `drop`, a `DROP SCHEMA ... CASCADE`, drops the schema of the function named
+    /// `function` by then, and the function with it, see [`DropStmt::cascaded_schemas`]. An
+    /// unqualified name is in the schema it was created in, like in [`Self::is_function_of`].
+    pub fn drops_schema_of(
+        &self,
+        function: QualifiedName,
+        drop: &DropStmt,
+        search_path: &[String],
+    ) -> bool {
+        let schema = self.creation_schema(function.schema, search_path);
+        drop.cascaded_schemas().any(|dropped| dropped == schema)
+    }
+}
+
 /// The element type of a variadic parameter. Port of the `provariadic` logic in
 /// [`interpret_function_parameter_list`].
 ///
@@ -197,7 +266,7 @@ fn variadic_element(c: &Catalog, id: &crate::typing::TypeId) -> Option<crate::ty
         Some(Polymorphic::AnyArray) => Polymorphic::AnyElement,
         Some(Polymorphic::AnyCompatibleArray) => Polymorphic::AnyCompatible,
         Some(Polymorphic::Any) => Polymorphic::Any,
-        _ => return info.element,
+        _ => return info.element.clone(),
     };
     element.type_id(c)
 }

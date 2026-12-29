@@ -43,20 +43,32 @@ pub struct DatabaseConfiguration {
     #[partial(bpaf(long("database")))]
     pub database: String,
 
+    /// The schemas that unqualified names are looked up in, like the `search_path` of Postgres.
+    /// Schema names or glob patterns like `["public", "app_*"]`. Default: `["public"]`.
+    #[partial(bpaf(long("search-path")))]
+    pub search_path: StringSet,
+
     /// Glob patterns of the databases that code actions may execute statements against, matched
     /// against `host:port/database`. A pattern without a port, e.g. `localhost/*`, is matched
     /// against `host/database` and allows every port.
-    #[partial(bpaf(long("allow_statement_executions_against")))]
+    #[partial(bpaf(long("allow-statement-executions-against")))]
     pub allow_statement_executions_against: StringSet,
 
     /// The connection timeout in seconds.
-    #[partial(bpaf(long("conn_timeout_secs"), fallback(Some(10)), debug_fallback))]
+    #[partial(bpaf(long("conn-timeout-secs"), fallback(Some(10)), debug_fallback))]
     pub conn_timeout_secs: u16,
 
     /// How long a statement executed from the editor may run, in seconds, before Postgres cancels
     /// it. `0` keeps the `statement_timeout` of the database. Default: `60`.
     #[partial(bpaf(hide))]
     pub statement_timeout_secs: u16,
+
+    /// A schema file that `postgres-language-server schema-export` wrote, relative to the
+    /// configuration file, or to the working directory as an argument. Type checks, completions
+    /// and hover use it when no database is connected, or when the connection fails. A connected
+    /// database takes precedence.
+    #[partial(bpaf(long("schema-file"), argument("PATH")))]
+    pub schema_file: Option<String>,
 
     /// Actively disable all database-related features.
     #[partial(bpaf(long("disable-db"), req_flag(true)))]
@@ -76,12 +88,14 @@ impl std::fmt::Debug for DatabaseConfiguration {
             .field("username", &self.username)
             .field("password", &"[redacted]")
             .field("database", &self.database)
+            .field("search_path", &self.search_path)
             .field(
                 "allow_statement_executions_against",
                 &self.allow_statement_executions_against,
             )
             .field("conn_timeout_secs", &self.conn_timeout_secs)
             .field("statement_timeout_secs", &self.statement_timeout_secs)
+            .field("schema_file", &self.schema_file)
             .field("disable_connection", &self.disable_connection)
             .finish()
     }
@@ -99,12 +113,14 @@ impl std::fmt::Debug for PartialDatabaseConfiguration {
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "[redacted]"))
             .field("database", &self.database)
+            .field("search_path", &self.search_path)
             .field(
                 "allow_statement_executions_against",
                 &self.allow_statement_executions_against,
             )
             .field("conn_timeout_secs", &self.conn_timeout_secs)
             .field("statement_timeout_secs", &self.statement_timeout_secs)
+            .field("schema_file", &self.schema_file)
             .field("disable_connection", &self.disable_connection)
             .finish()
     }
@@ -120,9 +136,11 @@ impl Default for DatabaseConfiguration {
             username: "postgres".to_string(),
             password: "postgres".to_string(),
             database: "postgres".to_string(),
+            search_path: ["public".to_string()].into_iter().collect(),
             allow_statement_executions_against: Default::default(),
             conn_timeout_secs: 10,
             statement_timeout_secs: 60,
+            schema_file: None,
         }
     }
 }

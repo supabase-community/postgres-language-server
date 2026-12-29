@@ -9,7 +9,7 @@ create table idxpart (
 )
 partition by range(a);
 
-create index idxpart_idx on idxpart using btree (a);
+create index idxpart_idx on idxpart (a);
 
 select relhassubclass from pg_class where relname = 'idxpart_idx';
 
@@ -23,13 +23,13 @@ create table idxpart2 partition of idxpart for values from (10) to (100) partiti
 
 create table idxpart21 partition of idxpart2 for values from (0) to (100);
 
-create index idxpart_idx on only idxpart using btree (a);
+create index idxpart_idx on only idxpart (a);
 
 select relhassubclass from pg_class where relname = 'idxpart_idx';
 
 drop index idxpart_idx;
 
-create index on idxpart using btree (a);
+create index on idxpart (a);
 
 select
   relname,
@@ -56,14 +56,14 @@ partition by range(a);
 
 create table idxpart1 partition of idxpart for values from (0) to (10);
 
-create index concurrently on idxpart using btree (a);
+create index concurrently on idxpart (a);
 
 drop table idxpart;
 
 create table idxpart (col1 int)
 partition by range(col1);
 
-create index on idxpart using btree (col1);
+create index on idxpart (col1);
 
 create table idxpart_two (col2 int);
 
@@ -80,7 +80,7 @@ partition by range(a);
 
 create table idxpart1 partition of idxpart for values from (minvalue) to (maxvalue);
 
-create index partidx_abc_idx on idxpart using btree (a, b, c);
+create index partidx_abc_idx on idxpart (a, b, c);
 
 insert into idxpart (a, b, c) select i, i, i from generate_series(1, 50) as i;
 
@@ -96,9 +96,9 @@ create table idxpart (
 )
 partition by range(a);
 
-create index idxparti on idxpart using btree (a);
+create index idxparti on idxpart (a);
 
-create index idxparti2 on idxpart using btree (b, c);
+create index idxparti2 on idxpart (b, c);
 
 create table idxpart1 (like idxpart);
 
@@ -106,9 +106,9 @@ alter table idxpart
   attach partition
   idxpart1 for values from (0) to (10);
 
-create index idxpart_c on only idxpart using btree (c);
+create index idxpart_c on only idxpart (c);
 
-create index idxpart1_c on idxpart1 using btree (c);
+create index idxpart1_c on idxpart1 (c);
 
 alter table idxpart_c
   attach partition
@@ -141,9 +141,9 @@ partition by range(a, b);
 
 create table idxpart1 partition of idxpart for values from (0, 0) to (10, 10);
 
-create index on idxpart1 using btree (a, b);
+create index on idxpart1 (a, b);
 
-create index on idxpart using btree (a, b);
+create index on idxpart (a, b);
 
 select
   relname,
@@ -164,7 +164,7 @@ drop table idxpart;
 create table idxpart (a int)
 partition by range(a);
 
-create index on idxpart using btree (a);
+create index on idxpart (a);
 
 create table idxpart1 partition of idxpart for values from (0) to (10);
 
@@ -176,7 +176,7 @@ drop index idxpart_a_idx;
 
 select relname, relkind from pg_class where relname like 'idxpart%' order by relname;
 
-create index on idxpart using btree (a);
+create index on idxpart (a);
 
 drop table idxpart1;
 
@@ -187,7 +187,7 @@ drop table idxpart;
 create temporary table idxpart_temp (a int)
 partition by range(a);
 
-create index on idxpart_temp using btree (a);
+create index on idxpart_temp (a);
 
 create temporary table idxpart1_temp partition of idxpart_temp for values from (0) to (10);
 
@@ -207,15 +207,15 @@ partition by range(a, b);
 
 create table idxpart1 partition of idxpart for values from (0, 0) to (10, 10);
 
-create index idxpart_a_b_idx on only idxpart using btree (a, b);
+create index idxpart_a_b_idx on only idxpart (a, b);
 
-create index idxpart1_a_b_idx on idxpart1 using btree (a, b);
+create index idxpart1_a_b_idx on idxpart1 (a, b);
 
-create index idxpart1_tst1 on idxpart1 using btree (b, a);
+create index idxpart1_tst1 on idxpart1 (b, a);
 
 create index idxpart1_tst2 on idxpart1 using hash (a);
 
-create index idxpart1_tst3 on idxpart1 using btree (a, b) where a > 10;
+create index idxpart1_tst3 on idxpart1 (a, b) where a > 10;
 
 alter index idxpart
   attach partition
@@ -253,7 +253,7 @@ alter index idxpart_a_b_idx
   attach partition
   idxpart1_a_b_idx;
 
-create index idxpart1_2_a_b on idxpart1 using btree (a, b);
+create index idxpart1_2_a_b on idxpart1 (a, b);
 
 alter index idxpart_a_b_idx
   attach partition
@@ -282,13 +282,13 @@ create table idxpart1 (
 
 create index on idxpart1 using hash (a);
 
-create index on idxpart1 using btree (a) where b > 1;
+create index on idxpart1 (a) where b > 1;
 
-create index on idxpart1 using btree ((a + 0));
+create index on idxpart1 ((a + 0));
 
-create index on idxpart1 using btree (a, a);
+create index on idxpart1 (a, a);
 
-create index on idxpart using btree (a);
+create index on idxpart (a);
 
 alter table idxpart
   attach partition
@@ -307,25 +307,11 @@ create table idxpart21 partition of idxpart2 for values from (100) to (200);
 
 create table idxpart22 partition of idxpart2 for values from (200) to (300);
 
-create index on idxpart22 using btree (a);
+create index on idxpart22 (a);
 
-create index on only idxpart2 using btree (a);
+create index on only idxpart2 (a);
 
-create index on idxpart using btree (a);
-
-select
-  cast(indexrelid as regclass),
-  cast(indrelid as regclass),
-  cast(inhparent as regclass)
-from
-  pg_index as idx left outer join pg_inherits as inh on idx.indexrelid = inh.inhrelid
-where
-  cast(cast(indexrelid as regclass) as text) like 'idxpart%'
-order by cast(cast(indexrelid as regclass) as text) collate "C";
-
-alter index idxpart2_a_idx
-  attach partition
-  idxpart22_a_idx;
+create index on idxpart (a);
 
 select
   cast(indexrelid as regclass),
@@ -341,7 +327,21 @@ alter index idxpart2_a_idx
   attach partition
   idxpart22_a_idx;
 
-create index on idxpart21 using btree (a);
+select
+  cast(indexrelid as regclass),
+  cast(indrelid as regclass),
+  cast(inhparent as regclass)
+from
+  pg_index as idx left outer join pg_inherits as inh on idx.indexrelid = inh.inhrelid
+where
+  cast(cast(indexrelid as regclass) as text) like 'idxpart%'
+order by cast(cast(indexrelid as regclass) as text) collate "C";
+
+alter index idxpart2_a_idx
+  attach partition
+  idxpart22_a_idx;
+
+create index on idxpart21 (a);
 
 alter index idxpart2_a_idx
   attach partition
@@ -357,9 +357,9 @@ create table idxpart (
 )
 partition by range(a);
 
-create index idxparti on idxpart using btree (a);
+create index idxparti on idxpart (a);
 
-create index idxparti2 on idxpart using btree (b, c);
+create index idxparti2 on idxpart (b, c);
 
 create table idxpart1 (like idxpart including indexes);
 
@@ -393,7 +393,7 @@ where
   relname like 'idxpart%'
 order by relname;
 
-create index on idxpart1 using btree ((a + b)) where d = true;
+create index on idxpart1 ((a + b)) where d = true;
 
 select
   relname,
@@ -408,7 +408,7 @@ where
   relname like 'idxpart%'
 order by relname;
 
-create index idxparti3 on idxpart using btree ((a + b)) where d = true;
+create index idxparti3 on idxpart ((a + b)) where d = true;
 
 select
   relname,
@@ -435,9 +435,9 @@ create table idxpart1 partition of idxpart for values from (1) to (1000) partiti
 
 create table idxpart11 partition of idxpart1 for values from (1) to (100);
 
-create index on only idxpart1 using btree (a);
+create index on only idxpart1 (a);
 
-create index on only idxpart using btree (a);
+create index on only idxpart (a);
 
 select
   relname,
@@ -461,7 +461,7 @@ where
   relname like 'idxpart%'
 order by relname;
 
-create index on idxpart11 using btree (a);
+create index on idxpart11 (a);
 
 alter index idxpart1_a_idx
   attach partition
@@ -483,9 +483,9 @@ partition by range(a);
 
 create table idxpart1 (like idxpart);
 
-create index on idxpart1 using btree (a);
+create index on idxpart1 (a);
 
-create index on idxpart using btree (a);
+create index on idxpart (a);
 
 create table idxpart2 (like idxpart);
 
@@ -530,9 +530,9 @@ partition by range(a);
 
 create table idxpart1 (like idxpart);
 
-create index on idxpart1 using btree (a);
+create index on idxpart1 (a);
 
-create index on idxpart using btree (a);
+create index on idxpart (a);
 
 create table idxpart2 (like idxpart);
 
@@ -575,7 +575,7 @@ create table idxpart (
 )
 partition by range(a);
 
-create index on idxpart using btree (c);
+create index on idxpart (c);
 
 create table idxpart1 partition of idxpart for values from (0) to (250);
 
@@ -598,9 +598,9 @@ partition by range(a);
 
 create table idxpart1 (like idxpart);
 
-create index on idxpart1 using btree ((a + b));
+create index on idxpart1 ((a + b));
 
-create index on idxpart using btree ((a + b));
+create index on idxpart ((a + b));
 
 create table idxpart2 (like idxpart);
 
@@ -634,11 +634,11 @@ create table idxpart1 (like idxpart);
 
 create table idxpart2 (like idxpart);
 
-create index on idxpart2 using btree (a collate "POSIX");
+create index on idxpart2 (a collate "POSIX");
 
-create index on idxpart2 using btree (a);
+create index on idxpart2 (a);
 
-create index on idxpart2 using btree (a collate "C");
+create index on idxpart2 (a collate "C");
 
 alter table idxpart
   attach partition
@@ -650,7 +650,7 @@ alter table idxpart
 
 create table idxpart3 partition of idxpart for values from ('ccc') to ('ddd');
 
-create index on idxpart using btree (a collate "C");
+create index on idxpart (a collate "C");
 
 create table idxpart4 partition of idxpart for values from ('ddd') to ('eee');
 
@@ -674,7 +674,7 @@ create table idxpart1 (like idxpart);
 
 create table idxpart2 (like idxpart);
 
-create index on idxpart2 using btree (a);
+create index on idxpart2 (a);
 
 alter table idxpart
   attach partition
@@ -686,7 +686,7 @@ alter table idxpart
 
 create table idxpart3 partition of idxpart for values from ('ccc') to ('ddd');
 
-create index on idxpart using btree (a text_pattern_ops);
+create index on idxpart (a text_pattern_ops);
 
 create table idxpart4 partition of idxpart for values from ('ddd') to ('eee');
 
@@ -703,7 +703,7 @@ order by relname;
 
 drop index idxpart_a_idx;
 
-create index on only idxpart using btree (a text_pattern_ops);
+create index on only idxpart (a text_pattern_ops);
 
 alter index idxpart_a_idx
   attach partition
@@ -740,19 +740,19 @@ alter table idxpart
   attach partition
   idxpart1 for values from (0) to (1000);
 
-create index idxpart_1_idx on only idxpart using btree (b, a);
+create index idxpart_1_idx on only idxpart (b, a);
 
-create index idxpart1_1_idx on idxpart1 using btree (b, a);
+create index idxpart1_1_idx on idxpart1 (b, a);
 
-create index idxpart1_1b_idx on idxpart1 using btree (b);
+create index idxpart1_1b_idx on idxpart1 (b);
 
-create index idxpart_2_idx on only idxpart using btree ((b + a)) where a > 1;
+create index idxpart_2_idx on only idxpart ((b + a)) where a > 1;
 
-create index idxpart1_2_idx on idxpart1 using btree ((b + a)) where a > 1;
+create index idxpart1_2_idx on idxpart1 ((b + a)) where a > 1;
 
-create index idxpart1_2b_idx on idxpart1 using btree ((a + b)) where a > 1;
+create index idxpart1_2b_idx on idxpart1 ((a + b)) where a > 1;
 
-create index idxpart1_2c_idx on idxpart1 using btree ((b + a)) where b > 1;
+create index idxpart1_2c_idx on idxpart1 ((b + a)) where b > 1;
 
 alter index idxpart_1_idx
   attach partition
@@ -794,9 +794,9 @@ create table idxpart (
 )
 partition by range(a);
 
-create index idxparti on idxpart using btree (a);
+create index idxparti on idxpart (a);
 
-create index idxparti2 on idxpart using btree (c, b);
+create index idxparti2 on idxpart (c, b);
 
 create table idxpart1 (
   c text,
@@ -814,9 +814,9 @@ create table idxpart2 (
   b int
 );
 
-create index on idxpart2 using btree (a);
+create index on idxpart2 (a);
 
-create index on idxpart2 using btree (c, b);
+create index on idxpart2 (c, b);
 
 alter table idxpart
   attach partition
@@ -867,15 +867,15 @@ alter table idxpart2
   drop column col1,
   drop column col2;
 
-create index on idxpart2 using btree ((abs(b)));
+create index on idxpart2 ((abs(b)));
 
 alter table idxpart
   attach partition
   idxpart2 for values from (0) to (1);
 
-create index on idxpart using btree ((abs(b)));
+create index on idxpart ((abs(b)));
 
-create index on idxpart using btree ((b + 1));
+create index on idxpart ((b + 1));
 
 alter table idxpart
   attach partition
@@ -930,7 +930,7 @@ create table idxpart2 (
   a int
 );
 
-create index on idxpart2 using btree (a) where b > 1000;
+create index on idxpart2 (a) where b > 1000;
 
 alter table idxpart2
   drop column col1,
@@ -940,7 +940,7 @@ alter table idxpart
   attach partition
   idxpart2 for values from (1000) to (2000);
 
-create index on idxpart using btree (a) where b > 1000;
+create index on idxpart (a) where b > 1000;
 
 select
   c.relname,
@@ -969,12 +969,12 @@ alter table idxpart1
 alter table idxpart1
   drop column drop_3;
 
-create index on idxpart1 using btree (col_keep);
+create index on idxpart1 (col_keep);
 
 create table idxpart (col_keep int)
 partition by range(col_keep);
 
-create index on idxpart using btree (col_keep);
+create index on idxpart (col_keep);
 
 alter table idxpart
   attach partition
@@ -1012,9 +1012,9 @@ alter table idxpart
 
 create table idxpart1 (col_keep int);
 
-create index on idxpart1 using btree (col_keep);
+create index on idxpart1 (col_keep);
 
-create index on idxpart using btree (col_keep);
+create index on idxpart (col_keep);
 
 alter table idxpart
   attach partition
@@ -1590,7 +1590,7 @@ create table idxpart1 (
   b int
 );
 
-create unique index on idxpart1 using btree (a);
+create unique index on idxpart1 (a);
 
 alter table idxpart
   add primary key (a);
@@ -1631,7 +1631,7 @@ create table idxpart1 (
   b int
 );
 
-create unique index on idxpart1 using btree (a);
+create unique index on idxpart1 (a);
 
 alter table idxpart
   attach partition
@@ -1665,7 +1665,7 @@ insert into idxpart2 (c, a, b) values (42, 572814, 'inserted first');
 alter table idxpart2
   drop column c;
 
-create unique index on idxpart using btree (a);
+create unique index on idxpart (a);
 
 alter table idxpart
   attach partition
@@ -1733,15 +1733,15 @@ create table idxpart21 partition of idxpart2 for values from (100) to (200);
 
 create table idxpart22 partition of idxpart2 for values from (200) to (300);
 
-create index on idxpart22 using btree (a);
+create index on idxpart22 (a);
 
-create index on only idxpart2 using btree (a);
+create index on only idxpart2 (a);
 
 alter index idxpart2_a_idx
   attach partition
   idxpart22_a_idx;
 
-create index on idxpart using btree (a);
+create index on idxpart (a);
 
 create table idxpart_another (
   a int,
@@ -1822,7 +1822,7 @@ create table covidxpart (
 )
 partition by list(a);
 
-create unique index on covidxpart using btree (a) include (b);
+create unique index on covidxpart (a) include (b);
 
 create table covidxpart1 partition of covidxpart for values in (1);
 
@@ -1854,9 +1854,9 @@ create table covidxpart4 (
   a int
 );
 
-create unique index on covidxpart4 using btree (a) include (b);
+create unique index on covidxpart4 (a) include (b);
 
-create unique index on covidxpart4 using btree (a);
+create unique index on covidxpart4 (a);
 
 alter table covidxpart
   attach partition
@@ -1866,7 +1866,7 @@ insert into covidxpart values (4, 1);
 
 insert into covidxpart values (4, 1);
 
-create unique index on covidxpart using btree (b) include (a);
+create unique index on covidxpart (b) include (a);
 
 create table parted_pk_detach_test (a int primary key)
 partition by list(a);
@@ -1921,11 +1921,11 @@ partition by list(a);
 
 create table parted_index_col_drop11 partition of parted_index_col_drop1 for values in (1);
 
-create index on parted_index_col_drop using btree (b);
+create index on parted_index_col_drop (b);
 
-create index on parted_index_col_drop using btree (c);
+create index on parted_index_col_drop (c);
 
-create index on parted_index_col_drop using btree (b, c);
+create index on parted_index_col_drop (b, c);
 
 alter table parted_index_col_drop
   drop column c;
@@ -1935,7 +1935,7 @@ drop table parted_index_col_drop;
 create table parted_inval_tab (a int)
 partition by range(a);
 
-create index parted_inval_idx on parted_inval_tab using btree (a);
+create index parted_inval_idx on parted_inval_tab (a);
 
 create table parted_inval_tab_1 (a int)
 partition by range(a);
@@ -1944,7 +1944,7 @@ create table parted_inval_tab_1_1 partition of parted_inval_tab_1 for values fro
 
 create table parted_inval_tab_1_2 partition of parted_inval_tab_1 for values from (10) to (20);
 
-create index parted_inval_ixd_1 on only parted_inval_tab_1 using btree (a);
+create index parted_inval_ixd_1 on only parted_inval_tab_1 (a);
 
 alter table parted_inval_tab
   attach partition
@@ -1985,9 +1985,9 @@ create table parted_isvalid_tab_12 partition of parted_isvalid_tab_1 for values 
 
 insert into parted_isvalid_tab_11 values (1, 0);
 
-create index concurrently parted_isvalid_idx_11 on parted_isvalid_tab_11 using btree ((a / b));
+create index concurrently parted_isvalid_idx_11 on parted_isvalid_tab_11 ((a / b));
 
-create index parted_isvalid_idx on parted_isvalid_tab using btree ((a / b));
+create index parted_isvalid_idx on parted_isvalid_tab ((a / b));
 
 select
   cast(indexrelid as regclass),
@@ -2014,14 +2014,14 @@ partition by range(id);
 
 create table parted_replica_tab_11 partition of parted_replica_tab_1 for values from (1) to (5);
 
-create unique index parted_replica_idx on only parted_replica_tab using btree (id);
+create unique index parted_replica_idx on only parted_replica_tab (id);
 
-create unique index parted_replica_idx_1 on only parted_replica_tab_1 using btree (id);
+create unique index parted_replica_idx_1 on only parted_replica_tab_1 (id);
 
 alter table only parted_replica_tab_1
   replica identity using index parted_replica_idx_1;
 
-create unique index parted_replica_idx_11 on parted_replica_tab_11 using btree (id);
+create unique index parted_replica_idx_11 on parted_replica_tab_11 (id);
 
 select
   cast(indexrelid as regclass),
@@ -2084,7 +2084,7 @@ as $$ select true $$;
 
 select array_agg(n) as b from generate_series(1, 10000) as n;
 
-create index concurrently test_pg_index_toast_index on test_pg_index_toast_table using btree (
+create index concurrently test_pg_index_toast_index on test_pg_index_toast_table (
   (test_pg_index_toast_func(a, 'b'))
 );
 
@@ -2092,7 +2092,7 @@ reindex (concurrently) index test_pg_index_toast_index;
 
 drop index concurrently test_pg_index_toast_index;
 
-create index test_pg_index_toast_index on test_pg_index_toast_table using btree (
+create index test_pg_index_toast_index on test_pg_index_toast_table (
   (test_pg_index_toast_func(a, 'b'))
 );
 

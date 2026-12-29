@@ -1,0 +1,40 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- A parameter or variable of a domain over a string type is a string too.
+-- expect_lint/noUnsafeDynamicSql
+-- expect_lint/noUnsafeDynamicSql
+create domain app.label as text;
+create domain app.short_label as app.label check (length(value) < 10);
+create function app.purge(tab app.label, col app.short_label) returns void language plpgsql as $$
+declare
+  q app.label := 'select ' || col;
+begin
+  execute 'delete from ' || tab;
+  execute q;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noUnsafeDynamicSql ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Parameter tab is concatenated into dynamic SQL without quoting.
+  
+  i This statement runs the string as SQL, so a caller can pass SQL in the parameter.
+  
+  i Quote it with quote_ident for a name or quote_literal for a value, or pass a value with USING.
+  
+
+
+lint/noUnsafeDynamicSql ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable q holds parameter col without quoting, and is concatenated into dynamic SQL.
+  
+  i This statement runs the string as SQL, so a caller can pass SQL in the parameter.
+  
+  i Quote it with quote_ident for a name or quote_literal for a value, or pass a value with USING.

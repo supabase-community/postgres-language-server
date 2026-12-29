@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "db")]
-use super::SnapshotItem;
+use super::{SnapshotItem, load::Rows};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -29,9 +29,8 @@ impl Role {
 impl SnapshotItem for Role {
     type Item = Role;
 
-    async fn load(pool: &sqlx::PgPool) -> Result<Vec<Self::Item>, sqlx::Error> {
-        sqlx::query_file_as!(Role, "src/snapshot/queries/roles.sql")
-            .fetch_all(pool)
+    async fn load(rows: &mut Rows<'_>) -> Result<Vec<Self::Item>, sqlx::Error> {
+        rows.fetch_all(sqlx::query_file_as!(Role, "src/snapshot/queries/roles.sql"))
             .await
     }
 }

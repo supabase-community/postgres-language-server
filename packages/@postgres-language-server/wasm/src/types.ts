@@ -3,7 +3,7 @@
  */
 
 import type { PartialConfiguration } from "./configuration";
-import type { SchemaCache } from "./schema-cache";
+import type { Snapshot } from "./snapshot";
 
 /**
  * A diagnostic message from the linter.
@@ -38,9 +38,9 @@ export interface CompletionItem {
 }
 
 /**
- * Schema cache type generated from Rust `SchemaCache` via schemars.
+ * The database snapshot, generated from Rust `Snapshot` via schemars.
  */
-export type { SchemaCache } from "./schema-cache";
+export type { Snapshot } from "./snapshot";
 
 /**
  * The configuration, in the shape of `postgres-language-server.jsonc`. Generated from Rust
@@ -55,8 +55,8 @@ export type Configuration = PartialConfiguration;
  * Options for initializing the workspace.
  */
 export interface WorkspaceOptions {
-  /** Optional schema cache to preload */
-  schema?: SchemaCache | string;
+  /** Optional database snapshot to preload */
+  schema?: Snapshot | string;
   /** Optional configuration, as an object or as the text of a configuration file */
   configuration?: Configuration | string;
 }
@@ -70,6 +70,16 @@ export interface Statement {
   /** Start byte offset in the original SQL string */
   start: number;
   /** End byte offset in the original SQL string */
+  end: number;
+}
+
+/**
+ * A range of a file, e.g. where a name is declared or used.
+ */
+export interface Range {
+  /** Start byte offset in the file */
+  start: number;
+  /** End byte offset in the file */
   end: number;
 }
 
@@ -130,7 +140,10 @@ export interface FormatOptions {
 export interface FormatResult {
   /** The formatted SQL. Statements that could not be formatted are kept verbatim. */
   formatted: string;
-  /** Diagnostics for statements that could not be formatted. */
+  /**
+   * Diagnostics for statements that could not be formatted, and an information for each PL/pgSQL
+   * body left as written.
+   */
   diagnostics: Diagnostic[];
 }
 
@@ -173,6 +186,8 @@ export interface PGLSModule {
   _pgls_format_sql(sqlPtr: number, optionsPtr: number): number;
   _pgls_complete(pathPtr: number, offset: number): number;
   _pgls_hover(pathPtr: number, offset: number): number;
+  _pgls_definition(pathPtr: number, offset: number): number;
+  _pgls_references(pathPtr: number, offset: number, includeDeclaration: number): number;
   _pgls_parse(sqlPtr: number): number;
   _pgls_split_statements(sqlPtr: number): number;
   _pgls_version(): number;

@@ -23,16 +23,18 @@ pub(super) fn emit_alter_extension_stmt(e: &mut EventEmitter, n: &AlterExtension
         if let Some(pgls_query::NodeEnum::DefElem(d)) = &opt.node
             && d.defname == "new_version"
         {
-            e.token(TokenKind::TO_KW);
-            if let Some(ref arg) = d.arg {
-                e.space();
-                // Version must be a string literal (quoted)
-                if let Some(pgls_query::NodeEnum::String(s)) = &arg.node {
-                    emit_string_literal(e, s);
-                } else {
-                    emit_node(e, arg);
+            emit_with_comments_at(e, d.location, |e| {
+                e.token(TokenKind::TO_KW);
+                if let Some(ref arg) = d.arg {
+                    e.space();
+                    // Version must be a string literal (quoted)
+                    if let Some(pgls_query::NodeEnum::String(s)) = &arg.node {
+                        emit_string_literal(e, s);
+                    } else {
+                        emit_node(e, arg);
+                    }
                 }
-            }
+            });
         } else {
             emit_node(e, opt);
         }

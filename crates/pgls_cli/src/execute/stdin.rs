@@ -5,12 +5,13 @@ use crate::reporter::Report;
 use crate::{CliDiagnostic, CliSession};
 use pgls_analyse::RuleCategoriesBuilder;
 use pgls_configuration::RuleSelector;
-use pgls_console::{Console, ConsoleExt, markup};
+use pgls_console::{Console, ConsoleExt, LogLevel, markup};
 use pgls_diagnostics::{DiagnosticExt, Error, PrintDiagnostic, SharedSourceCode};
 use pgls_fs::PgLSPath;
 use pgls_workspace::features::code_actions::{FixFileMode, FixFileParams};
 use pgls_workspace::features::format::PullFileFormattingParams;
 use pgls_workspace::workspace::{FileGuard, OpenFileParams};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub(crate) fn process(
@@ -24,8 +25,19 @@ pub(crate) fn process(
             fix, only, skip, ..
         } => check(session, config, payload, *fix, only.clone(), skip.clone()),
         ExecutionMode::Format { .. } => format(session, config, payload),
+        // `migrate` has no `--stdin-file-path`.
+        ExecutionMode::Migrate { .. } => Ok(Vec::new()),
     }?;
     Ok(Report::new(diagnostics, start.elapsed(), 0, None))
+}
+
+/// The path of `--stdin-file-path` as the check opens it. The settings of the project apply to
+/// absolute paths, like those of the traversal.
+pub(crate) fn absolute_stdin_path(session: &CliSession, path: &Path) -> PathBuf {
+    session
+        .fs()
+        .working_directory()
+        .map_or_else(|| path.to_path_buf(), |cwd| cwd.join(path))
 }
 
 /// Checks the content read from stdin and prints it to stdout, with the fixes applied with
@@ -38,12 +50,7 @@ fn check(
     only: Vec<RuleSelector>,
     skip: Vec<RuleSelector>,
 ) -> Result<Vec<Error>, CliDiagnostic> {
-    // The settings of the project apply to absolute paths, like those of the traversal.
-    let path = session
-        .fs()
-        .working_directory()
-        .map_or_else(|| payload.path.clone(), |cwd| cwd.join(&payload.path));
-    let pgls_path = PgLSPath::new(&path);
+    let pgls_path = PgLSPath::new(absolute_stdin_path(session, &payload.path));
     let project_key = session.project_key();
     let workspace = session.workspace();
 
@@ -82,7 +89,10 @@ fn check(
                     only: only.clone(),
                     skip: skip.clone(),
                 })?;
-                if fixed.code != content {
+                // `None` for an ignored file, which is printed as it is.
+                if let Some(fixed) = fixed
+                    && fixed.code != content
+                {
                     guard.change_file(1, fixed.code.clone())?;
                     content = fixed.code;
                 }
@@ -97,7 +107,7 @@ fn check(
     };
 
     let console = session.console();
-    console.append(markup! {{content}});
+    print_code(console, &content);
 
     Ok(print_diagnostics(
         console,
@@ -150,7 +160,7 @@ fn format(
     };
 
     let console = session.console();
-    console.append(markup! {{output}});
+    print_code(console, &output);
 
     Ok(print_diagnostics(
         console,
@@ -164,7 +174,7 @@ impl StdinPayload {
     /// Skips the code for `--skip-errors` because of its syntax errors: prints it to stdout as it
     /// is, and reports that it was skipped instead of its diagnostics.
     fn print_skipped(&self, console: &mut dyn Console) -> Vec<Error> {
-        console.append(markup! {{self.content}});
+        print_code(console, &self.content);
         print_diagnostics(
             console,
             [SkippedDiagnostic],
@@ -172,6 +182,12 @@ impl StdinPayload {
             &self.content,
         )
     }
+}
+
+/// Prints the code to stdout byte for byte. As markup, the console would replace control characters
+/// and some Unicode, like in COPY data and string literals.
+fn print_code(console: &mut dyn Console, code: &str) {
+    console.write_bytes(LogLevel::Log, code.as_bytes());
 }
 
 /// Prints the diagnostics of the code read from stdin to stderr, as stdout gets the code.

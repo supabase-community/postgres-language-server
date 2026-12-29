@@ -1,0 +1,139 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select\n  t.oid :: int8 as \"id!\",\n  t.typtype::text as \"typtype!\",\n  t.typcategory::text as \"typcategory!\",\n  t.typispreferred as \"typispreferred!\",\n  t.typelem::int8 as \"typelem!\",\n  t.typarray::int8 as \"typarray!\",\n  t.typbasetype::int8 as \"typbasetype!\",\n  t.typrelid::int8 as \"typrelid!\",\n  (t.typsubscript = 'array_subscript_handler'::regproc) as \"is_array!\",\n  t.typname as name,\n  n.nspname as \"schema!\",\n  format_type (t.oid, null) as \"format!\",\n  coalesce(t_enums.enums, '[]') as enums,\n  coalesce(t_attributes.attributes, '[]') as attributes,\n  -- keep the `?`: `description` is `not null`, and sqlx can miss that the left join makes it\n  -- nullable, depending on the plan. every load would then fail with `UnexpectedNullError`\n  descr.description as \"comment?\"\nfrom\n  pg_type t\n  -- inner join skips orphaned types whose namespace is gone\n  join pg_namespace n on n.oid = t.typnamespace\n  left join (\n    select\n      enumtypid,\n      jsonb_agg(\n        enumlabel\n        order by\n          enumsortorder\n      ) as enums\n    from\n      pg_enum\n    group by\n      enumtypid\n  ) as t_enums on t_enums.enumtypid = t.oid\n  left join (\n    select\n      oid,\n      jsonb_agg(\n        jsonb_build_object('name', a.attname, 'type_id', a.atttypid :: int8)\n        order by\n          a.attnum asc\n      ) as attributes\n    from\n      pg_class c\n      join pg_attribute a on a.attrelid = c.oid\n    where\n      c.relkind in ('c', 'r', 'p', 'v', 'm', 'f')\n      and a.attnum > 0\n      and not a.attisdropped\n    group by\n      c.oid\n  ) as t_attributes on t_attributes.oid = t.typrelid\n  left join pg_catalog.pg_description descr on descr.objoid = t.oid\n  and descr.classoid = 'pg_catalog.pg_type'::regclass\n  and descr.objsubid = 0\nwhere\n  (\n    t.typrelid = 0\n    or (\n      select\n        c.relkind in ('c', 'r', 'p', 'v', 'm', 'f')\n      from\n        pg_class c\n      where\n        c.oid = t.typrelid\n    )\n  );",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "typtype!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "typcategory!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "typispreferred!",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "pg_type",
+            "name": "typispreferred"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "typelem!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "typarray!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "typbasetype!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "typrelid!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "is_array!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "name",
+        "type_info": "Name",
+        "origin": {
+          "Table": {
+            "table": "pg_type",
+            "name": "typname"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "schema!",
+        "type_info": "Name",
+        "origin": {
+          "Table": {
+            "table": "pg_namespace",
+            "name": "nspname"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "format!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "enums",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "attributes",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "comment?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "pg_description",
+            "name": "description"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      false,
+      false,
+      null,
+      null,
+      null,
+      true
+    ]
+  },
+  "hash": "182619c38be04e0621cafc5de7947f56e2914519bc3d6d08443298a0494a2bb2"
+}

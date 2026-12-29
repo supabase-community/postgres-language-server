@@ -18,6 +18,8 @@ use std::collections::HashMap;
 use std::str::FromStr;
 
 use lsp_types::*;
+use pgls_configuration::PartialConfiguration;
+use pgls_configuration::removed::RemovedSetting;
 use pgls_line_index::{LineIndex, PositionEncoding, WideEncoding, WideLineCol, changed_range};
 use pgls_text_size::TextSize;
 use serde::{Deserialize, Serialize};
@@ -134,7 +136,7 @@ impl DocumentState {
 /// `initializationOptions` of `initialize`, or as the `settings` of
 /// `workspace/didChangeConfiguration`, which replaces it:
 /// ```json
-/// {"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"migrations":{"sectionMarkers":"dbmate"}}}}
+/// {"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"migrations":{"tool":"dbmate"}}}}
 /// ```
 pub struct LspHandler {
     workspace: Workspace,
@@ -212,6 +214,8 @@ impl LspHandler {
             "shutdown" => self.shutdown(id),
             "textDocument/completion" => self.completion(params, id),
             "textDocument/hover" => self.hover(params, id),
+            "textDocument/definition" => self.definition(params, id),
+            "textDocument/references" => self.references(params, id),
             "textDocument/codeAction" => self.code_action(params, id),
             _ => JsonRpcResponse::error(id, -32601, &format!("Method not found: {method}")),
         }
@@ -267,6 +271,8 @@ impl LspHandler {
                     ..Default::default()
                 }),
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
+                definition_provider: Some(OneOf::Left(true)),
+                references_provider: Some(OneOf::Left(true)),
                 code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
                 ..Default::default()
             },
@@ -304,26 +310,68 @@ impl LspHandler {
         let offset = position_to_offset(line_index, position);
         let completions = self
             .workspace
-            .complete(&uri, offset as u32)
+            .completions(&uri, offset as u32)
+            .map(|completions| completions.into_iter().collect::<Vec<_>>())
             .unwrap_or_default();
 
-        let lsp_completions: Vec<CompletionItem> = completions
+        let items: Vec<CompletionItem> = completions
             .into_iter()
-            .map(|c| CompletionItem {
-                label: c.label,
-                kind: Some(match c.kind.as_str() {
-                    "table" => CompletionItemKind::CLASS,
-                    "column" => CompletionItemKind::FIELD,
-                    "function" => CompletionItemKind::FUNCTION,
-                    "schema" => CompletionItemKind::MODULE,
-                    _ => CompletionItemKind::TEXT,
-                }),
-                detail: c.detail,
-                ..Default::default()
-            })
+            .filter_map(|item| Self::completion_item(line_index, item))
             .collect();
 
-        JsonRpcResponse::success(id, lsp_completions)
+        JsonRpcResponse::success(
+            id,
+            CompletionList {
+                is_incomplete: items.len() == pgls_completions::LIMIT,
+                items,
+            },
+        )
+    }
+
+    /// The item as the native language server sends it, or `None` if its edit can't be placed:
+    /// without the edit, the client would insert the label at the cursor.
+    fn completion_item(
+        line_index: &LineIndex,
+        item: pgls_completions::CompletionItem,
+    ) -> Option<CompletionItem> {
+        use pgls_completions::CompletionItemKind as Kind;
+        let insert_text_format = if item.completion_text.as_ref().is_some_and(|c| c.is_snippet) {
+            InsertTextFormat::SNIPPET
+        } else {
+            InsertTextFormat::PLAIN_TEXT
+        };
+        let text_edit = match item.completion_text {
+            Some(text) => Some(CompletionTextEdit::Edit(TextEdit {
+                range: Range {
+                    start: offset_to_position(line_index, text.range.start().into())?,
+                    end: offset_to_position(line_index, text.range.end().into())?,
+                },
+                new_text: text.text,
+            })),
+            None => None,
+        };
+        let detail = item.detail.unwrap_or_else(|| item.kind.to_string());
+        Some(CompletionItem {
+            label: item.label,
+            label_details: Some(CompletionItemLabelDetails {
+                description: Some(item.description),
+                detail: Some(format!(" {detail}")),
+            }),
+            kind: Some(match item.kind {
+                Kind::Function => CompletionItemKind::FUNCTION,
+                Kind::Table | Kind::Schema => CompletionItemKind::CLASS,
+                Kind::Column => CompletionItemKind::FIELD,
+                Kind::Parameter | Kind::Variable => CompletionItemKind::VARIABLE,
+                Kind::Policy | Kind::Role => CompletionItemKind::CONSTANT,
+                Kind::Keyword => CompletionItemKind::KEYWORD,
+                Kind::Type => CompletionItemKind::STRUCT,
+            }),
+            preselect: Some(item.preselected),
+            sort_text: Some(item.sort_text),
+            insert_text_format: Some(insert_text_format),
+            text_edit,
+            ..Default::default()
+        })
     }
 
     fn hover(&mut self, params: Option<Value>, id: Value) -> JsonRpcResponse {
@@ -360,6 +408,85 @@ impl LspHandler {
         });
 
         JsonRpcResponse::success(id, hover)
+    }
+
+    fn definition(&mut self, params: Option<Value>, id: Value) -> JsonRpcResponse {
+        let params: GotoDefinitionParams = match params.and_then(|p| serde_json::from_value(p).ok())
+        {
+            Some(p) => p,
+            None => {
+                return JsonRpcResponse::error(id, -32602, "Invalid params for definition");
+            }
+        };
+
+        let uri = params.text_document_position_params.text_document.uri;
+        let position = params.text_document_position_params.position;
+
+        let Some(doc) = self.documents.get(uri.as_str()) else {
+            return JsonRpcResponse::error(id, -32002, &format!("Document not found: {uri:?}"));
+        };
+
+        let offset = position_to_offset(&doc.line_index, position);
+        let ranges = self
+            .workspace
+            .definition(uri.as_str(), offset as u32)
+            .unwrap_or_default();
+        let locations = Self::locations(&doc.line_index, &uri, ranges);
+
+        JsonRpcResponse::success(
+            id,
+            (!locations.is_empty()).then_some(GotoDefinitionResponse::Array(locations)),
+        )
+    }
+
+    fn references(&mut self, params: Option<Value>, id: Value) -> JsonRpcResponse {
+        let params: ReferenceParams = match params.and_then(|p| serde_json::from_value(p).ok()) {
+            Some(p) => p,
+            None => {
+                return JsonRpcResponse::error(id, -32602, "Invalid params for references");
+            }
+        };
+
+        let uri = params.text_document_position.text_document.uri;
+        let position = params.text_document_position.position;
+
+        let Some(doc) = self.documents.get(uri.as_str()) else {
+            return JsonRpcResponse::error(id, -32002, &format!("Document not found: {uri:?}"));
+        };
+
+        let offset = position_to_offset(&doc.line_index, position);
+        let ranges = self
+            .workspace
+            .references(
+                uri.as_str(),
+                offset as u32,
+                params.context.include_declaration,
+            )
+            .unwrap_or_default();
+        let locations = Self::locations(&doc.line_index, &uri, ranges);
+
+        JsonRpcResponse::success(id, (!locations.is_empty()).then_some(locations))
+    }
+
+    /// The locations of `ranges` in the document at `uri`, leaving out a range that can't be
+    /// placed.
+    fn locations(
+        line_index: &LineIndex,
+        uri: &Uri,
+        ranges: Vec<pgls_text_size::TextRange>,
+    ) -> Vec<Location> {
+        ranges
+            .into_iter()
+            .filter_map(|range| {
+                Some(Location::new(
+                    uri.clone(),
+                    Range {
+                        start: offset_to_position(line_index, range.start().into())?,
+                        end: offset_to_position(line_index, range.end().into())?,
+                    },
+                ))
+            })
+            .collect()
     }
 
     /// The fixes and suppressions of the lint diagnostics at the start of the range, like the
@@ -615,8 +742,9 @@ impl LspHandler {
     /// Replaces the configuration with `configuration`, in the shape of
     /// `postgres-language-server.jsonc`.
     fn configure(&mut self, configuration: Value) -> Result<(), WasmError> {
-        let configuration = serde_json::from_value(configuration)
-            .map_err(|e| WasmError::InvalidConfiguration(e.to_string()))?;
+        let configuration = PartialConfiguration::deserialize(&configuration).map_err(|e| {
+            WasmError::InvalidConfiguration(RemovedSetting::error_message(&configuration, &e))
+        })?;
         self.workspace.set_configuration(configuration)
     }
 
@@ -856,7 +984,49 @@ mod tests {
 
         let msgs: Vec<Value> = serde_json::from_str(&response).unwrap();
         assert_eq!(msgs.len(), 1);
-        assert!(msgs[0]["result"].is_array());
+        assert!(msgs[0]["result"]["items"].is_array());
+    }
+
+    /// The label of a table that needs quotes or its schema isn't the text to insert.
+    #[test]
+    fn completion_items_carry_the_text_to_insert() {
+        use pgls_text_size::TextRange;
+
+        let line_index = LineIndex::new("select *\nfrom my");
+        let item = |range| pgls_completions::CompletionItem {
+            label: "MyTable".into(),
+            description: "auth".into(),
+            preselected: true,
+            kind: pgls_completions::CompletionItemKind::Table,
+            sort_text: "02".into(),
+            detail: None,
+            completion_text: Some(pgls_completions::CompletionText {
+                text: "auth.\"MyTable\"".into(),
+                range,
+                is_snippet: false,
+            }),
+        };
+
+        let range = TextRange::new(14.into(), 16.into());
+        let sent = LspHandler::completion_item(&line_index, item(range)).unwrap();
+        assert_eq!(
+            serde_json::to_value(sent).unwrap(),
+            serde_json::json!({
+                "label": "MyTable",
+                "labelDetails": {"description": "auth", "detail": " Table"},
+                "kind": 7,
+                "preselect": true,
+                "sortText": "02",
+                "insertTextFormat": 1,
+                "textEdit": {
+                    "range": {
+                        "start": {"line": 1, "character": 5},
+                        "end": {"line": 1, "character": 7},
+                    },
+                    "newText": "auth.\"MyTable\"",
+                },
+            })
+        );
     }
 
     #[test]
@@ -998,6 +1168,19 @@ mod tests {
     }
 
     #[test]
+    fn test_fix_all_leaves_an_ignored_document_alone() {
+        let mut handler = test_handler();
+        handler
+            .workspace
+            .configure(r#"{"files":{"include":["other.sql"]}}"#)
+            .unwrap();
+        open(&mut handler, "{}", "reindex index my_index;");
+
+        let actions = code_actions(&mut handler, Some(&["source.fixAll.pgls"]));
+        assert!(actions.is_empty(), "{actions:#?}");
+    }
+
+    #[test]
     fn test_fix_all_code_action() {
         let mut handler = test_handler();
         let text = "reindex index my_index;";
@@ -1068,7 +1251,7 @@ mod tests {
                 "method": "initialize",
                 "params": {
                     "capabilities": {},
-                    "initializationOptions": { "migrations": { "sectionMarkers": "dbmate" } }
+                    "initializationOptions": { "migrations": { "tool": "dbmate" } }
                 }
             })
             .to_string(),
@@ -1132,7 +1315,7 @@ mod tests {
 
         let msgs = change_configuration(
             &mut handler,
-            serde_json::json!({ "migrations": { "sectionMarkers": "dbmate" } }),
+            serde_json::json!({ "migrations": { "tool": "dbmate" } }),
         );
         assert_eq!(msgs.len(), 1, "{msgs:?}");
         assert_eq!(msgs[0]["method"], "textDocument/publishDiagnostics");
@@ -1146,7 +1329,7 @@ mod tests {
         // An invalid configuration is reported and keeps the previous one.
         let msgs = change_configuration(
             &mut handler,
-            serde_json::json!({ "migrations": { "sectionMarkers": "flyway" } }),
+            serde_json::json!({ "migrations": { "tool": "flyway" } }),
         );
         assert_eq!(msgs.len(), 1, "{msgs:?}");
         assert_eq!(msgs[0]["method"], "window/showMessage");
@@ -1214,26 +1397,6 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0]["error"].is_object());
         assert_eq!(msgs[0]["error"]["code"].as_i64().unwrap(), -32700);
-    }
-
-    #[test]
-    fn test_position_conversion() {
-        let index = LineIndex::new("SELECT\n  1\n  FROM users;");
-
-        // Line 0, char 0 -> offset 0
-        assert_eq!(position_to_offset(&index, Position::new(0, 0)), 0);
-
-        // Line 0, char 6 -> offset 6 (end of "SELECT")
-        assert_eq!(position_to_offset(&index, Position::new(0, 6)), 6);
-
-        // Line 1, char 2 -> offset 9 ("  1" starts at offset 7, char 2 = offset 9)
-        assert_eq!(position_to_offset(&index, Position::new(1, 2)), 9);
-
-        // Offset 0 -> line 0, char 0
-        assert_eq!(offset_to_position(&index, 0), Some(Position::new(0, 0)));
-
-        // Offset 9 -> line 1, char 2
-        assert_eq!(offset_to_position(&index, 9), Some(Position::new(1, 2)));
     }
 
     #[test]

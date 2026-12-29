@@ -261,7 +261,7 @@ values
 
 select * from attmp;
 
-create index attmp_idx on attmp using btree (a, (d + e), b);
+create index attmp_idx on attmp (a, (d + e), b);
 
 alter index attmp_idx
   alter column 1 set statistics 1000;
@@ -373,14 +373,14 @@ reset role;
 
 create table alter_idx_rename_test (a int);
 
-create index alter_idx_rename_test_idx on alter_idx_rename_test using btree (a);
+create index alter_idx_rename_test_idx on alter_idx_rename_test (a);
 
 create table alter_idx_rename_test_parted (a int)
 partition by list(a);
 
-create index alter_idx_rename_test_parted_idx
-  on alter_idx_rename_test_parted
-  using btree (a);
+create index alter_idx_rename_test_parted_idx on alter_idx_rename_test_parted (
+  a
+);
 
 begin;
 

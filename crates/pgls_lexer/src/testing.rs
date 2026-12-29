@@ -8,7 +8,7 @@
 use pgls_query::protobuf::{KeywordKind, ScanToken, Token};
 use pgls_text_size::{TextRange, TextSize};
 
-use crate::{Lexed, SyntaxKind};
+use crate::{Lexed, Lexer, SyntaxKind};
 
 /// What a token is, as coarsely as both the lexer and the scanner tell it. The scanner reads an
 /// integer too large for an `int` as a float, and the lexer doesn't tell an operator from the
@@ -71,7 +71,7 @@ impl Lexed<'_> {
     fn uncompared(&self) -> Option<Uncompared> {
         let sql = self.text;
         if let Some(nul) = sql.find('\0') {
-            return crate::lex(&sql[..nul]).uncompared();
+            return Lexer::file(&sql[..nul]).lex().uncompared();
         }
         if self.kind.contains(&SyntaxKind::META_COMMAND) {
             return Some(Uncompared::MetaCommand);
@@ -121,7 +121,7 @@ impl Lexed<'_> {
     /// text with a NUL, the text before it is compared.
     pub fn scanner_difference(&self) -> Result<Option<TextSize>, Uncompared> {
         if let Some(nul) = self.text.find('\0') {
-            return crate::lex(&self.text[..nul]).scanner_difference();
+            return Lexer::file(&self.text[..nul]).lex().scanner_difference();
         }
         if let Some(uncompared) = self.uncompared() {
             return Err(uncompared);

@@ -19,7 +19,6 @@ use pgls_configuration::PartialConfiguration;
 use pgls_configuration::StringSet;
 use pgls_configuration::database::PartialDatabaseConfiguration;
 use pgls_configuration::migrations::{MigrationTool, PartialMigrationsConfiguration};
-use pgls_configuration::plpgsql_check::PartialPlPgSqlCheckConfiguration;
 use pgls_configuration::{PartialLinterConfiguration, PartialTypecheckConfiguration};
 use pgls_fs::{ConfigName, MemoryFileSystem, OsFileSystem};
 use pgls_lsp::DebounceDurations;
@@ -56,29 +55,14 @@ use tower_lsp_server::ls_types::WorkDoneProgressParams;
 use tower_lsp_server::ls_types::WorkspaceFolder;
 use tower_lsp_server::ls_types::{
     ClientCapabilities, DidChangeConfigurationParams, DidChangeWatchedFilesParams,
-    DidChangeWorkspaceFoldersParams, DidCloseTextDocumentParams, FileChangeType, FileEvent,
-    PublishDiagnosticsParams, TextDocumentContentChangeEvent, TextDocumentIdentifier, Uri,
-    WorkspaceFoldersChangeEvent,
+    DidChangeWorkspaceFoldersParams, DidCloseTextDocumentParams, DidSaveTextDocumentParams,
+    FileChangeType, FileEvent, PublishDiagnosticsParams, TextDocumentContentChangeEvent,
+    TextDocumentIdentifier, Uri, WorkspaceFoldersChangeEvent,
 };
 
-#[tokio::test]
-async fn basic_lifecycle() -> Result<()> {
-    let factory = ServerFactory::default();
-    let (service, client) = factory.create(None).into_inner();
-    let (stream, sink) = client.split();
-    let mut server = Server::new(service);
-
-    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(Client::run(stream, sink, sender));
-
-    server.initialize().await?;
-    server.initialized().await?;
-
-    server.shutdown().await?;
-    reader.abort();
-
-    Ok(())
-}
+/// How long a test waits for a message of the server. A passing test doesn't wait for it, and 5
+/// seconds were too short on a loaded machine.
+const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A client that goes away while requests are still in flight must not take the server down.
 /// tower-lsp 0.20 hit an `unreachable!()` once a response was produced after writing to the
@@ -106,7 +90,7 @@ async fn client_disconnecting_mid_request_does_not_panic() -> Result<()> {
     }
     drop(client_write);
 
-    tokio::time::timeout(Duration::from_secs(5), server)
+    tokio::time::timeout(NOTIFICATION_TIMEOUT, server)
         .await
         .context("the server did not stop after the client disconnected")?
         .context("the server panicked after the client disconnected")?;
@@ -257,7 +241,7 @@ async fn test_database_connection(test_db: PgPool) -> Result<()> {
     // in this test, we want to ensure a database connection is established and the snapshot is
     // loaded. This is the case when the server sends typecheck diagnostics for the query above.
     // so we wait for diagnostics to be sent.
-    let notification = tokio::time::timeout(Duration::from_secs(5), async {
+    let notification = tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         loop {
             match receiver.next().await {
                 Some(ServerNotification::PublishDiagnostics(msg)) => {
@@ -287,7 +271,8 @@ async fn diagnostics_are_debounced() -> Result<()> {
     // Long enough that the second change comes within the debounce of the first.
     let debounce = Duration::from_secs(1);
     let factory = ServerFactory::default().with_debounce(DebounceDurations {
-        diagnostics: debounce,
+        diagnostics_min: debounce,
+        diagnostics_max: debounce,
         ..DebounceDurations::default()
     });
     let mut fs = MemoryFileSystem::default();
@@ -372,7 +357,7 @@ fn is_database_backed(diagnostic: &lsp::Diagnostic) -> bool {
 /// Drops every notification that is already queued, so that a later assertion cannot be satisfied
 /// by a stale one.
 fn drain_notifications(receiver: &mut Receiver<ServerNotification>) {
-    while let Ok(Some(_)) = receiver.try_next() {}
+    while receiver.try_recv().is_ok() {}
 }
 
 /// Waits for the diagnostics of the given document version.
@@ -380,7 +365,7 @@ async fn wait_for_diagnostics(
     receiver: &mut Receiver<ServerNotification>,
     version: i32,
 ) -> Result<PublishDiagnosticsParams> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         loop {
             match receiver.next().await {
                 Some(ServerNotification::PublishDiagnostics(params))
@@ -458,7 +443,7 @@ async fn client_configuration_overrides_are_sticky_and_clearable(test_db: PgPool
 
     // The request acknowledged the overrides, and they reached the workspace: the diagnostic below
     // requires a connection to the test database.
-    let connected = tokio::time::timeout(Duration::from_secs(5), async {
+    let connected = tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         loop {
             match receiver.next().await {
                 Some(ServerNotification::PublishDiagnostics(params)) => {
@@ -532,7 +517,7 @@ async fn server_shutdown() -> Result<()> {
     let cancellation = factory.cancellation();
     let cancellation = cancellation.notified();
 
-    // this is called when `postgrestools stop` is run by the user
+    // this is called when `postgres-language-server stop` is run by the user
     server.pgls_shutdown().await?;
 
     cancellation.await;
@@ -726,15 +711,12 @@ async fn hover_reports_why_the_schema_could_not_be_loaded(test_db: PgPool) -> Re
         .unwrap()
         .to_string();
     test_db
-        .execute(
-            format!(
-                r#"
+        .execute(sqlx::AssertSqlSafe(format!(
+            r#"
                 revoke select on pg_catalog.pg_proc from public;
                 alter database "{database}" set role = 'test_login';
                 "#
-            )
-            .as_str(),
-        )
+        )))
         .await?;
 
     let (mut server, reader) = server_with_database(
@@ -750,6 +732,113 @@ async fn hover_reports_why_the_schema_could_not_be_loaded(test_db: PgPool) -> Re
     assert!(
         text.starts_with("Cannot load the database schema: permission denied for table pg_proc"),
         "unexpected hover: {text}"
+    );
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// Go to definition and find references on a variable of a PL/pgSQL function.
+#[pgls_test_utils::db_test]
+async fn definition_and_references_of_plpgsql_variables(test_db: PgPool) -> Result<()> {
+    let database = test_db
+        .connect_options()
+        .get_database()
+        .unwrap()
+        .to_string();
+    let text = "create function f(a int) returns int language plpgsql as $$
+declare
+  total int := a;
+begin
+  total := total * 2;
+  return total + 1;
+end $$;
+";
+    let (mut server, reader) = server_with_database(
+        PartialDatabaseConfiguration {
+            database: Some(database),
+            ..Default::default()
+        },
+        text,
+    )
+    .await?;
+    let uri = Server::uri("document.sql");
+    let at = |position| TextDocumentPositionParams {
+        text_document: TextDocumentIdentifier { uri: uri.clone() },
+        position,
+    };
+    let location = |line, start, end| {
+        lsp::Location::new(
+            uri.clone(),
+            Range::new(Position::new(line, start), Position::new(line, end)),
+        )
+    };
+
+    // On `total` in `return total + 1`, and on the target of `total := total * 2`.
+    for position in [Position::new(5, 10), Position::new(4, 3)] {
+        let definition: Option<Option<lsp::GotoDefinitionResponse>> = server
+            .request(
+                "textDocument/definition",
+                "definition",
+                lsp::GotoDefinitionParams {
+                    text_document_position_params: at(position),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                },
+            )
+            .await?;
+        assert_eq!(
+            definition,
+            Some(Some(lsp::GotoDefinitionResponse::Array(vec![location(
+                2, 2, 7
+            )])))
+        );
+    }
+
+    // On the declaration of `total`.
+    let references: Option<Option<Vec<lsp::Location>>> = server
+        .request(
+            "textDocument/references",
+            "references",
+            lsp::ReferenceParams {
+                text_document_position: at(Position::new(2, 3)),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+                context: lsp::ReferenceContext {
+                    include_declaration: true,
+                },
+            },
+        )
+        .await?;
+    assert_eq!(
+        references,
+        Some(Some(vec![
+            location(2, 2, 7),
+            location(4, 2, 7),
+            location(4, 11, 16),
+            location(5, 9, 14)
+        ]))
+    );
+
+    // `f` is no variable, but the label of the function's parameters, so it is its own
+    // definition.
+    let definition: Option<Option<lsp::GotoDefinitionResponse>> = server
+        .request(
+            "textDocument/definition",
+            "definition",
+            lsp::GotoDefinitionParams {
+                text_document_position_params: at(Position::new(0, 16)),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+            },
+        )
+        .await?;
+    assert_eq!(
+        definition,
+        Some(Some(lsp::GotoDefinitionResponse::Array(vec![location(
+            0, 16, 17
+        )])))
     );
 
     server.shutdown().await?;
@@ -957,125 +1046,6 @@ async fn test_semantic_tokens(test_db: PgPool) -> Result<()> {
     Ok(())
 }
 
-/// The checks against the database run when a document is opened or saved, on the statements
-/// whose result can have changed since. A change reuses what they found for the statements it
-/// didn't touch, without querying the database.
-#[cfg(target_os = "linux")]
-#[pgls_test_utils::db_test]
-async fn database_checks_run_on_open_and_save(test_db: PgPool) -> Result<()> {
-    const FUNCTION: &str = "create function public.f1() returns int language plpgsql as $$
-begin
-    return missing_var;
-end;
-$$;
-";
-    let is_plpgsql_check = |diagnostic: &lsp::Diagnostic| {
-        matches!(
-            &diagnostic.code,
-            Some(lsp::NumberOrString::String(code)) if code == "plpgsql_check"
-        )
-    };
-
-    test_db
-        .execute("create extension if not exists plpgsql_check;")
-        .await
-        .expect("Failed to setup test database");
-
-    let factory = ServerFactory::default();
-    let mut fs = MemoryFileSystem::default();
-    let mut conf = PartialConfiguration::init();
-    conf.merge_with(PartialConfiguration {
-        db: Some(PartialDatabaseConfiguration {
-            database: Some(
-                test_db
-                    .connect_options()
-                    .get_database()
-                    .unwrap()
-                    .to_string(),
-            ),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    fs.insert(
-        Server::uri("postgres-language-server.jsonc")
-            .to_file_path()
-            .unwrap()
-            .into_owned(),
-        serde_json::to_string_pretty(&conf).unwrap(),
-    );
-
-    let (service, client) = factory
-        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
-        .into_inner();
-    let (stream, sink) = client.split();
-    let mut server = Server::new(service);
-    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
-    let reader = tokio::spawn(Client::run(stream, sink, sender));
-
-    server.initialize().await?;
-    server.initialized().await?;
-    server.load_configuration().await?;
-
-    server.open_document(FUNCTION).await?;
-    assert!(
-        wait_for_diagnostics(&mut receiver, 0)
-            .await?
-            .diagnostics
-            .iter()
-            .any(is_plpgsql_check),
-        "opening the document checks it against the database"
-    );
-
-    drain_notifications(&mut receiver);
-    server
-        .replace_document(1, format!("select 1;\n{FUNCTION}"))
-        .await?;
-    let changed = wait_for_diagnostics(&mut receiver, 1).await?;
-    let reused: Vec<_> = changed
-        .diagnostics
-        .iter()
-        .filter(|diagnostic| is_plpgsql_check(diagnostic))
-        .collect();
-    assert_eq!(reused.len(), 1, "a change reuses the result: {changed:?}");
-    // The statement moved down by a line.
-    assert_eq!(reused[0].range.start.line, 3, "{reused:?}");
-
-    // The edited function has no result until the document is saved.
-    drain_notifications(&mut receiver);
-    server
-        .replace_document(
-            2,
-            format!(
-                "select 1;\n{}",
-                FUNCTION.replace("missing_var", "other_var")
-            ),
-        )
-        .await?;
-    let edited = wait_for_diagnostics(&mut receiver, 2).await?;
-    assert!(
-        !edited.diagnostics.iter().any(is_plpgsql_check),
-        "an edited function has no result until the next check: {edited:?}"
-    );
-
-    drain_notifications(&mut receiver);
-    server.save_document().await?;
-    let saved = wait_for_diagnostics(&mut receiver, 2).await?;
-    assert!(
-        saved
-            .diagnostics
-            .iter()
-            .any(|diagnostic| is_plpgsql_check(diagnostic)
-                && diagnostic.message.contains("other_var")),
-        "saving the document checks the edited function against the database: {saved:?}"
-    );
-
-    server.shutdown().await?;
-    reader.abort();
-
-    Ok(())
-}
-
 /// A request that the client cancels while the server works on it answers `RequestCancelled`,
 /// and the server answers the next requests.
 #[pgls_test_utils::db_test]
@@ -1108,11 +1078,6 @@ async fn cancelled_requests_answer_request_cancelled(test_db: PgPool) -> Result<
         }),
         typecheck: Some(PartialTypecheckConfiguration {
             enabled: Some(false),
-            ..Default::default()
-        }),
-        plpgsql_check: Some(PartialPlPgSqlCheckConfiguration {
-            enabled: Some(false),
-            ..Default::default()
         }),
         ..Default::default()
     });
@@ -1173,7 +1138,7 @@ async fn cancelled_requests_answer_request_cancelled(test_db: PgPool) -> Result<
     );
     server.cancel_request("cancelled").await?;
 
-    let response = tokio::time::timeout(Duration::from_secs(5), request)
+    let response = tokio::time::timeout(NOTIFICATION_TIMEOUT, request)
         .await
         .context("the cancelled request didn't answer")??
         .context("the cancelled request")?
@@ -1614,7 +1579,7 @@ async fn invalid_connection_string_warns_instead_of_crashing() -> Result<()> {
     drain_notifications(&mut receiver);
 
     async fn wait_for_warning(receiver: &mut Receiver<ServerNotification>) -> Option<String> {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
             loop {
                 match receiver.next().await {
                     Some(ServerNotification::ShowMessage(params))
@@ -2205,7 +2170,7 @@ async fn cancel_request_cancels_the_executed_statement(test_db: PgPool) -> Resul
             .send_request("workspace/executeCommand", "exec", params)
             .await?,
     );
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         while sleeping().await == 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -2229,7 +2194,7 @@ async fn cancel_request_cancels_the_executed_statement(test_db: PgPool) -> Resul
     );
 
     // The database cancels the statement as well.
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         while sleeping().await > 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -2243,7 +2208,7 @@ async fn cancel_request_cancels_the_executed_statement(test_db: PgPool) -> Resul
 }
 
 #[pgls_test_utils::db_test]
-async fn test_invalidate_schema_cache(test_db: PgPool) -> Result<()> {
+async fn test_invalidate_snapshot(test_db: PgPool) -> Result<()> {
     let factory = ServerFactory::default();
     let mut fs = MemoryFileSystem::default();
 
@@ -2355,7 +2320,7 @@ async fn test_invalidate_schema_cache(test_db: PgPool) -> Result<()> {
     // Invalidate the schemas loaded from database connections
     server
         .request::<_, ()>(
-            "pgls/invalidate_schema_cache",
+            "pgls/invalidate_snapshot",
             "_invalidate_cache",
             serde_json::json!({ "scope": "connections" }),
         )
@@ -2396,7 +2361,7 @@ async fn test_invalidate_schema_cache(test_db: PgPool) -> Result<()> {
 
     assert!(
         has_name_after,
-        "Column 'name' should be in completions after schema cache invalidation"
+        "Column 'name' should be in completions after the snapshot is invalidated"
     );
 
     server.shutdown().await?;
@@ -3356,22 +3321,23 @@ $$;
 
     server.open_document(initial_content).await?;
 
-    let got_notification = tokio::time::timeout(Duration::from_secs(5), async {
+    let got_notification = tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         loop {
             match receiver.next().await {
                 Some(ServerNotification::PublishDiagnostics(msg)) => {
                     if msg.diagnostics.iter().any(|d| {
                         d.message
                             .contains("Invalid statement: syntax error at or near \"declre\"")
+                            // At the token, not over the whole body.
                             && d.range
                                 == Range {
                                     start: Position {
-                                        line: 5,
-                                        character: 9,
+                                        line: 6,
+                                        character: 4,
                                     },
                                     end: Position {
-                                        line: 11,
-                                        character: 0,
+                                        line: 6,
+                                        character: 10,
                                     },
                                 }
                     }) {
@@ -3891,7 +3857,7 @@ async fn wait_for_editor_feature_refresh(
         "workspace/inlayHint/refresh",
         "workspace/semanticTokens/refresh",
     ];
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         while !pending.is_empty() {
             match receiver.next().await {
                 Some(ServerNotification::Refresh(method)) => {
@@ -3951,7 +3917,7 @@ async fn semantic_token_count(server: &mut Server) -> Result<usize> {
     })
 }
 
-/// Inlay hints and semantic tokens are refreshed when the schema cache is invalidated and when the
+/// Inlay hints and semantic tokens are refreshed when the snapshot is invalidated and when the
 /// configuration changes, and the configuration can turn them off.
 #[pgls_test_utils::db_test]
 async fn test_editor_features_refresh_and_settings(test_db: PgPool) -> Result<()> {
@@ -4018,6 +3984,9 @@ async fn test_editor_features_refresh_and_settings(test_db: PgPool) -> Result<()
         .open_document("select name, make_point(1, 2) from people;\n")
         .await?;
 
+    // Until the schema is loaded, they are empty, and then the client is asked to request them again.
+    server.wait_until_idle(IDLE_TIMEOUT).await?;
+    wait_for_editor_feature_refresh(&mut receiver).await?;
     assert_eq!(inlay_hint_count(&mut server).await?, 2);
     assert_eq!(semantic_token_count(&mut server).await?, 3);
 
@@ -4027,7 +3996,7 @@ async fn test_editor_features_refresh_and_settings(test_db: PgPool) -> Result<()
             "workspace/executeCommand",
             "_invalidate",
             ExecuteCommandParams {
-                command: "pgls.invalidateSchemaCache".to_string(),
+                command: "pgls.invalidateSnapshot".to_string(),
                 arguments: vec![],
                 ..Default::default()
             },
@@ -4122,13 +4091,115 @@ impl Drop for DatabaseProxy {
     }
 }
 
+/// The editor shows once why a login was rejected, however many documents and edits find that out,
+/// and once more if the retry that the user asked for is rejected too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_login_is_shown_once() -> Result<()> {
+    let database = pgls_test_utils::rejecting_server::RejectingServer::start(
+        "28P01",
+        "password authentication failed for user \"postgres\"",
+    )?;
+    let mut fs = MemoryFileSystem::default();
+    fs.insert(
+        Server::uri("postgres-language-server.jsonc")
+            .to_file_path()
+            .unwrap()
+            .into_owned(),
+        json!({ "db": { "host": "127.0.0.1", "port": database.port, "password": "hunter2" } })
+            .to_string(),
+    );
+    let (service, client) = ServerFactory::default()
+        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    // Reads all the time, as the server waits for the client to take a message. The server isn't
+    // idle during the wait, which counts as work, so the test waits for what it sends.
+    let messages = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let published = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = tokio::spawn({
+        let (messages, published) = (Arc::clone(&messages), Arc::clone(&published));
+        async move {
+            while let Some(notification) = receiver.next().await {
+                match notification {
+                    ServerNotification::ShowMessage(message) => {
+                        messages.lock().unwrap().push(message.message);
+                    }
+                    ServerNotification::PublishDiagnostics(_) => {
+                        published.fetch_add(1, Ordering::SeqCst);
+                    }
+                    ServerNotification::Refresh(_) => {}
+                }
+            }
+        }
+    });
+    // Waits until `done`, and then a moment for messages that shouldn't come.
+    let wait_until = async |done: &dyn Fn() -> bool| {
+        tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("the server didn't send what the test waits for")?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        anyhow::Ok(())
+    };
+    let shown = || messages.lock().unwrap().clone();
+
+    server.initialize().await?;
+    server.initialized().await?;
+    server.load_configuration().await?;
+    server.open_document("select 1;").await?;
+    wait_until(&|| !shown().is_empty()).await?;
+    let before = published.load(Ordering::SeqCst);
+    server
+        .open_named_document("select 2;", Server::uri("other.sql"), "sql")
+        .await?;
+    wait_until(&|| published.load(Ordering::SeqCst) > before).await?;
+
+    let first = shown();
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(first[0].contains("password authentication failed"));
+    assert!(first[0].contains("pgls.invalidateSnapshot"));
+    assert!(!first[0].contains("hunter2"));
+    let logins = database.passwords().len();
+
+    server
+        .request::<ExecuteCommandParams, Option<Value>>(
+            "workspace/executeCommand",
+            "_invalidate",
+            ExecuteCommandParams {
+                command: "pgls.invalidateSnapshot".to_string(),
+                arguments: vec![],
+                ..Default::default()
+            },
+        )
+        .await?;
+    wait_until(&|| shown().len() >= 3).await?;
+    assert!(database.passwords().len() > logins);
+    let mut again = shown().split_off(1);
+    again.sort_unstable();
+    assert_eq!(
+        again,
+        ["Snapshot invalidated".to_string(), first[0].clone()]
+    );
+
+    server.shutdown().await?;
+    listener.abort();
+    reader.abort();
+    Ok(())
+}
+
 /// Waits for the diagnostics of the given document version, and fails on an inlay hint or semantic
 /// token refresh before them.
 async fn wait_for_diagnostics_without_refresh(
     receiver: &mut Receiver<ServerNotification>,
     version: i32,
 ) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         loop {
             match receiver.next().await {
                 Some(ServerNotification::PublishDiagnostics(params))
@@ -4396,6 +4467,8 @@ async fn test_diagnostics_are_checked_again_when_the_database_becomes_reachable(
         BackoffDurations {
             initial: Duration::ZERO,
             max: Duration::ZERO,
+            refused: Duration::ZERO,
+            look: Duration::ZERO,
         },
     )));
     let mut fs = MemoryFileSystem::default();
@@ -4471,6 +4544,370 @@ async fn test_diagnostics_are_checked_again_when_the_database_becomes_reachable(
         .rfind(|params| params.uri == users)
         .is_some_and(|params| params.diagnostics.iter().any(is_database_backed));
     assert!(checked_again, "{published:#?}");
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// A database that comes back is noticed although the user does nothing: the workspace tries it again
+/// after its backoff, and the documents that were checked without it are checked again.
+#[pgls_test_utils::db_test]
+async fn a_database_that_comes_back_is_noticed_without_an_edit(test_db: PgPool) -> Result<()> {
+    let factory = ServerFactory::default().with_workspace(Arc::new(WorkspaceServer::with_backoff(
+        BackoffDurations {
+            initial: Duration::from_secs(1),
+            max: Duration::from_secs(1),
+            refused: Duration::from_secs(1),
+            look: Duration::from_secs(1),
+        },
+    )));
+    let mut fs = MemoryFileSystem::default();
+
+    test_db
+        .execute("create table public.users (id int, name text);")
+        .await
+        .expect("Failed to setup test database");
+
+    let proxy = DatabaseProxy::start(&test_db)?;
+    let mut conf = PartialConfiguration::init();
+    conf.merge_with(PartialConfiguration {
+        db: Some(PartialDatabaseConfiguration {
+            host: Some("127.0.0.1".to_string()),
+            port: Some(proxy.port),
+            database: Some(
+                test_db
+                    .connect_options()
+                    .get_database()
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    fs.insert(
+        Server::uri("postgres-language-server.jsonc")
+            .to_file_path()
+            .unwrap()
+            .into_owned(),
+        serde_json::to_string_pretty(&conf).unwrap(),
+    );
+
+    let (service, client) = factory
+        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+
+    server.initialize().await?;
+    server.initialized().await?;
+    server.load_configuration().await?;
+
+    let users = Server::uri("users.sql");
+    server
+        .open_named_document("select unknown from public.users;\n", users.clone(), "sql")
+        .await?;
+    let mut next = async || -> Result<lsp::PublishDiagnosticsParams> {
+        let published = tokio::time::timeout(
+            Duration::from_secs(30),
+            receive_diagnostics(&mut receiver, 1),
+        );
+        let mut published = published.await.context("no diagnostics")??;
+        published.pop().context("no diagnostics")
+    };
+    let published = next().await?;
+    assert_eq!(published.uri, users);
+    assert!(!published.diagnostics.iter().any(is_database_backed));
+
+    proxy.forward();
+    while !next().await?.diagnostics.iter().any(is_database_backed) {}
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// While the database doesn't answer, the document is checked without it at once. The first
+/// diagnostics leave out what the database might refute, here that
+/// a suppression is unused. Once the connection timed out, one more publish adds it.
+#[tokio::test]
+async fn the_first_diagnostics_do_not_wait_for_the_database() -> Result<()> {
+    const TIMEOUT_SECS: u16 = 5;
+    // Accepts connections, but never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let fs = configured(PartialDatabaseConfiguration {
+        host: Some("127.0.0.1".to_string()),
+        port: Some(silent.local_addr()?.port()),
+        conn_timeout_secs: Some(TIMEOUT_SECS),
+        ..Default::default()
+    });
+    let (service, client) = ServerFactory::default()
+        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    server.initialize().await?;
+    server.initialized().await?;
+    server.load_configuration().await?;
+
+    let codes = |params: &PublishDiagnosticsParams| -> Vec<String> {
+        let code = |diagnostic: &lsp::Diagnostic| match &diagnostic.code {
+            Some(lsp::NumberOrString::String(code)) => code.clone(),
+            _ => String::new(),
+        };
+        let mut codes: Vec<_> = params.diagnostics.iter().map(code).collect();
+        codes.sort();
+        codes
+    };
+    let start = std::time::Instant::now();
+    server
+        .open_document(
+            "drop table t;\n-- pgls-ignore unknownColumn: b has it\nselect a from b;\nsel\n",
+        )
+        .await?;
+    let first = receive_diagnostics(&mut receiver, 1).await?.remove(0);
+    let early = codes(&first);
+    assert!(
+        early.iter().any(|code| code.contains("banDropTable")),
+        "{first:#?}"
+    );
+    let unused = |params: &PublishDiagnosticsParams| {
+        params
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("suppression has no effect"))
+    };
+    assert!(!unused(&first), "{first:#?}");
+
+    let timeout = Duration::from_secs(TIMEOUT_SECS.into());
+    assert!(start.elapsed() < timeout, "{:?}", start.elapsed());
+
+    let second = receive_diagnostics(&mut receiver, 1).await?.remove(0);
+    assert!(unused(&second), "{second:#?}");
+    let complete = codes(&second);
+    assert!(
+        early.iter().all(|code| complete.contains(code)),
+        "{early:?} {complete:?}"
+    );
+    // The retries go on, but publish nothing while the database stays down.
+    let third = tokio::time::timeout(
+        Duration::from_secs(1),
+        receive_diagnostics(&mut receiver, 1),
+    );
+    assert!(third.await.is_err());
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// A migration that runs outside of the editor: a save is enough to see it.
+#[pgls_test_utils::db_test]
+async fn a_save_notices_a_migration_outside_of_the_editor(test_db: PgPool) -> Result<()> {
+    test_db
+        .execute("create table public.users (id int);")
+        .await?;
+    let (mut server, mut receiver, reader) = server_of_database(&test_db).await?;
+    server
+        .open_document("select email from public.users;\n")
+        .await?;
+    let before = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    let published = receive_diagnostics(&mut receiver, before.diagnostics_published).await?;
+    let last = published.last().unwrap();
+    assert!(last.diagnostics.iter().any(is_database_backed), "{last:#?}");
+
+    test_db
+        .execute("alter table public.users add column email text;")
+        .await?;
+    server
+        .notify("textDocument/didSave", saved(&Server::uri("document.sql")))
+        .await?;
+    let after = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    let count = after.diagnostics_published - before.diagnostics_published;
+    assert_eq!(count, 1);
+    let published = receive_diagnostics(&mut receiver, count).await?.remove(0);
+    assert!(
+        !published.diagnostics.iter().any(is_database_backed),
+        "{published:#?}"
+    );
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// While the schema loads again after a change, the client keeps the findings that the database gave:
+/// only the first diagnostics of a document are early.
+#[pgls_test_utils::db_test]
+async fn a_reload_of_the_catalog_takes_no_findings_away(test_db: PgPool) -> Result<()> {
+    test_db
+        .execute("create table public.users (id int, name text);")
+        .await?;
+    let (mut server, mut receiver, reader) = server_of_database(&test_db).await?;
+    server
+        .open_document("select unknown from public.users;\n")
+        .await?;
+    let before = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    receive_diagnostics(&mut receiver, before.diagnostics_published).await?;
+
+    server
+        .request::<_, serde_json::Value>(
+            "workspace/executeCommand",
+            "invalidate",
+            ExecuteCommandParams {
+                command: "pgls.invalidateSnapshot".into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let after = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    let count = after.diagnostics_published - before.diagnostics_published;
+    assert!(count > 0);
+    for published in receive_diagnostics(&mut receiver, count).await? {
+        assert!(
+            published.diagnostics.iter().any(is_database_backed),
+            "{published:#?}"
+        );
+    }
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// A file system whose configuration file has the database configuration `db`.
+fn configured(db: PartialDatabaseConfiguration) -> MemoryFileSystem {
+    let mut configuration = PartialConfiguration::init();
+    configuration.merge_with(PartialConfiguration {
+        db: Some(db),
+        ..Default::default()
+    });
+    let path = Server::uri("postgres-language-server.jsonc")
+        .to_file_path()
+        .unwrap()
+        .into_owned();
+    let mut fs = MemoryFileSystem::default();
+    fs.insert(path, serde_json::to_string_pretty(&configuration).unwrap());
+    fs
+}
+
+/// A server of `test_db` with its notifications, initialized and configured.
+async fn server_of_database(
+    test_db: &PgPool,
+) -> Result<(
+    Server,
+    Receiver<ServerNotification>,
+    tokio::task::JoinHandle<Result<()>>,
+)> {
+    let database = test_db.connect_options().get_database().map(String::from);
+    let fs = configured(PartialDatabaseConfiguration {
+        database,
+        ..Default::default()
+    });
+    let (service, client) = ServerFactory::default()
+        .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    server.initialize().await?;
+    server.initialized().await?;
+    server.load_configuration().await?;
+    Ok((server, receiver, reader))
+}
+
+/// Hints and tokens of a client that can be asked to request them again don't wait for the first
+/// load, here of a database that never answers. Without that support, the client would keep an empty
+/// answer, so they wait.
+#[tokio::test]
+async fn hints_and_tokens_only_wait_if_they_cannot_be_refreshed() -> Result<()> {
+    const TIMEOUT: Duration = Duration::from_secs(4);
+    for can_refresh in [true, false] {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let fs = configured(PartialDatabaseConfiguration {
+            host: Some("127.0.0.1".to_string()),
+            port: Some(silent.local_addr()?.port()),
+            conn_timeout_secs: Some(TIMEOUT.as_secs() as u16),
+            ..Default::default()
+        });
+        let (service, client) = ServerFactory::default()
+            .create_with_fs(None, DynRef::Owned(Box::new(fs)))
+            .into_inner();
+        let (stream, sink) = client.split();
+        let mut server = Server::new(service);
+        let (sender, _receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+        let reader = tokio::spawn(Client::run(stream, sink, sender));
+        server
+            .initialize_with_capabilities(ClientCapabilities {
+                workspace: Some(lsp::WorkspaceClientCapabilities {
+                    inlay_hint: Some(lsp::InlayHintWorkspaceClientCapabilities {
+                        refresh_support: Some(can_refresh),
+                    }),
+                    semantic_tokens: Some(lsp::SemanticTokensWorkspaceClientCapabilities {
+                        refresh_support: Some(can_refresh),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await?;
+        server.initialized().await?;
+        server.load_configuration().await?;
+
+        server
+            .open_document("select name, make_point(1, 2) from people;\n")
+            .await?;
+        let start = std::time::Instant::now();
+        assert_eq!(inlay_hint_count(&mut server).await?, 0);
+        if can_refresh {
+            assert_eq!(semantic_token_count(&mut server).await?, 0);
+        }
+        let waited = start.elapsed();
+        assert_eq!(waited < TIMEOUT / 2, can_refresh, "waited {waited:?}");
+
+        server.shutdown().await?;
+        reader.abort();
+    }
+    Ok(())
+}
+
+/// The first load of the catalog refreshes a document at most once: a publish without the catalog
+/// and one with it, or only that one if the load was as fast as the run.
+#[pgls_test_utils::db_test]
+async fn the_catalog_refreshes_an_open_document_once(test_db: PgPool) -> Result<()> {
+    test_db
+        .execute("create table public.users (id int, name text);")
+        .await?;
+    let (mut server, mut receiver, reader) = server_of_database(&test_db).await?;
+
+    const DOCUMENTS: usize = 3;
+    for index in 0..DOCUMENTS {
+        server
+            .open_named_document(
+                "select unknown from public.users;\n",
+                Server::uri(&format!("{index}.sql")),
+                "sql",
+            )
+            .await?;
+    }
+    let idle = server.wait_until_idle(IDLE_TIMEOUT).await?;
+    let published = receive_diagnostics(&mut receiver, idle.diagnostics_published).await?;
+    for index in 0..DOCUMENTS {
+        let uri = Server::uri(&format!("{index}.sql"));
+        let of_document: Vec<_> = published
+            .iter()
+            .filter(|params| params.uri == uri)
+            .collect();
+        assert!((1..=2).contains(&of_document.len()), "{of_document:#?}");
+        let last = of_document.last().unwrap();
+        assert!(last.diagnostics.iter().any(is_database_backed), "{last:#?}");
+    }
 
     server.shutdown().await?;
     reader.abort();
@@ -4814,12 +5251,77 @@ async fn test_fix_all_code_action(test_db: PgPool) -> Result<()> {
     Ok(())
 }
 
+/// The fix-all action, which editors apply on save, and formatting leave a document alone that the
+/// configuration ignores.
+#[tokio::test]
+async fn ignored_documents_are_not_fixed_or_formatted() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::write(
+        root.path().join(ConfigName::pgls_jsonc()),
+        r#"{ "files": { "ignore": ["a.sql"] }, "format": { "enabled": true } }"#,
+    )?;
+    let factory = ServerFactory::default();
+    let (service, client) = factory
+        .create_with_fs(
+            None,
+            DynRef::Owned(Box::new(OsFileSystem::new(root.path().to_path_buf()))),
+        )
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    server
+        .initialize_with_root(Uri::from_file_path(root.path()).unwrap())
+        .await?;
+    server.initialized().await?;
+
+    let uri = Uri::from_file_path(root.path().join("a.sql")).unwrap();
+    server
+        .open_named_document("select   1;\nreindex index my_index;\n", uri.clone(), "sql")
+        .await?;
+    let text_document = TextDocumentIdentifier { uri };
+    let actions = server
+        .request::<CodeActionParams, CodeActionResponse>(
+            "textDocument/codeAction",
+            "fix_all",
+            CodeActionParams {
+                text_document: text_document.clone(),
+                range: Range::default(),
+                context: CodeActionContext {
+                    only: Some(vec![lsp::CodeActionKind::from("source.fixAll.pgls")]),
+                    ..Default::default()
+                },
+                partial_result_params: PartialResultParams::default(),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            },
+        )
+        .await?;
+    assert_eq!(actions.unwrap_or_default(), []);
+    let edits = server
+        .request::<_, Option<Vec<lsp::TextEdit>>>(
+            "textDocument/formatting",
+            "format",
+            lsp::DocumentFormattingParams {
+                text_document,
+                options: lsp::FormattingOptions::default(),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            },
+        )
+        .await?;
+    assert_eq!(edits.flatten(), None);
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
 /// Waits for the next diagnostics of the document at `uri`.
 async fn wait_for_diagnostics_of(
     receiver: &mut Receiver<ServerNotification>,
     uri: &Uri,
 ) -> Result<Vec<lsp::Diagnostic>> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         loop {
             match receiver.next().await {
                 Some(ServerNotification::PublishDiagnostics(params)) if &params.uri == uri => {
@@ -4954,7 +5456,7 @@ async fn nested_configuration_files_apply_to_their_directories() -> Result<()> {
         .await?;
     // Diagnostics published before the deletion can still be on their way.
     let db1 = document("db1/a.sql");
-    let refreshed = tokio::time::timeout(Duration::from_secs(5), async {
+    let refreshed = tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         loop {
             let diagnostics = wait_for_diagnostics_of(&mut receiver, &db1).await?;
             if !ban_drop_column_severities(&diagnostics).is_empty() {
@@ -4978,7 +5480,7 @@ async fn wait_for_severities(
     uri: &Uri,
     expected: &[lsp::DiagnosticSeverity],
 ) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
         loop {
             let diagnostics = wait_for_diagnostics_of(receiver, uri).await?;
             if ban_drop_column_severities(&diagnostics) == expected {
@@ -5151,6 +5653,155 @@ async fn configuration_changes_are_coalesced() -> Result<()> {
     Ok(())
 }
 
+/// Starts a server in `root` whose client can register file watchers if `watches`.
+async fn server_of_client(
+    root: &Path,
+    watches: bool,
+) -> Result<(
+    Server,
+    Receiver<ServerNotification>,
+    tokio::task::JoinHandle<Result<()>>,
+)> {
+    let factory = ServerFactory::default();
+    let (service, client) = factory
+        .create_with_fs(
+            None,
+            DynRef::Owned(Box::new(OsFileSystem::new(root.to_path_buf()))),
+        )
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+    let capabilities = ClientCapabilities {
+        workspace: Some(lsp::WorkspaceClientCapabilities {
+            did_change_watched_files: Some(lsp::DidChangeWatchedFilesClientCapabilities {
+                dynamic_registration: Some(watches),
+                relative_pattern_support: None,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    server
+        .initialize_with_options(Uri::from_file_path(root), None, capabilities)
+        .await?;
+    server.initialized().await?;
+    Ok((server, receiver, reader))
+}
+
+fn saved(uri: &Uri) -> DidSaveTextDocumentParams {
+    DidSaveTextDocumentParams {
+        text_document: TextDocumentIdentifier { uri: uri.clone() },
+        text: None,
+    }
+}
+
+/// A client that can't watch files, like Neovim on Linux, sends no change of the configuration
+/// files: they are looked at when a document is opened or saved.
+#[tokio::test]
+async fn changed_configuration_files_are_found_without_file_watching() -> Result<()> {
+    const WARNING: &[lsp::DiagnosticSeverity] = &[lsp::DiagnosticSeverity::WARNING];
+    const ERROR: &[lsp::DiagnosticSeverity] = &[lsp::DiagnosticSeverity::ERROR];
+    const DISABLED: &str = r#"{ "linter": { "enabled": false } }"#;
+    let error_rule = r#"{ "linter": { "rules": { "banDropColumn": "error" } } }"#;
+
+    let root = tempfile::tempdir()?;
+    let config = root.path().join(ConfigName::pgls_jsonc());
+    let nested = root.path().join("db1").join(ConfigName::pgls_jsonc());
+    let extended = root.path().join("base.jsonc");
+    std::fs::create_dir_all(root.path().join("db1"))?;
+    std::fs::write(&extended, "{}")?;
+    std::fs::write(&config, r#"{ "extends": ["./base.jsonc"] }"#)?;
+    let (mut server, mut receiver, reader) = server_of_client(root.path(), false).await?;
+    let document = Uri::from_file_path(root.path().join("db1/a.sql")).unwrap();
+    assert_eq!(
+        open_and_check(&mut server, &mut receiver, document.clone()).await?,
+        WARNING
+    );
+
+    // Each file is written, or deleted, and then the document saved: an extended file, a new
+    // nested one, the nested one deleted again, a broken root file, which changes nothing, and
+    // the root file fixed.
+    for (path, content, expected) in [
+        (&extended, Some(DISABLED), Some(&[][..])),
+        (&nested, Some(error_rule), Some(ERROR)),
+        (&nested, None, Some(&[][..])),
+        (&config, Some("{ this is not json"), None),
+        (&config, Some("{}"), Some(WARNING)),
+    ] {
+        match content {
+            Some(content) => std::fs::write(path, content)?,
+            None => std::fs::remove_file(path)?,
+        }
+        server
+            .notify("textDocument/didSave", saved(&document))
+            .await?;
+        match expected {
+            Some(expected) => wait_for_severities(&mut receiver, &document, expected).await?,
+            None => {
+                server.wait_until_idle(NOTIFICATION_TIMEOUT).await?;
+                drain_notifications(&mut receiver);
+            }
+        }
+    }
+
+    // The configuration file is saved in the editor, which sends only that.
+    std::fs::write(&config, DISABLED)?;
+    server
+        .notify(
+            "textDocument/didSave",
+            saved(&Uri::from_file_path(&config).unwrap()),
+        )
+        .await?;
+    wait_for_severities(&mut receiver, &document, &[]).await?;
+
+    // Another document is opened.
+    std::fs::write(&config, "{}")?;
+    let other = Uri::from_file_path(root.path().join("b.sql")).unwrap();
+    server
+        .open_named_document("select 1;", other, "sql")
+        .await?;
+    wait_for_severities(&mut receiver, &document, WARNING).await?;
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+/// Nothing is reloaded if the client watches files, or if no configuration file changed.
+#[tokio::test]
+async fn saves_reload_nothing_with_file_watching_or_without_a_change() -> Result<()> {
+    for watches in [true, false] {
+        let root = tempfile::tempdir()?;
+        let config = root.path().join(ConfigName::pgls_jsonc());
+        std::fs::write(&config, "{}")?;
+        let nested = root.path().join("db1").join(ConfigName::pgls_jsonc());
+        std::fs::create_dir_all(root.path().join("db1"))?;
+        std::fs::write(&nested, "{}")?;
+        let (mut server, mut receiver, reader) = server_of_client(root.path(), watches).await?;
+        let document = Uri::from_file_path(root.path().join("db1/a.sql")).unwrap();
+        open_and_check(&mut server, &mut receiver, document.clone()).await?;
+        let before = server.wait_until_idle(NOTIFICATION_TIMEOUT).await?;
+
+        if watches {
+            std::fs::write(&config, r#"{ "linter": { "enabled": false } }"#)?;
+        }
+        server
+            .notify("textDocument/didSave", saved(&document))
+            .await?;
+        let after = server.wait_until_idle(NOTIFICATION_TIMEOUT).await?;
+        assert_eq!(
+            after.diagnostics_published, before.diagnostics_published,
+            "watches files: {watches}"
+        );
+
+        server.shutdown().await?;
+        reader.abort();
+    }
+    Ok(())
+}
+
 /// A workspace folder whose configuration file is broken keeps its own project with the default
 /// settings, and a file outside every workspace folder gets the defaults too. Neither gets the
 /// settings of another folder, which could point at another database.
@@ -5240,7 +5891,7 @@ async fn next_watched_files_registration(
     registrations: &mut Receiver<Value>,
 ) -> Result<Vec<String>> {
     loop {
-        let registration = tokio::time::timeout(Duration::from_secs(5), registrations.next())
+        let registration = tokio::time::timeout(NOTIFICATION_TIMEOUT, registrations.next())
             .await
             .context("no client/registerCapability request")?
             .context("the server closed the connection")?;
@@ -5437,6 +6088,90 @@ async fn a_change_of_an_extended_file_reloads_the_configuration() -> Result<()> 
     Ok(())
 }
 
+/// Writes the schema of `pool` to `path`, like `schema-export`.
+async fn export_schema(pool: &PgPool, path: &Path) -> Result<()> {
+    let snapshot = pgls_catalog::Snapshot::load(pool).await?;
+    std::fs::write(path, serde_json::to_string(&snapshot)?)?;
+    Ok(())
+}
+
+/// Without a database, the type checks use the catalog of `db.schemaFile`, and a change of the
+/// file reloads it.
+#[pgls_test_utils::db_test]
+async fn a_change_of_the_schema_file_reloads_it(test_db: PgPool) -> Result<()> {
+    test_db
+        .execute("create table schema_file_items (id int)")
+        .await?;
+    let root = tempfile::tempdir()?;
+    let schema_file = root.path().join("schema.json");
+    export_schema(&test_db, &schema_file).await?;
+    std::fs::write(
+        root.path().join(ConfigName::pgls_jsonc()),
+        r#"{ "db": { "disableConnection": true, "schemaFile": "schema.json" } }"#,
+    )?;
+
+    let factory = ServerFactory::default();
+    let (service, client) = factory
+        .create_with_fs(
+            None,
+            DynRef::Owned(Box::new(OsFileSystem::new(root.path().to_path_buf()))),
+        )
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+
+    server
+        .initialize_with_root(Uri::from_file_path(root.path()).unwrap())
+        .await?;
+    server.initialized().await?;
+
+    let document = Uri::from_file_path(root.path().join("a.sql")).unwrap();
+    server
+        .open_named_document(
+            "select name from schema_file_items;",
+            document.clone(),
+            "sql",
+        )
+        .await?;
+    let unknown_column =
+        |diagnostics: &[lsp::Diagnostic]| diagnostics.iter().any(is_database_backed);
+    tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
+        while !unknown_column(&wait_for_diagnostics_of(&mut receiver, &document).await?) {}
+        anyhow::Ok(())
+    })
+    .await
+    .context("the type checks didn't use the schema file")??;
+
+    test_db
+        .execute("alter table schema_file_items add column name text")
+        .await?;
+    export_schema(&test_db, &schema_file).await?;
+    drain_notifications(&mut receiver);
+    server
+        .notify(
+            "workspace/didChangeWatchedFiles",
+            DidChangeWatchedFilesParams {
+                changes: vec![FileEvent {
+                    uri: Uri::from_file_path(&schema_file).unwrap(),
+                    typ: FileChangeType::CHANGED,
+                }],
+            },
+        )
+        .await?;
+    tokio::time::timeout(NOTIFICATION_TIMEOUT, async {
+        while unknown_column(&wait_for_diagnostics_of(&mut receiver, &document).await?) {}
+        anyhow::Ok(())
+    })
+    .await
+    .context("the schema file wasn't reloaded")??;
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
 /// The user configuration and the files a configuration extends are watched too.
 #[tokio::test]
 async fn the_user_configuration_and_extended_files_are_watched() -> Result<()> {
@@ -5608,6 +6343,101 @@ async fn a_section_removed_from_the_configuration_goes_back_to_its_defaults() ->
     Ok(())
 }
 
+/// A document that is opened or edited while the configuration ignores its file is checked with
+/// its current text once the configuration stops ignoring it.
+#[tokio::test]
+async fn documents_edited_while_ignored_are_checked_with_their_current_text() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let config = root.path().join(ConfigName::pgls_jsonc());
+    std::fs::write(&config, r#"{ "files": { "ignore": ["b.sql"] } }"#)?;
+
+    let factory = ServerFactory::default();
+    let (service, client) = factory
+        .create_with_fs(
+            None,
+            DynRef::Owned(Box::new(OsFileSystem::new(root.path().to_path_buf()))),
+        )
+        .into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(Client::run(stream, sink, sender));
+
+    server
+        .initialize_with_root(Uri::from_file_path(root.path()).unwrap())
+        .await?;
+    server.initialized().await?;
+
+    let configuration_changed = || DidChangeWatchedFilesParams {
+        changes: vec![FileEvent {
+            uri: Uri::from_file_path(&config).unwrap(),
+            typ: FileChangeType::CHANGED,
+        }],
+    };
+    let [a, b] =
+        ["a.sql", "b.sql"].map(|file| Uri::from_file_path(root.path().join(file)).unwrap());
+    let warning = [lsp::DiagnosticSeverity::WARNING];
+    assert_eq!(
+        open_and_check(&mut server, &mut receiver, a.clone()).await?,
+        warning
+    );
+    // Opened while it is ignored.
+    assert_eq!(
+        open_and_check(&mut server, &mut receiver, b.clone()).await?,
+        []
+    );
+
+    std::fs::write(&config, r#"{ "files": { "ignore": ["a.sql", "b.sql"] } }"#)?;
+    server
+        .notify("workspace/didChangeWatchedFiles", configuration_changed())
+        .await?;
+    wait_for_severities(&mut receiver, &a, &[]).await?;
+
+    // Edited while they are ignored: a line before the statement.
+    for uri in [&a, &b] {
+        let line = TextDocumentContentChangeEvent {
+            range: Some(Range::default()),
+            range_length: None,
+            text: "select 1;\n".to_string(),
+        };
+        server
+            .change_named_document(uri.clone(), 1, vec![line])
+            .await?;
+        assert!(
+            wait_for_diagnostics_of(&mut receiver, uri)
+                .await?
+                .is_empty()
+        );
+    }
+
+    std::fs::write(&config, "{}")?;
+    server
+        .notify("workspace/didChangeWatchedFiles", configuration_changed())
+        .await?;
+    // The documents publish in any order.
+    let mut lines = std::collections::HashMap::new();
+    while lines.len() < 2 {
+        let published = tokio::time::timeout(Duration::from_secs(5), receiver.next())
+            .await
+            .with_context(|| format!("only the diagnostics of {lines:?} came"))?;
+        let Some(ServerNotification::PublishDiagnostics(params)) = published else {
+            continue;
+        };
+        let line = params.diagnostics.iter().find_map(|diagnostic| {
+            (!ban_drop_column_severities(std::slice::from_ref(diagnostic)).is_empty())
+                .then_some(diagnostic.range.start.line)
+        });
+        if let Some(line) = line {
+            lines.insert(params.uri, line);
+        }
+    }
+    assert_eq!(lines, [(a, 1), (b, 1)].into());
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
 /// A file opened by its real path belongs to the workspace folder that was opened through a
 /// symlink, instead of getting the defaults of a file outside every folder.
 #[cfg(unix)]
@@ -5658,5 +6488,51 @@ async fn files_opened_by_their_real_path_belong_to_a_symlinked_folder() -> Resul
 
     server.shutdown().await?;
     reader.abort();
+    Ok(())
+}
+
+/// The edits of a long file don't depend on the name of the client, which may be unknown or missing.
+#[tokio::test]
+async fn formatting_edits_are_the_same_for_every_client() -> Result<()> {
+    let text = "SELECT  1::int,  'some text to make the file long';\n".repeat(2_500);
+    let mut answers = Vec::new();
+    for name in [
+        None,
+        Some("Neovim"),
+        Some("Visual Studio Code"),
+        Some("an editor nobody knows"),
+    ] {
+        let factory = ServerFactory::default();
+        let (service, client) = factory.create(None).into_inner();
+        let (stream, sink) = client.split();
+        let mut server = Server::new(service);
+        let (sender, _) = channel(Client::CHANNEL_BUFFER_SIZE);
+        let reader = tokio::spawn(Client::run(stream, sink, sender));
+
+        let mut params = json!({ "processId": null, "capabilities": {} });
+        if let Some(name) = name {
+            params["clientInfo"] = json!({ "name": name });
+        }
+        let _: Option<Value> = server.request("initialize", "_init", params).await?;
+        server.initialized().await?;
+        server.open_document(&text).await?;
+        let edits: Option<Vec<lsp::TextEdit>> = server
+            .request(
+                "textDocument/formatting",
+                "format",
+                json!({
+                    "textDocument": { "uri": Server::uri("document.sql") },
+                    "options": { "tabSize": 2, "insertSpaces": true },
+                }),
+            )
+            .await?;
+        let edits = edits.context("the file isn't formatted")?;
+        assert!((2..=1_000).contains(&edits.len()), "{}", edits.len());
+        answers.push(edits);
+
+        server.shutdown().await?;
+        reader.abort();
+    }
+    assert!(answers.iter().all(|answer| *answer == answers[0]));
     Ok(())
 }

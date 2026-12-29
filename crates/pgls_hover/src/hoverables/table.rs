@@ -8,15 +8,23 @@ use crate::{contextual_priority::ContextualPriority, to_markdown::ToHoverMarkdow
 
 const MAX_COLUMNS_IN_HOVER: usize = 20;
 
-impl ToHoverMarkdown for Table {
+/// A table to hover, with its size with indexes and TOAST in bytes, if it is known. The
+/// snapshot has no sizes, see [`crate::RelationSizes`].
+#[derive(Debug)]
+pub(crate) struct TableWithSize<'a> {
+    pub(crate) table: &'a Table,
+    pub(crate) bytes: Option<i64>,
+}
+
+impl ToHoverMarkdown for TableWithSize<'_> {
     fn hover_headline<W: Write>(
         &self,
         writer: &mut W,
         _snapshot: &Snapshot,
     ) -> Result<(), std::fmt::Error> {
-        write!(writer, "`{}.{}`", self.schema, self.name)?;
+        write!(writer, "`{}.{}`", self.table.schema, self.table.name)?;
 
-        let table_kind = match self.table_kind {
+        let table_kind = match self.table.table_kind {
             pgls_catalog::TableKind::View => " (View)",
             pgls_catalog::TableKind::MaterializedView => " (M.View)",
             pgls_catalog::TableKind::Partitioned => " (Partitioned)",
@@ -25,7 +33,7 @@ impl ToHoverMarkdown for Table {
 
         write!(writer, "{table_kind}")?;
 
-        let locked_txt = if self.rls_enabled {
+        let locked_txt = if self.table.rls_enabled {
             " - 🔒 RLS enabled"
         } else {
             " - 🔓 RLS disabled"
@@ -41,7 +49,7 @@ impl ToHoverMarkdown for Table {
         writer: &mut W,
         snapshot: &Snapshot,
     ) -> Result<bool, std::fmt::Error> {
-        if let Some(comment) = &self.comment {
+        if let Some(comment) = &self.table.comment {
             write!(writer, "Comment: '{comment}'")?;
             writeln!(writer)?;
         }
@@ -49,7 +57,9 @@ impl ToHoverMarkdown for Table {
         let mut columns: Vec<_> = snapshot
             .columns
             .iter()
-            .filter(|column| column.schema_name == self.schema && column.table_name == self.name)
+            .filter(|column| {
+                column.schema_name == self.table.schema && column.table_name == self.table.name
+            })
             .collect();
         columns.sort_by_key(|column| column.number);
 
@@ -107,11 +117,13 @@ impl ToHoverMarkdown for Table {
         writeln!(writer)?;
         write!(
             writer,
-            "~{} rows, ~{} dead rows, {}",
-            self.live_rows_estimate,
-            self.dead_rows_estimate,
-            humansize::format_size(self.bytes as u64, DECIMAL)
+            "~{} rows, ~{} dead rows",
+            self.table.live_rows_estimate, self.table.dead_rows_estimate,
         )?;
+        if let Some(bytes) = self.bytes {
+            let bytes = u64::try_from(bytes).unwrap_or_default();
+            write!(writer, ", {}", humansize::format_size(bytes, DECIMAL))?;
+        }
         Ok(true)
     }
 }

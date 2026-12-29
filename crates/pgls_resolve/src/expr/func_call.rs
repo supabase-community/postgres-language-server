@@ -41,19 +41,6 @@ pub(super) fn infer_func_call(
             false,
             r.search_path,
         );
-        // `VARIADIC` passes the variadic array itself. The result of such a call is not
-        // modelled, and it is never reported.
-        if n.func_variadic {
-            if let Selection::Match(f) = &selection
-                && f.function
-                    .signature
-                    .as_ref()
-                    .is_some_and(|signature| signature.variadic_element.is_some())
-            {
-                r.record_call(n, f);
-            }
-            return None;
-        }
         let failure = match selection {
             Selection::Match(f) => {
                 r.record_call(n, &f);
@@ -88,7 +75,6 @@ pub(super) fn infer_func_call(
 /// [`ParseFuncOrColumn`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c#L279
 /// [`transformCallStmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L3253
 pub(crate) fn resolve_procedure_call(r: &mut Resolver<'_>, n: &pgls_query::protobuf::FuncCall) {
-    r.depends_on_file();
     let args = r.without_findings(|r| call_args(r, n));
     let Some(QualifiedName { schema, name, .. }) = QualifiedName::of(&n.funcname) else {
         return;
@@ -107,7 +93,7 @@ pub(crate) fn resolve_procedure_call(r: &mut Resolver<'_>, n: &pgls_query::proto
             r.record_call(n, &f);
             return;
         }
-        // As in `infer_func_call`, a call with `VARIADIC` is never reported.
+        // A call with `VARIADIC` is not modelled, and never reported.
         _ if n.func_variadic => return,
         // A function, aggregate or window function.
         Selection::Match(_) => None,

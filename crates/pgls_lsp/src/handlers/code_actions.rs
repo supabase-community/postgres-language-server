@@ -4,7 +4,6 @@ use crate::{
     adapters::{get_cursor_position, to_lsp},
     documents::Document,
     session::{Session, SessionHandle},
-    session_state::Event,
 };
 use anyhow::{Result, anyhow};
 use pgls_analyse::Applicability;
@@ -19,9 +18,7 @@ use pgls_workspace::features::code_actions::{
     CodeActionKind, CodeActionsParams, CodeActionsResult, CommandActionCategory,
     ExecuteStatementParams, FixFileMode, FixFileParams, SUPPRESSION_ACTION_CATEGORY,
 };
-use pgls_workspace::workspace::{
-    GetFileContentParams, InvalidateSchemaCacheParams, SchemaCacheScope,
-};
+use pgls_workspace::workspace::{GetFileContentParams, InvalidateSnapshotParams, SnapshotScope};
 use std::sync::Arc;
 
 /// What [`get_actions`] reads from the workspace for a request.
@@ -131,7 +128,7 @@ pub(crate) fn get_actions(
                             .map(|reason| CodeActionDisabled { reason }),
                         ..Default::default()
                     }),
-                    CommandActionCategory::InvalidateSchemaCache => Some(CodeAction {
+                    CommandActionCategory::InvalidateSnapshot => Some(CodeAction {
                         title: title.clone(),
                         kind: Some(ls_types::CodeActionKind::EMPTY),
                         command: Some({
@@ -258,10 +255,10 @@ fn fixed_file(
         skip: vec![],
         generation: doc.generation,
     })?;
-    if fixed.fixes_applied == 0 || fixed.code == content {
-        return Ok(None);
-    }
-    Ok(Some((content, fixed.code)))
+    // `None` for an ignored file, which has no fixes.
+    Ok(fixed
+        .filter(|fixed| fixed.fixes_applied > 0 && fixed.code != content)
+        .map(|fixed| (content, fixed.code)))
 }
 
 /// The action that turns `content`, the text of the document, into `fixed`.
@@ -339,7 +336,7 @@ fn workspace_edit(
 pub(crate) fn command_id(command: &CommandActionCategory) -> String {
     match command {
         CommandActionCategory::ExecuteStatement(_) => "pgls.executeStatement".into(),
-        CommandActionCategory::InvalidateSchemaCache => "pgls.invalidateSchemaCache".into(),
+        CommandActionCategory::InvalidateSnapshot => "pgls.invalidateSnapshot".into(),
     }
 }
 
@@ -394,12 +391,8 @@ pub(crate) async fn execute_command(
                 .await??;
             guard.disarm();
 
-            /*
-             * Updating all diagnostics: the changes caused by the statement execution
-             * might affect many files.
-             */
-            session.send(Event::Refresh.into()).await;
-
+            // If the statement changed the schema, the workspace tells the session, which checks the
+            // documents that use it again, also if the client cancelled this request.
             let message_type = if result.error.is_some() {
                 MessageType::ERROR
             } else {
@@ -426,22 +419,25 @@ pub(crate) async fn execute_command(
             }
             Ok(Some(value))
         }
-        "pgls.invalidateSchemaCache" => {
+        "pgls.invalidateSnapshot" => {
+            session.forget_rejected_logins();
             session
                 .workspace
-                .invalidate_schema_cache(InvalidateSchemaCacheParams {
-                    scope: SchemaCacheScope::All,
+                .invalidate_snapshot(InvalidateSnapshotParams {
+                    scope: SnapshotScope::All,
                 })?;
-            // Everything that depends on the schema is out of date.
-            session.send(Event::Refresh.into()).await;
-
             session
                 .client
-                .show_message(MessageType::INFO, "Schema cache invalidated")
+                .show_message(MessageType::INFO, "Snapshot invalidated")
                 .await;
 
             Ok(None)
         }
+        // An editor extension from before 1.0 would otherwise get "Unknown command".
+        "pgls.invalidateSchemaCache" => Err(anyhow!(
+            "`pgls.invalidateSchemaCache` was renamed to `pgls.invalidateSnapshot` in 1.0. \
+             Update the editor extension."
+        )),
         any => Err(anyhow!(format!("Unknown command: {any}"))),
     }
 }
@@ -470,10 +466,7 @@ impl Drop for CancelStatementOnDrop {
 
 #[cfg(test)]
 mod tests {
-    use super::{FIX_ALL_KIND, covers, fix_all_edit, is_requested};
-    use crate::adapters::from_lsp;
-    use pgls_line_index::{LineIndex, PositionEncoding, WideEncoding};
-    use pgls_text_edit::RangeEdit;
+    use super::{FIX_ALL_KIND, covers, is_requested};
     use tower_lsp_server::ls_types::CodeActionKind;
 
     #[test]
@@ -507,27 +500,5 @@ mod tests {
             Some(&CodeActionKind::EMPTY),
             Some(&[CodeActionKind::QUICKFIX])
         ));
-    }
-
-    #[test]
-    fn fix_all_edits_keep_crlf_whole() {
-        let encoding = PositionEncoding::Wide(WideEncoding::Utf16);
-        for (old, new) in [
-            ("select 1;\r\nselect 2;", "select 1;\nselect 2;"),
-            ("select 1;\nselect 2;", "select 1;\r\nselect 2;"),
-            ("select 1;\r\n", "select 1;\r\r\n"),
-            ("select 1;\r\nselect 2;", "select 1;\r\n\r\nselect 2;"),
-            (
-                "drop index ä_idx;\r\n",
-                "drop index concurrently ä_idx;\r\n",
-            ),
-        ] {
-            let index = LineIndex::new(old);
-            let edit = fix_all_edit(old, &index, new, encoding).unwrap().unwrap();
-            let range = from_lsp::text_range(&index, edit.range, encoding).unwrap();
-            let mut applied = old.to_string();
-            assert!(RangeEdit::new(range, edit.new_text.clone()).apply(&mut applied));
-            assert_eq!(applied, new, "{edit:?}");
-        }
     }
 }

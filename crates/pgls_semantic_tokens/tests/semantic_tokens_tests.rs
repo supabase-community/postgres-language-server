@@ -69,6 +69,13 @@ impl Fixture {
             search_path: &self.search_path,
             function,
         });
+        // Tokens that overlap are invalid in the LSP: each starts after the one before it ends.
+        for pair in tokens.windows(2) {
+            assert!(
+                pair[0].range.end() <= pair[1].range.start(),
+                "overlapping tokens: {pair:?}"
+            );
+        }
 
         let mut result = sql.to_string();
         for token in tokens.iter().rev() {
@@ -270,10 +277,13 @@ async fn function_parameters(test_db: PgPool) {
         type_schema: None,
         type_name: "int8".to_owned(),
         is_array: false,
+        mode: pgls_query::protobuf::FunctionParameterMode::FuncParamIn,
     };
     let function = FunctionContext {
         function_name: "lookup".to_owned(),
         params: vec![param("user_id"), param("name")],
+        plpgsql: None,
+        volatility: None,
     };
     assert_eq!(
         f.highlighted_in(

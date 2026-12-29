@@ -41,6 +41,11 @@ pub(super) fn apply_alter_object_schema_stmt(
                 c.move_function(function, Some(new_schema), None, search_path);
             }
         }
+        ObjectType::ObjectOperator => {
+            if let Some(NodeEnum::ObjectWithArgs(operator)) = object {
+                c.move_operator(operator, new_schema, search_path);
+            }
+        }
         // Moves all objects of the extension.
         ObjectType::ObjectExtension => c.tainted = true,
         _ => {}

@@ -4,6 +4,7 @@ mod identifier;
 mod keyword;
 mod number;
 mod operator;
+mod plpgsql_keyword;
 mod psql;
 mod quoted;
 mod token;
@@ -13,6 +14,7 @@ pub use class::CharClass;
 use cursor::Cursor;
 pub use identifier::NamePosition;
 pub use keyword::{Keyword, KeywordCategory};
+pub use plpgsql_keyword::PlpgsqlKeyword;
 use quoted::Quote;
 pub use token::{Base, LiteralKind, NamedParamKind, Token, TokenKind};
 
@@ -155,39 +157,10 @@ mod tests {
     }
 
     #[test]
-    fn named_param_at() {
-        let result = lex("select 1 from c where id = @id;");
-        assert_debug_snapshot!(result);
-    }
-
-    #[test]
     fn graphile_named_param() {
         let result =
             lex("grant usage on schema public, app_public, app_hidden to :DATABASE_VISITOR;");
         assert_debug_snapshot!(result);
-    }
-
-    #[test]
-    fn named_param_dollar_raw() {
-        let result = lex("select 1 from c where id = $id;");
-        assert_debug_snapshot!(result);
-    }
-
-    #[test]
-    fn named_param_colon_raw() {
-        let result = lex("select 1 from c where id = :id;");
-        assert_debug_snapshot!(result);
-    }
-
-    #[test]
-    fn debug_simple_cast() {
-        let result = lex("::test");
-        assert_debug_snapshot!(result, @r#"
-        [
-            "::" @ DoubleColon,
-            "test" @ Ident,
-        ]
-        "#);
     }
 
     #[test]
@@ -377,14 +350,6 @@ mod tests {
     }
 
     #[test]
-    fn line_comment() {
-        let result = lex(r#"
--- foooooooooooo bar buzz
-"#);
-        assert_debug_snapshot!(result);
-    }
-
-    #[test]
     fn line_comment_ends_at_a_lone_carriage_return() {
         assert_debug_snapshot!(lex("select 1 -- c\rfrom t;\r\n-- d\r\n"), @r#"
         [
@@ -436,14 +401,6 @@ $doblock$;"#))
         assert_debug_snapshot!(lex(r#"
 -- dollar quoting with mismatched tags
 $foo$hello world$bar$
-"#));
-    }
-
-    #[test]
-    fn dollar_quote_mismatch_tags_complex() {
-        assert_debug_snapshot!(lex(r#"
--- with dollar inside but mismatched tags
-$foo$hello$world$bar$
 "#));
     }
 

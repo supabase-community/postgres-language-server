@@ -15,6 +15,7 @@ use crate::{
 };
 
 mod client;
+pub mod maintenance;
 pub mod server;
 
 pub use server::StatementId;
@@ -176,11 +177,11 @@ pub struct UnregisterProjectFolderParams {
     pub path: PgLSPath,
 }
 
-/// The schemas that `invalidate_schema_cache` clears.
+/// The schemas that `invalidate_snapshot` clears.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub enum SchemaCacheScope {
+pub enum SnapshotScope {
     /// The schemas loaded from database connections. A schema loaded from JSON stays.
     Connections,
     /// Every schema, including the one loaded from JSON.
@@ -189,8 +190,8 @@ pub enum SchemaCacheScope {
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct InvalidateSchemaCacheParams {
-    pub scope: SchemaCacheScope,
+pub struct InvalidateSnapshotParams {
+    pub scope: SnapshotScope,
 }
 
 /// The requests of [Workspace]: every method except [Workspace::server_info]. This list is the
@@ -210,7 +211,8 @@ macro_rules! for_each_workspace_method {
             fn pull_file_diagnostics($crate::features::diagnostics::PullFileDiagnosticsParams)
                 -> $crate::features::diagnostics::PullDiagnosticsResult;
 
-            /// Formats a file and returns per-statement results
+            /// Formats a file and returns per-statement results. A file that isn't formatted, e.g.
+            /// because the settings ignore it, comes back as it is if it is open.
             fn pull_file_formatting($crate::features::format::PullFileFormattingParams)
                 -> $crate::features::format::PullFormattingResult;
 
@@ -231,15 +233,26 @@ macro_rules! for_each_workspace_method {
                 -> $crate::features::code_actions::CodeActionsResult;
 
             /// Applies the fixes of the lint rules to a file and returns its new content. The file in
-            /// the workspace is not changed.
+            /// the workspace is not changed. Returns nothing for a file that the settings ignore,
+            /// which is not checked and keeps its content.
             fn fix_file($crate::features::code_actions::FixFileParams)
-                -> $crate::features::code_actions::FixFileResult;
+                -> Option<$crate::features::code_actions::FixFileResult>;
 
             fn get_completions($crate::features::completions::GetCompletionsParams)
                 -> $crate::features::completions::CompletionsResult;
 
             fn on_hover($crate::features::on_hover::OnHoverParams)
                 -> $crate::features::on_hover::OnHoverResult;
+
+            /// Where the name at a position is declared: a variable or parameter of a PL/pgSQL
+            /// function.
+            fn go_to_definition($crate::features::goto_definition::GoToDefinitionParams)
+                -> $crate::features::goto_definition::GoToDefinitionResult;
+
+            /// The uses of the name at a position in its PL/pgSQL function: a variable or
+            /// parameter of the function.
+            fn find_references($crate::features::references::FindReferencesParams)
+                -> $crate::features::references::FindReferencesResult;
 
             /// The inlay hints of the statements that overlap a range, like the names of the
             /// parameters that function arguments are passed to.
@@ -301,9 +314,9 @@ macro_rules! for_each_workspace_method {
             fn cancel_statement_execution($crate::features::code_actions::ExecuteStatementParams)
                 -> ();
 
-            /// Invalidate the schema cache. The schema will be reloaded lazily on the next operation
+            /// Invalidate the database snapshot. It will be reloaded lazily on the next operation
             /// that requires it.
-            fn invalidate_schema_cache($crate::workspace::InvalidateSchemaCacheParams) -> ();
+            fn invalidate_snapshot($crate::workspace::InvalidateSnapshotParams) -> ();
         }
     };
 }
@@ -318,6 +331,33 @@ macro_rules! workspace_trait {
 
             /// Returns information about the server this workspace is connected to or `None` if the workspace isn't connected to a server.
             fn server_info(&self) -> Option<&ServerInfo>;
+
+            /// Connects a client that lives as long as its user edits files, see [`maintenance`].
+            /// `None` if the workspace has no databases, or runs in another process.
+            fn maintenance(
+                self: Arc<Self>,
+                _on_change: maintenance::OnChange,
+            ) -> Option<Box<dyn maintenance::Driver>> {
+                None
+            }
+
+            /// Like [`Workspace::pull_file_diagnostics`], for a client of [`Workspace::maintenance`]:
+            /// it doesn't wait for a schema that isn't loaded, but returns the diagnostics that are
+            /// the same with any schema, see [`PullDiagnosticsResult::early`].
+            fn pull_early_file_diagnostics(
+                &self,
+                params: PullFileDiagnosticsParams,
+            ) -> Result<PullDiagnosticsResult, WorkspaceError> {
+                self.pull_file_diagnostics(params)
+            }
+
+            /// Whether a request about the file at `path` that needs the schema of its database
+            /// doesn't wait for the schema to load. If it would, the schema is loaded for a client of
+            /// [`Workspace::maintenance`], as for [`Workspace::pull_early_file_diagnostics`]: the
+            /// client can answer without, and again once the schema has another version.
+            fn is_schema_ready(&self, _project_key: ProjectKey, _path: &PgLSPath) -> bool {
+                true
+            }
         }
     };
 }
@@ -401,7 +441,6 @@ impl<'app, W: Workspace + ?Sized> FileGuard<'app, W> {
                 max_diagnostics,
                 only,
                 skip,
-                database_checks: crate::features::diagnostics::DatabaseChecks::Run,
             })
     }
 

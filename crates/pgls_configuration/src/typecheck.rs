@@ -1,4 +1,3 @@
-use crate::StringSet;
 use bpaf::Bpaf;
 use pgls_configuration_macros::{Merge, Partial};
 use serde::{Deserialize, Serialize};
@@ -12,18 +11,10 @@ pub struct TypecheckConfiguration {
     /// if `false`, it disables the feature and the typechecker won't be executed. `true` by default
     #[partial(bpaf(hide))]
     pub enabled: bool,
-    /// Default search path schemas for type checking.
-    /// Can be a list of schema names or glob patterns like ["public", "app_*"].
-    /// If not specified, defaults to ["public"].
-    #[partial(bpaf(long("search_path")))]
-    pub search_path: StringSet,
 }
 
 impl Default for TypecheckConfiguration {
     fn default() -> Self {
-        Self {
-            enabled: true,
-            search_path: ["public".to_string()].into_iter().collect(),
-        }
+        Self { enabled: true }
     }
 }

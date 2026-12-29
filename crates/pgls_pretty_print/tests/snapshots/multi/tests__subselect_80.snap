@@ -497,7 +497,7 @@ create table semijoin_unique_tbl (
 insert into semijoin_unique_tbl
 select i % 10, i % 10 from generate_series(1, 1000) as i;
 
-create index on semijoin_unique_tbl using btree (a, b);
+create index on semijoin_unique_tbl (a, b);
 
 analyze semijoin_unique_tbl;
 
@@ -571,11 +571,11 @@ for values from (10) to (20);
 
 insert into unique_tbl_p select i % 12, i from generate_series(0, 1000) as i;
 
-create index on unique_tbl_p1 using btree (a);
+create index on unique_tbl_p1 (a);
 
-create index on unique_tbl_p2 using btree (a);
+create index on unique_tbl_p2 (a);
 
-create index on unique_tbl_p3 using btree (a);
+create index on unique_tbl_p3 (a);
 
 analyze unique_tbl_p;
 

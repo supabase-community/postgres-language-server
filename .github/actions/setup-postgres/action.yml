@@ -22,12 +22,15 @@ runs:
 
     # nextest runs a test per core, and each test of the workspace and the language server opens up to 20 connections
     # of its own, so the default of 100 runs out on a runner with more than a few cores and the tests fail with
-    # `PoolTimedOut`. The Linux image raises it the same way (Dockerfile).
-    - name: Allow more connections (macOS)
+    # `PoolTimedOut`. The Linux image raises it the same way, and turns JIT and the waiting for the disk
+    # off (Dockerfile).
+    - name: Configure Postgres (macOS)
       if: runner.os == 'macOS'
       shell: bash
       run: |
         echo "max_connections = 500" >> "$RUNNER_TEMP/pgdata/postgresql.conf"
+        echo "jit = off" >> "$RUNNER_TEMP/pgdata/postgresql.conf"
+        printf '%s = off\n' fsync synchronous_commit full_page_writes >> "$RUNNER_TEMP/pgdata/postgresql.conf"
         pg_ctl restart --pgdata="$RUNNER_TEMP/pgdata" --log="$RUNNER_TEMP/postgres.log" --wait
 
     # Windows has no Linux containers either. EnterpriseDB's binaries, kept in the Actions cache:
@@ -68,9 +71,11 @@ runs:
         echo "port = 5432" >> "$RUNNER_TEMP/pgdata/postgresql.conf"
         # As on macOS above.
         echo "max_connections = 500" >> "$RUNNER_TEMP/pgdata/postgresql.conf"
+        echo "jit = off" >> "$RUNNER_TEMP/pgdata/postgresql.conf"
+        printf '%s = off\n' fsync synchronous_commit full_page_writes >> "$RUNNER_TEMP/pgdata/postgresql.conf"
         pg_ctl start --pgdata="$RUNNER_TEMP/pgdata" --log="$RUNNER_TEMP/postgres.log" --wait
 
-    # For Linux, use custom Docker image with plpgsql_check and pglinter, for any supported major
+    # For Linux, use custom Docker image with pglinter, for any supported major
     - name: Set up Docker Buildx
       if: runner.os == 'Linux'
       uses: docker/setup-buildx-action@v3
@@ -116,8 +121,7 @@ runs:
         # This avoids polluting test databases - tests that need extensions can create them explicitly
         echo "Creating extensions in postgres database..."
         docker exec postgres psql -U postgres -c "CREATE SCHEMA IF NOT EXISTS extensions;"
-        docker exec postgres psql -U postgres -c "CREATE EXTENSION IF NOT EXISTS plpgsql_check SCHEMA extensions;"
         docker exec postgres psql -U postgres -c "CREATE EXTENSION IF NOT EXISTS pglinter SCHEMA extensions;"
 
         # Show extension status
-        docker exec postgres psql -U postgres -c "SELECT extname, extversion FROM pg_extension WHERE extname IN ('plpgsql_check', 'pglinter');"
+        docker exec postgres psql -U postgres -c "SELECT extname, extversion FROM pg_extension WHERE extname IN ('pglinter');"

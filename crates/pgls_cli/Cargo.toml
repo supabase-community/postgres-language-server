@@ -16,6 +16,9 @@ anyhow                   = { workspace = true }
 bpaf                     = { workspace = true, features = ["bright-color"] }
 crossbeam                = { workspace = true }
 dashmap                  = "5.5.3"
+getrandom                = "0.3.4"
+hmac                     = "0.13.0"
+oxc_resolver             = { workspace = true }
 path-absolutize          = { version = "3.1.1", optional = false, features = ["use_unix_paths_on_wasm"] }
 pgls_analyse             = { workspace = true }
 pgls_catalog             = { workspace = true, features = ["db"] }
@@ -29,13 +32,16 @@ pgls_line_index          = { workspace = true }
 pgls_lsp                 = { workspace = true }
 pgls_migrations          = { workspace = true }
 pgls_query               = { workspace = true }
+pgls_suppressions        = { workspace = true }
 pgls_text_edit           = { workspace = true }
+pgls_text_size           = { workspace = true }
 pgls_workspace           = { workspace = true }
 prost                    = { workspace = true }
 quick-junit              = "0.5.0"
 rayon                    = { workspace = true }
 serde                    = { workspace = true, features = ["derive"] }
 serde_json               = { workspace = true }
+sha2                     = "0.11.3"
 sqlx                     = { workspace = true }
 tokio                    = { workspace = true, features = ["io-std", "io-util", "net", "time", "rt", "sync", "rt-multi-thread", "macros"] }
 tracing                  = { workspace = true }
@@ -49,10 +55,15 @@ libc  = "0.2.161"
 tokio = { workspace = true, features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]
-mimalloc = "0.1.43"
+mimalloc    = "0.1.43"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
 
-[target.'cfg(all(target_family="unix", not(all(target_arch = "aarch64", target_env = "musl"))))'.dependencies]
+[target.'cfg(all(target_family = "unix", not(target_env = "musl")))'.dependencies]
 tikv-jemallocator = "0.6.0"
+
+# Unprefixed, jemalloc also replaces musl's slow `malloc` for the C code (libpg_query, tree-sitter).
+[target.'cfg(all(target_os = "linux", target_env = "musl", target_arch = "x86_64"))'.dependencies]
+tikv-jemallocator = { version = "0.6.0", features = ["unprefixed_malloc_on_supported_platforms"] }
 
 [dev-dependencies]
 assert_cmd              = "2.1.2"
@@ -60,21 +71,28 @@ insta                   = { workspace = true, features = ["yaml"] }
 pgls_lexer              = { workspace = true, features = ["testing"] }
 pgls_postgres_regress   = { workspace = true, features = ["testing"] }
 pgls_pretty_print       = { workspace = true, features = ["testing"] }
+pgls_query              = { workspace = true, features = ["testing"] }
+pgls_query_ext          = { workspace = true, features = ["testing"] }
 pgls_statement_splitter = { workspace = true, features = ["testing"] }
 pgls_templating         = { workspace = true }
 pgls_test_utils         = { workspace = true }
-pgls_text_size          = { workspace = true }
 pgls_workspace          = { workspace = true, features = ["testing"] }
 sqlx                    = { workspace = true }
 tempfile                = "3.15.0"
+tokio                   = { workspace = true, features = ["test-util"] }
 toml                    = { workspace = true }
+url                     = "2.5.8"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+] }
 
 [lib]
 doctest = false
-
-[[bin]]
-name = "postgrestools"
-path = "src/main.rs"
 
 [[bin]]
 name = "postgres-language-server"

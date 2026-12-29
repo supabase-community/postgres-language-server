@@ -1,0 +1,9 @@
+---
+source: crates/pgls_configuration/tests/migration.rs
+expression: snapshot
+---
+{
+  "$schema": "./node_modules/@postgres-language-server/cli/schema.json",
+  "linter": { "enabled": true },
+  "db": { "searchPath": ["app", "public"] }
+}

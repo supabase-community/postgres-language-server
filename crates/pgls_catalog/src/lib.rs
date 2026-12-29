@@ -24,15 +24,18 @@ mod session;
 pub mod snapshot;
 pub mod typing;
 
+#[cfg(debug_assertions)]
+pub use catalog::renumber_file_types;
 pub use catalog::{Catalog, CatalogBase, rename};
 pub use lookup::{
-    Candidates, CastInfo, CastMethod, ColumnInfo, FunctionArgument, FunctionArgumentMode,
-    FunctionInfo, FunctionKind, FunctionSignature, IndexInfo, Lookup, OperatorInfo, OperatorKind,
-    Origin, RelationInfo, RelationKind, TypeInfo, TypeKind,
+    Candidates, CastInfo, CastMethod, ClassKind, ColumnInfo, FunctionArgument,
+    FunctionArgumentMode, FunctionInfo, FunctionKind, FunctionSignature, IndexInfo, Lookup,
+    OperatorInfo, OperatorKind, Origin, RelationInfo, RelationKind, TypeInfo, TypeKind,
 };
 pub use session::{
     LockMode, NonTransactional, Session, TableLock, TransactionMode, alter_table_cmd_lock,
-    alter_table_lock, ends_transaction_block, prevents_transaction_block, relation_locks,
+    alter_table_lock, ends_transaction_block, only_validates_constraints,
+    prevents_transaction_block, relation_locks,
 };
 pub use snapshot::*;
 pub use typing::{

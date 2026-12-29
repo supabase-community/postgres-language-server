@@ -1,6 +1,6 @@
 //! A database for the deterministic simulations of the language server, which a
 //! [`super::WorkspaceServer::simulated`] talks to instead of Postgres. It answers the shell's
-//! catalog loads, database checks and executed statements with what the test database answered
+//! catalog loads and executed statements with what the test database answered
 //! once ([`Recording::record`]), so that only the orders, the faults and the time are the
 //! simulation's choice. It answers at once, on the thread that asks, and starts no thread.
 //!
@@ -11,43 +11,34 @@
 //! fault the database has when it returns. The hook isn't called for the operations that the hook
 //! itself starts, so the operations in flight are at most two deep.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use pgls_catalog::Snapshot;
-use pgls_diagnostics::serde::Diagnostic as SDiagnostic;
-use pgls_text_size::TextRange;
+use pgls_catalog::{CatalogComparison, CatalogMark, Snapshot};
 use serde::{Deserialize, Serialize};
 
-use super::document_cache::StatementDatabaseResult;
-use super::{BackoffDurations, Clock, StatementId};
+use super::{
+    BackoffDurations, Clock,
+    catalogs::{LoadedCatalog, Looked},
+};
 use crate::WorkspaceError;
 use crate::diagnostics::DatabaseConnectionError;
 use crate::features::code_actions::{ExecuteStatementError, ExecuteStatementResult};
 use crate::settings::DatabaseSettings;
 
-/// What a database of the simulation answers: the catalog and the results of the checks of each
-/// schema it can have, and which executed statements change one schema into another.
+/// What a database of the simulation answers: the catalog of each schema it can have, and which
+/// executed statements change one schema into another.
 #[derive(Serialize, Deserialize)]
 pub struct Recording {
     /// The catalog of each schema.
     catalogs: Vec<Arc<Snapshot>>,
-    /// The results of the checks (typecheck and plpgsql_check) of each statement, by schema.
-    checks: Vec<HashMap<String, RecordedCheck>>,
     /// The executed statements that change a schema, `(from, statement, to)`.
     executions: Vec<(usize, String, usize)>,
     /// The index of each catalog, built once for all the workspaces of the simulations, see
     /// [`SimulatedDatabase::catalog_base`].
     #[serde(skip)]
     bases: Mutex<Vec<Arc<pgls_catalog::CatalogBase>>>,
-}
-
-/// The checks' result of one statement, with spans relative to its start.
-#[derive(Clone, Serialize, Deserialize)]
-struct RecordedCheck {
-    diagnostics: Vec<SDiagnostic>,
-    plpgsql_checked: bool,
 }
 
 /// What breaks a database of the simulation.
@@ -57,6 +48,11 @@ pub enum Fault {
     None,
     /// The connection is refused.
     Refused,
+    /// The connection times out.
+    TimedOut,
+    /// The server rejects the password. The walks don't have it, as the workspace then waits longer
+    /// than they do.
+    Rejected,
     /// A catalog table may not be read, so the catalog's queries fail with 42501 on a working
     /// connection.
     Denied,
@@ -69,7 +65,8 @@ pub enum Fault {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Io {
     LoadCatalog(String),
-    Check(String),
+    /// A look whether the schema changed, and the load after it.
+    Look(String),
     Execute(String),
 }
 
@@ -99,6 +96,8 @@ pub struct SimulatedDatabase {
     hook: Mutex<Option<Hook>>,
     /// The databases whose catalog loads (W2).
     loading: Mutex<Vec<String>>,
+    /// See [`Self::migrate`].
+    migrated: Mutex<HashSet<String>>,
 }
 
 impl SimulatedDatabase {
@@ -111,6 +110,7 @@ impl SimulatedDatabase {
             databases: Mutex::default(),
             hook: Mutex::default(),
             loading: Mutex::default(),
+            migrated: Mutex::default(),
         }
     }
 
@@ -148,6 +148,18 @@ impl SimulatedDatabase {
         self.recording.catalogs.get(self.schema(database)).cloned()
     }
 
+    /// Gives `database` the schema `schema` without the workspace, like a migration that runs outside of
+    /// the editor. The catalog that a workspace keeps may be older until [`Self::forget_migrations`].
+    pub fn migrate(&self, database: &str, schema: usize) {
+        self.set_schema(database, schema);
+        self.migrated.lock().insert(database.to_string());
+    }
+
+    /// The workspace has to know the schema of every database now.
+    pub fn forget_migrations(&self) {
+        self.migrated.lock().clear();
+    }
+
     /// Gives `database` the schema `schema`, e.g. to make a fresh workspace see what another
     /// executed.
     pub fn set_schema(&self, database: &str, schema: usize) {
@@ -178,21 +190,25 @@ impl SimulatedDatabase {
                 *slot = Some(hook);
             }
         }
-        let (Io::LoadCatalog(name) | Io::Check(name) | Io::Execute(name)) = io;
+        let (Io::LoadCatalog(name) | Io::Look(name) | Io::Execute(name)) = io;
         let mut databases = self.databases.lock();
         let database = databases.entry(name.clone()).or_default();
+        let refused = database.fault == Fault::Refused;
         let error = |message: &str, code: Option<&str>, connection_failure| {
             Err(WorkspaceError::DatabaseConnectionError(
                 DatabaseConnectionError {
                     message: message.to_string(),
                     code: code.map(str::to_string),
                     connection_failure,
+                    refused,
                 },
             ))
         };
         match database.fault {
             Fault::None => Ok(()),
             Fault::Refused => error("connection refused", None, true),
+            Fault::TimedOut => error("connection timed out", None, true),
+            Fault::Rejected => error("password authentication failed", Some("28P01"), true),
             Fault::Terminated => {
                 database.fault = Fault::None;
                 error(
@@ -237,7 +253,7 @@ impl SimulatedDatabase {
     pub(super) fn load_catalog(
         &self,
         settings: &DatabaseSettings,
-    ) -> Result<Arc<Snapshot>, WorkspaceError> {
+    ) -> Result<LoadedCatalog, WorkspaceError> {
         let name = &settings.database;
         {
             let mut loading = self.loading.lock();
@@ -247,36 +263,45 @@ impl SimulatedDatabase {
             );
             loading.push(name.clone());
         }
-        let catalog = self.catalog(name);
+        let (catalog, mark) = (self.catalog(name), self.mark(name));
         let loaded = self.io(&Io::LoadCatalog(name.clone()));
         self.loading.lock().retain(|loading| loading != name);
         loaded?;
-        catalog.ok_or_else(|| WorkspaceError::runtime("The recording has no catalog."))
+        Ok(LoadedCatalog {
+            snapshot: catalog.ok_or_else(Self::no_catalog)?,
+            mark: Some(mark),
+        })
     }
 
-    /// Checks `statements` against the database of `settings`, with the results recorded for
-    /// their texts in the schema it has when the checks return. A text without a recorded result,
-    /// e.g. one that an edit within a statement made, finds nothing.
-    pub(super) fn check(
+    fn no_catalog() -> WorkspaceError {
+        WorkspaceError::runtime("The recording has no catalog.")
+    }
+
+    /// The state of `database` now. The schemas of a recording differ, so each has its fingerprint.
+    fn mark(&self, database: &str) -> CatalogMark {
+        let schema = self.schema(database);
+        CatalogMark::simulated(0, schema, schema)
+    }
+
+    /// Looks whether the schema of the database of `settings` changed since `catalog` was loaded, from
+    /// the state `mark`.
+    pub(super) fn look(
         &self,
         settings: &DatabaseSettings,
-        statements: Vec<(StatementId, TextRange)>,
-    ) -> Result<Vec<(StatementId, TextRange, StatementDatabaseResult)>, WorkspaceError> {
-        self.io(&Io::Check(settings.database.clone()))?;
-        let checks = self.recording.checks.get(self.schema(&settings.database));
-        Ok(statements
-            .into_iter()
-            .map(|(id, range)| {
-                let result = checks
-                    .and_then(|checks| checks.get(id.content()))
-                    .map(|check| StatementDatabaseResult {
-                        diagnostics: check.diagnostics.clone(),
-                        plpgsql_checked: check.plpgsql_checked,
-                    })
-                    .unwrap_or_default();
-                (id, range, result)
-            })
-            .collect())
+        catalog: &Snapshot,
+        mark: &CatalogMark,
+    ) -> Result<Looked, WorkspaceError> {
+        let name = &settings.database;
+        let (current, now) = (self.catalog(name), self.mark(name));
+        self.io(&Io::Look(name.clone()))?;
+        Ok(match mark.compare_with(now) {
+            CatalogComparison::Same(mark) => Looked::Unchanged(mark),
+            CatalogComparison::Changed(mark) => {
+                let snapshot = current.ok_or_else(Self::no_catalog)?;
+                let mark = Some(mark);
+                Looked::reloaded(catalog, LoadedCatalog { snapshot, mark })
+            }
+        })
     }
 
     /// Executes `sql` on the database of `settings`. A statement that the recording knows changes
@@ -317,11 +342,9 @@ impl SimulatedDatabase {
 
 impl Recording {
     /// Records what the test database of `pool` answers. Each schema of `schemas` is made by
-    /// running its statements after those of the schemas before it, and gets its catalog and the
-    /// results of the checks of the top-level statements of each text of `statements`, as a pull
-    /// of the text's diagnostics with the checks finds them. `executions` are the statements that
-    /// change one schema into another, `(from, statement, to)`, which the simulation's databases
-    /// apply when they execute one.
+    /// running its statements after those of the schemas before it, and gets its catalog.
+    /// `executions` are the statements that change one schema into another,
+    /// `(from, statement, to)`, which the simulation's databases apply when they execute one.
     #[allow(
         clippy::expect_used,
         reason = "a recording should fail loudly on what it didn't expect"
@@ -329,114 +352,23 @@ impl Recording {
     pub async fn record(
         pool: &sqlx::PgPool,
         schemas: &[&[&str]],
-        statements: &[&str],
         executions: Vec<(usize, String, usize)>,
     ) -> Self {
         use sqlx::Executor;
 
-        use crate::Workspace;
-        use crate::features::diagnostics::{DatabaseChecks, PullFileDiagnosticsParams};
-        use crate::workspace::{
-            CloseFileParams, InvalidateSchemaCacheParams, OpenFileParams,
-            RegisterProjectFolderParams, SchemaCacheScope, UpdateSettingsParams,
-        };
-        use pgls_analyse::RuleCategories;
-        use pgls_configuration::PartialConfiguration;
-        use pgls_configuration::database::PartialDatabaseConfiguration;
-        use pgls_fs::PgLSPath;
-
-        let database = pool
-            .connect_options()
-            .get_database()
-            .expect("a database")
-            .to_string();
-        let workspace = super::WorkspaceServer::new();
-        let project_key = workspace
-            .register_project_folder(RegisterProjectFolderParams {
-                path: None,
-                real_path: None,
-            })
-            .expect("a project");
-        let mut configuration = PartialConfiguration::init();
-        // The connection options of the test database, as the other database tests have them.
-        configuration.db = Some(PartialDatabaseConfiguration {
-            host: Some("127.0.0.1".to_string()),
-            database: Some(database),
-            ..Default::default()
-        });
-
-        workspace
-            .update_settings(UpdateSettingsParams {
-                project_key,
-                configuration,
-                gitignore_matches: vec![],
-                vcs_base_path: None,
-                workspace_directory: None,
-                replace: true,
-            })
-            .expect("valid settings");
-
-        let path = PgLSPath::new("recording.sql");
         let mut recording = Recording {
             catalogs: Vec::new(),
-            checks: Vec::new(),
             executions,
             bases: Mutex::default(),
         };
         for schema in schemas {
             for statement in *schema {
-                pool.execute(*statement)
+                pool.execute(sqlx::AssertSqlSafe(*statement))
                     .await
                     .expect("make the recorded schema");
             }
-            workspace
-                .invalidate_schema_cache(InvalidateSchemaCacheParams {
-                    scope: SchemaCacheScope::All,
-                })
-                .expect("invalidate the catalog");
             let catalog = Snapshot::load(pool).await.expect("load the catalog");
             recording.catalogs.push(Arc::new(catalog));
-
-            let mut checks = HashMap::new();
-            for text in statements {
-                workspace
-                    .open_file(OpenFileParams {
-                        project_key,
-                        path: path.clone(),
-                        content: text.to_string(),
-                        version: 1,
-                    })
-                    .expect("open the recorded text");
-                workspace
-                    .pull_file_diagnostics(PullFileDiagnosticsParams {
-                        project_key,
-                        path: path.clone(),
-                        categories: RuleCategories::all(),
-                        max_diagnostics: u32::MAX,
-                        only: vec![],
-                        skip: vec![],
-                        database_checks: DatabaseChecks::Run,
-                    })
-                    .expect("check the recorded text");
-                let doc = workspace.document(&path).expect("the recorded text");
-                for (statement, _) in doc.top_level_statements() {
-                    let id = StatementId::new(statement);
-                    if let Some(result) = doc.database_results().first_result(&id) {
-                        let check = RecordedCheck {
-                            diagnostics: result.diagnostics.clone(),
-                            plpgsql_checked: result.plpgsql_checked,
-                        };
-                        checks.insert(statement.to_string(), check);
-                    }
-                }
-                workspace
-                    .close_file(CloseFileParams {
-                        project_key,
-                        path: path.clone(),
-                    })
-                    .expect("close the recorded text");
-            }
-            recording.checks.push(checks);
         }
         recording
     }
@@ -453,8 +385,9 @@ pub struct CoreChecks {
 impl super::WorkspaceServer {
     /// Checks the invariants of its core that hold after every step of a simulation: no document
     /// gets older settings than it had (W1), and the catalog the core keeps of each connection is
-    /// the one its simulated database has now (W3). The simulated database changes its schema
-    /// only when the workspace executes a statement, which steps the schema change right after.
+    /// the one its simulated database has now (W3), unless that was [migrated](SimulatedDatabase::migrate).
+    /// The simulated database changes its schema otherwise only when the workspace executes a
+    /// statement, which steps the schema change right after.
     pub fn check_core(&self, checks: &mut CoreChecks) {
         let Some(simulated) = &self.database.simulated else {
             return;
@@ -462,9 +395,10 @@ impl super::WorkspaceServer {
         let state = self.state.lock();
         state.check_settings_only_get_newer(&mut checks.settings_versions);
         state.check_catalogs(|key, catalog| {
-            simulated
-                .catalog(&key.database)
-                .is_some_and(|current| Arc::ptr_eq(&current, catalog))
+            simulated.migrated.lock().contains(&key.database)
+                || simulated
+                    .catalog(&key.database)
+                    .is_some_and(|current| Arc::ptr_eq(&current, catalog))
         });
     }
 

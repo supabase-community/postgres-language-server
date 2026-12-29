@@ -1,6 +1,7 @@
 use crate::{
     CompletionItemKind, CompletionText,
-    builder::{CompletionBuilder, PossibleCompletionItem},
+    builder::{CompletionBuilder, Description, PossibleCompletionItem},
+    providers::ItemText,
     relevance::{CompletionRelevanceData, filtering::CompletionFilter, scoring::CompletionScore},
 };
 use pgls_catalog::Snapshot;
@@ -20,15 +21,15 @@ pub(crate) fn complete_roles<'a>(
         let relevance = CompletionRelevanceData::Role(role);
 
         let item = PossibleCompletionItem {
-            label: role.name.clone(),
+            label: role.name.clone().into(),
             score: CompletionScore::from(relevance.clone()),
             filter: CompletionFilter::from(relevance),
-            description: role.name.clone(),
+            description: Description::new(role.name.clone()),
             kind: CompletionItemKind::Role,
             // A role is a `RoleSpec` (`NonReservedWord`), which also takes the keywords that name
             // types or functions unquoted. Quoting like a `ColId` quotes those few names without
             // need, but never leaves a name unquoted that needs quotes.
-            completion_text: Some(CompletionText {
+            completion_text: ItemText::Ready(CompletionText {
                 text: with_schema_or_alias(ctx, &role.name, None, NamePosition::ColId),
                 range: get_range_to_replace(ctx),
                 is_snippet: false,

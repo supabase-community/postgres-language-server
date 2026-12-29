@@ -1,8 +1,5 @@
 # Formatting
 
-!!! note "Preview"
-    The formatter is in preview. Please report unexpected output on [GitHub](https://github.com/supabase-community/postgres-language-server/issues).
-
 The language server provides SQL formatting that produces consistent, readable code. Built on Postgres' own parser, the formatter ensures 100% syntax compatibility with your SQL.
 
 ## What the formatter changes
@@ -10,7 +7,8 @@ The language server provides SQL formatting that produces consistent, readable c
 The formatter changes whitespace, line breaks, the case of keywords, types and constants, and quotes that an identifier does not need. It does not change what is written:
 
 - Schema qualifiers stay as written, `pg_catalog.` included.
-- Function and `DO` bodies are kept byte for byte, and always dollar-quoted with `$$` (or `$body$` when the body contains `$$`), whatever quotes they were written with. Only `language sql` bodies are reformatted, unless `skipFnBodies` is set.
+- Function and `DO` bodies are always dollar-quoted with `$$` (or `$body$` when the body contains `$$`), whatever quotes they were written with. `language sql` and `language plpgsql` bodies are reformatted unless `skipFnBodies` is set; other bodies are kept byte for byte. A PL/pgSQL body stays as written when it has a comment outside its SQL, a compiler option such as `#variable_conflict`, or an `ALIAS` declaration, and whenever the formatted body would not compile to the same function.
+- The data after a `COPY … FROM STDIN` is kept byte for byte, up to its `\.` line. Without one, psql reads the rest of the file as data, so it stays as written and an information says so. It also does if a missing `;` or an open parenthesis or string before the data makes it unclear where it ends.
 - String literals are kept as written.
 - Function signatures keep their argument names and modes, in `ALTER FUNCTION`, `GRANT` and `DROP` as well.
 - Identifiers that need quotes keep them: mixed case, reserved words such as `"user"`, and special characters.
@@ -59,7 +57,7 @@ Configure formatting behavior in your `postgres-language-server.jsonc`:
 | `castStyle` | `"cast"` | How an explicit cast is spelled: `"cast"` for `CAST(x AS t)`, `"operator"` for `x::t` |
 | `clauseBodyStyle` | `"break"` | Where a clause body starts: `"break"` for a new line, `"compact"` to keep the first element on the keyword line. Compact also keeps a select list of a single item on the `SELECT` line |
 | `isolateSemicolon` | `false` | Put the terminating semicolon on its own line when the statement spans several lines |
-| `skipFnBodies` | `false` | Keep `language sql` function bodies as written instead of formatting them |
+| `skipFnBodies` | `false` | Keep `language sql` and `language plpgsql` function and `DO` bodies as written instead of formatting them |
 | `functionArgumentGroups` | `{}` (plus built-in defaults, see below) | Function names mapped to the number of adjacent arguments that should stay together when wrapping |
 
 With `valuesRowLayout: "expanded"` and `commaStyle: "leading"`, each `VALUES`
@@ -206,7 +204,7 @@ postgres-language-server format migrations/ --write
 
 ### Check mode
 
-Without `--write`, `format` does not modify any file. For every statement that would be reformatted it prints a diagnostic with the file path and a diff to stderr, followed by a summary (`Processed N files ... Found N errors.`). The command exits with a non-zero code if any file is not formatted or could not be formatted (e.g. because of a syntax error), and with `0` otherwise. This makes it suitable for CI:
+Without `--write`, `format` does not modify any file. For every statement that would be reformatted it prints a diagnostic with the file path and a diff to stderr, followed by a summary (`Processed N files ... Found N errors.`). Like `check`, it prints at most 20 diffs by default; the summary and the exit code count all of them. Pass `--max-diagnostics=none` to print every diff, or a number to change the limit. The command exits with a non-zero code if any file is not formatted or could not be formatted (e.g. because of a syntax error), and with `0` otherwise. This makes it suitable for CI:
 
 ```bash
 postgres-language-server format migrations/

@@ -12,7 +12,8 @@
 //! Also writes a libFuzzer dictionary per target to `fuzz/seeds/<target>.dict`, see
 //! [`Dictionary`], the seeds of `lsp_sessions` to `fuzz/seeds/lsp_sessions/`, see
 //! [`SessionSeeds`], those of `lsp_messages` to `fuzz/seeds/lsp_messages/`, see
-//! [`MessageSeeds`], and those of `lsp_steps` to `fuzz/seeds/lsp_steps/`, see [`StepSeeds`].
+//! [`MessageSeeds`], those of `lsp_steps` to `fuzz/seeds/lsp_steps/`, see [`StepSeeds`], and those
+//! of `plpgsql_parse` to `fuzz/seeds/plpgsql_parse/`, see [`PlpgsqlSeeds`].
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -22,6 +23,7 @@ use std::{
 
 use pgls_lsp::testing::simulation::Session;
 use pgls_postgres_regress::Variant;
+use pgls_query_ext::function_body::Language;
 use pgls_text_size::TextRange;
 use pgls_tokenizer::Keyword;
 
@@ -38,6 +40,9 @@ const VARIANT_STATEMENTS: usize = 400;
 
 /// The most variants of one statement written as seeds, spread evenly over its positions.
 const VARIANTS_PER_STATEMENT: usize = 25;
+
+/// The libpg_query submodule, from `fuzz/`.
+const LIBPG_QUERY: &str = "../crates/pgls_query/vendor/libpg_query";
 
 fn main() {
     let seeds_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds");
@@ -60,6 +65,7 @@ fn main() {
             statements.extend(file.statements.iter().map(|s| file.sql(s).to_owned()));
         }
     }
+    PlpgsqlSeeds::write(&seeds_dir, &statements);
     let before_variants = seeds.0.len();
     let step = (statements.len() / VARIANT_STATEMENTS).max(1);
     for sql in statements.iter().step_by(step) {
@@ -234,32 +240,103 @@ impl MessageSeeds {
     }
 }
 
+/// The seeds of `plpgsql_parse`: the bodies of the PL/pgSQL functions and `DO` blocks of the
+/// regression suite and of libpg_query's PL/pgSQL tests.
+struct PlpgsqlSeeds;
+
+impl PlpgsqlSeeds {
+    /// libpg_query's PL/pgSQL tests in its submodule, files and directories of `.sql` files.
+    const LIBPG_QUERY_TESTS: [&str; 2] = ["test/plpgsql_samples.sql", "test/sql/plpgsql_regress"];
+
+    /// Writes the bodies in `statements` and in libpg_query's tests to `<dir>/plpgsql_parse/`,
+    /// replacing the old ones.
+    fn write(dir: &Path, statements: &BTreeSet<String>) {
+        let dir = dir.join("plpgsql_parse");
+        if dir.exists() {
+            fs::remove_dir_all(&dir).expect("remove the old PL/pgSQL seeds");
+        }
+        fs::create_dir_all(&dir).expect("create the PL/pgSQL seed directory");
+        let libpg_query = Path::new(env!("CARGO_MANIFEST_DIR")).join(LIBPG_QUERY);
+        let mut tests = Vec::new();
+        for path in Self::LIBPG_QUERY_TESTS.map(|path| libpg_query.join(path)) {
+            let paths = match fs::read_dir(&path) {
+                Ok(entries) => entries
+                    .map(|entry| entry.expect("read libpg_query's tests").path())
+                    .collect(),
+                Err(_) => vec![path],
+            };
+            for path in paths {
+                let sql = fs::read_to_string(&path).expect("read a test of libpg_query");
+                let split = pgls_statement_splitter::split(&sql);
+                tests.extend(split.ranges.into_iter().map(|range| sql[range].to_owned()));
+            }
+        }
+        let bodies = statements
+            .iter()
+            .chain(&tests)
+            .filter_map(|sql| Self::body(sql))
+            .collect::<BTreeSet<_>>();
+        for (index, body) in bodies.iter().enumerate() {
+            fs::write(dir.join(format!("{index:05}.sql")), body).expect("write a PL/pgSQL seed");
+        }
+        println!("{} PL/pgSQL bodies in {}", bodies.len(), dir.display());
+    }
+
+    /// The body of `sql` if it is a `CREATE FUNCTION` or a `DO` statement in PL/pgSQL, the
+    /// language of a `DO` block without `LANGUAGE`.
+    fn body(sql: &str) -> Option<String> {
+        let statement = pgls_query::parse(sql).ok()?.into_root()?;
+        if Language::of_statement(&statement) != Some(Language::PlPgSql) {
+            return None;
+        }
+        statement.string_body().map(str::to_owned)
+    }
+}
+
 /// The dictionary of a fuzz target: tokens that libFuzzer inserts into its inputs, which byte
 /// mutations rarely build on their own. Every target gets Postgres' keywords, from `kwlist.h` of the
 /// libpg_query submodule (`Keyword::ALL`), so they follow an upgrade.
 struct Dictionary {
     target: &'static str,
     tokens: &'static [&'static [&'static str]],
+    /// Whether the target also gets PL/pgSQL's keywords, from `pl_reserved_kwlist.h` and
+    /// `pl_unreserved_kwlist.h` of the submodule.
+    plpgsql_keywords: bool,
 }
 
 impl Dictionary {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self {
             target: "splitter_vs_parser",
             tokens: &[Self::SQL],
+            plpgsql_keywords: false,
         },
         Self {
             target: "formatter_roundtrip",
             tokens: &[Self::SQL, Self::TEMPLATES],
+            plpgsql_keywords: false,
         },
         Self {
             target: "lexer_vs_scan",
             tokens: &[Self::SQL],
+            plpgsql_keywords: false,
         },
         Self {
             target: "lsp_messages",
             tokens: &[Self::SQL],
+            plpgsql_keywords: false,
         },
+        Self {
+            target: "plpgsql_parse",
+            tokens: &[Self::SQL, Self::PLPGSQL],
+            plpgsql_keywords: true,
+        },
+    ];
+
+    /// PL/pgSQL's keyword lists in the libpg_query submodule.
+    const PLPGSQL_KEYWORD_LISTS: [&str; 2] = [
+        "src/postgres/include/pl_reserved_kwlist.h",
+        "src/postgres/include/pl_unreserved_kwlist.h",
     ];
 
     /// Tokens of SQL and the syntax around it that the lexer reads: quotes with their prefixes,
@@ -270,6 +347,36 @@ impl Dictionary {
         ":'p'", ":\"p\"", ":{?p}", "\\gset", "\\.", "::", ":=", "=>", "<>", "!=", "<=", ">=", "||",
         "->", "->>", "#>", "#>>", "@>", "<@", "&&", "~~", "!~~", "~*", "-|-", "?|", "@@", "+-",
         "-+", "*/*", "1e", "0x", "0b", "0o", "1_000", ".5",
+    ];
+
+    /// The syntax of PL/pgSQL around its keywords: assignments, labels, ranges, the types of
+    /// variables, directives and the statements of more than one word.
+    const PLPGSQL: &[&str] = &[
+        ":=",
+        "<<lbl>>",
+        "..",
+        "%TYPE",
+        "%ROWTYPE",
+        "GET DIAGNOSTICS",
+        "GET STACKED DIAGNOSTICS",
+        "FOREACH x SLICE 1 IN ARRAY",
+        "RETURN QUERY",
+        "RETURN QUERY EXECUTE",
+        "RETURN NEXT",
+        "#variable_conflict use_variable",
+        "#print_strict_params on",
+        "#option dump",
+        "ALIAS FOR $1",
+        "EXCEPTION WHEN",
+        "WHEN OTHERS THEN",
+        "END IF;",
+        "END LOOP;",
+        "END CASE;",
+        "EXIT WHEN",
+        "INTO STRICT",
+        "IN REVERSE",
+        "SQLSTATE '22012'",
+        "USING ERRCODE =",
     ];
 
     /// The directives of the templates the formatter reads: Go's printf verbs and Rust's fmt
@@ -283,8 +390,15 @@ impl Dictionary {
     fn write(&self, dir: &Path) {
         let mut dict = String::new();
         let mut entries = 0;
-        let keywords = Keyword::ALL.iter().map(|keyword| keyword.name);
-        for token in keywords.chain(self.tokens.iter().flat_map(|tokens| tokens.iter().copied())) {
+        let mut keywords = Keyword::ALL
+            .iter()
+            .map(|keyword| keyword.name.to_owned())
+            .collect::<Vec<_>>();
+        if self.plpgsql_keywords {
+            keywords.extend(Self::read_plpgsql_keywords());
+        }
+        let tokens = self.tokens.iter().flat_map(|tokens| tokens.iter().copied());
+        for token in keywords.iter().map(String::as_str).chain(tokens) {
             // An entry is a C string literal; every token is ASCII.
             dict.push('"');
             for c in token.chars() {
@@ -299,5 +413,27 @@ impl Dictionary {
         let path = dir.join(format!("{}.dict", self.target));
         fs::write(&path, dict).expect("write a dictionary");
         println!("{entries} tokens in {}", path.display());
+    }
+
+    /// PL/pgSQL's keywords, from rows like `PG_KEYWORD("elsif", K_ELSIF)`.
+    fn read_plpgsql_keywords() -> Vec<String> {
+        let libpg_query = Path::new(env!("CARGO_MANIFEST_DIR")).join(LIBPG_QUERY);
+        Self::PLPGSQL_KEYWORD_LISTS
+            .iter()
+            .flat_map(|list| {
+                fs::read_to_string(libpg_query.join(list))
+                    .expect("read a PL/pgSQL keyword list")
+                    .lines()
+                    .filter_map(|line| {
+                        Some(
+                            line.strip_prefix("PG_KEYWORD(\"")?
+                                .split_once('"')?
+                                .0
+                                .to_owned(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 }

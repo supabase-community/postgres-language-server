@@ -34,34 +34,36 @@ pub(super) fn emit_alter_operator_stmt(e: &mut EventEmitter, n: &AlterOperatorSt
 }
 
 fn emit_operator_option(e: &mut EventEmitter, def: &DefElem) {
-    emit_identifier_maybe_quoted(e, &def.defname);
+    emit_with_comments_at(e, def.location, |e| {
+        emit_identifier_maybe_quoted(e, &def.defname);
 
-    match def.defname.to_ascii_lowercase().as_str() {
-        "hashes" | "merges" => {
-            if let Some(ref arg) = def.arg {
+        match def.defname.to_ascii_lowercase().as_str() {
+            "hashes" | "merges" => {
+                if let Some(ref arg) = def.arg {
+                    e.space();
+                    e.token(TokenKind::IDENT("=".to_string()));
+                    e.space();
+                    emit_def_arg(e, arg);
+                }
+            }
+            "restrict" | "join" => {
                 e.space();
                 e.token(TokenKind::IDENT("=".to_string()));
                 e.space();
-                emit_def_arg(e, arg);
+                if let Some(ref arg) = def.arg {
+                    emit_def_arg(e, arg);
+                } else {
+                    e.token(TokenKind::NONE_KW);
+                }
+            }
+            _ => {
+                if let Some(ref arg) = def.arg {
+                    e.space();
+                    e.token(TokenKind::IDENT("=".to_string()));
+                    e.space();
+                    emit_def_arg(e, arg);
+                }
             }
         }
-        "restrict" | "join" => {
-            e.space();
-            e.token(TokenKind::IDENT("=".to_string()));
-            e.space();
-            if let Some(ref arg) = def.arg {
-                emit_def_arg(e, arg);
-            } else {
-                e.token(TokenKind::NONE_KW);
-            }
-        }
-        _ => {
-            if let Some(ref arg) = def.arg {
-                e.space();
-                e.token(TokenKind::IDENT("=".to_string()));
-                e.space();
-                emit_def_arg(e, arg);
-            }
-        }
-    }
+    });
 }

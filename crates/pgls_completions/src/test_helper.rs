@@ -16,14 +16,15 @@ pub(crate) async fn get_test_deps(
 ) -> (tree_sitter::Tree, pgls_catalog::Snapshot) {
     if let Some(setup) = setup {
         test_db
-            .execute(setup)
+            .execute(sqlx::AssertSqlSafe(setup))
             .await
             .expect("Failed to execute setup query");
     }
 
-    let snapshot = Snapshot::load(test_db)
+    let mut snapshot = Snapshot::load(test_db)
         .await
         .expect("Failed to load snapshot");
+    keep_test_roles(&mut snapshot);
 
     let mut parser = tree_sitter::Parser::new();
     parser
@@ -33,6 +34,24 @@ pub(crate) async fn get_test_deps(
     let tree = parser.parse(input.to_string(), None).unwrap();
 
     (tree, snapshot)
+}
+
+/// The roles that the test migrations create.
+const TEST_ROLES: [&str; 6] = [
+    "anon",
+    "authenticated",
+    "owner",
+    "service_role",
+    "test_login",
+    "test_nologin",
+];
+
+/// Drops all roles but the built-in ones and those of the test migrations. Roles belong to the
+/// whole cluster, so the snapshot also has the ones that tests running at the same time create.
+fn keep_test_roles(snapshot: &mut Snapshot) {
+    snapshot
+        .roles
+        .retain(|role| role.name.starts_with("pg_") || TEST_ROLES.contains(&role.name.as_str()));
 }
 
 /// Careful: This will connect against the passed database.
@@ -72,9 +91,11 @@ pub(crate) fn get_test_params<'a>(
         schema: snapshot,
         catalog: None,
         search_path: &[],
+        session_search_path: &[],
         tree,
         text,
         function: None,
+        plpgsql_slot: None,
     }
 }
 
@@ -176,6 +197,7 @@ pub(crate) async fn assert_complete_results(
     let params = CompletionParams {
         catalog: Some(&catalog),
         search_path: &["public".to_owned()],
+        session_search_path: &["public".to_owned()],
         ..get_test_params(&tree, &cache, query.into())
     };
     let items = complete(params);
@@ -217,6 +239,7 @@ pub(crate) async fn assert_no_complete_results(query: &str, setup: Option<&str>,
     let params = CompletionParams {
         catalog: Some(&catalog),
         search_path: &["public".to_owned()],
+        session_search_path: &["public".to_owned()],
         ..get_test_params(&tree, &cache, query.into())
     };
     let items = complete(params);
@@ -538,8 +561,10 @@ impl TestCompletionsCase {
             schema,
             catalog: Some(&catalog),
             search_path: &["public".to_owned()],
+            session_search_path: &["public".to_owned()],
             tree: &tree,
             function: None,
+            plpgsql_slot: None,
         };
 
         let items = complete(params);
@@ -625,7 +650,10 @@ impl<'a> TestCompletionsSuite<'a> {
         let mut final_snapshot = String::new();
 
         if let Some(setup) = self.setup {
-            self.pool.execute(setup).await.expect("Problem with Setup");
+            self.pool
+                .execute(sqlx::AssertSqlSafe(setup))
+                .await
+                .expect("Problem with Setup");
             writeln!(final_snapshot, "***Setup***").unwrap();
             writeln!(final_snapshot).unwrap();
             write!(final_snapshot, "{}", unindent(setup)).unwrap();
@@ -644,6 +672,7 @@ impl<'a> TestCompletionsSuite<'a> {
             .columns
             .retain(|c| !Schema::is_builtin(&c.schema_name));
         cache.functions.retain(|f| !Schema::is_builtin(&f.schema));
+        keep_test_roles(&mut cache);
 
         let mut parser = tree_sitter::Parser::new();
         parser

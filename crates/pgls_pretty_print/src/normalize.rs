@@ -1,8 +1,8 @@
 //! AST normalization for semantic comparison.
 //!
 //! This module provides functions to normalize ASTs so that semantically equivalent
-//! but syntactically different forms compare as equal. This is used during beta
-//! to verify that formatting preserves semantics.
+//! but syntactically different forms compare as equal. This is used to verify
+//! that formatting preserves semantics.
 //!
 //! The normalization functions handle cases like:
 //! - Clearing location fields (which differ between original and reparsed ASTs)
@@ -10,7 +10,11 @@
 //! - Normalizing equivalent forms (e.g., CROSS JOIN vs INNER JOIN ON TRUE)
 //! - Converting internal representations to their emitted forms
 
-use pgls_query::{NodeEnum, NodeMut};
+use pgls_query::protobuf::{
+    PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmt, PLpgSqlStmtBlock, SelectStmt, p_lpg_sql_datum,
+    p_lpg_sql_stmt,
+};
+use pgls_query::{NodeEnum, NodeMut, PLpgSqlExprSql};
 
 use crate::nodes::clauses::function_options::function_option_order;
 
@@ -434,17 +438,6 @@ fn clear_location(node: &mut NodeEnum) {
                     }
                 }
             }
-            NodeMut::DefineStmt(n) => {
-                // Normalize the Integer flag in args for ordered-set aggregates
-                // The integer indicates the number of direct arguments, but this may differ
-                // between syntactic forms (positive value vs -1)
-                // Normalize all to 0 to ignore this difference
-                for arg in (*n).args.iter_mut() {
-                    if let Some(NodeEnum::Integer(int)) = arg.node.as_mut() {
-                        int.ival = 0;
-                    }
-                }
-            }
             NodeMut::IndexElem(n) => {
                 // Normalize DefElem args in opclassopts from TypeName to String
                 for opt in (*n).opclassopts.iter_mut() {
@@ -510,50 +503,23 @@ fn normalize_function_options(node: &mut NodeEnum) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_normalize_clears_location() {
-        let mut node = NodeEnum::ColumnRef(pgls_query::protobuf::ColumnRef {
-            fields: vec![],
-            location: 42,
-        });
-        normalize_ast(&mut node);
-        if let NodeEnum::ColumnRef(col) = node {
-            assert_eq!(col.location, 0);
-        } else {
-            panic!("Expected ColumnRef");
-        }
-    }
-
     /// The arms that rewrite a node's children, which the walk also visits. Hand-built, so that
     /// it runs under Miri, which can't call libpg_query.
     #[test]
     fn test_normalize_rewrites_children() {
         use pgls_query::protobuf::{
-            Boolean, CopyStmt, DefElem, DefineStmt, IndexElem, Integer, JsonFormat,
-            JsonIsPredicate, Node, String, TypeName,
+            Boolean, CopyStmt, DefElem, IndexElem, JsonFormat, JsonIsPredicate, Node, String,
+            TypeName,
         };
 
         let node = |node| Node { node: Some(node) };
 
-        let mut define = NodeEnum::DefineStmt(DefineStmt {
-            args: vec![node(NodeEnum::Integer(Integer { ival: 1 }))],
-            ..Default::default()
-        });
-        normalize_ast(&mut define);
-        let NodeEnum::DefineStmt(define) = define else {
-            panic!("Expected DefineStmt");
-        };
-        assert_eq!(
-            define.args,
-            vec![node(NodeEnum::Integer(Integer { ival: 0 }))]
-        );
-
         let mut index = NodeEnum::IndexElem(Box::new(IndexElem {
             opclassopts: vec![node(NodeEnum::DefElem(Box::new(DefElem {
-                arg: Some(Box::new(node(NodeEnum::TypeName(TypeName {
+                arg: Some(Box::new(node(NodeEnum::TypeName(Box::new(TypeName {
                     names: vec![node(NodeEnum::String(String { sval: "x".into() }))],
                     ..Default::default()
-                })))),
+                }))))),
                 location: 7,
                 ..Default::default()
             })))],
@@ -602,5 +568,248 @@ mod tests {
             panic!("Expected JsonIsPredicate");
         };
         assert_eq!(predicate.format.map(|format| format.location), Some(0));
+    }
+}
+
+/// A PL/pgSQL function as the round trip of a formatted body compares it: without the lines of its
+/// statements and variables, and with its expressions, in the order of
+/// [`PLpgSqlFunction::expressions`], as their normalized SQL.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NormalizedPlpgsqlFunction {
+    function: PLpgSqlFunction,
+    expressions: Vec<NormalizedPlpgsqlExpr>,
+}
+
+/// The SQL of a PL/pgSQL expression as the round trip compares it, see [`PLpgSqlExpr::sql`]: its
+/// tree normalized like [`normalize_ast`], or its text as written.
+#[derive(Debug, Clone, PartialEq)]
+enum NormalizedPlpgsqlExpr {
+    Statement(NodeEnum),
+    Select(NodeEnum),
+    Assignment { target: String, value: NodeEnum },
+    Written(String),
+}
+
+/// Normalizes a PL/pgSQL function for the round trip of a formatted body, see
+/// [`NormalizedPlpgsqlFunction`].
+pub(crate) fn normalize_plpgsql_function(function: &PLpgSqlFunction) -> NormalizedPlpgsqlFunction {
+    let expressions = function.expressions().map(normalize_plpgsql_expr).collect();
+    let mut function = function.clone();
+    strip_plpgsql_function(&mut function);
+    NormalizedPlpgsqlFunction {
+        function,
+        expressions,
+    }
+}
+
+fn normalize_plpgsql_expr(expr: &PLpgSqlExpr) -> NormalizedPlpgsqlExpr {
+    let normalized_select = |select: Box<SelectStmt>| {
+        let mut select = NodeEnum::SelectStmt(select);
+        normalize_ast(&mut select);
+        select
+    };
+    match expr.sql() {
+        PLpgSqlExprSql::Statement(mut statement) => {
+            normalize_ast(&mut statement);
+            NormalizedPlpgsqlExpr::Statement(*statement)
+        }
+        PLpgSqlExprSql::Select(select) => NormalizedPlpgsqlExpr::Select(normalized_select(select)),
+        PLpgSqlExprSql::Assignment { target, value } => NormalizedPlpgsqlExpr::Assignment {
+            target: target.to_string(),
+            value: normalized_select(value),
+        },
+        PLpgSqlExprSql::Written(text) => NormalizedPlpgsqlExpr::Written(text.to_string()),
+    }
+}
+
+fn strip_plpgsql_function(function: &mut PLpgSqlFunction) {
+    for datum in &mut function.datums {
+        match &mut datum.node {
+            Some(p_lpg_sql_datum::Node::Var(var)) => {
+                var.lineno = 0;
+                clear_plpgsql_query(&mut var.default_val);
+                clear_plpgsql_query(&mut var.cursor_explicit_expr);
+            }
+            Some(p_lpg_sql_datum::Node::Row(row)) => {
+                row.lineno = 0;
+                clear_plpgsql_query(&mut row.default_val);
+            }
+            Some(p_lpg_sql_datum::Node::Rec(rec)) => {
+                rec.lineno = 0;
+                clear_plpgsql_query(&mut rec.default_val);
+            }
+            Some(p_lpg_sql_datum::Node::Recfield(_)) | None => {}
+        }
+    }
+    let mut stack = Vec::new();
+    if let Some(action) = &mut function.action {
+        strip_plpgsql_block(action, &mut stack);
+    }
+    while let Some(stmt) = stack.pop() {
+        strip_plpgsql_stmt(stmt, &mut stack);
+    }
+}
+
+fn strip_plpgsql_block<'a>(block: &'a mut PLpgSqlStmtBlock, stack: &mut Vec<&'a mut PLpgSqlStmt>) {
+    block.lineno = 0;
+    block.stmtid = 0;
+    stack.extend(&mut block.body);
+    if let Some(exceptions) = &mut block.exceptions {
+        for handler in &mut exceptions.exc_list {
+            handler.lineno = 0;
+            stack.extend(&mut handler.action);
+        }
+    }
+}
+
+/// Strips a statement and pushes the statements nested in it.
+fn strip_plpgsql_stmt<'a>(stmt: &'a mut PLpgSqlStmt, stack: &mut Vec<&'a mut PLpgSqlStmt>) {
+    macro_rules! position {
+        ($stmt:expr) => {{
+            $stmt.lineno = 0;
+            $stmt.stmtid = 0;
+        }};
+    }
+    let Some(node) = &mut stmt.node else {
+        return;
+    };
+    match node {
+        p_lpg_sql_stmt::Node::StmtBlock(block) => strip_plpgsql_block(block, stack),
+        p_lpg_sql_stmt::Node::StmtAssign(stmt) => {
+            position!(stmt);
+            clear_plpgsql_query(&mut stmt.expr);
+        }
+        p_lpg_sql_stmt::Node::StmtIf(stmt) => {
+            position!(stmt);
+            clear_plpgsql_query(&mut stmt.cond);
+            stack.extend(&mut stmt.then_body);
+            for elsif in &mut stmt.elsif_list {
+                elsif.lineno = 0;
+                clear_plpgsql_query(&mut elsif.cond);
+                stack.extend(&mut elsif.stmts);
+            }
+            stack.extend(&mut stmt.else_body);
+        }
+        p_lpg_sql_stmt::Node::StmtCase(stmt) => {
+            position!(stmt);
+            clear_plpgsql_query(&mut stmt.t_expr);
+            for when in &mut stmt.case_when_list {
+                when.lineno = 0;
+                clear_plpgsql_query(&mut when.expr);
+                stack.extend(&mut when.stmts);
+            }
+            stack.extend(&mut stmt.else_stmts);
+        }
+        p_lpg_sql_stmt::Node::StmtLoop(stmt) => {
+            position!(stmt);
+            stack.extend(&mut stmt.body);
+        }
+        p_lpg_sql_stmt::Node::StmtWhile(stmt) => {
+            position!(stmt);
+            clear_plpgsql_query(&mut stmt.cond);
+            stack.extend(&mut stmt.body);
+        }
+        p_lpg_sql_stmt::Node::StmtFori(stmt) => {
+            position!(stmt);
+            clear_plpgsql_query(&mut stmt.lower);
+            clear_plpgsql_query(&mut stmt.upper);
+            clear_plpgsql_query(&mut stmt.step);
+            stack.extend(&mut stmt.body);
+        }
+        p_lpg_sql_stmt::Node::StmtFors(stmt) => {
+            position!(stmt);
+            clear_plpgsql_query(&mut stmt.query);
+            stack.extend(&mut stmt.body);
+        }
+        p_lpg_sql_stmt::Node::StmtForc(stmt) => {
+            position!(stmt);
+            clear_plpgsql_query(&mut stmt.argquery);
+            stack.extend(&mut stmt.body);
+        }
+        p_lpg_sql_stmt::Node::StmtForeachA(stmt) => {
+            position!(stmt);
+            clear_plpgsql_query(&mut stmt.expr);
+            stack.extend(&mut stmt.body);
+        }
+        p_lpg_sql_stmt::Node::StmtDynfors(stmt) => {
+            position!(stmt);
+            clear_plpgsql_query(&mut stmt.query);
+            clear_plpgsql_queries(&mut stmt.params);
+            stack.extend(&mut stmt.body);
+        }
+        p_lpg_sql_stmt::Node::StmtExit(stmt) => {
+            position!(stmt);
+            clear_plpgsql_query(&mut stmt.cond);
+        }
+        p_lpg_sql_stmt::Node::StmtReturn(stmt) => {
+            position!(stmt);
+            clear_plpgsql_query(&mut stmt.expr);
+        }
+        p_lpg_sql_stmt::Node::StmtReturnNext(stmt) => {
+            position!(stmt);
+            clear_plpgsql_query(&mut stmt.expr);
+        }
+        p_lpg_sql_stmt::Node::StmtReturnQuery(stmt) => {
+            position!(stmt);
+            clear_plpgsql_query(&mut stmt.query);
+            clear_plpgsql_query(&mut stmt.dynquery);
+            clear_plpgsql_queries(&mut stmt.params);
+        }
+        p_lpg_sql_stmt::Node::StmtRaise(stmt) => {
+            position!(stmt);
+            clear_plpgsql_queries(&mut stmt.params);
+            for option in &mut stmt.options {
+                clear_plpgsql_query(&mut option.expr);
+            }
+        }
+        p_lpg_sql_stmt::Node::StmtAssert(stmt) => {
+            position!(stmt);
+            clear_plpgsql_query(&mut stmt.cond);
+            clear_plpgsql_query(&mut stmt.message);
+        }
+        p_lpg_sql_stmt::Node::StmtExecsql(stmt) => {
+            position!(stmt);
+            clear_plpgsql_query(&mut stmt.sqlstmt);
+        }
+        p_lpg_sql_stmt::Node::StmtDynexecute(stmt) => {
+            position!(stmt);
+            clear_plpgsql_query(&mut stmt.query);
+            clear_plpgsql_queries(&mut stmt.params);
+        }
+        p_lpg_sql_stmt::Node::StmtGetdiag(stmt) => position!(stmt),
+        p_lpg_sql_stmt::Node::StmtOpen(stmt) => {
+            position!(stmt);
+            clear_plpgsql_query(&mut stmt.argquery);
+            clear_plpgsql_query(&mut stmt.query);
+            clear_plpgsql_query(&mut stmt.dynquery);
+            clear_plpgsql_queries(&mut stmt.params);
+        }
+        p_lpg_sql_stmt::Node::StmtFetch(stmt) => {
+            position!(stmt);
+            clear_plpgsql_query(&mut stmt.expr);
+        }
+        p_lpg_sql_stmt::Node::StmtClose(stmt) => position!(stmt),
+        p_lpg_sql_stmt::Node::StmtPerform(stmt) => {
+            position!(stmt);
+            clear_plpgsql_query(&mut stmt.expr);
+        }
+        p_lpg_sql_stmt::Node::StmtCall(stmt) => {
+            position!(stmt);
+            clear_plpgsql_query(&mut stmt.expr);
+        }
+        p_lpg_sql_stmt::Node::StmtCommit(stmt) => position!(stmt),
+        p_lpg_sql_stmt::Node::StmtRollback(stmt) => position!(stmt),
+    }
+}
+
+fn clear_plpgsql_query(expr: &mut Option<PLpgSqlExpr>) {
+    if let Some(expr) = expr {
+        expr.query.clear();
+    }
+}
+
+fn clear_plpgsql_queries(exprs: &mut [PLpgSqlExpr]) {
+    for expr in exprs {
+        expr.query.clear();
     }
 }

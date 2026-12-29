@@ -1,5 +1,5 @@
 /**
- * Workspace API - Direct access to parse, lint, format, complete, hover.
+ * Workspace API - Direct access to parse, lint, format, complete, hover, definition, references.
  *
  * Use this for:
  * - Custom editor integrations
@@ -25,7 +25,8 @@ import type {
   FormatOptions,
   FormatResult,
   PGLSModule,
-  SchemaCache,
+  Range,
+  Snapshot,
   Statement,
   WorkspaceOptions,
 } from "./types.js";
@@ -36,7 +37,8 @@ export type {
   CompletionItem,
   FormatOptions,
   FormatResult,
-  SchemaCache,
+  Range,
+  Snapshot,
   Statement,
   WorkspaceOptions,
   PGLSModule,
@@ -44,7 +46,7 @@ export type {
 
 /**
  * The Workspace class provides a direct API for SQL parsing, linting,
- * formatting, completions, and hover information.
+ * formatting, completions, hover information, definitions, and references.
  */
 export class Workspace {
   private module: PGLSModule;
@@ -54,9 +56,9 @@ export class Workspace {
   }
 
   /**
-   * Set the database schema from a SchemaCache object or JSON string.
+   * Set the database schema from a Snapshot object or JSON string.
    */
-  setSchema(schema: SchemaCache | string): void {
+  setSchema(schema: Snapshot | string): void {
     const json = typeof schema === "string" ? schema : JSON.stringify(schema);
     const jsonPtr = allocateString(this.module, json);
     try {
@@ -210,6 +212,40 @@ export class Workspace {
         throw new Error(result.substring(7).trim());
       }
       return result;
+    } finally {
+      this.module._free(pathPtr);
+    }
+  }
+
+  /**
+   * Get where the name at a position in a file is declared.
+   *
+   * Only variables, parameters and labels of PL/pgSQL functions have one; anything else
+   * returns an empty array. Like hover, it needs a schema.
+   */
+  definition(path: string, offset: number): Range[] {
+    const pathPtr = allocateString(this.module, path);
+    try {
+      const resultPtr = this.module._pgls_definition(pathPtr, offset);
+      const result = readAndFreeString(this.module, resultPtr);
+      return parseResult<Range[]>(result) ?? [];
+    } finally {
+      this.module._free(pathPtr);
+    }
+  }
+
+  /**
+   * Get the uses of the name at a position in a file, in order, with its declaration first
+   * if `includeDeclaration` is set.
+   *
+   * See {@link Workspace.definition} for which names have them.
+   */
+  references(path: string, offset: number, includeDeclaration: boolean): Range[] {
+    const pathPtr = allocateString(this.module, path);
+    try {
+      const resultPtr = this.module._pgls_references(pathPtr, offset, includeDeclaration ? 1 : 0);
+      const result = readAndFreeString(this.module, resultPtr);
+      return parseResult<Range[]>(result) ?? [];
     } finally {
       this.module._free(pathPtr);
     }

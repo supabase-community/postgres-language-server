@@ -1,12 +1,15 @@
-use pgls_catalog::{Catalog, Column, ColumnClassKind, Snapshot, typing::Type};
-use pgls_query::{Identifier, protobuf};
+use pgls_catalog::{Catalog, Column, ColumnClassKind, ProcKind, Snapshot, typing::Type};
+use pgls_query::{Identifier, NodeEnum, NodeRef, protobuf};
 use pgls_resolve::FunctionContext;
 use pgls_tokenizer::NamePosition;
-use pgls_treesitter::{DerivedRelationMatch, TreeSitterQueriesExecutor, TreesitterContext};
+use pgls_treesitter::{
+    DerivedRelationMatch, TreeSitterQueriesExecutor, TreesitterContext, WrappingClause,
+};
 
 use crate::{
     CompletionItemKind, CompletionText,
-    builder::{CompletionBuilder, PossibleCompletionItem},
+    builder::{CompletionBuilder, Description, PossibleCompletionItem},
+    providers::ItemText,
     providers::helper::get_range_to_replace,
     relevance::{CompletionRelevanceData, filtering::CompletionFilter, scoring::CompletionScore},
 };
@@ -18,56 +21,86 @@ use super::helper::{Qualifier, with_schema_or_alias};
 const DERIVED_RELATIONS_MAX: usize = 32;
 
 pub(crate) fn complete_columns<'a>(
-    ctx: &TreesitterContext<'a>,
     snapshot: &'a Snapshot,
     derived: &'a DerivedColumns,
     builder: &mut CompletionBuilder<'a>,
 ) {
     for col in snapshot.columns.iter().chain(&derived.columns) {
         let relevance = CompletionRelevanceData::Column(col);
+        let filter = CompletionFilter::from(relevance.clone());
+        // Most candidates are filtered out: skip building their text.
+        if !builder.is_relevant(&filter) {
+            continue;
+        }
 
         let item = PossibleCompletionItem {
-            label: col.name.clone(),
+            label: col.name.as_str().into(),
             score: CompletionScore::from(relevance.clone()),
-            filter: CompletionFilter::from(relevance),
-            description: if col.schema_name.is_empty() {
-                col.table_name.clone()
+            filter,
+            description: if col.table_name.is_empty() {
+                Description::new("output column")
+            } else if col.schema_name.is_empty() {
+                Description::new(col.table_name.as_str())
             } else {
-                format!("{}.{}", col.schema_name, col.table_name)
+                Description::joined(&col.schema_name, ".", &col.table_name)
             },
             kind: CompletionItemKind::Column,
-            completion_text: Some(get_completion_text(ctx, col)),
-            detail: col.type_name.as_ref().map(|t| t.to_string()),
+            completion_text: ItemText::Column(col),
+            detail: col.type_name.as_deref().map(Into::into),
         };
 
-        builder.add_item(item);
+        builder.add_relevant_item(item);
     }
 }
 
 /// The columns of the CTEs and of the subqueries in FROM of the statement, which aren't in the
-/// snapshot. Each is a column of a relation without a schema, named like the CTE or the alias of
-/// the subquery, so that it is filtered and ranked like the columns of the snapshot.
+/// snapshot, and the fields of the record of a PL/pgSQL function before the cursor. Each is a
+/// column of a relation without a schema, named like the CTE, the alias of the subquery or the
+/// record, so that it is filtered and ranked like the columns of the snapshot. The fields of
+/// `label.record` have the label as their schema. In ORDER BY and GROUP BY, also the output columns
+/// of the query, which have no relation, see [`output_columns`].
 pub(crate) struct DerivedColumns {
     columns: Vec<Column>,
 }
 
 impl DerivedColumns {
     /// Resolves the query of each CTE and subquery against `catalog`, like hover does, with the
-    /// parameters of `function` in scope in a SQL function body. Without a catalog, there are
-    /// none.
+    /// parameters of `function` in scope in a SQL function body, and looks up the row type of the
+    /// record that the qualifier at the cursor names in a PL/pgSQL function, see
+    /// [`FunctionContext::plpgsql_record_type`]. Without a catalog, there are none.
     ///
     /// Cost: a parse and a resolution of each CTE and subquery of the statement, up to
-    /// [`DERIVED_RELATIONS_MAX`], with the CTEs before it.
+    /// [`DERIVED_RELATIONS_MAX`], with the CTEs before it, and after a qualifier in a PL/pgSQL
+    /// function, the lookup of the record.
     pub(crate) fn new(
         ctx: &TreesitterContext,
+        snapshot: &Snapshot,
         catalog: Option<&Catalog>,
         search_path: &[String],
         function: Option<&FunctionContext>,
     ) -> Self {
-        let mut columns = Vec::new();
+        let mut columns = output_columns(ctx, snapshot, catalog, search_path, function);
         let Some(catalog) = catalog else {
             return Self { columns };
         };
+
+        if let (Some(function), Some(record)) = (function, ctx.tail_qualifier_sanitized()) {
+            let label = ctx.head_qualifier_sanitized();
+            let names: Vec<&str> = label.iter().chain([&record]).map(String::as_str).collect();
+            let fields = function
+                .plpgsql_record_type(&names, catalog, search_path)
+                .and_then(|row| row.attributes)
+                .unwrap_or_default();
+            columns.extend(fields.into_iter().zip(1..).map(|(field, number)| {
+                Self::column(
+                    field.name,
+                    record.clone(),
+                    label.clone(),
+                    number,
+                    field.type_name,
+                )
+            }));
+        }
 
         let mut executor = TreeSitterQueriesExecutor::new(ctx.tree.root_node(), ctx.text);
         executor.add_query_results::<DerivedRelationMatch>();
@@ -98,36 +131,129 @@ impl DerivedColumns {
             let table_name = relation.get_name(ctx.text);
             columns.extend(output.into_iter().zip(1..).map(|(column, number)| {
                 let type_name = match &column.ty {
-                    Some(Type::Named(id)) => catalog.type_by_id(id).found().map(|info| info.name),
+                    Some(Type::Named(id)) => {
+                        catalog.type_by_id(id).found().map(|info| info.name.clone())
+                    }
                     _ => None,
                 };
-                // Completions read the names, the type name and whether it is a primary key.
-                Column {
-                    name: column.name,
-                    table_name: table_name.clone(),
-                    table_oid: 0,
-                    class_kind: ColumnClassKind::Unknown,
-                    number,
-                    schema_name: String::new(),
-                    type_id: 0,
-                    type_name,
-                    is_nullable: true,
-                    is_primary_key: false,
-                    is_unique: false,
-                    default_expr: None,
-                    generated: Default::default(),
-                    identity: Default::default(),
-                    varchar_length: None,
-                    comment: None,
-                }
+                Self::column(column.name, table_name.clone(), None, number, type_name)
             }));
         }
 
         Self { columns }
     }
+
+    /// The column `name` of the relation `table_name` in the schema `schema_name`, if any.
+    /// Completions read the names, the type name and whether it is a primary key.
+    fn column(
+        name: String,
+        table_name: String,
+        schema_name: Option<String>,
+        number: i64,
+        type_name: Option<String>,
+    ) -> Column {
+        Column {
+            name,
+            table_name,
+            table_oid: 0,
+            class_kind: ColumnClassKind::Unknown,
+            number,
+            schema_name: schema_name.unwrap_or_default(),
+            type_id: 0,
+            type_name,
+            is_nullable: true,
+            is_primary_key: false,
+            is_unique: false,
+            default_expr: None,
+            generated: Default::default(),
+            identity: Default::default(),
+            varchar_length: None,
+            comment: None,
+        }
+    }
 }
 
-fn get_completion_text(ctx: &TreesitterContext, col: &Column) -> CompletionText {
+/// The output columns that a whole item of ORDER BY or GROUP BY at the cursor can name, like `n` in
+/// `select count(*) as n from t order by n`, see [`findTargetlistEntrySQL92`]: those with an alias,
+/// since the others are columns of FROM. GROUP BY takes none that aggregates or uses a window. In
+/// ORDER BY of a set operation, all of its first query, which is all that it takes. Empty anywhere
+/// else, and if the query before the clause doesn't parse.
+///
+/// Cost: a parse of the query up to the clause, and for a set operation, its resolution.
+///
+/// [`findTargetlistEntrySQL92`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_clause.c#L2006
+fn output_columns(
+    ctx: &TreesitterContext,
+    snapshot: &Snapshot,
+    catalog: Option<&Catalog>,
+    search_path: &[String],
+    function: Option<&FunctionContext>,
+) -> Vec<Column> {
+    let Some(query) = ctx.is_sort_item().then(|| ctx.sorted_query()).flatten() else {
+        return Vec::new();
+    };
+    let output = |name: String, number, type_name| {
+        DerivedColumns::column(name, String::new(), None, number, type_name)
+    };
+    let parse = |sql: &str| pgls_query::parse(sql).ok()?.into_root();
+
+    if ctx.sorts_set_operation()
+        && let Some(catalog) = catalog
+    {
+        let query = match ctx.with_clause() {
+            Some(with) => parse(&format!("{with} {query}")),
+            None => parse(query),
+        };
+        let query = protobuf::Node { node: query };
+        return pgls_resolve::query_columns(&query, catalog, search_path, function)
+            .unwrap_or_default()
+            .into_iter()
+            .zip(1..)
+            .map(|(column, number)| output(column.name, number, None))
+            .collect();
+    }
+
+    let Some(NodeEnum::SelectStmt(select)) = parse(query) else {
+        return Vec::new();
+    };
+    let is_grouped = ctx.wrapping_clause_type == Some(WrappingClause::GroupBy);
+    select
+        .leftmost()
+        .into_iter()
+        .flat_map(|select| &select.target_list)
+        .zip(1..)
+        .filter_map(|(target, number)| {
+            let Some(NodeEnum::ResTarget(target)) = target.node.as_ref() else {
+                return None;
+            };
+            let value = target.val.as_deref()?.node.as_ref()?;
+            if target.name.is_empty() || (is_grouped && aggregates(value, snapshot)) {
+                return None;
+            }
+            Some(output(target.name.clone(), number, None))
+        })
+        .collect()
+}
+
+/// Whether `value` calls an aggregate or a window function. One in a subquery doesn't count.
+fn aggregates(value: &NodeEnum, snapshot: &Snapshot) -> bool {
+    let nodes = value.nodes();
+    let has_subquery = nodes.iter().any(|node| matches!(node, NodeRef::SubLink(_)));
+    !has_subquery
+        && nodes.iter().any(|node| {
+            let NodeRef::FuncCall(call) = node else {
+                return false;
+            };
+            let name = call.funcname.last().and_then(|name| name.string_value());
+            call.over.is_some()
+                || snapshot.functions.iter().any(|function| {
+                    Some(function.name.as_str()) == name
+                        && matches!(function.kind, ProcKind::Aggregate | ProcKind::Window)
+                })
+        })
+}
+
+pub(super) fn get_completion_text(ctx: &TreesitterContext, col: &Column) -> CompletionText {
     // A `column_identifier` is a column name that can't be qualified, like the target of
     // `SET col = ...` or a column of an INSERT column list. The alias is a name, which is quoted
     // again if needed.
@@ -165,6 +291,213 @@ mod tests {
             assert_complete_results, get_test_deps, get_test_params,
         },
     };
+
+    /// The items at the cursor of `query`, with the catalog of `snapshot`.
+    fn items_at(query: &str, snapshot: &pgls_catalog::Snapshot) -> Vec<crate::CompletionItem> {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
+            .unwrap();
+        let input = QueryWithCursorPosition::from(query);
+        let tree = parser.parse(input.to_string(), None).unwrap();
+        let catalog = pgls_catalog::Catalog::from_snapshot(snapshot.clone());
+        let mut params = get_test_params(&tree, snapshot, input);
+        let search_path = ["public".to_owned()];
+        params.catalog = Some(&catalog);
+        params.search_path = &search_path;
+        complete(params)
+    }
+
+    /// ORDER BY and GROUP BY offer the columns that Postgres takes there: each candidate is put
+    /// into the statement, and the database says whether it's valid.
+    #[pgls_test_utils::db_test]
+    async fn completes_the_columns_of_order_by_and_group_by(pool: PgPool) {
+        let setup = r#"
+            create table t (ca int, größe int);
+            create table u (cc int, cd int);
+        "#;
+        pool.execute(setup).await.unwrap();
+        let cursor = QueryWithCursorPosition::cursor_marker().to_string();
+        let snapshot = pgls_catalog::Snapshot::load(&pool).await.unwrap();
+        let mut wrong = Vec::new();
+
+        for sql in [
+            "select ca from t order by {}",
+            "select ca as xa from t order by {}",
+            "select '😀', ca as xa from t order by größe, {}",
+            "select ca as xa from t order by größe desc nulls last, {}",
+            "select ca as xa from t order by {} desc",
+            "select ca as xa from t order by {} limit 1",
+            "select ca as xa from t order by abs({})",
+            "select ca as xa from t join u on ca = cc order by {}",
+            "select distinct on (ca) ca as xa from t order by ca, {}",
+            "select count(*) as xn from t order by {}",
+            // The names of the first query, and nothing else.
+            "select ca as xa from t union select cc from u order by {}",
+            "select ca from t union all select cc from u order by {}",
+            "select * from t intersect select * from u order by {}",
+            "with r as (select ca as xr from t) select xr from r except select cc from u order by {}",
+            // Queries in queries.
+            "select * from (select ca as xa from t order by {}) s",
+            "select ca as xb from t where exists (select 1 as xa from t order by {})",
+            "with r as (select ca as xr, cc from t, u) select ca as xa from t order by {}",
+            "with r as (select ca as xr from t) select * from r order by {}",
+            "with r as (select ca as xa from t order by {}) select 1",
+            "select s.xs from (select ca as xs from t) s order by {}",
+            "insert into u (cc) select ca as xa from t order by {}",
+            // Inside an expression, no output columns.
+            "select ca as xa from t order by row_number() over (order by {})",
+            "select 1 as xa, count(*) as xn from t group by {}",
+            "select 1 as xa from t group by größe, {}",
+            "select 1 as xa from t group by {} having true",
+            "select 1 as xa from t group by abs({})",
+            "select 1 as xa, row_number() over () as xn from t group by {}",
+            "select 1 as xa, (select count(*) from u) as xc from t group by {}",
+            "select 1 as xb from u union select 1 as xa from t group by {}",
+            // These offered columns before.
+            "select ca as xa, row_number() over (partition by {}) from t",
+            "select ca as xa, row_number() over (order by {}) from t",
+            "select array_agg(ca order by {}) from t",
+        ] {
+            for name in [
+                "ca", "größe", "cc", "cd", "xa", "xb", "xc", "xn", "xr", "xs",
+            ] {
+                let valid = pool
+                    .execute(sqlx::AssertSqlSafe(format!(
+                        "explain {}",
+                        sql.replace("{}", name)
+                    )))
+                    .await
+                    .map_or_else(
+                        // The name is right, but the query has an aggregate and no GROUP BY yet.
+                        |e| e.to_string().contains("must appear in the GROUP BY clause"),
+                        |_| true,
+                    );
+                let typed: String = name.chars().take(1).collect();
+                for typed in ["", typed.as_str()] {
+                    let query = sql.replace("{}", &format!("{typed}{cursor}"));
+                    let items = items_at(&query, &snapshot);
+                    let offered = items
+                        .iter()
+                        .find(|item| item.label == name && item.kind == CompletionItemKind::Column);
+                    if offered.is_some() != valid {
+                        wrong.push(format!("{name} at `{typed}` in {sql}: valid is {valid}"));
+                    }
+                    if let Some(item) = offered {
+                        let edit = item.completion_text.as_ref().unwrap();
+                        let range = std::ops::Range::<usize>::from(edit.range);
+                        let start = sql.find("{}").unwrap();
+                        assert_eq!(range, start..start + typed.len(), "{name} in {sql}");
+                        let mut text = sql.replace("{}", typed);
+                        text.replace_range(range, &edit.text);
+                        assert_eq!(text, sql.replace("{}", name));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The columns of FROM come first, then the output columns, then functions. GROUP BY takes no
+    /// aggregates or window functions, and ORDER BY of a set operation no functions at all.
+    #[pgls_test_utils::db_test]
+    async fn ranks_the_items_of_order_by_and_group_by(pool: PgPool) {
+        let setup = "create table t (count_a int, b int); create table count_t (z int);";
+        pool.execute(setup).await.unwrap();
+        let cursor = QueryWithCursorPosition::cursor_marker();
+        let snapshot = pgls_catalog::Snapshot::load(&pool).await.unwrap();
+        let labels = |sql: String| -> Vec<(String, CompletionItemKind)> {
+            items_at(&sql, &snapshot)
+                .into_iter()
+                .map(|item| (item.label, item.kind))
+                .collect()
+        };
+
+        let items = labels(format!("select 1 as count_x from t order by {cursor}"));
+        let first: Vec<&str> = items
+            .iter()
+            .take(3)
+            .map(|(label, _)| label.as_str())
+            .collect();
+        assert_eq!(first, ["b", "count_a", "count_x"]);
+        assert!(
+            items
+                .iter()
+                .any(|(_, kind)| *kind == CompletionItemKind::Function)
+        );
+
+        let is_count = |(label, kind): &(String, CompletionItemKind)| {
+            label == "count" && *kind == CompletionItemKind::Function
+        };
+        let is_row_number = |(label, _): &(String, CompletionItemKind)| label == "row_number";
+        let order_by = labels(format!("select 1 from t order by coun{cursor}"));
+        assert!(order_by.iter().any(is_count), "{order_by:?}");
+        let order_by = labels(format!("select 1 from t order by row_n{cursor}"));
+        assert!(order_by.iter().any(is_row_number), "{order_by:?}");
+        let group_by = labels(format!("select 1 from t group by coun{cursor}"));
+        assert!(!group_by.iter().any(is_count), "{group_by:?}");
+        let group_by = labels(format!("select 1 from t group by row_n{cursor}"));
+        assert!(!group_by.iter().any(is_row_number), "{group_by:?}");
+
+        let union = labels(format!(
+            "select 1 as count_x from t union select 1 order by coun{cursor}"
+        ));
+        assert_eq!(union, [("count_x".to_owned(), CompletionItemKind::Column)]);
+
+        // After a qualifier, the columns of that relation.
+        for sql in [
+            format!("select 1 as count_x from t q order by q.{cursor}"),
+            format!("select 1 as count_x from t q group by b, q.{cursor}"),
+        ] {
+            let mut items = labels(sql);
+            items.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(
+                items,
+                [
+                    ("b".to_owned(), CompletionItemKind::Column),
+                    ("count_a".to_owned(), CompletionItemKind::Column)
+                ]
+            );
+        }
+
+        // Only the tables of FROM, and none as the type of a cast.
+        let tables = |sql: String| -> Vec<String> {
+            labels(sql)
+                .into_iter()
+                .filter(|(_, kind)| *kind == CompletionItemKind::Table)
+                .map(|(label, _)| label)
+                .collect()
+        };
+        assert_eq!(
+            tables(format!("select 1 from count_t order by count_{cursor}")),
+            ["count_t"]
+        );
+        for sql in [
+            format!("select 1 from t order by count_{cursor}"),
+            format!("select 1 from t group by count_{cursor}"),
+            format!("select 1 from count_t order by z::count_{cursor}"),
+            format!("select 1 from count_t group by z::count_{cursor}"),
+        ] {
+            assert_eq!(tables(sql.clone()), [""; 0], "{sql}");
+        }
+
+        // The columns of a query around the subquery are the same for each of its rows.
+        let items = labels(format!(
+            "select 1 from count_t where exists (select 1 from t order by {cursor})"
+        ));
+        assert!(!items.contains(&("z".to_owned(), CompletionItemKind::Column)));
+
+        // After an item, its keywords and no column.
+        let items = labels(format!("select 1 from t order by b a{cursor}"));
+        assert!(items.contains(&("asc".to_owned(), CompletionItemKind::Keyword)));
+        let items = labels(format!("select 1 from t order by b desc n{cursor}"));
+        assert!(items.contains(&("nulls".to_owned(), CompletionItemKind::Keyword)));
+        assert!(
+            items
+                .iter()
+                .all(|(_, kind)| *kind == CompletionItemKind::Keyword)
+        );
+    }
 
     #[pgls_test_utils::db_test]
     async fn handles_nested_queries(pool: PgPool) {
@@ -628,6 +961,20 @@ mod tests {
                         r#"create policy "my_pol" on public.instruments for insert with check (<sql>)"#,
                     )
                     .type_sql("id = 1 and created_at > '2025-01-01'"),
+            )
+            .with_case(
+                TestCompletionsCase::new()
+                    .inside_static_statement(
+                        r#"create policy "my_pol" on public.instruments for update using (true) with check (<sql>)"#,
+                    )
+                    .type_sql("id = 1"),
+            )
+            .with_case(
+                TestCompletionsCase::new()
+                    .inside_static_statement(
+                        r#"alter policy "my_pol" on public.instruments to public using (<sql>)"#,
+                    )
+                    .type_sql("id = 1"),
             )
             .snapshot("suggests_columns_policy_using_clause")
             .await;
@@ -1267,6 +1614,7 @@ mod tests {
             let items = complete(crate::CompletionParams {
                 catalog: Some(&catalog),
                 search_path: &["public".to_owned()],
+                session_search_path: &["public".to_owned()],
                 ..get_test_params(&tree, &snapshot, query.as_str().into())
             });
 
@@ -1300,6 +1648,7 @@ mod tests {
             type_schema: Some("pg_catalog".to_owned()),
             type_name: type_name.to_owned(),
             is_array,
+            mode: pgls_query::protobuf::FunctionParameterMode::FuncParamIn,
         };
         let function = pgls_resolve::FunctionContext {
             function_name: "fn".to_owned(),
@@ -1307,10 +1656,13 @@ mod tests {
                 param("user_id", "int4", false),
                 param("names", "text", true),
             ],
+            plpgsql: None,
+            volatility: None,
         };
         let items = complete(crate::CompletionParams {
             catalog: Some(&catalog),
             search_path: &["public".to_owned()],
+            session_search_path: &["public".to_owned()],
             function: Some(&function),
             ..get_test_params(&tree, &snapshot, query.as_str().into())
         });
@@ -1327,5 +1679,146 @@ mod tests {
             .collect();
         found.sort();
         assert_eq!(found, [("first_name", "text"), ("twice", "int4")]);
+    }
+
+    /// The columns offered for `query`, in their order, with the schema they are of, when the
+    /// search path at the statement is `search_path`.
+    fn offered_columns(
+        snapshot: &pgls_catalog::Snapshot,
+        query: &str,
+        search_path: &[&str],
+    ) -> Vec<(String, String)> {
+        let query = query.replace('|', &QueryWithCursorPosition::cursor_marker().to_string());
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
+            .expect("the SQL grammar");
+        let sql = QueryWithCursorPosition::from(query.as_str());
+        let tree = parser.parse(sql.to_string(), None).expect("a tree");
+        let catalog = pgls_catalog::Catalog::from_snapshot(snapshot.clone());
+        let search_path: Vec<String> = search_path.iter().map(|s| (*s).to_owned()).collect();
+        complete(crate::CompletionParams {
+            catalog: Some(&catalog),
+            search_path: &search_path,
+            session_search_path: &search_path,
+            ..get_test_params(&tree, snapshot, sql)
+        })
+        .into_iter()
+        .filter(|item| item.kind == CompletionItemKind::Column)
+        .map(|item| (item.label, item.description))
+        .collect()
+    }
+
+    /// The first items are exactly the columns of `table`.
+    fn assert_first(items: &[(String, String)], table: &str, columns: &[&str], query: &str) {
+        let first: Vec<_> = items
+            .iter()
+            .take(columns.len())
+            .map(|(label, description)| (label.as_str(), description.as_str()))
+            .collect();
+        let expected: Vec<_> = columns.iter().map(|column| (*column, table)).collect();
+        assert_eq!(first, expected, "{query}");
+    }
+
+    /// Every tenant's schema has the same tables, more of them than there are items.
+    #[pgls_test_utils::db_test]
+    async fn offers_the_columns_of_the_table_that_the_search_path_finds(pool: PgPool) {
+        let setup: String = (0..60)
+            .map(|n| {
+                format!(
+                    "create schema tenant_{n};
+                    create table tenant_{n}.orders (id int, amount int, note text);
+                    create table tenant_{n}.items (id int, order_id int, price int);"
+                )
+            })
+            .collect();
+        pool.execute(sqlx::AssertSqlSafe(setup)).await.unwrap();
+        let snapshot = pgls_catalog::Snapshot::load(&pool).await.unwrap();
+        let orders = ["amount", "id", "note"];
+        let columns = |query: &str, path: &[&str]| offered_columns(&snapshot, query, path);
+
+        for query in [
+            "select | from orders",
+            "select * from orders where |",
+            "select * from orders o where o.|",
+            "insert into orders (|",
+        ] {
+            let items = columns(query, &["tenant_7", "public"]);
+            assert_first(&items, "tenant_7.orders", &orders, query);
+
+            // The search path finds none: each name comes once before one repeats.
+            let items = columns(query, &["public"]);
+            let labels: Vec<_> = items.iter().take(3).map(|(label, _)| label).collect();
+            assert_eq!(labels, orders, "{query}");
+        }
+
+        let query = "select | from tenant_3.orders";
+        assert_first(
+            &columns(query, &["tenant_7"]),
+            "tenant_3.orders",
+            &orders,
+            query,
+        );
+
+        // The table with a schema and the one without.
+        let query = "select | from tenant_3.orders join items on true";
+        let items = columns(query, &["tenant_7"]);
+        assert_first(&items, "tenant_3.orders", &orders, query);
+        let mut rest = items[3..6].to_vec();
+        rest.sort();
+        let of_items = |label: &str| (label.to_owned(), "tenant_7.items".to_owned());
+        assert_eq!(rest, ["id", "order_id", "price"].map(of_items));
+
+        // Both without a schema.
+        let query = "select | from orders o join items i on true";
+        let items = columns(query, &["tenant_7"]);
+        assert!(
+            items[..6]
+                .iter()
+                .all(|(_, table)| table.starts_with("tenant_7.")),
+            "{items:?}"
+        );
+
+        // A CTE that shadows the tables.
+        let query = "with orders as (select 1 as total) select | from orders";
+        let items = columns(query, &["tenant_7"]);
+        let position = |item: (&str, &str)| {
+            items
+                .iter()
+                .position(|(label, table)| (label.as_str(), table.as_str()) == item)
+        };
+        assert!(
+            position(("total", "orders")).is_some_and(|at| at < 4),
+            "{items:?}"
+        );
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn prefers_the_users_of_the_search_path_to_auth_users(pool: PgPool) {
+        let setup = "
+            create schema auth;
+            create table auth.users (id uuid, aud text, email text);
+            create table public.users (id uuid, name text);
+        ";
+        pool.execute(setup).await.unwrap();
+        let snapshot = pgls_catalog::Snapshot::load(&pool).await.unwrap();
+        for (path, first, columns) in [
+            (["public", "auth"], "public.users", &["id", "name"][..]),
+            (
+                ["auth", "public"],
+                "auth.users",
+                &["aud", "email", "id"][..],
+            ),
+        ] {
+            let query = "select | from users";
+            let items = offered_columns(&snapshot, query, &path);
+            assert_first(&items, first, columns, query);
+        }
+        // What only the other table has is still found.
+        let items = offered_columns(&snapshot, "select em| from users", &["public"]);
+        assert!(
+            items.contains(&("email".into(), "auth.users".into())),
+            "{items:?}"
+        );
     }
 }

@@ -10,6 +10,8 @@ use std::{
     io,
     ops::Deref,
     panic::RefUnwindSafe,
+    path::PathBuf,
+    process::ExitStatus,
     str::{FromStr, from_utf8},
     sync::Arc,
     time::Duration,
@@ -32,25 +34,100 @@ use tokio::{
     sync::{
         Notify,
         mpsc::{Receiver, Sender, channel},
-        oneshot,
+        oneshot, watch,
     },
     time::sleep,
 };
 
+mod launch;
+mod secret;
+pub(crate) use self::launch::{DaemonKey, Launch};
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use self::windows::{ensure_daemon, open_socket, print_socket, run_daemon};
+pub(crate) use self::windows::{daemon_keys, ensure_daemon, open_socket, print_socket, run_daemon};
 
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub(crate) use self::unix::{ensure_daemon, open_socket, print_socket, run_daemon};
+pub(crate) use self::unix::{daemon_keys, ensure_daemon, open_socket, print_socket, run_daemon};
 
-/// Tries to open a connection to a running daemon instance, returning a
-/// [WorkspaceTransport] instance if the socket is currently active
-pub fn open_transport(runtime: Runtime) -> io::Result<Option<impl WorkspaceTransport>> {
-    match runtime.block_on(open_socket()) {
+/// How long to wait for a daemon that was just started to accept connections. It usually takes
+/// 20 ms, but seconds on a machine that is short of CPU or reads the binary from a cold disk. Giving
+/// up there leaves the editor without a language server, and a daemon that never gets ready is rare:
+/// one that fails exits, which ends the wait at once.
+const DAEMON_START_DURATION_MAX: Duration = Duration::from_secs(30);
+
+/// The shortest and the longest pause of [poll_interval].
+const POLL_INTERVAL_MIN: Duration = Duration::from_millis(2);
+const POLL_INTERVAL_MAX: Duration = Duration::from_millis(50);
+
+/// How long to pause before the next look at something another process does, after having waited for
+/// `waited`: a tenth of it. So the pauses add at most a tenth to a wait of 20 ms or more, and a wait
+/// of 30 seconds looks some 600 times, not 15,000 times.
+pub(crate) fn poll_interval(waited: Duration) -> Duration {
+    (waited / 10).clamp(POLL_INTERVAL_MIN, POLL_INTERVAL_MAX)
+}
+
+/// The error of a start whose daemon exited with `status` before it accepted connections. A daemon
+/// that exits before it logs, e.g. over an environment variable it can't parse, leaves no reason.
+fn daemon_exited(status: ExitStatus) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionReset,
+        format!(
+            "the server process exited before the connection could be established ({status}), its log may have the reason"
+        ),
+    )
+}
+
+/// The error of a start whose daemon didn't accept connections in time, the last time with `error`.
+fn daemon_not_ready(error: &io::Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("the daemon wasn't ready after {DAEMON_START_DURATION_MAX:?}: {error}"),
+    )
+}
+
+/// How many daemons, running or ended, are looked at: far more than a user has projects open, and
+/// few enough to connect to each.
+const DAEMONS_MAX: usize = 1_000;
+
+/// The name of the socket or pipe of the daemon of this version that has `key`.
+fn socket_file_name(key: &DaemonKey) -> String {
+    format!("{}-{key}", socket_file_prefix(pgls_env::VERSION))
+}
+
+/// What the names of the daemons of `version` have in common. Short, because the length of the path
+/// of a socket is limited.
+fn socket_file_prefix(version: &str) -> String {
+    format!("pgls-{version}")
+}
+
+/// Tries to open a connection to the running daemon of the context of this process and
+/// `config_path`, returning a [WorkspaceTransport] instance if there is one
+pub fn open_transport(
+    runtime: Runtime,
+    config_path: Option<PathBuf>,
+) -> io::Result<Option<impl WorkspaceTransport + use<>>> {
+    open_transport_of(runtime, Launch::shared(config_path)?.key())
+}
+
+/// Whether a daemon of the user runs, in any context.
+pub fn is_any_daemon_running(runtime: &Runtime) -> io::Result<bool> {
+    let keys = daemon_keys()?;
+    Ok(keys
+        .iter()
+        .any(|key| matches!(runtime.block_on(open_socket(key)), Ok(Some(_)))))
+}
+
+/// Tries to open a connection to the running daemon of `key`, returning a [WorkspaceTransport]
+/// instance if the socket is currently active
+pub(crate) fn open_transport_of(
+    runtime: Runtime,
+    key: &DaemonKey,
+) -> io::Result<Option<impl WorkspaceTransport + use<>>> {
+    match runtime.block_on(open_socket(key)) {
         Ok(Some((read, write))) => Ok(Some(SocketTransport::open_with_timeout(
             runtime,
             read,
@@ -101,6 +178,9 @@ pub(crate) struct SocketTransport {
     runtime: Runtime,
     write_send: Sender<(Vec<u8>, bool)>,
     pending_requests: PendingRequests,
+    /// Its sender is dropped when the read task ends: no response comes after that, also not for a
+    /// request that is only made then.
+    read_task_ended: watch::Receiver<()>,
     request_timeout: Duration,
 }
 
@@ -171,7 +251,9 @@ impl SocketTransport {
             socket_write,
         ));
 
+        let (reading, read_task_ended) = watch::channel(());
         runtime.spawn(async move {
+            let _reading = reading;
             tokio::select! {
                 _ = read_task(socket_read, &pending_requests) => {}
                 _ = broadcast_shutdown.notified() => {}
@@ -182,6 +264,7 @@ impl SocketTransport {
             runtime,
             write_send,
             pending_requests: pending_requests_2,
+            read_task_ended,
             request_timeout,
         }
     }
@@ -219,6 +302,7 @@ impl WorkspaceTransport for SocketTransport {
 
         self.pending_requests.insert(request_id, send);
 
+        let mut read_task_ended = self.read_task_ended.clone();
         let response = match self.runtime.block_on(async move {
             self.write_send
                 .send((request, is_shutdown))
@@ -226,6 +310,8 @@ impl WorkspaceTransport for SocketTransport {
                 .map_err(|_| TransportError::ChannelClosed)?;
 
             tokio::select! {
+                // In this order, as the read task can end right after it got the response.
+                biased;
                 result = recv => {
                     match result {
                         Ok(Ok(response)) => Ok(response),
@@ -233,6 +319,7 @@ impl WorkspaceTransport for SocketTransport {
                         Err(_) => Err(TransportError::ChannelClosed),
                     }
                 }
+                _ = read_task_ended.changed() => Err(TransportError::ChannelClosed),
                 _ = sleep(self.request_timeout) => {
                     Err(TransportError::Timeout)
                 }
@@ -495,7 +582,7 @@ mod tests {
     use std::fmt;
     use std::panic::RefUnwindSafe;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use pgls_analyse::RuleCategories;
     use pgls_configuration::database::PartialDatabaseConfiguration;
@@ -508,19 +595,19 @@ mod tests {
     };
     use pgls_workspace::features::completions::GetCompletionsParams;
     use pgls_workspace::features::diagnostics::{
-        CheckDatabaseConnectionParams, DatabaseChecks, PullDatabaseDiagnosticsParams,
-        PullFileDiagnosticsParams,
+        CheckDatabaseConnectionParams, PullDatabaseDiagnosticsParams, PullFileDiagnosticsParams,
     };
     use pgls_workspace::features::format::PullFileFormattingParams;
+    use pgls_workspace::features::goto_definition::GoToDefinitionParams;
     use pgls_workspace::features::inlay_hints::PullInlayHintsParams;
     use pgls_workspace::features::on_hover::OnHoverParams;
+    use pgls_workspace::features::references::FindReferencesParams;
     use pgls_workspace::features::semantic_tokens::PullSemanticTokensParams;
     use pgls_workspace::workspace::{
         ChangeFileParams, CloseFileParams, FindProjectParams, GetFileContentParams,
-        InvalidateSchemaCacheParams, IsPathIgnoredParams, OpenFileParams,
-        RegisterProjectFolderParams, SchemaCacheScope, StatementId, TransportRequest,
-        UnregisterProjectFolderParams, UpdateNestedSettingsParams, UpdateSettingsParams,
-        WorkspaceClient, WorkspaceTransport,
+        InvalidateSnapshotParams, IsPathIgnoredParams, OpenFileParams, RegisterProjectFolderParams,
+        SnapshotScope, StatementId, TransportRequest, UnregisterProjectFolderParams,
+        UpdateNestedSettingsParams, UpdateSettingsParams, WorkspaceClient, WorkspaceTransport,
     };
     use pgls_workspace::{DynRef, TransportError, Workspace};
     use serde::Serialize;
@@ -531,6 +618,33 @@ mod tests {
     use tokio::runtime::Runtime;
 
     use super::SocketTransport;
+
+    /// A daemon that closed the connection before a request can't answer it: the request fails at once
+    /// and not after its timeout.
+    #[test]
+    fn a_request_on_a_closed_connection_fails_at_once() {
+        let runtime = Runtime::new().unwrap();
+        let (client, daemon) = duplex(1024);
+        drop(daemon);
+        let (read, write) = split(client);
+        let timeout = Duration::from_secs(60);
+        let transport = SocketTransport::open_with_timeout(runtime, read, write, timeout);
+        // The read task ends.
+        std::thread::sleep(Duration::from_millis(100));
+
+        let start = Instant::now();
+        let request = TransportRequest {
+            id: 0,
+            method: "pgls/test",
+            params: (),
+        };
+        let response: Result<(), _> = transport.request(request);
+        assert!(
+            matches!(response, Err(TransportError::ChannelClosed)),
+            "{response:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
 
     /// A transport that records the method of every request it sends.
     struct RecordingTransport {
@@ -559,6 +673,17 @@ mod tests {
 
     /// Calls every method of the workspace through the client that `--use-server` uses, over the
     /// transport of the daemon, against the server of the daemon.
+    #[test]
+    fn long_waits_poll_rarely() {
+        let mut waited = Duration::ZERO;
+        let mut polls = 0;
+        while waited < super::DAEMON_START_DURATION_MAX {
+            waited += super::poll_interval(waited);
+            polls += 1;
+        }
+        assert!(polls < 700, "{polls} polls");
+    }
+
     #[test]
     fn workspace_client_reaches_every_method_of_the_server() {
         let runtime = Runtime::new().expect("failed to create tokio runtime");
@@ -666,7 +791,6 @@ mod tests {
                 max_diagnostics: 100,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Reuse,
             })
             .unwrap();
         let formatting = client
@@ -688,7 +812,11 @@ mod tests {
             })
             .unwrap();
         client
-            .check_database_connection(CheckDatabaseConnectionParams { project_key })
+            .check_database_connection(CheckDatabaseConnectionParams {
+                project_key,
+                path: Some(path.clone()),
+                paths: None,
+            })
             .unwrap();
         client
             .pull_code_actions(CodeActionsParams {
@@ -700,7 +828,7 @@ mod tests {
                 skip: vec![],
             })
             .unwrap();
-        client
+        let fixed = client
             .fix_file(FixFileParams {
                 generation: None,
                 project_key,
@@ -710,6 +838,7 @@ mod tests {
                 skip: vec![],
             })
             .unwrap();
+        assert_eq!(fixed.map(|fixed| fixed.code).as_deref(), Some(content));
         client
             .get_completions(GetCompletionsParams {
                 generation: None,
@@ -724,6 +853,23 @@ mod tests {
                 project_key,
                 path: path.clone(),
                 position: TextSize::new(0),
+            })
+            .unwrap();
+        client
+            .go_to_definition(GoToDefinitionParams {
+                project_key,
+                path: path.clone(),
+                position: TextSize::new(0),
+                generation: None,
+            })
+            .unwrap();
+        client
+            .find_references(FindReferencesParams {
+                project_key,
+                path: path.clone(),
+                position: TextSize::new(0),
+                include_declaration: true,
+                generation: None,
             })
             .unwrap();
         client
@@ -757,8 +903,8 @@ mod tests {
             .unwrap();
         client.execute_statement(execute).unwrap();
         client
-            .invalidate_schema_cache(InvalidateSchemaCacheParams {
-                scope: SchemaCacheScope::Connections,
+            .invalidate_snapshot(InvalidateSnapshotParams {
+                scope: SnapshotScope::Connections,
             })
             .unwrap();
 
@@ -768,6 +914,30 @@ mod tests {
                 path: path.clone(),
             })
             .unwrap();
+
+        // A file that the settings ignore has no fixed content, rather than an empty one.
+        client
+            .update_settings(UpdateSettingsParams {
+                project_key,
+                configuration: serde_json::from_str(r#"{ "files": { "ignore": ["test.sql"] } }"#)
+                    .unwrap(),
+                vcs_base_path: None,
+                gitignore_matches: vec![],
+                workspace_directory: None,
+                replace: true,
+            })
+            .unwrap();
+        let ignored = client
+            .fix_file(FixFileParams {
+                generation: None,
+                project_key,
+                path: path.clone(),
+                fix_file_mode: FixFileMode::SafeFixes,
+                only: vec![],
+                skip: vec![],
+            })
+            .unwrap();
+        assert!(ignored.is_none(), "{ignored:?}");
         client
             .unregister_project_folder(UnregisterProjectFolderParams { path })
             .unwrap();

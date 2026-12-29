@@ -2,47 +2,57 @@
 //! `queries/`.
 
 mod casts;
+#[cfg(feature = "db")]
+mod changes;
 mod code;
 mod columns;
 mod extensions;
 mod functions;
 mod indexes;
+#[cfg(feature = "db")]
+mod load;
 mod operators;
 mod policies;
 mod roles;
 mod schemas;
 mod search_path;
 mod sequences;
+#[cfg(feature = "db")]
+pub mod sizes;
 mod tables;
 mod triggers;
 mod types;
 mod versions;
 
 pub use casts::PostgresCast;
+#[cfg(feature = "db")]
+pub use changes::{CatalogComparison, CatalogMark};
 pub use code::{CatalogCode, Code};
 pub use columns::*;
 pub use extensions::Extension;
 pub use functions::{ArgumentMode, Behavior, Function, FunctionArg, FunctionArgs, ProcKind};
 pub use indexes::Index;
+#[cfg(feature = "db")]
+pub use load::LOAD_CONNECTIONS_MAX;
 pub use operators::PostgresOperator;
 pub use policies::{Policy, PolicyCommand};
 pub use roles::*;
 pub use schemas::Schema;
 pub use sequences::Sequence;
 pub use tables::{ReplicaIdentity, Table, TableKind};
-pub use triggers::{Trigger, TriggerAffected, TriggerEvent};
+pub use triggers::{Trigger, TriggerAffected, TriggerEvent, TriggerTiming};
 pub use types::{PostgresType, PostgresTypeAttribute, TypeAttributes};
 pub use versions::Version;
 
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "db")]
-use sqlx::postgres::PgPool;
+use sqlx::PgPool;
+#[cfg(feature = "db")]
+use std::time::Duration;
 
-// The JSON schema keeps the name `SchemaCache`, which the WASM package exports.
 /// The objects of the connected database, loaded from the database or from JSON.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "schema", schemars(rename = "SchemaCache"))]
 #[serde(default)]
 pub struct Snapshot {
     pub schemas: Vec<Schema>,
@@ -61,72 +71,66 @@ pub struct Snapshot {
     pub casts: Vec<PostgresCast>,
     #[serde(default)]
     pub operators: Vec<PostgresOperator>,
-    /// Whether typing metadata was collected (false for legacy JSON snapshots).
+    /// Whether typing metadata was collected. A snapshot of a database has it. Schema JSON
+    /// without it, exported by a version before 0.27, doesn't load.
     #[serde(default)]
     pub typing_metadata: bool,
 }
 
 impl Snapshot {
-    /// How many queries [`Snapshot::load`] runs at once.
-    #[cfg(feature = "db")]
-    pub const QUERIES: u32 = 14;
-
+    /// Loads the snapshot over at most [`LOAD_CONNECTIONS_MAX`] connections of `pool` and leaves
+    /// one of them open.
     #[cfg(feature = "db")]
     pub async fn load(pool: &PgPool) -> Result<Snapshot, sqlx::Error> {
-        let (
-            schemas,
-            tables,
-            functions,
-            types,
-            versions,
-            columns,
-            policies,
-            triggers,
-            roles,
-            extensions,
-            indexes,
-            sequences,
-            casts,
-            operators,
-        ) = futures_util::try_join!(
-            Schema::load(pool),
-            Table::load(pool),
-            Function::load(pool),
-            PostgresType::load(pool),
-            Version::load(pool),
-            Column::load(pool),
-            Policy::load(pool),
-            Trigger::load(pool),
-            Role::load(pool),
-            Extension::load(pool),
-            Index::load(pool),
-            Sequence::load(pool),
-            PostgresCast::load(pool),
-            PostgresOperator::load(pool),
-        )?;
+        Ok(load::load(pool, load::Marking::None, None).await?.0)
+    }
 
-        let version = versions
-            .into_iter()
-            .next()
-            .ok_or(sqlx::Error::RowNotFound)?;
+    /// Like [`Snapshot::load`], but fails with an [`std::io::ErrorKind::TimedOut`] once the
+    /// database sent nothing for `silence_max` and doesn't say, on a new connection, that it works
+    /// on the load, e.g. because the network dropped the connections without closing them. A load
+    /// that is slow but gets rows continues.
+    #[cfg(feature = "db")]
+    pub async fn load_unless_silent(
+        pool: &PgPool,
+        silence_max: Duration,
+    ) -> Result<Snapshot, sqlx::Error> {
+        let (snapshot, _) = load::load(pool, load::Marking::None, Some(silence_max)).await?;
+        Ok(snapshot)
+    }
 
-        Ok(Snapshot {
-            schemas,
-            tables,
-            functions,
-            types,
-            version,
-            columns,
-            policies,
-            triggers,
-            roles,
-            extensions,
-            indexes,
-            sequences,
-            casts,
-            operators,
-            typing_metadata: true,
-        })
+    /// Like [`Snapshot::load_unless_silent`], with the mark that tells later whether the schema changed
+    /// since, see [`CatalogMark::compare`]. If a look already found the schema changed, `since` is
+    /// the mark that it returned, which saves taking another one.
+    ///
+    /// The mark is `None` if the server doesn't tell it, e.g. because the role may not read one of the
+    /// catalogs. That doesn't fail the load. It isn't [known](CatalogMark::is_known) if taking it
+    /// failed for a reason that may pass, or if the connections were to several servers.
+    #[cfg(feature = "db")]
+    pub async fn load_marked(
+        pool: &PgPool,
+        since: Option<CatalogMark>,
+        silence_max: Duration,
+    ) -> Result<(Snapshot, Option<CatalogMark>), sqlx::Error> {
+        let marking = since.map_or(load::Marking::Take, load::Marking::Since);
+        load::load(pool, marking, Some(silence_max)).await
+    }
+
+    /// Reads a snapshot that `postgres-language-server schema-export` wrote. A snapshot without
+    /// the typing metadata, which versions before 0.27 exported, is an error: lookups in it would
+    /// be unknown rather than missing.
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let snapshot: Self =
+            serde_json::from_str(json).map_err(|e| format!("Invalid schema JSON: {e}"))?;
+        if !snapshot.typing_metadata {
+            return Err(
+                "The schema JSON has no type metadata: it was exported by a version \
+                before 0.27, which 1.0 no longer loads. Re-export it with \
+                `postgres-language-server schema-export --connection-string <url> --output \
+                schema.json`."
+                    .into(),
+            );
+        }
+        Ok(snapshot)
     }
 
     // The `find_*` lookups take names, not identifiers as written: convert SQL text with
@@ -205,7 +209,7 @@ impl Snapshot {
 pub(crate) trait SnapshotItem {
     type Item;
 
-    async fn load(pool: &PgPool) -> Result<Vec<Self::Item>, sqlx::Error>;
+    async fn load(rows: &mut load::Rows<'_>) -> Result<Vec<Self::Item>, sqlx::Error>;
 }
 
 #[cfg(all(test, feature = "db"))]
@@ -220,13 +224,6 @@ mod tests {
     use crate::lookup::Lookup;
     use crate::typing::TypeId;
     use std::sync::Arc;
-
-    #[pgls_test_utils::db_test]
-    async fn it_loads(test_db: PgPool) {
-        Snapshot::load(&test_db)
-            .await
-            .expect("Failed to load snapshot");
-    }
 
     #[pgls_test_utils::db_test]
     async fn typing_snapshot_has_catalog_metadata(test_db: PgPool) {
@@ -312,6 +309,66 @@ mod tests {
             .collect();
 
         assert_eq!(set.len(), cache.columns.len());
+    }
+
+    #[pgls_test_utils::db_test]
+    async fn it_loads_comments(test_db: PgPool) {
+        // OIDs are only unique within a catalog. The comments on `pg_proc` stand for functions that
+        // have the OID of a table or type: they must neither win over its comment nor become it.
+        let setup = r#"
+            create type public.commented_type as enum ('a');
+            create type public.plain_type as enum ('a');
+            create table public.commented_table (commented_column int, plain_column int);
+            create table public.plain_table (plain_column int);
+
+            comment on type public.commented_type is 'a type';
+            comment on table public.commented_table is 'a table';
+            comment on column public.commented_table.commented_column is 'a column';
+
+            insert into pg_catalog.pg_description (objoid, classoid, objsubid, description)
+            select oid, 'pg_catalog.pg_proc'::regclass, 0, 'a function'
+            from (values
+                ('public.commented_type'::regtype::oid),
+                ('public.plain_type'::regtype::oid),
+                ('public.commented_table'::regclass::oid),
+                ('public.plain_table'::regclass::oid)
+            ) as colliding (oid);
+        "#;
+
+        test_db.execute(setup).await.unwrap();
+
+        let snapshot = Snapshot::load(&test_db)
+            .await
+            .expect("Failed to load snapshot");
+
+        let table_comment = |name: &str| {
+            let table = snapshot.tables.iter().find(|t| t.name == name).unwrap();
+            table.comment.as_deref()
+        };
+        assert_eq!(table_comment("commented_table"), Some("a table"));
+        assert_eq!(table_comment("plain_table"), None);
+
+        let type_comment = |name: &str| {
+            let ty = snapshot.types.iter().find(|t| t.name == name).unwrap();
+            ty.comment.as_deref()
+        };
+        assert_eq!(type_comment("commented_type"), Some("a type"));
+        assert_eq!(type_comment("plain_type"), None);
+
+        let column_comment = |table: &str, name: &str| {
+            let column = snapshot
+                .columns
+                .iter()
+                .find(|c| c.table_name == table && c.name == name)
+                .unwrap();
+            column.comment.as_deref()
+        };
+        assert_eq!(
+            column_comment("commented_table", "commented_column"),
+            Some("a column")
+        );
+        assert_eq!(column_comment("commented_table", "plain_column"), None);
+        assert_eq!(column_comment("plain_table", "plain_column"), None);
     }
 
     #[pgls_test_utils::db_test]

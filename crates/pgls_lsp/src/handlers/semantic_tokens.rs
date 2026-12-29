@@ -51,7 +51,7 @@ fn token_type(kind: SemanticTokenKind) -> u32 {
 }
 
 /// The tokens of the document, or of the statements that overlap `range`, `None` if the
-/// database can't be reached.
+/// database can't be reached, or its schema is still loading and the client is asked again.
 #[tracing::instrument(level = "debug", skip(session, doc))]
 pub(crate) fn pull_semantic_tokens(
     session: &Session,
@@ -67,6 +67,10 @@ pub(crate) fn pull_semantic_tokens(
         from_lsp::text_range(&doc.line_index, range, session.position_encoding()).ok()
     });
 
+    let can_refresh = session.refresh_support().semantic_tokens;
+    if session.answers_later(doc, project_key, &path, can_refresh) {
+        return Ok(None);
+    }
     match session
         .workspace
         .pull_semantic_tokens(PullSemanticTokensParams {
@@ -76,10 +80,8 @@ pub(crate) fn pull_semantic_tokens(
             generation: doc.generation,
         }) {
         Ok(result) => Ok(Some(result)),
-        Err(WorkspaceError::DatabaseConnectionError(_)) => {
-            session.answered_without_database(url);
-            Ok(None)
-        }
+        // The client is asked to request them again once the database is back.
+        Err(WorkspaceError::DatabaseConnectionError(_)) => Ok(None),
         Err(e) => Err(e.into()),
     }
 }

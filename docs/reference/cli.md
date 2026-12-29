@@ -31,6 +31,8 @@ Postgres Language Server official CLI. Use it to check the health of your projec
   Runs everything to the requested files.
 - **`format`** &mdash; 
   Formats the requested files.
+- **`migrate`** &mdash; 
+  Migrates the configuration and suppression comments to 1.0. Without `--write`, shows the diff.
 - **`start`** &mdash; 
   Starts the daemon server process.
 - **`stop`** &mdash; 
@@ -42,7 +44,7 @@ Postgres Language Server official CLI. Use it to check the health of your projec
 - **`parse`** &mdash; 
   Parses a SQL file (or standard input) and writes the parse tree as a protobuf `ParseResult` message.
 - **`schema-export`** &mdash; 
-  Exports the database schema to JSON for use with WASM bindings.
+  Exports the database schema to JSON, for `db.schemaFile` and the WASM bindings.
 
 
 ## postgres-language-server version
@@ -107,7 +109,7 @@ Takes the [configuration options](#configuration-options) and the [global option
 - **`--unsafe`** &mdash; 
   Also apply the unsafe fixes, which may change what a statement does. Implies `--fix`.
 - **`--only`**=_`<GROUP|RULE>`_ &mdash; 
-  Only run the given lint rule or group, e.g. `--only=requireConcurrentIndexCreation` or `--only=style`, also if the configuration disables it. Can be repeated. With `--fix`, only its fixes are applied.
+  Only run the given lint rule or group, e.g. `--only=requireConcurrentIndexCreation` or `--only=style`, or every lint rule with `--only=lint`, also if the configuration disables it. Can be repeated. With `--fix`, only its fixes are applied.
 - **`--skip`**=_`<GROUP|RULE>`_ &mdash; 
   Skip the given lint rule or group, e.g. `--skip=preferRobustStmts`. Can be repeated.
 - **`-h`**, **`--help`** &mdash; 
@@ -145,6 +147,29 @@ Takes the [configuration options](#configuration-options) and the [global option
   When set to true, only the files that have been changed compared to your `defaultBranch` configuration will be formatted. This option should be used in CI environments.
 - **`--since`**=_`REF`_ &mdash; 
   Use this to specify the base branch to compare against when you're using the --changed flag and the `defaultBranch` is not set in your `postgres-language-server.jsonc`
+- **`-h`**, **`--help`** &mdash; 
+  Prints help information
+
+
+## postgres-language-server migrate
+
+Migrates the configuration and suppression comments to 1.0. Without `--write`, shows the diff.
+
+**Usage**: **`postgres-language-server`** **`migrate`** \[**`--write`**\] \[_`PATH`_\]...
+
+Takes the [global options](#global-options).
+
+**Available positional items:**
+
+- _`PATH`_ &mdash; 
+  Single file, single path or list of paths
+
+
+
+**Available options:**
+
+- **`--write`** &mdash; 
+  Write the changes to the files.
 - **`-h`**, **`--help`** &mdash; 
   Prints help information
 
@@ -250,7 +275,7 @@ Parses a SQL file (or standard input) and writes the parse tree as a protobuf `P
 
 ## postgres-language-server schema-export
 
-Exports the database schema to JSON for use with WASM bindings. Writes to stdout by default, or to a file if --output is specified.
+Exports the database schema to JSON, for `db.schemaFile` and the WASM bindings. Writes to stdout by default, or to a file if --output is specified.
 
 **Usage**: **`postgres-language-server`** **`schema-export`** \[**`-c`**=_`URL`_\] \[**`-o`**=_`PATH`_\]
 
@@ -275,7 +300,7 @@ Exports the database schema to JSON for use with WASM bindings. Writes to stdout
 - **`--config-path`**=_`PATH`_ &mdash; 
   Set the file path to the configuration file, or the directory path to find `postgres-language-server.jsonc`. If used, it disables the default configuration file resolution.
 - **`--max-diagnostics`**=_`<none|<NUMBER>>`_ &mdash; 
-  Cap the amount of diagnostics displayed. When `none` is provided, the limit is lifted.
+  Cap the amount of diagnostics displayed, including the diffs of `format`. When `none` is provided, the limit is lifted.
   Default: `20`.
 - **`--skip-errors`** &mdash; 
   Skip over files containing syntax errors instead of emitting an error diagnostic.
@@ -354,9 +379,7 @@ Exports the database schema to JSON for use with WASM bindings. Writes to stdout
 - **`--isolate-semicolon`**=_`<true|false>`_ &mdash; 
   If `true`, the terminating semicolon goes on its own line when the statement spans several lines. Default: `false`.
 - **`--skip-fn-bodies`**=_`<true|false>`_ &mdash; 
-  If `true`, skip formatting of SQL function bodies (keep them verbatim). Default: `false`.
-- **`--search_path`**=_`ARG`_ &mdash; 
-  Default search path schemas for type checking. Can be a list of schema names or glob patterns like ["public", "app_*"]. If not specified, defaults to ["public"].
+  If `true`, skip formatting of SQL and PL/pgSQL function and `DO` bodies (keep them verbatim). Default: `false`.
 - **`--connection-string`**=_`ARG`_ &mdash; 
   A connection string that encodes the full connection setup. When provided, it takes precedence over the individual fields. Can also be set via the `DATABASE_URL` environment variable.
 - **`--host`**=_`ARG`_ &mdash; 
@@ -369,11 +392,15 @@ Exports the database schema to JSON for use with WASM bindings. Writes to stdout
   The password to connect to the database. Can also be set via the `PGPASSWORD` environment variable.
 - **`--database`**=_`ARG`_ &mdash; 
   The name of the database. Can also be set via the `PGDATABASE` environment variable.
-- **`--allow_statement_executions_against`**=_`ARG`_ &mdash; 
+- **`--search-path`**=_`ARG`_ &mdash; 
+  The schemas that unqualified names are looked up in, like the `search_path` of Postgres. Schema names or glob patterns like `["public", "app_*"]`. Default: `["public"]`.
+- **`--allow-statement-executions-against`**=_`ARG`_ &mdash; 
   Glob patterns of the databases that code actions may execute statements against, matched against `host:port/database`. A pattern without a port, e.g. `localhost/*`, is matched against `host/database` and allows every port.
-- **`--conn_timeout_secs`**=_`ARG`_ &mdash; 
+- **`--conn-timeout-secs`**=_`ARG`_ &mdash; 
   The connection timeout in seconds.
   Default: `10`.
+- **`--schema-file`**=_`PATH`_ &mdash; 
+  A schema file that `postgres-language-server schema-export` wrote, relative to the configuration file, or to the working directory as an argument. Type checks, completions and hover use it when no database is connected, or when the connection fails. A connected database takes precedence.
 - **`--disable-db`** &mdash; 
   Actively disable all database-related features.
 

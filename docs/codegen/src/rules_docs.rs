@@ -1,10 +1,11 @@
 use anyhow::{Context, Result, bail};
 use convert_case::{Case, Casing};
 use pgls_analyse::{AnalysisFilter, AppliesTo, FixKind, RuleFilter, RuleMetadata};
-use pgls_analyser::{AnalysableStatement, Analyser, AnalyserConfig, LinterOptions};
+use pgls_analyser::{Analyser, AnalyserConfig, LinterOptions};
 use pgls_console::StdDisplay;
 use pgls_diagnostics::{Diagnostic, DiagnosticExt, PrintDiagnostic};
 use pgls_query_ext::diagnostics::SyntaxDiagnostic;
+use pgls_walk::AnalysableStatement;
 use pgls_workspace::settings::Settings;
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Parser, Tag, TagEnd};
 use std::{
@@ -144,10 +145,12 @@ fn postgres_error_codes(docs: &str) -> Vec<&str> {
         let Some((code, condition)) = span.split_once(' ') else {
             continue;
         };
+        // Every SQLSTATE has a digit, unlike keywords such as `WHILE true` or `WHERE true`.
         let is_code = code.len() == 5
             && code
                 .chars()
-                .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase());
+                .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+            && code.chars().any(|c| c.is_ascii_digit());
         let is_condition = !condition.is_empty()
             && condition
                 .chars()
@@ -422,6 +425,10 @@ struct CodeBlockTest {
     /// Whether to ignore this code block.
     ignore: bool,
 
+    /// Whether the example runs without a database, like a spec with `-- catalog: none`, for
+    /// the behaviour of a rule that doesn't know the server version or the objects.
+    no_catalog: bool,
+
     /// The number of lines in this code block.
     line_count: u32,
 
@@ -444,6 +451,7 @@ impl FromStr for CodeBlockTest {
             tag: String::new(),
             expect_diagnostic: false,
             ignore: false,
+            no_catalog: false,
             line_count: 0,
             hidden_lines: vec![],
         };
@@ -453,6 +461,7 @@ impl FromStr for CodeBlockTest {
                 // Other attributes
                 "expect_diagnostic" => test.expect_diagnostic = true,
                 "ignore" => test.ignore = true,
+                "no_catalog" => test.no_catalog = true,
                 // Regard as language tags, last one wins
                 _ => test.tag = token.to_string(),
             }
@@ -510,7 +519,11 @@ fn print_diagnostics(
         match pgls_query::parse(sql) {
             Ok(ast) => {
                 if let Some(root) = ast.into_root() {
+                    // The statements of a function body follow the function, like in the
+                    // workspace.
+                    let body = AnalysableStatement::function_body(&root, sql, *stmt_range);
                     stmts.push(AnalysableStatement::new(root, *stmt_range).with_sql(sql));
+                    stmts.extend(body);
                 }
             }
             Err(e) => {
@@ -522,13 +535,14 @@ fn print_diagnostics(
         };
     }
 
-    // Typecheck rules need a database. Examples run against the built-in catalog of a fresh
-    // database on the latest supported Postgres, and create everything else themselves.
+    // Every rule gets the database, like in the workspace, and the typecheck rules only run with
+    // one. Examples run against the built-in catalog of a fresh database on the latest supported
+    // Postgres, and create everything else themselves.
     let is_typecheck = group == pgls_analyser::TYPECHECK_GROUP;
     let diagnostics = analyser
         .analyse(pgls_analyser::AnalyserParams {
-            stmts,
-            catalog_base: is_typecheck.then(|| Arc::clone(catalog)),
+            stmts: stmts.into(),
+            catalog_base: (!test.no_catalog).then(|| Arc::clone(catalog)),
             search_path: vec!["public".into()],
             typecheck: is_typecheck,
             ..Default::default()

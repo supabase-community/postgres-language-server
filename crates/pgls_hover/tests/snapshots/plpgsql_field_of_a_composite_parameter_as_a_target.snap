@@ -1,0 +1,22 @@
+---
+source: crates/pgls_hover/tests/plpgsql_hover_tests.rs
+expression: "FunctionHover ::\nnew(\"create function f(p pair) returns void language plpgsql as $$\nbegin\n  p.ri{}ght_part := 'x';\nend $$\").in_file(\"create type pair as (left_part int, right_part text);\",\n\"\").snapshot()"
+---
+# Input
+```sql
+create function f(p pair) returns void language plpgsql as $$
+begin
+  p.ri↑ght_part := 'x';
+end $$
+```
+
+# Hover Results
+**`pair.right_part`**  
+```plain  
+text
+  
+```  
+---    
+```plain  
+  
+```

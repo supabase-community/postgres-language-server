@@ -25,7 +25,7 @@ export function getCommand(): string | null {
     },
     "linux-musl": {
       x64: "@postgres-language-server/cli-x86_64-linux-musl/postgres-language-server",
-      // no arm64 build for musl
+      arm64: "@postgres-language-server/cli-aarch64-linux-musl/postgres-language-server",
     },
   };
 

@@ -1,0 +1,7 @@
+{
+  "plpgsqlCheck": {
+    "enabled": true
+  },
+  // The connection of the local database.
+  "db": { "host": "localhost" }
+}

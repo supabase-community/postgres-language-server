@@ -64,6 +64,61 @@ impl DerivedRelationMatch<'_> {
         }
     }
 
+    /// Whether this is a CTE that a FROM clause at `position` can name, like Postgres'
+    /// [`scanNameSpaceForCTE`]: one of a query around `position`, which returns rows. In its WITH
+    /// clause, a query sees the CTEs before it, and with RECURSIVE all of them. Itself it only
+    /// sees after its UNION, see [`checkWellFormedRecursion`].
+    ///
+    /// [`scanNameSpaceForCTE`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_relation.c#L290
+    /// [`checkWellFormedRecursion`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_cte.c#L915
+    pub fn is_cte_visible_at(&self, position: usize) -> bool {
+        let Some(cte) = self.item.parent().filter(|cte| cte.kind() == "cte") else {
+            return false;
+        };
+        let contains =
+            |node: tree_sitter::Node| (node.start_byte()..=node.end_byte()).contains(&position);
+        let is_in_scope = if contains(self.item) {
+            has_child(cte, |child| child.kind() == "keyword_recursive")
+                && self.query().is_some_and(|query| {
+                    has_child(query, |child| {
+                        child.kind() == "keyword_union" && child.end_byte() <= position
+                    })
+                })
+        } else if contains(cte) {
+            self.item.end_byte() <= position
+                || has_child(cte, |child| child.kind() == "keyword_recursive")
+        } else {
+            cte.parent().is_some_and(contains)
+        };
+        is_in_scope && self.returns_rows()
+    }
+
+    /// The query of the CTE, unless it isn't written yet.
+    fn query(&self) -> Option<tree_sitter::Node<'_>> {
+        let mut cursor = self.item.walk();
+        self.item
+            .children(&mut cursor)
+            .find(|child| child.kind() == "statement")
+    }
+
+    /// Whether the query of the CTE returns rows: INSERT, UPDATE, DELETE and MERGE only do with
+    /// RETURNING.
+    fn returns_rows(&self) -> bool {
+        let is_modifying = |node: tree_sitter::Node| {
+            matches!(
+                node.kind(),
+                "insert" | "update" | "delete_statement" | "merge"
+            )
+        };
+        let is_returning = |node: tree_sitter::Node| node.kind() == "returning";
+        self.query().is_none_or(|query| {
+            !has_child(query, is_modifying)
+                || has_child(query, |child| {
+                    is_returning(child) || (is_modifying(child) && has_child(child, is_returning))
+                })
+        })
+    }
+
     /// The WITH clause of the nearest query around the subquery that has one.
     fn enclosing_cte(&self) -> Option<tree_sitter::Node<'_>> {
         let mut node = self.item.parent();
@@ -77,6 +132,12 @@ impl DerivedRelationMatch<'_> {
         }
         None
     }
+}
+
+/// Whether `is_match` holds for a child of `node`.
+fn has_child(node: tree_sitter::Node, is_match: impl Fn(tree_sitter::Node) -> bool) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor).any(is_match)
 }
 
 impl<'a> TryFrom<&'a QueryResult<'a>> for &'a DerivedRelationMatch<'a> {
@@ -126,6 +187,11 @@ impl<'a> Query<'a> for DerivedRelationMatch<'a> {
 
         to_return
     }
+}
+
+/// Compiles the queries of this module, see [`super::compile_queries`]. Whether they compiled.
+pub(super) fn compile() -> bool {
+    TS_QUERY.is_some()
 }
 
 #[cfg(test)]

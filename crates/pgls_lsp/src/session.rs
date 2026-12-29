@@ -1,7 +1,8 @@
 use crate::activity::{Activity, Job};
 use crate::adapters::negotiated_encoding;
 use crate::documents::Document;
-use crate::session_state::{Analyse, Effect, Event, SessionState, Write};
+use crate::file_stamps::{FILES_MAX, FileStamps};
+use crate::session_state::{Analyse, Effect, Event, Found, SessionState, Write};
 use crate::utils::apply_document_changes;
 use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
@@ -15,8 +16,8 @@ use pgls_workspace::configuration::{
     NestedConfiguration, NestedConfigurationSearch, VcsIntegration, apply_nested_configurations,
     configure_project, is_searched_for_configuration,
 };
-use pgls_workspace::features;
 use pgls_workspace::settings::FilesSettings;
+use pgls_workspace::workspace::maintenance::{DatabaseId, Driver};
 use pgls_workspace::workspace::{
     CloseFileParams, FindProjectParams, GetFileContentParams, ProjectKey,
     RegisterProjectFolderParams, UnregisterProjectFolderParams,
@@ -44,19 +45,25 @@ use tower_lsp_server::ls_types::{MessageType, Registration};
 use tower_lsp_server::ls_types::{Unregistration, WorkspaceFolder};
 use tracing::{debug, error, info, warn};
 
+/// The most rejected logins that the user is told about until they ask to try again. A project has
+/// a handful of databases; past this, the messages would only be noise.
+const NOTIFIED_REJECTED_LOGINS_MAX: usize = 32;
+
 /// How long the server waits before it reacts to a burst of events. The defaults suit editors;
 /// tests set them short.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DebounceDurations {
-    /// Debounce delay for `textDocument/didChange` diagnostics.
+    /// The shortest debounce of `textDocument/didChange` diagnostics.
     ///
-    /// After each keystroke the server waits this long before running analysis.
-    /// If another change arrives within the window the previous task is cancelled
-    /// and the timer resets, so only one analysis run fires per burst.
-    pub diagnostics: Duration,
-    /// Debounce delay for the checks against the database after `textDocument/didSave`, so that
-    /// a burst of saves, e.g. by an editor that saves automatically, runs them once.
-    pub database_checks: Duration,
+    /// After each change of a document the server waits before it analyses it: twice as long as
+    /// the last analysis of the document took, at least this and at most
+    /// [`DebounceDurations::diagnostics_max`]. A change within the wait starts it again, so only
+    /// the last text of a burst is analysed, unless the burst lasts longer than
+    /// `DIAGNOSTICS_WAIT_MAX`.
+    pub diagnostics_min: Duration,
+    /// The longest debounce of `textDocument/didChange` diagnostics, also the one of a document
+    /// that wasn't analysed yet. See [`DebounceDurations::diagnostics_min`].
+    pub diagnostics_max: Duration,
     /// How long the server waits after a configuration file changed before it reloads the
     /// configuration, so that a burst of changes causes one reload.
     pub configuration_reload: Duration,
@@ -65,8 +72,8 @@ pub struct DebounceDurations {
 impl Default for DebounceDurations {
     fn default() -> Self {
         Self {
-            diagnostics: Duration::from_millis(300),
-            database_checks: Duration::from_millis(500),
+            diagnostics_min: Duration::from_millis(50),
+            diagnostics_max: Duration::from_millis(300),
             configuration_reload: Duration::from_millis(200),
         }
     }
@@ -95,19 +102,20 @@ pub(crate) struct Session {
     /// to update the diagnostics
     notified_broken_configuration: AtomicBool,
 
-    /// A flag to notify a message to the user when they are using the deprecated config filename
-    notified_deprecated_config: AtomicBool,
-
     /// Whether the user was told about deprecated settings in the configuration.
     notified_deprecated_settings: AtomicBool,
+
+    /// The rejected logins that the user was told about, at most
+    /// [`NOTIFIED_REJECTED_LOGINS_MAX`], until they ask to try again.
+    notified_rejected_logins: Mutex<FxHashSet<String>>,
 
     /// File system to read files inside the workspace
     pub(crate) fs: DynRef<'static, dyn FileSystem>,
 
     /// Sends to the task that owns the [`SessionState`], see [`Session::send`].
-    core: mpsc::Sender<(CoreMessage, Job)>,
+    core: mpsc::UnboundedSender<(CoreMessage, Job)>,
     /// The receiver of `core`, until the task starts.
-    core_receiver: Mutex<Option<mpsc::Receiver<(CoreMessage, Job)>>>,
+    core_receiver: Mutex<Option<mpsc::UnboundedReceiver<(CoreMessage, Job)>>>,
 
     pub(crate) cancellation: Arc<Notify>,
 
@@ -144,6 +152,18 @@ pub(crate) struct Session {
     /// Whether a reload for changed configuration files is scheduled and hasn't started yet.
     reload_scheduled: AtomicBool,
 
+    /// The configuration files when they were looked at last, if the client can't watch files, see
+    /// [`Session::check_configuration_files`]. `None` until the configuration was loaded.
+    file_stamps: Mutex<Option<FileStamps>>,
+
+    /// The folders of the documents opened or saved since the last check of the configuration
+    /// files started. A check is scheduled or waits exactly while there is one.
+    unchecked_folders: Mutex<FxHashSet<PathBuf>>,
+
+    /// Whether the client sent a change of a watched file, so that it watches them although it
+    /// can't register watchers, e.g. because the user configured them in the editor.
+    client_watches_files: AtomicBool,
+
     /// Serialises a whole configuration transition: storing the layer, reloading the settings and
     /// refreshing the diagnostics of all open documents.
     ///
@@ -170,6 +190,12 @@ pub(crate) struct Session {
 
     /// The work in flight, which tests wait for.
     pub(crate) activity: Activity,
+}
+
+/// The editor features that the client can be asked to request again.
+pub(crate) struct RefreshSupport {
+    pub(crate) inlay_hints: bool,
+    pub(crate) semantic_tokens: bool,
 }
 
 /// The parameters provided by the client in the "initialize" request
@@ -249,7 +275,7 @@ impl Session {
         environment: Option<PartialDatabaseConfiguration>,
         debounce: DebounceDurations,
     ) -> Self {
-        let (core, core_receiver) = mpsc::channel(EVENTS_QUEUED_MAX);
+        let (core, core_receiver) = mpsc::unbounded_channel();
         Self {
             key,
             client,
@@ -262,8 +288,8 @@ impl Session {
             cancellation,
             config_path: None,
             notified_broken_configuration: AtomicBool::new(false),
-            notified_deprecated_config: AtomicBool::new(false),
             notified_deprecated_settings: AtomicBool::new(false),
+            notified_rejected_logins: Mutex::default(),
             environment,
             client_overrides: RwLock::default(),
             workspace_folders: RwLock::default(),
@@ -272,6 +298,9 @@ impl Session {
             root_files: parking_lot::RwLock::default(),
             configuration_files: parking_lot::RwLock::default(),
             reload_scheduled: AtomicBool::new(false),
+            file_stamps: Mutex::default(),
+            unchecked_folders: Mutex::default(),
+            client_watches_files: AtomicBool::new(false),
             configuration_transition: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             running_transitions: std::sync::atomic::AtomicUsize::new(0),
@@ -389,6 +418,17 @@ impl Session {
             })
             .collect();
 
+        let files = self.single_configuration_files();
+        watchers.extend(files.iter().filter_map(|file| {
+            let file_name = file.file_name()?.to_str()?;
+            Some(watcher(file.parent()?, &escape_glob(Path::new(file_name))))
+        }));
+        watchers
+    }
+
+    /// The files the configuration comes from besides those in the workspace folders: the loaded
+    /// ones and those they extend, the explicit configuration file and the user configuration.
+    fn single_configuration_files(&self) -> Vec<PathBuf> {
         let mut files: Vec<PathBuf> =
             self.configuration_files
                 .read()
@@ -411,11 +451,114 @@ impl Session {
                 .collect();
         files.sort();
         files.dedup();
-        watchers.extend(files.iter().filter_map(|file| {
-            let file_name = file.file_name()?.to_str()?;
-            Some(watcher(file.parent()?, &escape_glob(Path::new(file_name))))
-        }));
-        watchers
+        files
+    }
+
+    /// Whether the client tells the server about changed files.
+    fn client_watches_files(&self) -> bool {
+        self.client_watches_files.load(Ordering::Relaxed)
+            || self
+                .client_capabilities()
+                .and_then(|capabilities| capabilities.workspace.as_ref())
+                .and_then(|workspace| workspace.did_change_watched_files)
+                .and_then(|watched_files| watched_files.dynamic_registration)
+                == Some(true)
+    }
+
+    /// The client sent a change of a watched file.
+    pub(crate) fn set_client_watches_files(&self) {
+        self.client_watches_files.store(true, Ordering::Relaxed);
+    }
+
+    /// Reloads the configuration if one of its files changed, for a client that can't watch
+    /// files, after it opened or saved the document `uri`: also the configuration file itself, if
+    /// the client sends those. The configuration files in the folders above the document are
+    /// looked for too, so a new one is found.
+    ///
+    /// It returns at once. The files are looked at on the blocking thread pool, by one check at a
+    /// time, and another one waits at most: on a slow network file system, a burst of saves costs
+    /// two checks.
+    pub(crate) fn check_configuration_files(self: &Arc<Self>, uri: &Uri) {
+        if self.client_watches_files() {
+            return;
+        }
+        let path = document_path(uri);
+        let Some(folder) = path.parent() else {
+            return;
+        };
+        {
+            let mut folders = self.unchecked_folders.lock();
+            let scheduled = !folders.is_empty();
+            if folders.len() < FILES_MAX {
+                folders.insert(folder.to_path_buf());
+            } else {
+                debug!(
+                    "not looking for configuration files above {}: {FILES_MAX} folders wait",
+                    folder.display()
+                );
+            }
+            if scheduled {
+                return;
+            }
+        }
+        let session = Arc::clone(self);
+        self.spawn(async move {
+            // The files of a load in progress are remembered at its end.
+            let _transition = session.configuration_transition.lock().await;
+            let folders = std::mem::take(&mut *session.unchecked_folders.lock());
+            let checked = Arc::clone(&session);
+            let changed =
+                session.spawn_blocking(move || checked.has_changed_configuration_files(&folders));
+            if changed.await.unwrap_or(false) {
+                session.schedule_configuration_reload();
+            }
+        });
+    }
+
+    /// Whether a configuration file changed since the last check: one of the
+    /// [`Self::single_configuration_files`], a nested one that was loaded, or one in or above
+    /// `folders`, up to their workspace folder. Takes a `stat` per file.
+    fn has_changed_configuration_files(&self, folders: &FxHashSet<PathBuf>) -> bool {
+        let single = self.single_configuration_files();
+        let mut candidates = single.clone();
+        // A configuration file chosen by the user applies to everything.
+        if self.config_path.is_none() {
+            let projects = self.projects.read();
+            for folder in folders {
+                let Some((project, _)) = projects
+                    .iter()
+                    .find(|(project, _)| folder.starts_with(project))
+                else {
+                    continue;
+                };
+                candidates.extend(
+                    folder
+                        .ancestors()
+                        .take_while(|ancestor| ancestor.starts_with(project))
+                        .flat_map(configuration_files_in),
+                );
+            }
+        }
+        // Only a check takes it for long, and those run one at a time.
+        let changed = match self.file_stamps.lock().as_mut() {
+            Some(stamps) => stamps.changed(candidates),
+            None => return false,
+        };
+        changed
+            .iter()
+            .any(|path| single.contains(path) || self.is_configuration_change(path))
+    }
+
+    /// Remembers the configuration files after a load, `nested` besides the
+    /// [`Self::single_configuration_files`], for [`Self::check_configuration_files`].
+    fn remember_configuration_files(&self, nested: impl Iterator<Item = PathBuf>) {
+        if !self.client_watches_files() {
+            let files = self.single_configuration_files().into_iter().chain(nested);
+            self.file_stamps
+                .lock()
+                .get_or_insert_default()
+                .remember(files);
+        }
     }
 
     /// Whether a change of the file at `path` changes the configuration: a configuration file at
@@ -459,7 +602,7 @@ impl Session {
             session.reload_scheduled.store(false, Ordering::Release);
             session.reload_workspace_settings().await;
             session.setup_capabilities().await;
-            session.send(Event::Refresh.into()).await;
+            session.send(Event::Refresh.into());
         });
     }
 
@@ -521,30 +664,52 @@ impl Session {
     }
 
     /// Sends `message` to the task that owns the [`SessionState`], and starts the task with the
-    /// first message. The task handles the messages in the order they are sent. A handler sends
-    /// its message before anything else: the transport starts the handlers in the order the
-    /// client sent the messages, and tokio's bounded channel hands out its places in the order
-    /// they are asked for, so the task sees them in the client's order.
+    /// first message. The task handles the messages in the order they are sent.
     ///
-    /// While the channel is full, the sender waits, and with it the transport, which then stops
-    /// reading the client's messages.
-    pub(crate) async fn send(self: &Arc<Self>, message: CoreMessage) {
+    /// It doesn't wait, so that nothing can come between: the handlers of the client's messages
+    /// start in the order the messages arrive ([`crate::server::InOrder`]) and send theirs before
+    /// they wait for anything. See [`EVENTS_QUEUED_MAX`] for what limits the queue.
+    pub(crate) fn send(self: &Arc<Self>, message: CoreMessage) {
         if let Some(receiver) = self.core_receiver.lock().take() {
+            let (session, pending) = (Arc::downgrade(self), Arc::new(AtomicBool::new(false)));
+            let is_pending = Arc::clone(&pending);
+            // One message for all changes until the task handles it, which limits the queue.
+            let on_change = move || {
+                if let Some(session) = session.upgrade()
+                    && !is_pending.swap(true, Ordering::AcqRel)
+                {
+                    session.send_from_work(CoreMessage::Databases);
+                }
+            };
+            let driver = Arc::clone(&self.workspace).maintenance(Box::new(on_change));
             // The client's messages come after `initialize`, which negotiates the encoding.
             let core = CoreTask {
+                driver,
+                pending,
+                interest: Vec::new(),
+                poll_at: None,
                 state: SessionState::new(self.debounce, self.position_encoding()),
                 start: tokio::time::Instant::now(),
                 timer: None,
             };
             tokio::spawn(core.run(Arc::downgrade(self), receiver));
         }
-        let job = self.activity.job();
-        if self.core.capacity() == 0 {
-            debug!("{EVENTS_QUEUED_MAX} events are queued, waiting for the session to handle one");
-        }
-        if self.core.send((message, job)).await.is_err() {
+        self.send_from_work(message);
+    }
+
+    /// Like [`Self::send`], for work that only runs once the task started. It doesn't start it, so
+    /// it can be called outside of the runtime.
+    fn send_from_work(&self, message: CoreMessage) {
+        if self.core.send((message, self.activity.job())).is_err() {
             error!("the task of the session's documents stopped");
         }
+    }
+
+    /// Sends `message`, a notification of the client about `uri`, and waits until the task handled
+    /// it, which limits the queue, see [`EVENTS_QUEUED_MAX`].
+    pub(crate) async fn handle(self: &Arc<Self>, message: CoreMessage, uri: &Uri) {
+        self.send(message);
+        self.snapshot(uri).await;
     }
 
     /// The current state of the document `uri`, if it is open, after every message sent before.
@@ -553,8 +718,7 @@ impl Session {
         self.send(CoreMessage::Snapshot {
             uri: uri.clone(),
             reply,
-        })
-        .await;
+        });
         answer.await.ok().flatten()
     }
 
@@ -571,7 +735,7 @@ impl Session {
         let write: FileWrite = Box::new(move |workspace| {
             let _ = reply.send(workspace.and_then(write));
         });
-        self.send(CoreMessage::Write { path, write }).await;
+        self.send(CoreMessage::Write { path, write });
         answer
             .await
             .unwrap_or_else(|_| Err(WorkspaceError::runtime("the write of the file panicked")))
@@ -636,7 +800,7 @@ impl Session {
         }
         let (slot, run) = (analyse.slot, analyse.run);
         let session = Arc::clone(&self);
-        let diagnostics = self
+        let found = self
             .spawn_blocking(move || {
                 let project_key = session.project_key(&document_path(&analyse.uri));
                 analyse.execute(&*session.workspace, project_key)
@@ -644,16 +808,10 @@ impl Session {
             .await
             .unwrap_or_else(|err| {
                 error!("A diagnostics run failed: {err}");
-                (None, false)
+                Found::default()
             });
-        let (diagnostics, without_database) = diagnostics;
-        let analysed = Event::Analysed {
-            slot,
-            run,
-            diagnostics,
-            without_database,
-        };
-        self.send(analysed.into()).await;
+        let analysed = Event::Analysed { slot, run, found };
+        self.send(analysed.into());
     }
 
     /// Sends the diagnostics of `uri` to the client.
@@ -667,20 +825,30 @@ impl Session {
             .publish_diagnostics(uri, diagnostics, version)
             .await;
         self.activity.diagnostics_published();
-        self.send(Event::Sent.into()).await;
+        self.send(Event::Sent.into());
     }
 
-    /// Checks whether the database of `uri` is reachable, see [`Effect::Probe`].
-    async fn probe(self: Arc<Self>, uri: Uri) {
-        let workspace = Arc::clone(&self.workspace);
-        let params = features::diagnostics::CheckDatabaseConnectionParams {
-            project_key: self.project_key(&document_path(&uri)),
-        };
-        let checked = self
-            .spawn_blocking(move || workspace.check_database_connection(params))
-            .await
-            .unwrap_or_else(|_| Err(WorkspaceError::runtime("the connection check panicked")));
-        self.send(Event::probed(checked).into()).await;
+    /// Tells the user once that a login was rejected, although each poll of the databases reports it.
+    async fn show_rejected_login(&self, message: String) {
+        {
+            let mut notified = self.notified_rejected_logins.lock();
+            if notified.contains(&message) {
+                return;
+            }
+            if notified.len() >= NOTIFIED_REJECTED_LOGINS_MAX {
+                debug!("not showing more than {NOTIFIED_REJECTED_LOGINS_MAX} rejected logins");
+                return;
+            }
+            notified.insert(message.clone());
+        }
+        self.client
+            .show_message(MessageType::WARNING, message)
+            .await;
+    }
+
+    /// Shows the reason again if the login that the user asked for is rejected too.
+    pub(crate) fn forget_rejected_logins(&self) {
+        self.notified_rejected_logins.lock().clear();
     }
 
     /// Runs `work` on the runtime, as a job of [`Activity`].
@@ -706,24 +874,8 @@ impl Session {
         })
     }
 
-    /// Tells the [`SessionState`] that a request of `uri` on the blocking thread pool answered
-    /// without the database, so that the client is asked to request it again once the database is
-    /// back.
-    pub(crate) fn answered_without_database(&self, uri: &Uri) {
-        let event = Event::AnsweredWithoutDatabase { uri: uri.clone() }.into();
-        if self
-            .core
-            .blocking_send((event, self.activity.job()))
-            .is_err()
-        {
-            error!("the task of the session's documents stopped");
-        }
-    }
-
-    /// Asks the client to request inlay hints and semantic tokens again, if it supports that.
-    /// Called whenever their results may have changed without an edit: the configuration was
-    /// reloaded, the schema changed, or the database became reachable.
-    pub(crate) fn refresh_editor_features(&self) {
+    /// Which editor features the client can be asked to request again.
+    pub(crate) fn refresh_support(&self) -> RefreshSupport {
         let workspace = self
             .client_capabilities()
             .and_then(|capabilities| capabilities.workspace.as_ref());
@@ -735,6 +887,34 @@ impl Session {
             .and_then(|workspace| workspace.semantic_tokens.as_ref())
             .and_then(|semantic_tokens| semantic_tokens.refresh_support)
             .unwrap_or(false);
+        RefreshSupport {
+            inlay_hints,
+            semantic_tokens,
+        }
+    }
+
+    /// Whether the hints or tokens of `doc` at `path` are answered later, because their schema isn't
+    /// loaded: the client is asked to request them again once it is, if it `can_refresh` them. Only
+    /// until the first complete diagnostics. After a change of the schema they would disappear and
+    /// come back.
+    pub(crate) fn answers_later(
+        &self,
+        doc: &Document,
+        project_key: ProjectKey,
+        path: &PgLSPath,
+        can_refresh: bool,
+    ) -> bool {
+        can_refresh && !doc.is_complete && !self.workspace.is_schema_ready(project_key, path)
+    }
+
+    /// Asks the client to request inlay hints and semantic tokens again, if it supports that.
+    /// Called whenever their results may have changed without an edit: the configuration was
+    /// reloaded, the schema changed, or the database became reachable.
+    pub(crate) fn refresh_editor_features(&self) {
+        let RefreshSupport {
+            inlay_hints,
+            semantic_tokens,
+        } = self.refresh_support();
         if !inlay_hints && !semantic_tokens {
             return;
         }
@@ -901,6 +1081,7 @@ impl Session {
             // A broken file can't tell what it extends, so keep watching what it did before.
             self.configuration_files.write().extend(previous_files);
         }
+        self.remember_configuration_files(std::iter::empty());
         self.set_configuration_status(status);
     }
 
@@ -1001,21 +1182,6 @@ impl Session {
                     )
                     .await;
             }
-            ConfigurationNotice::DeprecatedFileName(_) => {
-                if !self
-                    .notified_deprecated_config
-                    .swap(true, Ordering::Relaxed)
-                {
-                    self.client
-                        .show_message(
-                            MessageType::WARNING,
-                            "You are using the deprecated config filename 'postgrestools.jsonc'. \
-                             Please rename it to 'postgres-language-server.jsonc'. \
-                             Support for the old filename will be removed in a future version.",
-                        )
-                        .await;
-                }
-            }
             ConfigurationNotice::DeprecatedSettings(deprecations) => {
                 if !self
                     .notified_deprecated_settings
@@ -1093,6 +1259,12 @@ impl Session {
                 .log_message(MessageType::WARNING, incomplete.to_string())
                 .await;
         }
+        self.remember_configuration_files(
+            nested
+                .configurations
+                .iter()
+                .flat_map(|nested| configuration_files_in(&nested.directory)),
+        );
         let mut status = ConfigurationStatus::Loaded;
         for NestedConfiguration {
             directory,
@@ -1137,7 +1309,7 @@ impl Session {
         #[cfg(test)]
         tokio::task::yield_now().await;
         self.load_workspace_settings().await;
-        self.send(Event::Refresh.into()).await;
+        self.send(Event::Refresh.into());
         self.configuration_status()
     }
 
@@ -1217,11 +1389,14 @@ impl Session {
     }
 }
 
-/// How many messages the task of the [`SessionState`] queues at most, see [`Session::send`]. A full
-/// queue makes the handlers wait instead of dropping a message, which pushes back on the
-/// transport and so on the client. An editor sends a few messages per keystroke, so 1024 is far
-/// more than a burst queues, and it bounds the text the queued changes hold.
-const EVENTS_QUEUED_MAX: usize = 1024;
+/// The most messages that wait for the task of the [`SessionState`], see [`Session::send`].
+///
+/// The sender can't wait for a place, so what limits the queue is who sends. A handler of a client's
+/// message sends at most two and is done once the task handled them ([`Session::handle`]), and
+/// tower-lsp stops reading at 100 handlers that wait for a place among those that run
+/// ([`crate::server::MESSAGES_CONCURRENT_MAX`]). That's about 270. A run and a publish send one
+/// each when they are done, and the databases have at most one. More than this means that a sender doesn't wait, and is logged.
+pub(crate) const EVENTS_QUEUED_MAX: usize = 512;
 
 /// A message to the task that owns the [`SessionState`].
 pub(crate) enum CoreMessage {
@@ -1242,6 +1417,8 @@ pub(crate) enum CoreMessage {
         path: PgLSPath,
         write: FileWrite,
     },
+    /// The state of a database may have changed.
+    Databases,
 }
 
 /// The call of a `pgls/*` method that writes a file, see [`CoreMessage::Write`]. It gets the
@@ -1262,6 +1439,14 @@ struct CoreTask {
     start: tokio::time::Instant,
     /// Held while a deadline is pending, so that tests wait for its run.
     timer: Option<Job>,
+    /// Tells the state of the databases, and which work is due on them.
+    driver: Option<Box<dyn Driver>>,
+    /// Whether a [`CoreMessage::Databases`] is queued.
+    pending: Arc<AtomicBool>,
+    /// The databases of the open documents, as `driver` knows them.
+    interest: Vec<DatabaseId>,
+    /// When to poll `driver` again, also if nothing changes.
+    poll_at: Option<tokio::time::Instant>,
 }
 
 impl CoreTask {
@@ -1270,19 +1455,25 @@ impl CoreTask {
     async fn run(
         mut self,
         session: Weak<Session>,
-        mut receiver: mpsc::Receiver<(CoreMessage, Job)>,
+        mut receiver: mpsc::UnboundedReceiver<(CoreMessage, Job)>,
     ) {
         let mut effects = Vec::new();
         loop {
-            let deadline = self.state.next_deadline().map(|at| self.start + at);
+            let deadline = self.next_deadline();
             let received = match deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, receiver.recv()).await,
                 None => Ok(receiver.recv().await),
             };
+            let queued = receiver.len();
+            debug_assert!(queued <= EVENTS_QUEUED_MAX, "{queued} messages are queued");
+            if queued > EVENTS_QUEUED_MAX {
+                error!("{queued} messages wait for the session, more than {EVENTS_QUEUED_MAX}");
+            }
             let (message, _job) = match received {
                 Ok(Some((message, job))) => (message, Some(job)),
                 Ok(None) => return,
                 // The deadline's job ends with its step.
+                Err(_) if self.poll_at == deadline => (CoreMessage::Databases, self.timer.take()),
                 Err(_) => (Event::Timer.into(), self.timer.take()),
             };
             let Some(session) = session.upgrade() else {
@@ -1297,12 +1488,18 @@ impl CoreTask {
                 error!("The session's documents panicked while handling a message");
             }
             effects.clear();
-            if self.state.next_deadline().is_none() {
+            if self.next_deadline().is_none() {
                 self.timer = None;
             } else if self.timer.is_none() {
                 self.timer = Some(session.activity.job());
             }
         }
+    }
+
+    /// When the next debounced run or the next retry of a database is due.
+    fn next_deadline(&self) -> Option<tokio::time::Instant> {
+        let run = self.state.next_deadline().map(|at| self.start + at);
+        run.into_iter().chain(self.poll_at).min()
     }
 
     fn handle(&mut self, session: &Arc<Session>, message: CoreMessage, effects: &mut Vec<Effect>) {
@@ -1330,7 +1527,46 @@ impl CoreTask {
                 }
                 return;
             }
+            CoreMessage::Databases => {
+                // Before the poll, so that a change after it sends another message.
+                self.pending.store(false, Ordering::Release);
+                let Some(event) = self.poll(session) else {
+                    return;
+                };
+                event
+            }
         };
+        self.step(session, event, effects);
+        // A run told of a database that no other document uses, or the last one closed.
+        let databases = self.state.databases();
+        if databases != self.interest {
+            if let Some(driver) = &mut self.driver {
+                driver.set_interest(&databases);
+            }
+            self.interest = databases;
+            if let Some(event) = self.poll(session) {
+                self.step(session, event, effects);
+            }
+        }
+    }
+
+    /// Asks the workspace for the state of the databases, and starts the work that is due.
+    fn poll(&mut self, session: &Arc<Session>) -> Option<Event> {
+        let plan = self.driver.as_ref()?.poll();
+        self.poll_at = plan
+            .wake_after
+            .map(|wait| tokio::time::Instant::now() + wait);
+        for job in plan.jobs {
+            session.spawn_blocking(move || job.run());
+        }
+        for message in plan.rejected_logins {
+            let shown = Arc::clone(session);
+            session.spawn(async move { shown.show_rejected_login(message).await });
+        }
+        Some(Event::Schemas(plan.schemas))
+    }
+
+    fn step(&mut self, session: &Arc<Session>, event: Event, effects: &mut Vec<Effect>) {
         let write = |write| session.write_document(write);
         self.state.step(self.start.elapsed(), event, write, effects);
         for effect in effects.drain(..) {
@@ -1356,12 +1592,21 @@ impl CoreTask {
             } => {
                 session.spawn(Arc::clone(session).publish(uri, version, diagnostics));
             }
-            Effect::Probe { uri } => {
-                session.spawn(Arc::clone(session).probe(uri));
+            Effect::Recheck(database) => {
+                if let Some(driver) = &self.driver {
+                    driver.recheck(database);
+                }
             }
             Effect::RefreshEditorFeatures => session.refresh_editor_features(),
         }
     }
+}
+
+/// The paths of the configuration files that `folder` can have.
+fn configuration_files_in(folder: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    ConfigName::file_names()
+        .map(|name| folder.join(name))
+        .into_iter()
 }
 
 /// A path as a glob pattern that matches only it: with `/` as the separator, and the characters
@@ -1422,30 +1667,6 @@ mod tests {
     use tower_lsp_server::ls_types::Uri;
 
     use super::document_path;
-
-    /// [`Session::send`] relies on tokio's bounded channel handing out its places in the order the
-    /// senders first asked for one, whatever order they are polled in afterwards.
-    #[tokio::test]
-    async fn the_channel_keeps_the_order_of_its_senders() {
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-        sender.send(0).await.unwrap();
-        let mut sends: Vec<_> = (1..=8).map(|i| Some(Box::pin(sender.send(i)))).collect();
-        for send in sends.iter_mut().flatten() {
-            assert!(futures::poll!(send).is_pending());
-        }
-        let mut received = Vec::new();
-        while received.len() <= sends.len() {
-            received.push(receiver.recv().await.unwrap());
-            for send in sends.iter_mut().rev() {
-                if let Some(pending) = send
-                    && futures::poll!(pending).is_ready()
-                {
-                    *send = None;
-                }
-            }
-        }
-        assert_eq!(received, (0..=8).collect::<Vec<_>>());
-    }
 
     fn path(uri: &str) -> std::path::PathBuf {
         document_path(&Uri::from_str(uri).expect("a valid URI"))

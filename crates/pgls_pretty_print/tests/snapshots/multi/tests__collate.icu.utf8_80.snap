@@ -501,19 +501,19 @@ select a, dup(b) from collate_test2 order by 2;
 
 select a, dup(b) from collate_test3 order by 2;
 
-create index collate_test1_idx1 on collate_test1 using btree (b);
+create index collate_test1_idx1 on collate_test1 (b);
 
-create index collate_test1_idx2 on collate_test1 using btree (b collate "C");
+create index collate_test1_idx2 on collate_test1 (b collate "C");
 
-create index collate_test1_idx3 on collate_test1 using btree ((b collate "C"));
+create index collate_test1_idx3 on collate_test1 ((b collate "C"));
 
-create index collate_test1_idx4 on collate_test1 using btree (
+create index collate_test1_idx4 on collate_test1 (
   ((b || 'foo') collate "POSIX")
 );
 
-create index collate_test1_idx5 on collate_test1 using btree (a collate "C");
+create index collate_test1_idx5 on collate_test1 (a collate "C");
 
-create index collate_test1_idx6 on collate_test1 using btree ((a collate "C"));
+create index collate_test1_idx6 on collate_test1 ((a collate "C"));
 
 select
   relname,
@@ -653,9 +653,7 @@ create table collate_dep_test4t (
   b text
 );
 
-create index collate_dep_test4i on collate_dep_test4t using btree (
-  b collate test0
-);
+create index collate_dep_test4i on collate_dep_test4t (b collate test0);
 
 drop collation test0;
 
@@ -934,11 +932,11 @@ from
   test3cs
 order by x;
 
-create unique index on test1cs using btree (x);
+create unique index on test1cs (x);
 
 insert into test1cs values ('ABC');
 
-create unique index on test3cs using btree (x);
+create unique index on test3cs (x);
 
 select string_to_array('ABC,DEF,GHI' collate "case_sensitive", ',', 'abc');
 
@@ -950,7 +948,7 @@ create table test2ci (x text collate "case_insensitive");
 
 create table test3ci (x text collate "case_insensitive");
 
-create index on test3ci using btree (x text_pattern_ops);
+create index on test3ci (x text_pattern_ops);
 
 insert into test1ci values ('abc'), ('def'), ('ghi');
 
@@ -996,11 +994,11 @@ from
   test3ci
 order by x;
 
-create unique index on test1ci using btree (x);
+create unique index on test1ci (x);
 
 insert into test1ci values ('ABC');
 
-create unique index on test3ci using btree (x);
+create unique index on test3ci (x);
 
 select string_to_array('ABC,DEF,GHI' collate "case_insensitive", ',', 'abc');
 
@@ -1012,7 +1010,7 @@ create table test2bpci (x char(3) collate "case_insensitive");
 
 create table test3bpci (x char(3) collate "case_insensitive");
 
-create index on test3bpci using btree (x bpchar_pattern_ops);
+create index on test3bpci (x bpchar_pattern_ops);
 
 insert into test1bpci values ('abc'), ('def'), ('ghi');
 
@@ -1058,11 +1056,11 @@ from
   test3bpci
 order by x;
 
-create unique index on test1bpci using btree (x);
+create unique index on test1bpci (x);
 
 insert into test1bpci values ('ABC');
 
-create unique index on test3bpci using btree (x);
+create unique index on test3bpci (x);
 
 select
   string_to_array(
@@ -1082,7 +1080,7 @@ create table test4c (x text collate "case_insensitive");
 
 insert into test4c values ('abc');
 
-create index on test4c using btree (x);
+create index on test4c (x);
 
 set enable_seqscan = off;
 

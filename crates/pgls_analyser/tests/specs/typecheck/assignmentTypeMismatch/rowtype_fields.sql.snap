@@ -1,0 +1,47 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- Fields of variables of a table's %ROWTYPE have the types of the columns, like those of
+-- variables of its row type.
+create schema auth;
+create table auth.users (id uuid primary key, email text, login_count int);
+create table items (id int, label text);
+
+create function touch_user(user_id uuid) returns void language plpgsql as $$
+declare
+  u auth.users%rowtype;
+  i items%rowtype;
+begin
+  select * into u from auth.users where id = user_id;
+  u.email := lower(u.email);
+  -- expect_lint/assignmentTypeMismatch
+  u.login_count := u.email is not null;
+  i.label := u.email;
+  -- expect_lint/assignmentTypeMismatch
+  i.id := now();
+end
+$$;
+
+```
+
+# Diagnostics
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable u.login_count is of type integer but the value is of type boolean.
+  
+  i There is no assignment cast from boolean to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable or of the result.
+  
+
+
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable i.id is of type integer but the value is of type timestamp with time zone.
+  
+  i There is no assignment cast from timestamp with time zone to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable or of the result.

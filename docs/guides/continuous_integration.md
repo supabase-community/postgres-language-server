@@ -15,12 +15,18 @@ jobs:
       - uses: supabase-community/postgres-language-server-cli-action@main
         with:
           version: latest
-      - run: postgres-language-server check --disable-db sql/
+      - run: postgres-language-server check --disable-db --schema-file schema.json sql/
 ```
 
-`--disable-db` runs the checks that do not need a database. Without it, `check` fails when a database is configured but cannot be reached (see [Connection failures](./configure_database.md#connection-failures)).
+`schema.json` is the schema of your database, which you export once and commit:
 
-You likely want to setup Postgres to enable more advanced checks:
+```bash
+postgres-language-server schema-export --connection-string <url> --output schema.json
+```
+
+With it, `check` runs the [type checks](../features/type_checking.md) and the other rules that need the schema without database credentials, and its results don't depend on a database. Export it again after a migration changes the schema. `--disable-db` keeps `check` from connecting to a database that is configured, for example through `DATABASE_URL`, which would take precedence over the schema file, and fail the job when it cannot be reached (see [Connection failures](./configure_database.md#connection-failures)). Without `--schema-file`, `--disable-db` runs only the checks that do not need the schema.
+
+To check against a live database instead, set up Postgres in the job:
 
 ```yaml
 jobs:

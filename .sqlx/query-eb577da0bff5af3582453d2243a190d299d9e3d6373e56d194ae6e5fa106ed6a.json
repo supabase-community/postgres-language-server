@@ -1,0 +1,86 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select \n  schemaname as \"schema_name!\", \n  tablename as \"table_name!\", \n  policyname as \"name!\", \n  permissive as \"is_permissive!\", \n  roles as \"role_names!\", \n  cmd as \"command!\"\n-- don't select `qual` or `with_check`: `pg_get_expr` locks the policy's table and those its subqueries read, so\n-- the load would wait for an open migration on them, or deadlock with it. Postgres doesn't compute them unless selected.\nfrom \n pg_catalog.pg_policies\n-- pg_policies left joins the namespace, skip policies on orphaned tables\nwhere\n schemaname is not null;",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "schema_name!",
+        "type_info": "Name",
+        "origin": {
+          "Table": {
+            "table": "pg_policies",
+            "name": "schemaname"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "table_name!",
+        "type_info": "Name",
+        "origin": {
+          "Table": {
+            "table": "pg_policies",
+            "name": "tablename"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "name!",
+        "type_info": "Name",
+        "origin": {
+          "Table": {
+            "table": "pg_policies",
+            "name": "policyname"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "is_permissive!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "pg_policies",
+            "name": "permissive"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "role_names!",
+        "type_info": "NameArray",
+        "origin": {
+          "Table": {
+            "table": "pg_policies",
+            "name": "roles"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "command!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "pg_policies",
+            "name": "cmd"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "eb577da0bff5af3582453d2243a190d299d9e3d6373e56d194ae6e5fa106ed6a"
+}

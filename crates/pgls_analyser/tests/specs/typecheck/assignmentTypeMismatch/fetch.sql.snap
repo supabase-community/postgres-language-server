@@ -1,0 +1,44 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- FETCH of a bound cursor into variables that can't hold the columns of the cursor's query.
+create function typecheck_fetch_types(k int) returns int language plpgsql as $$
+declare
+  m int;
+  ids int[];
+  c cursor for select true;
+  d cursor (n int) for select n, n;
+begin
+  open c;
+  -- expect_lint/assignmentTypeMismatch
+  fetch c into m;
+  open d(k);
+  -- expect_lint/assignmentTypeMismatch
+  fetch d into m, ids;
+  return m;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable m is of type integer but the value is of type boolean.
+  
+  i There is no assignment cast from boolean to integer, so PL/pgSQL converts the value through its text, which integer doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable or of the result.
+  
+
+
+lint/assignmentTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable ids is of type integer[] but the value is of type integer.
+  
+  i There is no assignment cast from integer to integer[], so PL/pgSQL converts the value through its text, which integer[] doesn't accept. It fails when it runs.
+  
+  i Convert the value explicitly, or change the type of the variable or of the result.

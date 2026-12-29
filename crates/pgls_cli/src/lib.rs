@@ -35,7 +35,7 @@ mod panic;
 mod reporter;
 mod service;
 
-pub(crate) use pgls_workspace::WORKER_STACK_SIZE_BYTES;
+pub use pgls_workspace::WORKER_STACK_SIZE_BYTES;
 
 /// A multi-threaded tokio runtime whose threads have a stack of [`WORKER_STACK_SIZE_BYTES`]. It
 /// runs the language server's handlers and their `spawn_blocking` threads.
@@ -55,7 +55,7 @@ pub(crate) use execute::{ExecutionConfig, ExecutionMode};
 pub use panic::setup_panic_handler;
 pub(crate) use pgls_workspace::configuration::VcsIntegration;
 use reporter::Reporter;
-pub use service::open_transport;
+pub use service::{is_any_daemon_running, open_transport};
 
 pub(crate) use pgls_env::VERSION;
 
@@ -112,6 +112,7 @@ impl<'app> CliSession<'app> {
                 &cli_options,
                 CheckArgs {
                     configuration,
+                    has_paths: !paths.is_empty(),
                     targets: Targets::new(paths, stdin_file_path, staged, changed, since)?,
                     fix,
                     unsafe_,
@@ -136,6 +137,15 @@ impl<'app> CliSession<'app> {
                     targets: Targets::new(paths, stdin_file_path, staged, changed, since)?,
                     write,
                 },
+            ),
+            PgLSCommand::Migrate {
+                cli_options,
+                write,
+                paths,
+            } => commands::migrate::migrate(
+                self,
+                &cli_options,
+                commands::migrate::MigrateArgs { write, paths },
             ),
             PgLSCommand::Parse {
                 templating,
@@ -164,14 +174,16 @@ impl<'app> CliSession<'app> {
                 config_path,
                 log_options,
                 ..
-            } => commands::daemon::lsp_proxy(config_path, &log_options),
+            } => commands::lsp_proxy::lsp_proxy(config_path, &log_options),
             PgLSCommand::RunServer {
                 stop_on_disconnect,
                 config_path,
                 log_options,
                 log_level,
                 log_kind,
+                own_key,
             } => commands::daemon::run_server(
+                own_key,
                 stop_on_disconnect,
                 config_path,
                 &log_options,
@@ -267,10 +279,6 @@ impl<'app> CliSession<'app> {
 
     fn print_configuration_notice(&mut self, notice: &ConfigurationNotice) {
         match notice {
-            ConfigurationNotice::DeprecatedFileName(_) => self.console().log(markup! {
-                <Warn>"Warning: "</Warn>
-                "Deprecated config filename detected. Use 'postgres-language-server.jsonc'.\n"
-            }),
             // On stderr, so that it doesn't end up in the output of a reporter or of `format`.
             ConfigurationNotice::UserConfiguration { file_path, .. } => {
                 self.console().error(markup! {
@@ -378,6 +386,10 @@ fn resolve_path_arguments(configuration: &mut PartialConfiguration, working_dire
             .as_mut()
             .and_then(|migrations| migrations.migrations_dir.as_mut()),
         configuration.vcs.as_mut().and_then(|vcs| vcs.root.as_mut()),
+        configuration
+            .db
+            .as_mut()
+            .and_then(|db| db.schema_file.as_mut()),
     ];
     for path in paths.into_iter().flatten() {
         if !path.is_empty() && Path::new(path.as_str()).is_relative() {

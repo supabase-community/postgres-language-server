@@ -6,7 +6,6 @@ expression: snapshot
 ```
 -- Since Postgres 11, a default without volatile functions is stored in the catalog instead of
 -- rewriting the table. Built-in operators and casts are never volatile.
--- catalog: builtin
 -- expect_no_diagnostics
 ALTER TABLE users ADD COLUMN status text DEFAULT 'active';
 ALTER TABLE users ADD COLUMN created_on date DEFAULT now()::date;

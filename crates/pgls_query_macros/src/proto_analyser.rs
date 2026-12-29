@@ -1,16 +1,39 @@
-use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
-};
+use std::collections::{HashMap, HashSet};
 
 use convert_case::{Case, Casing};
 use prost_reflect::{
-    DescriptorError, DescriptorPool, FieldDescriptor, MessageDescriptor,
+    DescriptorPool, FieldDescriptor, MessageDescriptor,
     prost_types::{
         FieldDescriptorProto,
         field_descriptor_proto::{Label, Type},
     },
 };
+
+/// `pg_query.proto` of the libpg_query submodule that `pgls_query` builds, so the generated nodes always match the parser.
+/// Embedded by a relative path rather than read at a path from a build script: rustc then rebuilds
+/// the macros when the file changes, and their build doesn't depend on where the checkout is, so mbx
+/// restores it, and everything built with them, in every checkout and worktree.
+const PG_QUERY_PROTO: &str =
+    include_str!("../../pgls_query/vendor/libpg_query/protobuf/pg_query.proto");
+
+const PG_QUERY_PROTO_NAME: &str = "pg_query.proto";
+
+/// The fields of `Node` that `pgls_query`'s build script tells prost to box because their message
+/// is large, one per line.
+const BOXED_NODES: &str = include_str!("../../pgls_query/boxed_nodes.txt");
+
+/// Resolves [`PG_QUERY_PROTO_NAME`] to [`PG_QUERY_PROTO`]; the file imports nothing.
+struct EmbeddedProto;
+
+impl protox::file::FileResolver for EmbeddedProto {
+    fn open_file(&self, name: &str) -> Result<protox::file::File, protox::Error> {
+        if name == PG_QUERY_PROTO_NAME {
+            protox::file::File::from_source(name, PG_QUERY_PROTO)
+        } else {
+            Err(protox::Error::file_not_found(name))
+        }
+    }
+}
 
 pub(crate) struct ProtoAnalyzer {
     pool: DescriptorPool,
@@ -45,29 +68,20 @@ pub(crate) struct Node {
 }
 
 impl ProtoAnalyzer {
-    /// Reads `pg_query.proto` at the path the build script sets. A failure is a `compile_error!`
-    /// for the macro to return.
+    /// Compiles [`PG_QUERY_PROTO`]. A failure is a `compile_error!` for the macro to return.
     pub(crate) fn load() -> Result<Self, proc_macro::TokenStream> {
-        Self::from(Path::new(env!("PG_QUERY_PROTO_PATH"))).map_err(|error| {
-            let message = format!("failed to read pg_query.proto: {error}");
+        Self::compile().map_err(|error| {
+            let message = format!("failed to compile pg_query.proto: {error}");
             quote::quote! { compile_error!(#message); }.into()
         })
     }
 
-    fn from(proto_file: &Path) -> Result<Self, String> {
-        let include_path = proto_file
-            .parent()
-            .ok_or("the proto file has no parent directory")?;
-
-        // protox::compile expects the proto file to be relative to the include path
-        let file_name = proto_file
-            .file_name()
-            .ok_or("the proto file has no file name")?;
-
-        let file_descriptor_set =
-            protox::compile([file_name], [include_path]).map_err(|error| error.to_string())?;
-        let pool = DescriptorPool::from_file_descriptor_set(file_descriptor_set)
-            .map_err(|error: DescriptorError| error.to_string())?;
+    fn compile() -> Result<Self, String> {
+        let mut compiler = protox::Compiler::with_file_resolver(EmbeddedProto);
+        compiler
+            .open_file(PG_QUERY_PROTO_NAME)
+            .map_err(|error| error.to_string())?;
+        let pool = compiler.descriptor_pool();
         let node = pool
             .get_message_by_name(".pg_query.Node")
             .ok_or("the Node message is missing")?;
@@ -209,11 +223,12 @@ impl ProtoAnalyzer {
         }
     }
 
-    /// Detect if a field will be boxed by prost due to recursive nesting
+    /// Whether prost boxes a field of `Node`: it is recursive, or listed in [`BOXED_NODES`].
     fn is_field_boxed(&self, field: &FieldDescriptor, parent_message: &MessageDescriptor) -> bool {
         // Check if this is a message field that should be boxed
         let parent_fq_name = format!(".{}", parent_message.full_name());
         self.is_boxed(&parent_fq_name, field.field_descriptor_proto())
+            || BOXED_NODES.lines().any(|name| name == field.name())
     }
 
     /// Check if there's a path from parent_message to field_type in the message graph

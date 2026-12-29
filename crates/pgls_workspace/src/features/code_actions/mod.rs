@@ -1,6 +1,6 @@
 //! The code actions offered at the cursor, and the commands and fixes they run: lint fixes and
 //! suppressions (`lint`), expanding a `*` into its columns (`expand_star`), executing the
-//! statement (`execute_statement`), and invalidating the schema cache (`schema_cache`).
+//! statement (`execute_statement`), and invalidating the snapshot (`snapshot`).
 
 use crate::workspace::StatementId;
 use pgls_analyse::Applicability;
@@ -13,7 +13,7 @@ use std::borrow::Cow;
 pub(crate) mod execute_statement;
 pub(crate) mod expand_star;
 pub(crate) mod lint;
-pub(crate) mod schema_cache;
+pub(crate) mod snapshot;
 
 pub use execute_statement::{
     EXECUTE_STATEMENT_MAX_RESULT_SIZE, EXECUTE_STATEMENT_MAX_ROWS,
@@ -81,7 +81,7 @@ pub struct CommandAction {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum CommandActionCategory {
     ExecuteStatement(StatementId),
-    InvalidateSchemaCache,
+    InvalidateSnapshot,
 }
 
 /// Actions that suppress rules should start with this string

@@ -43,6 +43,7 @@ See the [Supabase database linter docs](https://supabase.com/docs/guides/databas
                 on ct.conrelid = cl.oid
             left join pg_catalog.pg_depend d
                 on d.objid = cl.oid
+                and d.classid = 'pg_catalog.pg_class'::regclass
                 and d.deptype = 'e'
         where
             ct.contype = 'f' -- foreign key constraints
@@ -90,6 +91,7 @@ See the [Supabase database linter docs](https://supabase.com/docs/guides/databas
             and fk.col_attnums = idx.col_attnums[1:array_length(fk.col_attnums, 1)]
         left join pg_catalog.pg_depend dep
             on idx.table_oid = dep.objid
+            and dep.classid = 'pg_catalog.pg_class'::regclass
             and dep.deptype = 'e'
     where
         idx.index_ is null

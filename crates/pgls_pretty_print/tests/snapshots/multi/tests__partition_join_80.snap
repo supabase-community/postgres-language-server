@@ -27,11 +27,11 @@ from
 where
   i % 2 = 0;
 
-create index iprt1_p1_a on prt1_p1 using btree (a);
+create index iprt1_p1_a on prt1_p1 (a);
 
-create index iprt1_p2_a on prt1_p2 using btree (a);
+create index iprt1_p2_a on prt1_p2 (a);
 
-create index iprt1_p3_a on prt1_p3 using btree (a);
+create index iprt1_p3_a on prt1_p3 (a);
 
 analyze prt1;
 
@@ -58,11 +58,11 @@ from
 where
   i % 3 = 0;
 
-create index iprt2_p1_b on prt2_p1 using btree (b);
+create index iprt2_p1_b on prt2_p1 (b);
 
-create index iprt2_p2_b on prt2_p2 using btree (b);
+create index iprt2_p2_b on prt2_p2 (b);
 
-create index iprt2_p3_b on prt2_p3 using btree (b);
+create index iprt2_p3_b on prt2_p3 (b);
 
 analyze prt2;
 
@@ -519,11 +519,11 @@ create table prt1_e_p3 partition of prt1_e for values from (500) to (600);
 
 insert into prt1_e select i, i, i % 25 from generate_series(0, 599, 2) as i;
 
-create index iprt1_e_p1_ab2 on prt1_e_p1 using btree (((a + b) / 2));
+create index iprt1_e_p1_ab2 on prt1_e_p1 (((a + b) / 2));
 
-create index iprt1_e_p2_ab2 on prt1_e_p2 using btree (((a + b) / 2));
+create index iprt1_e_p2_ab2 on prt1_e_p2 (((a + b) / 2));
 
-create index iprt1_e_p3_ab2 on prt1_e_p3 using btree (((a + b) / 2));
+create index iprt1_e_p3_ab2 on prt1_e_p3 (((a + b) / 2));
 
 analyze prt1_e;
 
@@ -1835,9 +1835,9 @@ from
   generate_series(1, 500) as i,
   generate_series(1, 10) as j;
 
-create index on prtx2 using btree (b);
+create index on prtx2 (b);
 
-create index on prtx2 using btree (c);
+create index on prtx2 (c);
 
 analyze prtx1;
 
@@ -1920,7 +1920,7 @@ create table prt1_adv_p2 partition of prt1_adv for values from (200) to (300);
 
 create table prt1_adv_p3 partition of prt1_adv for values from (300) to (400);
 
-create index prt1_adv_a_idx on prt1_adv using btree (a);
+create index prt1_adv_a_idx on prt1_adv (a);
 
 insert into prt1_adv
 select i, i % 25, to_char(i, 'FM0000') from generate_series(100, 399) as i;
@@ -1940,7 +1940,7 @@ create table prt2_adv_p2 partition of prt2_adv for values from (200) to (300);
 
 create table prt2_adv_p3 partition of prt2_adv for values from (350) to (500);
 
-create index prt2_adv_b_idx on prt2_adv using btree (b);
+create index prt2_adv_b_idx on prt2_adv (b);
 
 insert into prt2_adv_p1
 select i % 25, i, to_char(i, 'FM0000') from generate_series(100, 149) as i;
@@ -2402,7 +2402,7 @@ create table prt3_adv_p1 partition of prt3_adv for values from (200) to (300);
 
 create table prt3_adv_p2 partition of prt3_adv for values from (300) to (400);
 
-create index prt3_adv_a_idx on prt3_adv using btree (a);
+create index prt3_adv_a_idx on prt3_adv (a);
 
 insert into prt3_adv
 select i, i % 25, to_char(i, 'FM0000') from generate_series(200, 399) as i;
@@ -2464,7 +2464,7 @@ create table prt1_adv_p2 partition of prt1_adv for values from (200) to (300);
 
 create table prt1_adv_p3 partition of prt1_adv for values from (300) to (400);
 
-create index prt1_adv_a_idx on prt1_adv using btree (a);
+create index prt1_adv_a_idx on prt1_adv (a);
 
 insert into prt1_adv
 select i, i % 25, to_char(i, 'FM0000') from generate_series(100, 399) as i;
@@ -2482,7 +2482,7 @@ create table prt2_adv_p1 partition of prt2_adv for values from (100) to (200);
 
 create table prt2_adv_p2 partition of prt2_adv for values from (200) to (400);
 
-create index prt2_adv_b_idx on prt2_adv using btree (b);
+create index prt2_adv_b_idx on prt2_adv (b);
 
 insert into prt2_adv
 select i % 25, i, to_char(i, 'FM0000') from generate_series(100, 399) as i;
@@ -4003,7 +4003,7 @@ from
 order by x.id desc
 limit 2;
 
-create index pht1_c_idx on pht1 using btree (c);
+create index pht1_c_idx on pht1 (c);
 
 select * from pht1 as p1 inner join pht1 as p2 using (c) limit 1;
 

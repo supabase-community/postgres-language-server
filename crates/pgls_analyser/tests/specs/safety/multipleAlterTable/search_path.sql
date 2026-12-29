@@ -1,3 +1,4 @@
+-- catalog: none
 -- Unqualified tables are in the first schema of the search path.
 -- expect_lint/multipleAlterTable
 SET search_path = app;

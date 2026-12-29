@@ -174,7 +174,7 @@ create table temporal3 (
   valid_at daterange
 );
 
-create unique index idx_temporal3_uq on temporal3 using btree (id, valid_at);
+create unique index idx_temporal3_uq on temporal3 (id, valid_at);
 
 alter table temporal3
   add constraint temporal3_uq unique using index idx_temporal3_uq;

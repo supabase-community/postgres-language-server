@@ -1,0 +1,39 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- Fields that a variable of a composite type doesn't have, as targets of assignments.
+-- expect_lint/unknownColumn
+-- expect_lint/unknownColumn
+create table items (id int8, label text);
+create type pair as (a int, b int);
+
+create function set_fields() returns void language plpgsql as $$
+declare
+  it items;
+  p pair;
+begin
+  it.lable := 'x';
+  it.label := 'x';
+  p.c := 1;
+  p.a := 1;
+end $$;
+
+```
+
+# Diagnostics
+lint/unknownColumn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Column lable does not exist on it.
+  
+  i it is of type public.items, which has no field lable. PL/pgSQL fails when it runs the statement.
+  
+
+
+lint/unknownColumn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Column c does not exist on p.
+  
+  i p is of type public.pair, which has no field c. PL/pgSQL fails when it runs the statement.

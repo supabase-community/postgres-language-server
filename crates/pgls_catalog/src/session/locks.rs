@@ -1,33 +1,27 @@
-//! Lock, timeout, and constraint state of the current transaction, for the safety rules.
+//! Lock and constraint state of the current transaction, for the safety rules.
 //!
 //! The state is reset at the end of each transaction, to avoid false positives across separate
 //! transactions in the same file.
 
-use pgls_query::{
-    NodeEnum,
-    protobuf::{self, VariableSetKind},
-};
+use pgls_query::{NodeEnum, protobuf};
 
-use super::lock_level::{LockMode, TableLock, relation_locks};
+use super::{
+    lock_level::{LockMode, TableLock, relation_locks},
+    names::{ConstraintNames, QualifiedNames},
+};
 use crate::Catalog;
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct Locks {
-    /// Whether `SET lock_timeout` has been called in this transaction
-    pub(super) lock_timeout_set: bool,
-    /// Whether `SET statement_timeout` has been called in this transaction
-    pub(super) statement_timeout_set: bool,
-    /// Whether `SET idle_in_transaction_session_timeout` has been called in this transaction
-    pub(super) idle_in_transaction_timeout_set: bool,
     /// Objects (schema, name) created in this transaction, in the schema Postgres created them in
-    created_objects: Vec<(String, String)>,
+    created_objects: QualifiedNames,
     /// Whether an ACCESS EXCLUSIVE lock is currently being held, set by an `ALTER TABLE` that
     /// takes one on an existing table
     pub(super) holding_access_exclusive: bool,
     /// Constraints added with NOT VALID that can be validated later: (schema, table, constraint_name)
-    not_valid_constraints: Vec<(String, String, String)>,
+    not_valid_constraints: ConstraintNames,
     /// Tables holding ACCESS EXCLUSIVE locks in this transaction (for wide lock window detection)
-    pub(super) access_exclusive_tables: Vec<(String, String)>,
+    pub(super) access_exclusive_tables: QualifiedNames,
 }
 
 // The parser folds unquoted names to lower case, so names are compared exactly: `"Users"` and
@@ -41,9 +35,7 @@ impl Locks {
         search_path: &[String],
     ) -> bool {
         let (schema, table) = catalog.relation_name_of(table, search_path);
-        self.not_valid_constraints
-            .iter()
-            .any(|(s, t, n)| *s == schema && *t == table && n == name)
+        self.not_valid_constraints.contains(&schema, &table, name)
     }
 
     pub(super) fn has_created_relation(
@@ -56,10 +48,12 @@ impl Locks {
         self.has_created_object(&schema, &name)
     }
 
+    pub(super) fn has_created_objects(&self) -> bool {
+        !self.created_objects.is_empty()
+    }
+
     pub(super) fn has_created_object(&self, schema: &str, name: &str) -> bool {
-        self.created_objects
-            .iter()
-            .any(|(s, n)| s == schema && n == name)
+        self.created_objects.contains(schema, name)
     }
 
     pub(super) fn is_dangerous_lock_stmt(
@@ -115,40 +109,11 @@ impl Locks {
     }
 
     /// Forgets the locks and the unvalidated constraints of a statement that committed on its
-    /// own. Session-level timeouts stay set, and tables created before are still new.
+    /// own. Tables created before are still new.
     pub(super) fn release(&mut self) {
         self.holding_access_exclusive = false;
         self.access_exclusive_tables.clear();
         self.not_valid_constraints.clear();
-    }
-
-    pub(super) fn apply_variable_set(&mut self, stmt: &protobuf::VariableSetStmt) {
-        let kind = VariableSetKind::try_from(stmt.kind).unwrap_or(VariableSetKind::Undefined);
-        if kind == VariableSetKind::VarResetAll {
-            self.lock_timeout_set = false;
-            self.statement_timeout_set = false;
-            self.idle_in_transaction_timeout_set = false;
-            return;
-        }
-        let sets = matches!(
-            kind,
-            VariableSetKind::VarSetValue
-                | VariableSetKind::VarSetCurrent
-                | VariableSetKind::VarSetMulti
-        );
-        let flag = if stmt.name.eq_ignore_ascii_case("lock_timeout") {
-            &mut self.lock_timeout_set
-        } else if stmt.name.eq_ignore_ascii_case("statement_timeout") {
-            &mut self.statement_timeout_set
-        } else if stmt
-            .name
-            .eq_ignore_ascii_case("idle_in_transaction_session_timeout")
-        {
-            &mut self.idle_in_transaction_timeout_set
-        } else {
-            return;
-        };
-        *flag = sets;
     }
 
     /// Applies a statement. `catalog` is the catalog after the statement, which knows where
@@ -164,8 +129,8 @@ impl Locks {
         };
         match stmt {
             NodeEnum::CreateStmt(s) => {
-                if let Some(key) = s.relation.as_ref().and_then(created) {
-                    self.created_objects.push(key);
+                if let Some((schema, name)) = s.relation.as_ref().and_then(created) {
+                    self.created_objects.insert(schema, name);
                 }
             }
             // An index is in the schema of its table.
@@ -175,17 +140,17 @@ impl Locks {
                     && let Some(r) = &s.relation
                 {
                     let (schema, _) = name_of(r);
-                    self.created_objects.push((schema, s.idxname.clone()));
+                    self.created_objects.insert(schema, s.idxname.clone());
                 }
             }
             NodeEnum::CreateTableAsStmt(s) => {
-                if let Some(key) = s
+                if let Some((schema, name)) = s
                     .into
                     .as_ref()
                     .and_then(|into| into.rel.as_ref())
                     .and_then(created)
                 {
-                    self.created_objects.push(key);
+                    self.created_objects.insert(schema, name);
                 }
             }
             NodeEnum::AlterTableStmt(s) => {
@@ -198,13 +163,7 @@ impl Locks {
                         continue;
                     }
                     self.holding_access_exclusive = true;
-                    if !self
-                        .access_exclusive_tables
-                        .iter()
-                        .any(|(schema, name)| *schema == lock.schema && *name == lock.name)
-                    {
-                        self.access_exclusive_tables.push((lock.schema, lock.name));
-                    }
+                    self.access_exclusive_tables.insert(lock.schema, lock.name);
                 }
             }
             _ => {}
@@ -231,11 +190,11 @@ impl Locks {
                     ))
                 && !c.conname.is_empty()
             {
-                self.not_valid_constraints.push((
+                self.not_valid_constraints.insert(
                     schema.to_owned(),
                     table.to_owned(),
                     c.conname.clone(),
-                ));
+                );
             }
         }
     }

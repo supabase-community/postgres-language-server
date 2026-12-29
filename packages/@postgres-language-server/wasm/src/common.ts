@@ -4,8 +4,8 @@
 
 import type { PGLSModule } from "./types";
 
-// The WASM module will be loaded dynamically
-let wasmModule: PGLSModule | null = null;
+// The WASM module will be loaded dynamically, once for all callers
+let wasmModule: Promise<PGLSModule> | null = null;
 
 /**
  * Detect if we're running in Node.js/Bun (vs browser)
@@ -23,14 +23,21 @@ function isNode(): boolean {
  * This is called automatically by createWorkspace/createLanguageServer,
  * but can be called manually for preloading.
  */
-export async function loadWasm(): Promise<PGLSModule> {
-  if (wasmModule) {
-    return wasmModule;
+export function loadWasm(): Promise<PGLSModule> {
+  if (!wasmModule) {
+    wasmModule = instantiate().catch((error) => {
+      // Let the next call try again
+      wasmModule = null;
+      throw error;
+    });
   }
+  return wasmModule;
+}
 
+async function instantiate(): Promise<PGLSModule> {
   // Dynamic import of the Emscripten-generated module
   // @ts-expect-error - Generated JS file without type declarations
-  const createPGLS = (await import("../wasm/pgls.js")).default as (
+  const createPGLS = (await import("./pgls.js")).default as (
     options?: object,
   ) => Promise<PGLSModule>;
 
@@ -40,14 +47,7 @@ export async function loadWasm(): Promise<PGLSModule> {
   if (isNode()) {
     // In Node.js/Bun, read the WASM file directly
     const { readFileSync } = await import("node:fs");
-    const { fileURLToPath } = await import("node:url");
-    const { dirname, join } = await import("node:path");
-
-    const __filename = fileURLToPath(import.meta.url);
-    const __dirname = dirname(__filename);
-    const wasmPath = join(__dirname, "..", "wasm", "pgls.wasm");
-
-    moduleOptions.wasmBinary = readFileSync(wasmPath);
+    moduleOptions.wasmBinary = readFileSync(new URL("./pgls.wasm", import.meta.url));
   } else {
     // In browser, use locateFile to help find the .wasm file
     moduleOptions.locateFile = (path: string) => {
@@ -67,7 +67,6 @@ export async function loadWasm(): Promise<PGLSModule> {
     throw new Error(`Failed to initialize PGLS: error code ${result}`);
   }
 
-  wasmModule = module;
   return module;
 }
 

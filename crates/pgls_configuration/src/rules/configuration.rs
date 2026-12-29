@@ -49,7 +49,7 @@ impl<T: Clone + Default> Merge for RuleConfiguration<T> {
         }
     }
 }
-impl<T: Clone + Default + 'static> RuleConfiguration<T> {
+impl<T: Clone + Default + Send + Sync + 'static> RuleConfiguration<T> {
     pub fn get_options(&self) -> Option<RuleOptions> {
         match self {
             Self::Plain(_) => None,
@@ -121,7 +121,7 @@ impl<T: Clone + Default> Merge for RuleFixConfiguration<T> {
         }
     }
 }
-impl<T: Clone + Default + 'static> RuleFixConfiguration<T> {
+impl<T: Clone + Default + Send + Sync + 'static> RuleFixConfiguration<T> {
     pub fn get_options(&self) -> Option<RuleOptions> {
         match self {
             Self::Plain(_) => None,
@@ -224,7 +224,7 @@ impl<T: Clone + Default> Merge for RuleAssistConfiguration<T> {
         }
     }
 }
-impl<T: Clone + Default + 'static> RuleAssistConfiguration<T> {
+impl<T: Clone + Default + Send + Sync + 'static> RuleAssistConfiguration<T> {
     pub fn get_options(&self) -> Option<RuleOptions> {
         match self {
             Self::Plain(_) => None,

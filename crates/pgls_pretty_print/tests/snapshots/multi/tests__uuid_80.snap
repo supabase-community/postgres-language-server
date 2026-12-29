@@ -89,11 +89,11 @@ from
 where
   guid_field >= '22222222-2222-2222-2222-222222222222';
 
-create index guid1_btree on guid1 using btree (guid_field);
+create index guid1_btree on guid1 (guid_field);
 
 create index guid1_hash on guid1 using hash (guid_field);
 
-create unique index guid1_unique_btree on guid1 using btree (guid_field);
+create unique index guid1_unique_btree on guid1 (guid_field);
 
 select
   count(*)

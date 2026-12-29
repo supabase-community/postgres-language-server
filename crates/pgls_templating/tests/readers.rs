@@ -194,7 +194,7 @@ impl<'a> ReaderFixture<'a> {
     /// comment, or what the host writes, like `%` for `%%`.
     fn kinds(&self) -> Vec<String> {
         let analysed = self.preprocessed.text.as_str();
-        let lexed = pgls_lexer::lex(analysed);
+        let lexed = pgls_lexer::Lexer::file(analysed).lex();
         let tokens: Vec<(TextRange, SyntaxKind)> = lexed
             .tokens()
             .enumerate()

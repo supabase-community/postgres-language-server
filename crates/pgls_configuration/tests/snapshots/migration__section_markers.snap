@@ -1,0 +1,10 @@
+---
+source: crates/pgls_configuration/tests/migration.rs
+expression: snapshot
+---
+{
+  "migrations": {
+    "migrationsDir": "migrations",
+    "tool": "dbmate"
+  }
+}

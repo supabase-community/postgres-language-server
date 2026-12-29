@@ -17,11 +17,11 @@
 | `PGPASSFILE` | The password file to look up the password in when none is configured. Default: `~/.pgpass`. |
 | `PGDATABASE` | The name of the database to connect to. |
 
-## Deprecated
+## Removed
 
-The names from before the rename to Postgres Language Server still work. Use the `PGLS_*` names instead.
+1.0 removed the names from before the rename to Postgres Language Server. If one of them is set, the CLI and the language server stop with an error that names the `PGLS_*` name to set instead.
 
-| Deprecated | Use instead |
+| Removed | Use instead |
 | --- | --- |
 | `PGT_LOG_PATH` | `PGLS_LOG_PATH` |
 | `PGT_LOG_LEVEL` | `PGLS_LOG_LEVEL` |

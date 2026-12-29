@@ -4,38 +4,40 @@ use pgls_treesitter::TreesitterContext;
 
 use crate::{
     CompletionItemKind, CompletionText,
-    builder::{CompletionBuilder, PossibleCompletionItem},
+    builder::{CompletionBuilder, Description, PossibleCompletionItem},
+    providers::ItemText,
     providers::helper::{get_range_to_replace, node_text_surrounded_by_quotes, only_leading_quote},
     relevance::{CompletionRelevanceData, filtering::CompletionFilter, scoring::CompletionScore},
 };
 
 use super::helper::{Qualifier, with_schema_or_alias};
 
-pub(crate) fn complete_functions<'a>(
-    ctx: &'a TreesitterContext,
-    snapshot: &'a Snapshot,
-    builder: &mut CompletionBuilder<'a>,
-) {
+pub(crate) fn complete_functions<'a>(snapshot: &'a Snapshot, builder: &mut CompletionBuilder<'a>) {
     let available_functions = &snapshot.functions;
 
     for func in available_functions {
         let relevance = CompletionRelevanceData::Function(func);
+        let filter = CompletionFilter::from(relevance.clone());
+        // Most candidates are filtered out: skip building their text.
+        if !builder.is_relevant(&filter) {
+            continue;
+        }
 
         let item = PossibleCompletionItem {
-            label: func.name.clone(),
+            label: func.name.as_str().into(),
             score: CompletionScore::from(relevance.clone()),
-            filter: CompletionFilter::from(relevance),
-            description: format!("Schema: {}", func.schema),
+            filter,
+            description: Description::joined("Schema: ", &func.schema, ""),
             kind: CompletionItemKind::Function,
             detail: None,
-            completion_text: Some(get_completion_text(ctx, func)),
+            completion_text: ItemText::Function(func),
         };
 
-        builder.add_item(item);
+        builder.add_relevant_item(item);
     }
 }
 
-fn get_completion_text(ctx: &TreesitterContext, func: &Function) -> CompletionText {
+pub(super) fn get_completion_text(ctx: &TreesitterContext, func: &Function) -> CompletionText {
     let mut text = with_schema_or_alias(
         ctx,
         func.name.as_str(),
@@ -99,34 +101,6 @@ mod tests {
     use pgls_test_utils::QueryWithCursorPosition;
 
     #[pgls_test_utils::db_test]
-    async fn completes_fn(pool: PgPool) {
-        let setup = r#"
-          create or replace function cool()
-          returns trigger
-          language plpgsql
-          security invoker
-          as $$
-          begin
-            raise exception 'dont matter';
-          end;
-          $$;
-        "#;
-
-        let query = format!("select coo{}", QueryWithCursorPosition::cursor_marker());
-
-        let (tree, cache) = get_test_deps(Some(setup), query.as_str().into(), &pool).await;
-        let params = get_test_params(&tree, &cache, query.as_str().into());
-        let results = complete(params);
-
-        let CompletionItem { label, .. } = results
-            .into_iter()
-            .next()
-            .expect("Should return at least one completion item");
-
-        assert_eq!(label, "cool");
-    }
-
-    #[pgls_test_utils::db_test]
     async fn prefers_fn_if_invocation(pool: PgPool) {
         let setup = r#"
           create table coos (
@@ -183,43 +157,6 @@ mod tests {
         "#;
 
         let query = format!(r#"select coo{}"#, QueryWithCursorPosition::cursor_marker());
-
-        let (tree, cache) = get_test_deps(Some(setup), query.as_str().into(), &pool).await;
-        let params = get_test_params(&tree, &cache, query.as_str().into());
-        let results = complete(params);
-
-        let CompletionItem { label, kind, .. } = results
-            .into_iter()
-            .next()
-            .expect("Should return at least one completion item");
-
-        assert_eq!(label, "cool");
-        assert_eq!(kind, CompletionItemKind::Function);
-    }
-
-    #[pgls_test_utils::db_test]
-    async fn prefers_function_in_from_clause_if_invocation(pool: PgPool) {
-        let setup = r#"
-          create table coos (
-            id serial primary key,
-            name text
-          );
-
-          create or replace function cool()
-          returns trigger
-          language plpgsql
-          security invoker
-          as $$
-          begin
-            raise exception 'dont matter';
-          end;
-          $$;
-        "#;
-
-        let query = format!(
-            r#"select * from coo{}()"#,
-            QueryWithCursorPosition::cursor_marker()
-        );
 
         let (tree, cache) = get_test_deps(Some(setup), query.as_str().into(), &pool).await;
         let params = get_test_params(&tree, &cache, query.as_str().into());

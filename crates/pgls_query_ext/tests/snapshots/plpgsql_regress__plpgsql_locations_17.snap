@@ -1,0 +1,5 @@
+---
+source: crates/pgls_query_ext/tests/plpgsql_regress.rs
+expression: snapshot
+---
+492 bodies, 1786 statements, 1718 expressions, 0 not located, 0 not parsed without a catalog

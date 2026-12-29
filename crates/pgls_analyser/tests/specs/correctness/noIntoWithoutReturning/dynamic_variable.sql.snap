@@ -1,0 +1,42 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- A cursor over a variable whose value is certainly a statement that returns no rows.
+create table items (id int);
+create function f() returns void language plpgsql as $$
+declare
+  c refcursor;
+  sql text;
+  nothing text := ';';
+begin
+  -- expect_lint/noIntoWithoutReturning
+  sql := 'insert into items values (1)';
+  open c for execute sql;
+  -- expect_lint/noIntoWithoutReturning
+  open c for execute nothing;
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This OPEN opens a cursor over a statement that returns no rows.
+  
+  i Postgres fails with "cannot open INSERT query as cursor" when it runs it.
+  
+  i Add RETURNING with the values to loop over, or run the statement on its own.
+  
+
+
+lint/noIntoWithoutReturning ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This OPEN opens a cursor over a string without a statement.
+  
+  i Postgres fails with "cannot open multi-query plan as cursor" when it runs it.
+  
+  i Open the cursor over a query.

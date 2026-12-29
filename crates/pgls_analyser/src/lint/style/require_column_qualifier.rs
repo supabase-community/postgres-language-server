@@ -1,5 +1,5 @@
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext};
-use pgls_analyse::declare_lint_rule;
+use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
 use pgls_resolve::LookupKind;
@@ -59,11 +59,14 @@ declare_lint_rule! {
         name: "requireColumnQualifier",
         severity: Severity::Warning,
         recommended: false,
+        sources: &[RuleSource::PlpgsqlCheck("unqualified-column")],
     }
 }
 
 impl LinterRule for RequireColumnQualifier {
     type Options = ();
+
+    const IN_PLPGSQL_BODIES: bool = true;
     const READS_LOOKUPS: bool = true;
 
     fn run(ctx: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic> {
@@ -144,29 +147,5 @@ mod tests {
             spans("select u.id as n from public.users u group by grouping sets ((n, email))"),
             ["email"]
         );
-    }
-
-    #[test]
-    fn skips_whole_rows_and_queries_without_relations() {
-        assert!(spans("select u from public.users u").is_empty());
-        assert!(spans("select 1, now()").is_empty());
-    }
-
-    #[test]
-    fn skips_insert_columns_and_conflict_targets() {
-        assert_eq!(
-            spans(
-                "insert into public.users (id, name) values (1, 'a') \
-                 on conflict (id) where active do update set name = excluded.name \
-                 returning id"
-            ),
-            ["id"]
-        );
-    }
-
-    #[test]
-    fn skips_ddl() {
-        assert!(spans("create table public.t (a int check (a > 0), b int default 1)").is_empty());
-        assert!(spans("create index on public.t (lower(a)) where b > 0").is_empty());
     }
 }

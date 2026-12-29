@@ -1,0 +1,24 @@
+---
+source: crates/pgls_cli/tests/assert_format.rs
+expression: "run_format(&[PLPGSQL_LEFT_AS_WRITTEN_PATH])"
+---
+status: success
+stdout:
+Processed 1 file in <duration>.
+Found 1 info.
+stderr:
+tests/fixtures/format/plpgsql_left_as_written.sql:1:1 format ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  i The PL/pgSQL body is left as written: the body has a comment outside an expression, which the formatter can't place yet.
+  
+  > 1 │ create function f()
+      │ ^^^^^^^^^^^^^^^^^^^
+  > 2 │ returns int
+  > 3 │ language plpgsql
+  > 4 │ as $$
+  > 5 │ begin
+  > 6 │   -- the answer
+  > 7 │   return 42;
+  > 8 │ end $$;
+      │ ^^^^^^^
+    9 │

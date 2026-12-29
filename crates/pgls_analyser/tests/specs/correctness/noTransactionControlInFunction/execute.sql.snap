@@ -1,0 +1,48 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- Transaction commands run by EXECUTE, which PL/pgSQL rejects also in a procedure.
+-- expect_lint/noTransactionControlInFunction
+-- expect_lint/noTransactionControlInFunction
+-- expect_lint/noTransactionControlInFunction
+create procedure p() language plpgsql as $$
+begin
+  execute 'commit';
+  execute 'savepoint s';
+  execute 'select 1; rollback';
+end
+$$;
+
+```
+
+# Diagnostics
+lint/noTransactionControlInFunction ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × EXECUTE can't run a transaction command.
+  
+  i It fails when it runs, also in a procedure: PL/pgSQL doesn't run transaction commands as dynamic SQL.
+  
+  i Run COMMIT or ROLLBACK as statements of a procedure, or use a block with an EXCEPTION clause to roll back part of the work.
+  
+
+
+lint/noTransactionControlInFunction ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × EXECUTE can't run a transaction command.
+  
+  i It fails when it runs, also in a procedure: PL/pgSQL doesn't run transaction commands as dynamic SQL.
+  
+  i Run COMMIT or ROLLBACK as statements of a procedure, or use a block with an EXCEPTION clause to roll back part of the work.
+  
+
+
+lint/noTransactionControlInFunction ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × EXECUTE can't run a transaction command.
+  
+  i It fails when it runs, also in a procedure: PL/pgSQL doesn't run transaction commands as dynamic SQL.
+  
+  i Run COMMIT or ROLLBACK as statements of a procedure, or use a block with an EXCEPTION clause to roll back part of the work.

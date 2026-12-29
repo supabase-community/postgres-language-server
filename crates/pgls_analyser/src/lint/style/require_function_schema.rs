@@ -1,5 +1,5 @@
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext};
-use pgls_analyse::declare_lint_rule;
+use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
 use pgls_resolve::LookupKind;
@@ -43,11 +43,14 @@ declare_lint_rule! {
         name: "requireFunctionSchema",
         severity: Severity::Warning,
         recommended: false,
+        sources: &[RuleSource::PlpgsqlCheck("unqualified-function")],
     }
 }
 
 impl LinterRule for RequireFunctionSchema {
     type Options = ();
+
+    const IN_PLPGSQL_BODIES: bool = true;
     const READS_LOOKUPS: bool = true;
 
     fn run(ctx: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic> {
@@ -96,15 +99,6 @@ mod tests {
                  coalesce(x, 1), nullif(x, 1), greatest(x, 1), x at time zone 'utc' from t"
             )
             .is_empty()
-        );
-    }
-
-    #[test]
-    fn skips_the_body_of_a_sql_function() {
-        // The statements of the body are analysed on their own.
-        assert_eq!(
-            spans("create function public.f(x int default g()) returns int return abs(x)"),
-            ["g"]
         );
     }
 }

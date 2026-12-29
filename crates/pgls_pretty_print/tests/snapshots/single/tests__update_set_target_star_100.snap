@@ -1,0 +1,5 @@
+---
+source: crates/pgls_pretty_print/tests/tests.rs
+input_file: crates/pgls_pretty_print/tests/data/single/update_set_target_star.sql
+---
+update summary set sum.* = row(1, 2), avg[1].* = row(3, 4);

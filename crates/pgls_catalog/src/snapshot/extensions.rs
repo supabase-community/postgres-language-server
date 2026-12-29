@@ -1,11 +1,9 @@
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "db")]
-use sqlx::PgPool;
 
 #[cfg(feature = "db")]
-use super::SnapshotItem;
+use super::{SnapshotItem, load::Rows};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Extension {
     pub name: String,
@@ -27,9 +25,11 @@ impl Extension {
 impl SnapshotItem for Extension {
     type Item = Extension;
 
-    async fn load(pool: &PgPool) -> Result<Vec<Extension>, sqlx::Error> {
-        sqlx::query_file_as!(Extension, "src/snapshot/queries/extensions.sql")
-            .fetch_all(pool)
-            .await
+    async fn load(rows: &mut Rows<'_>) -> Result<Vec<Extension>, sqlx::Error> {
+        rows.fetch_all(sqlx::query_file_as!(
+            Extension,
+            "src/snapshot/queries/extensions.sql"
+        ))
+        .await
     }
 }

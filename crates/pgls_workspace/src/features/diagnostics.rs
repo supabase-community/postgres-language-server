@@ -13,29 +13,6 @@ pub struct PullFileDiagnosticsParams {
     pub max_diagnostics: u32,
     pub only: Vec<RuleSelector>,
     pub skip: Vec<RuleSelector>,
-    /// Whether to check the statements against the database. Defaults to
-    /// [`DatabaseChecks::Run`].
-    #[serde(default)]
-    pub database_checks: DatabaseChecks,
-}
-
-/// Whether a diagnostics pull checks the statements against the database: EXPLAIN for the
-/// statements whose references all come unchanged from the database, and plpgsql_check for
-/// PL/pgSQL functions. The checks take a round trip per statement, seconds on long files, so the
-/// language server runs them when a file is opened or saved, and reuses their results while the
-/// user types.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub enum DatabaseChecks {
-    /// Check against the database, and keep the results of each statement for
-    /// [`DatabaseChecks::Reuse`].
-    #[default]
-    Run,
-    /// Don't query the database: report what the last [`DatabaseChecks::Run`] found for the
-    /// statements whose text is unchanged since. An edited statement has no results until the
-    /// next run.
-    Reuse,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, Default)]
@@ -55,6 +32,17 @@ pub struct PullDiagnosticsResult {
     /// reached: the diagnostics lack those that need its catalog.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub without_database: bool,
+    /// The version of the schema when the pull began, if its settings use a database.
+    #[serde(skip)]
+    pub schema: Option<crate::workspace::maintenance::SchemaVersion>,
+    /// Whether the schema was still loading, so that these are only the diagnostics that need none.
+    /// `schema` has another version once the load ended, also if it failed.
+    #[serde(skip)]
+    pub early: bool,
+    /// How much of its time the pull waited for the schema. It says nothing about how long the
+    /// diagnostics of the text take.
+    #[serde(skip)]
+    pub waited: std::time::Duration,
 }
 
 impl PullDiagnosticsResult {
@@ -85,16 +73,32 @@ impl PullDiagnosticsResult {
             version: None,
             stopped: false,
             without_database: false,
+            schema: None,
+            early: false,
+            waited: std::time::Duration::ZERO,
         }
     }
 }
 
+/// How many paths [`CheckDatabaseConnectionParams::paths`] can have. `check` sends one per folder
+/// with SQL files, so only a huge repository has more. This keeps the request at about a megabyte;
+/// past it, the databases of the whole project are checked, so that none is skipped silently.
+pub const CONNECTION_CHECK_PATHS_MAX: usize = 10_000;
+
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CheckDatabaseConnectionParams {
-    /// The project whose databases are checked: the one of its root settings and of every
-    /// nested configuration file.
+    /// The project whose databases are checked.
     pub project_key: crate::workspace::ProjectKey,
+    /// The file whose database is checked: the one of the settings that apply to it. Without a
+    /// path and `paths`, the databases of the root settings and of every nested configuration file
+    /// are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PgLSPath>,
+    /// More files whose databases are checked, each database once. An empty list adds none. With
+    /// more than 10,000 paths, every database of the project is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<PgLSPath>>,
 }
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -106,6 +110,10 @@ pub struct CheckDatabaseConnectionResult {
     /// if they are backed off. A check before then finds them unusable without connecting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
+    /// Why the databases that rejected the login did, and how to try again: one message for each,
+    /// to show to the user. `errors` has them too.
+    #[serde(default)]
+    pub rejected_logins: Vec<String>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

@@ -1,0 +1,12 @@
+---
+source: crates/pgls_pretty_print/tests/plpgsql.rs
+input_file: crates/pgls_pretty_print/tests/data/plpgsql/comment_in_expression.sql
+---
+create function f(a int)
+returns int
+language plpgsql
+as $$
+begin
+  return a /* doubled */ * 2;
+end;
+$$;

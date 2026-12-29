@@ -688,7 +688,7 @@ create index brin_test_toast_idx on brintest_3 using brin (b, c);
 
 delete from brintest_3;
 
-create index concurrently brin_test_temp_idx on brintest_3 using btree (a);
+create index concurrently brin_test_temp_idx on brintest_3 (a);
 
 drop index brin_test_temp_idx;
 

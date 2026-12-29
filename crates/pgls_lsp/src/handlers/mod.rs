@@ -2,6 +2,8 @@ pub(crate) mod code_actions;
 pub(crate) mod completions;
 pub(crate) mod configuration;
 pub(crate) mod formatting;
+pub(crate) mod goto_definition;
 pub(crate) mod hover;
 pub(crate) mod inlay_hints;
+pub(crate) mod references;
 pub(crate) mod semantic_tokens;

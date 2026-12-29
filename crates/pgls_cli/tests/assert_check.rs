@@ -59,6 +59,49 @@ fn check_into_a_closed_pipe_does_not_panic() {
     assert_eq!(output.status.code(), expected.status.code(), "{stderr}");
 }
 
+/// Diagnostics go to stderr and the summary to stdout. The console flushes every message as it
+/// prints it, so on one terminal they come out in the order they were printed.
+#[cfg(unix)]
+#[test]
+fn check_prints_to_stdout_and_stderr_in_order() {
+    use std::io::{Read, Seek};
+
+    let mut output = tempfile::tempfile().expect("failed to create the output file");
+    let status =
+        std::process::Command::new(assert_cmd::cargo::cargo_bin!("postgres-language-server"))
+            .args([
+                "check",
+                "--config-path",
+                CONFIG_PATH,
+                "--log-level",
+                "none",
+                "--disable-db",
+                "tests/fixtures/test.sql",
+            ])
+            .stdout(output.try_clone().expect("failed to share the output file"))
+            .stderr(output.try_clone().expect("failed to share the output file"))
+            .status()
+            .expect("failed to run CLI");
+    let mut printed = String::new();
+    output.rewind().expect("failed to rewind the output file");
+    output
+        .read_to_string(&mut printed)
+        .expect("failed to read the output file");
+
+    let positions = [
+        "Invalid statement",
+        "Checked 1 file",
+        "Some errors were emitted",
+    ]
+    .map(|text| {
+        printed
+            .find(text)
+            .unwrap_or_else(|| panic!("{text}: {printed}"))
+    });
+    assert!(!status.success(), "{printed}");
+    assert!(positions.is_sorted(), "{printed}");
+}
+
 #[test]
 #[cfg_attr(
     target_os = "windows",
@@ -350,7 +393,7 @@ fn check_fails_when_database_is_unreachable() {
             "127.0.0.1",
             "--port",
             "1",
-            "--conn_timeout_secs",
+            "--conn-timeout-secs",
             "1",
             UNKNOWN_COLUMN_PATH,
         ],
@@ -371,7 +414,7 @@ fn check_stdin_fails_when_database_is_unreachable() {
             "127.0.0.1",
             "--port",
             "1",
-            "--conn_timeout_secs",
+            "--conn-timeout-secs",
             "1",
             "--stdin-file-path",
             "virtual.sql",
@@ -481,7 +524,7 @@ fn check_without_database_succeeds_with_disable_db() {
             "127.0.0.1",
             "--port",
             "1",
-            "--conn_timeout_secs",
+            "--conn-timeout-secs",
             "1",
             "--disable-db",
             UNKNOWN_COLUMN_PATH,
@@ -530,13 +573,13 @@ async fn check_reads_the_password_from_pgpassfile(test_db: PgPool) {
     let port = opts.get_port().to_string();
     let database = opts.get_database().unwrap_or("postgres").to_string();
     let role = format!("pgls_pgpass_{}", std::process::id());
-    sqlx::query(&format!("drop role if exists {role}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop role if exists {role}")))
         .execute(&test_db)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "create role {role} login password 'pgpass:secret'"
-    ))
+    )))
     .execute(&test_db)
     .await
     .unwrap();
@@ -565,7 +608,7 @@ async fn check_reads_the_password_from_pgpassfile(test_db: PgPool) {
     );
 
     std::fs::remove_file(&passfile).unwrap();
-    sqlx::query(&format!("drop role {role}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop role {role}")))
         .execute(&test_db)
         .await
         .unwrap();
@@ -744,6 +787,38 @@ fn check_skip_errors_skips_files_with_syntax_errors() {
     assert!(output.contains("Invalid statement"), "{output}");
 }
 
+/// A statement that is nested too deeply to be read is reported as not checked, which neither
+/// fails the run nor makes `--skip-errors` skip the file.
+#[test]
+fn check_succeeds_on_deeply_nested_statements() {
+    let content = format!(
+        "select a{} from t;\nalter table users drop column name;\n",
+        " || a".repeat(60)
+    );
+    let root = write_tree(&[
+        (
+            "postgres-language-server.jsonc",
+            r#"{ "db": { "disableConnection": true } }"#,
+        ),
+        ("deep.sql", content.as_str()),
+    ]);
+    for args in [
+        &["deep.sql"][..],
+        &["--error-on-warnings", "--skip=lint", "deep.sql"],
+        &["--skip-errors", "deep.sql"],
+    ] {
+        let (success, output) = check_in(root.path(), args, &[]);
+        assert!(success, "{args:?}: {output}");
+        assert!(output.contains("nested too deeply"), "{args:?}: {output}");
+        assert!(!output.contains("Skipped file"), "{args:?}: {output}");
+        assert_eq!(
+            output.contains("lint/banDropColumn"),
+            !args.contains(&"--skip=lint"),
+            "{args:?}: {output}"
+        );
+    }
+}
+
 #[test]
 fn check_reads_the_sql_around_template_directives() {
     let query = "alter table users drop column name;\nselect * from %s.users where id = %d and name like '%%a';\n";
@@ -907,6 +982,72 @@ fn check_staged_checks_only_the_staged_files() {
     assert!(output.contains("Checked 0 files"), "{output}");
 }
 
+/// Nothing listens on port 1.
+const DEAD_PORT_REPO: &[(&str, &str)] = &[
+    (
+        "postgres-language-server.jsonc",
+        r#"{
+            "db": { "host": "127.0.0.1", "port": 1, "connTimeoutSecs": 1 },
+            "files": { "ignore": ["ignored/**"] }
+        }"#,
+    ),
+    ("notes.txt", "notes\n"),
+];
+
+/// Without a file to check, `--staged` and `--changed` don't connect to the database, so an
+/// unreachable one doesn't fail a pre-commit hook.
+#[test]
+fn check_staged_and_changed_only_connect_with_files_to_check() {
+    let repo = git_repo(DEAD_PORT_REPO);
+    let nothing_selected = |args: &[&str]| {
+        let (success, output) = check_in(repo.path(), args, &[]);
+        assert!(success, "{args:?}: {output}");
+        assert!(output.contains("Checked 0 files in "), "{args:?}: {output}");
+        assert!(
+            !output.contains("database/connection"),
+            "{args:?}: {output}"
+        );
+    };
+    nothing_selected(&["--staged"]);
+    nothing_selected(&["--changed", "--since", "HEAD"]);
+
+    // Only files that `check` skips are staged.
+    std::fs::write(repo.path().join("notes.txt"), "more notes\n").unwrap();
+    std::fs::create_dir(repo.path().join("ignored")).unwrap();
+    std::fs::write(repo.path().join("ignored/a.sql"), "select 1;\n").unwrap();
+    git(repo.path(), &["add", "--all"]);
+    nothing_selected(&["--staged"]);
+
+    // `--staged` ignores the paths, but a run with paths always checks the connection.
+    let (success, output) = check_in(repo.path(), &["--staged", "notes.txt"], &[]);
+    assert!(!success, "{output}");
+    assert!(output.contains("database/connection"), "{output}");
+
+    std::fs::write(repo.path().join("a.sql"), "select 1;\n").unwrap();
+    git(repo.path(), &["add", "a.sql"]);
+    let (success, output) = check_in(repo.path(), &["--staged"], &[]);
+    assert!(!success, "{output}");
+    assert!(output.contains("database/connection"), "{output}");
+    assert!(output.contains("Checked 1 file in "), "{output}");
+}
+
+/// A run with paths checks the connection also without a file to check, so it reports a typo in a
+/// path and an unreachable database at once.
+#[test]
+fn check_with_paths_connects_without_files_to_check() {
+    let root = write_tree(DEAD_PORT_REPO);
+    std::fs::create_dir(root.path().join("empty")).unwrap();
+    for path in ["empty", "typo.sql"] {
+        let (success, output) = check_in(root.path(), &[path], &[]);
+        assert!(!success, "{path}: {output}");
+        assert!(output.contains("database/connection"), "{path}: {output}");
+        assert!(
+            output.contains("No files were processed"),
+            "{path}: {output}"
+        );
+    }
+}
+
 /// A base git doesn't know is an error, not a run without changed files.
 #[test]
 fn check_changed_fails_for_an_unknown_base() {
@@ -970,9 +1111,67 @@ fn diagnostics_that_are_not_printed_still_fail_the_run() {
     assert!(!success, "{output}");
 }
 
+/// The workers render the diagnostics of the terminal reporter: they print exactly
+/// `--max-diagnostics` of them, and with `--colors=force` in color.
+#[test]
+fn check_prints_exactly_max_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    for index in 0..6 {
+        std::fs::write(dir.path().join(format!("{index}.sql")), "selec 1;\n").unwrap();
+    }
+    for limit in [0, 2, 6] {
+        let (success, output) = check_in(
+            dir.path(),
+            &[".", "--max-diagnostics", &limit.to_string()],
+            &[],
+        );
+        assert!(!success, "{output}");
+        assert_eq!(
+            output.matches("Invalid statement").count(),
+            limit,
+            "{output}"
+        );
+        assert!(output.contains("Found 6 errors."), "{output}");
+    }
+
+    let (_, plain) = check_in(dir.path(), &["."], &[]);
+    assert!(!plain.contains('\u{1b}'), "{plain}");
+    let (_, colored) = check_in(dir.path(), &[".", "--colors=force"], &[]);
+    assert_eq!(colored.matches("Invalid statement").count(), 6, "{colored}");
+    assert!(colored.contains("\u{1b}[31m"), "{colored}");
+}
+
+/// The summary says how many diagnostics `--max-diagnostics` kept from being printed.
+#[test]
+fn check_says_how_many_diagnostics_are_not_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.sql"), "selec 1;\n").unwrap();
+    std::fs::write(dir.path().join("b.sql"), "selec 2;\n").unwrap();
+    std::fs::write(dir.path().join("c.sql"), "selec 3;\n").unwrap();
+    let (success, output) = check_in(dir.path(), &[".", "--max-diagnostics", "1"], &[]);
+    assert!(!success, "{output}");
+    assert_eq!(output.matches("Invalid statement").count(), 1, "{output}");
+    assert!(output.contains("Found 3 errors."), "{output}");
+    assert!(output.contains("2 diagnostics not shown."), "{output}");
+
+    let (_, output) = check_in(dir.path(), &[".", "--max-diagnostics=none"], &[]);
+    assert_eq!(output.matches("Invalid statement").count(), 3, "{output}");
+    assert!(!output.contains("not shown"), "{output}");
+}
+
 /// Runs `check` in `cwd` without the connection settings of the environment but with `envs`.
 /// Returns whether it succeeded and its output.
 fn check_in(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> (bool, String) {
+    check_in_with_stdin(cwd, args, envs, "")
+}
+
+/// Like [`check_in`], with `stdin` piped to the command.
+fn check_in_with_stdin(
+    cwd: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    stdin: &str,
+) -> (bool, String) {
     let mut cmd = cargo_bin_cmd!("postgres-language-server");
     for var in [
         "DATABASE_URL",
@@ -990,6 +1189,7 @@ fn check_in(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> (bool, String) 
         .current_dir(cwd)
         .args(["check", "--log-level", "none"])
         .args(args)
+        .write_stdin(stdin)
         .output()
         .expect("failed to run CLI");
     (
@@ -1033,6 +1233,177 @@ fn check_only_loads_the_configuration_files_of_its_paths() {
             output.contains("::error title=lint/banDropColumn"),
             "the configuration of db1 doesn't apply to {path}:\n{output}"
         );
+    }
+}
+
+/// A traversal checks the SQL files of the project that aren't ignored, once each, and skips the
+/// other files silently, also if they are given as arguments.
+#[cfg(unix)]
+#[test]
+fn check_finds_the_sql_files_among_others() {
+    const DROP: &str = "alter table users drop column name;\n";
+    let outside = write_tree(&[("h.sql", DROP), ("i.ts", DROP)]);
+    let root = write_tree(&[
+        (
+            "postgres-language-server.jsonc",
+            r#"{ "db": { "disableConnection": true }, "files": { "ignore": ["ignored", "ignored.sql", "links/ignored_link"] } }"#,
+        ),
+        (
+            "nested/postgres-language-server.jsonc",
+            r#"{ "db": { "disableConnection": true }, "linter": { "rules": { "banDropColumn": "error" } } }"#,
+        ),
+        ("a.sql", DROP),
+        ("b.pg", DROP),
+        ("c.ts", DROP),
+        ("no_extension", DROP),
+        ("ignored.sql", DROP),
+        ("ignored/d.sql", DROP),
+        ("folder.ts/e.sql", DROP),
+        ("nested/f.sql", DROP),
+        ("nested/g.ts", DROP),
+        ("links/.gitkeep", ""),
+    ]);
+    // The temporary folder is behind a symbolic link on macOS. The cycle has to lead back to the
+    // path of the working directory, or the traversal takes it for another folder.
+    let root_path = root.path().canonicalize().unwrap();
+    for (target, link) in [
+        (outside.path().to_path_buf(), "folder"),
+        (root_path.join("folder.ts"), "ignored_link"),
+        (root_path.clone(), "cycle"),
+        (root_path.join("missing.ts"), "broken.ts"),
+    ] {
+        std::os::unix::fs::symlink(target, root_path.join("links").join(link)).unwrap();
+    }
+
+    let (_, output) = check_in(&root_path, &["--reporter", "github"], &[]);
+    let level_of = |path: &Path| {
+        let file = format!("file={},", path.display());
+        output
+            .lines()
+            .filter(|line| line.contains("title=lint/banDropColumn") && line.contains(&file))
+            .map(|line| line.split(' ').next().unwrap())
+            .collect::<Vec<_>>()
+    };
+    for file in ["a.sql", "b.pg", "folder.ts/e.sql"] {
+        let level = level_of(&root_path.join(file));
+        assert_eq!(level, ["::warning"], "{file}: {output}");
+    }
+    assert_eq!(level_of(&root_path.join("nested/f.sql")), ["::error"]);
+    let findings = output.matches("title=lint/banDropColumn").count();
+    assert_eq!(findings, 4, "{output}");
+
+    let (_, output) = check_in(&root_path, &[], &[]);
+    assert!(output.contains("broken.ts"), "{output}");
+
+    let args = ["--reporter", "github", "a.sql", "c.ts", "no_extension"];
+    let (_, output) = check_in(&root_path, &args, &[]);
+    let findings = output.matches("title=lint/banDropColumn").count();
+    assert_eq!(findings, 1, "{output}");
+}
+
+/// Links that lead back into the project check each file once, with the settings of its nearest
+/// configuration file. `linked_trees.rs` checks this on random trees.
+#[cfg(unix)]
+#[test]
+fn check_finds_a_file_once_however_links_lead_to_it() {
+    const DROP: &str = "alter table users drop column name;\n";
+    const ROOT: &str = r#"{ "db": { "disableConnection": true } }"#;
+    let guard = write_tree(&[
+        ("project/postgres-language-server.jsonc", ROOT),
+        (
+            "project/nested/postgres-language-server.jsonc",
+            r#"{ "linter": { "rules": { "banDropColumn": "error" } } }"#,
+        ),
+        ("project/a.sql", DROP),
+        ("project/nested/deep/b.sql", DROP),
+        ("project/sub/c.sql", DROP),
+    ]);
+    let project = guard.path().join("project");
+    let alias = guard.path().join("alias");
+    let link = |target: &Path, path: &str| {
+        std::os::unix::fs::symlink(target, project.join(path)).unwrap();
+    };
+    link(&project, "../alias");
+    link(&alias, "sub/alias");
+    link(Path::new(".."), "nested/up");
+
+    let findings = |args: &[&str]| {
+        let args = [&["--reporter", "github"], args].concat();
+        let (_, output) = check_in(&project, &args, &[]);
+        let mut findings: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("title=lint/banDropColumn"))
+            .map(|line| {
+                let file = line.split(['/', ',']).find(|part| part.ends_with(".sql"));
+                format!("{} {}", file.unwrap(), line.split(' ').next().unwrap())
+            })
+            .collect();
+        findings.sort();
+        findings
+    };
+    let expected = ["a.sql ::warning", "b.sql ::error", "c.sql ::warning"];
+    // `sub` leads to the other files, whose configuration file is outside of it.
+    for args in [".", "sub"] {
+        assert_eq!(findings(&[args]), expected, "{args}");
+    }
+    assert_eq!(findings(&["sub/alias/nested/deep"]), expected[1..2]);
+
+    // Following a link doesn't take long if thousands lead to the same folder.
+    std::fs::create_dir(project.join("links")).unwrap();
+    for index in 0..3_000 {
+        link(&alias, &format!("links/{index}"));
+    }
+    assert_eq!(findings(&["."]), expected);
+}
+
+/// A link that the user names is reported by the path that they wrote, which the annotations of the
+/// GitHub reporter need.
+#[cfg(unix)]
+#[test]
+fn check_reports_a_named_link_by_its_path() {
+    let root = write_tree(&[
+        (
+            "postgres-language-server.jsonc",
+            r#"{ "db": { "disableConnection": true } }"#,
+        ),
+        ("a/b.sql", "alter table users drop column name;\n"),
+    ]);
+    std::os::unix::fs::symlink("a/b.sql", root.path().join("link.sql")).unwrap();
+    std::os::unix::fs::symlink("a", root.path().join("folder")).unwrap();
+
+    for (args, file) in [
+        (&["link.sql"][..], "link.sql"),
+        (&["./link.sql"], "./link.sql"),
+        (&["folder"], "folder/b.sql"),
+        // A file is checked once, by its own path.
+        (&["folder", "link.sql", "a"], "a/b.sql"),
+    ] {
+        let args = [&["--reporter", "github", "--only=banDropColumn"], args].concat();
+        let (_, output) = check_in(root.path(), &args, &[]);
+        assert_eq!(output.matches("file=").count(), 1, "{output}");
+        assert!(output.contains(&format!("file={file},")), "{output}");
+    }
+}
+
+/// A file that the configuration ignores is checked if the user names a link to it that isn't
+/// ignored, instead of succeeding without a finding.
+#[cfg(unix)]
+#[test]
+fn check_reports_an_ignored_file_that_a_named_link_leads_to() {
+    let root = write_tree(&[
+        (
+            "postgres-language-server.jsonc",
+            r#"{ "db": { "disableConnection": true }, "files": { "ignore": ["ignored"] } }"#,
+        ),
+        ("ignored/a.sql", "selec 1;\n"),
+    ]);
+    std::os::unix::fs::symlink("ignored/a.sql", root.path().join("link.sql")).unwrap();
+    std::os::unix::fs::symlink("ignored", root.path().join("folder")).unwrap();
+
+    for args in [&["link.sql"][..], &["folder"], &[".", "link.sql"]] {
+        let (success, output) = check_in(root.path(), args, &[]);
+        assert!(!success, "{args:?}: {output}");
+        assert!(output.contains("Invalid statement"), "{args:?}: {output}");
     }
 }
 
@@ -1143,7 +1514,7 @@ fn the_environment_does_not_replace_the_database_of_a_nested_configuration() {
     }
 }
 
-/// `--search_path` replaces the `typecheck.searchPath` of the configuration file instead of being
+/// `--search-path` replaces the `db.searchPath` of the configuration file instead of being
 /// appended to it, like the client overrides of the language server.
 #[cfg(target_os = "linux")]
 #[pgls_test_utils::db_test]
@@ -1160,7 +1531,7 @@ async fn the_search_path_argument_replaces_the_search_path_of_the_configuration_
     let root = write_tree(&[
         (
             "postgres-language-server.jsonc",
-            r#"{ "typecheck": { "searchPath": ["public"] } }"#,
+            r#"{ "db": { "searchPath": ["public"] } }"#,
         ),
         ("a.sql", "select b from items;\n"),
     ]);
@@ -1185,7 +1556,7 @@ async fn the_search_path_argument_replaces_the_search_path_of_the_configuration_
 
     let (_, output) = check_in(
         root.path(),
-        &[&connection[..], &["--search_path", "other", "a.sql"]].concat(),
+        &[&connection[..], &["--search-path", "other", "a.sql"]].concat(),
         &[],
     );
     assert!(!output.contains("database/connection"), "{output}");
@@ -1366,6 +1737,164 @@ fn check_reports_every_unreachable_database_at_once() {
         elapsed < std::time::Duration::from_secs(5),
         "the connection checks ran one after the other: {elapsed:?}"
     );
+}
+
+/// A server that rejects every login like Postgres does, which isn't retried, and counts the
+/// connections.
+struct BrokenDatabase {
+    port: u16,
+    connections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl BrokenDatabase {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = std::sync::Arc::<std::sync::atomic::AtomicUsize>::default();
+        let counter = std::sync::Arc::clone(&connections);
+        // Ends with the process of the test.
+        std::thread::spawn(move || {
+            for connection in listener.incoming() {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // A connection that only probes the port sends no startup message.
+                let _ = connection.and_then(reject_login);
+            }
+        });
+        Self { port, connections }
+    }
+
+    fn config(&self) -> String {
+        format!(
+            r#"{{ "db": {{ "connectionString": "postgres://postgres:postgres@127.0.0.1:{}/postgres?sslmode=disable" }} }}"#,
+            self.port
+        )
+    }
+
+    /// How many connections there were since the last call.
+    fn take_connections(&self) -> usize {
+        // The server handles one connection after the other, so once it closes this one, it has
+        // counted those before it.
+        let mut last = std::net::TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        last.shutdown(std::net::Shutdown::Write).unwrap();
+        std::io::Read::read_to_end(&mut last, &mut Vec::new()).unwrap();
+        self.connections
+            .swap(0, std::sync::atomic::Ordering::SeqCst)
+            - 1
+    }
+
+    /// Whether `output` reports that this database can't be used.
+    fn is_reported(&self, output: &str) -> bool {
+        output.contains(&format!("127.0.0.1:{}/", self.port))
+    }
+}
+
+/// Answers the startup message with an error, as Postgres does for an unknown database.
+fn reject_login(mut connection: std::net::TcpStream) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+
+    let mut startup = [0; 1024];
+    if connection.read(&mut startup)? == 0 {
+        return Ok(());
+    }
+    let fields = b"SFATAL\0VFATAL\0C3D000\0Mthe database is down\0\0";
+    let length = u32::try_from(fields.len() + 4).unwrap();
+    connection.write_all(b"E")?;
+    connection.write_all(&length.to_be_bytes())?;
+    connection.write_all(fields)
+}
+
+/// `check` only connects to the databases that the checked files use, so the one of the root
+/// configuration can be down if every file has another one.
+#[cfg(target_os = "linux")]
+#[pgls_test_utils::db_test]
+async fn check_only_connects_to_the_databases_of_its_files(test_db: PgPool) {
+    let down = BrokenDatabase::start();
+    let reachable = format!(
+        r#"{{ "db": {{ "connectionString": "{}" }} }}"#,
+        get_database_url(&test_db)
+    );
+    let repo = git_repo(&[
+        ("postgres-language-server.jsonc", &down.config()),
+        ("db1/postgres-language-server.jsonc", &reachable),
+        ("db1/a.sql", "select 1;\n"),
+        ("db1/sub/b.sql", "select 1;\n"),
+        ("empty/notes.txt", "notes\n"),
+    ]);
+    let passes = |args: &[&str]| {
+        let (success, output) = check_in_with_stdin(repo.path(), args, &[], "select 1;\n");
+        assert!(success, "{args:?}: {output}");
+        assert_eq!(down.take_connections(), 0, "{args:?}: {output}");
+    };
+    let fails = |args: &[&str]| {
+        let (success, output) = check_in_with_stdin(repo.path(), args, &[], "select 1;\n");
+        assert!(!success, "{args:?}: {output}");
+        assert!(output.contains("database/connection"), "{args:?}: {output}");
+        assert!(down.is_reported(&output), "{args:?}: {output}");
+        assert!(down.take_connections() > 0, "{args:?}: {output}");
+    };
+
+    passes(&[]);
+    passes(&["."]);
+    passes(&["db1/a.sql"]);
+    passes(&["--stdin-file-path", "db1/new.sql"]);
+    fails(&["--stdin-file-path", "new.sql"]);
+    // Without a file to check, every database is.
+    fails(&["empty"]);
+
+    std::fs::write(repo.path().join("db1/a.sql"), "select 2;\n").unwrap();
+    git(repo.path(), &["add", "--all"]);
+    passes(&["--staged"]);
+
+    // A file that uses the database of the root configuration, next to those that don't.
+    std::fs::write(repo.path().join("root.sql"), "select 1;\n").unwrap();
+    git(repo.path(), &["add", "--all"]);
+    fails(&["--staged"]);
+    fails(&[]);
+    fails(&["db1", "root.sql"]);
+    passes(&["db1"]);
+}
+
+/// `check` tests a database that several folders use once, and reports it once.
+#[test]
+fn check_tests_a_database_that_several_folders_use_once() {
+    let (root_down, shared) = (BrokenDatabase::start(), BrokenDatabase::start());
+    let root = write_tree(&[
+        ("postgres-language-server.jsonc", &root_down.config()),
+        ("db1/postgres-language-server.jsonc", &shared.config()),
+        ("db2/postgres-language-server.jsonc", &shared.config()),
+        ("db1/a.sql", "select 1;\n"),
+        ("db2/a.sql", "select 1;\n"),
+    ]);
+    let (success, output) = check_in(root.path(), &[], &[]);
+    assert!(!success, "{output}");
+    assert_eq!(root_down.take_connections(), 0, "{output}");
+    assert!(!root_down.is_reported(&output), "{output}");
+    // Each test that fails has its own message, which names the folders that it is for.
+    let errors: Vec<_> = output
+        .lines()
+        .filter(|line| line.contains("Could not connect to"))
+        .collect();
+    assert_eq!(errors.len(), 1, "{output}");
+    for folder in ["db1", "db2"] {
+        let folder = root.path().join(folder).display().to_string();
+        assert!(errors[0].contains(&folder), "{output}");
+    }
+}
+
+/// Without a file to check, `check` reports the databases of the root and the nested configuration
+/// files.
+#[test]
+fn check_without_files_connects_to_every_database() {
+    let (root_down, nested_down) = (BrokenDatabase::start(), BrokenDatabase::start());
+    let root = write_tree(&[
+        ("postgres-language-server.jsonc", &root_down.config()),
+        ("db1/postgres-language-server.jsonc", &nested_down.config()),
+        ("db1/notes.txt", "notes\n"),
+    ]);
+    let (success, output) = check_in(root.path(), &["."], &[]);
+    assert!(!success, "{output}");
+    assert!(root_down.is_reported(&output), "{output}");
+    assert!(nested_down.is_reported(&output), "{output}");
 }
 
 /// Without `vcs.enabled`, `.gitignore` doesn't hide nested configuration files, like it doesn't
@@ -1777,25 +2306,85 @@ fn check_fix_writes_safe_fixes() {
     );
 }
 
-/// The deprecated `migrations.sectionMarkers` still selects the migration tool, with a warning.
+/// A variable under its name from before 1.0 stops the run with an error that names the new
+/// name, instead of being ignored.
 #[test]
-fn deprecated_section_markers_still_select_the_migration_tool() {
+fn removed_env_variable_is_an_error() {
+    let root = tempfile::tempdir().unwrap();
+    let (success, output) = check_in(
+        root.path(),
+        &["--disable-db", "."],
+        &[("PGT_LOG_LEVEL", "info")],
+    );
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("PGT_LOG_LEVEL was removed in 1.0. Set PGLS_LOG_LEVEL instead."),
+        "{output}"
+    );
+}
+
+/// `safety` selected every rule before 1.0, so selecting only the group now would silently
+/// check less.
+#[test]
+fn only_safety_is_an_error() {
+    let root = tempfile::tempdir().unwrap();
+    let (success, output) = check_in(root.path(), &["--disable-db", "--only=safety", "."], &[]);
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("`safety` was removed in 1.0. Use `lint` instead."),
+        "{output}"
+    );
+}
+
+/// A setting that 1.0 removed fails the run, with an error that names its replacement.
+#[test]
+fn removed_section_markers_fail_with_their_replacement() {
     let content = "-- migrate:up transaction:false\nreindex index my_index;\n";
     let (fixed, output) = check_file(
-        "fix-section-markers",
+        "removed-section-markers",
         r#""migrations": {"sectionMarkers": "dbmate"}"#,
         &["--fix"],
         content,
     );
-    assert_eq!(
-        fixed, "-- migrate:up transaction:false\nreindex index concurrently my_index;\n",
+    assert_eq!(fixed, content, "{output}");
+    assert!(
+        output.contains("`migrations.sectionMarkers` was removed in 1.0. Use `migrations.tool`"),
         "{output}"
+    );
+}
+
+/// A flag that 1.0 removed fails the run, with an error that names its replacement.
+#[test]
+fn removed_section_markers_flag_fails_with_its_replacement() {
+    let content = "select 1;\n";
+    let (_, output) = check_file(
+        "removed-section-markers-flag",
+        "",
+        &["--section-markers", "dbmate"],
+        content,
     );
     assert!(
-        output
-            .contains("`migrations.sectionMarkers` is deprecated. Use `migrations.tool` instead."),
+        output.contains("`--section-markers` was removed in 1.0. Use `--migration-tool` instead."),
         "{output}"
     );
+}
+
+/// The snake_case flags that 1.0 renamed fail the run, with an error that names the new flag.
+#[test]
+fn renamed_snake_case_flags_fail_with_their_replacement() {
+    for (args, message) in [
+        (
+            ["--search_path", "app"],
+            "`--search_path` was removed in 1.0. Use `--search-path` instead.",
+        ),
+        (
+            ["--conn_timeout_secs", "1"],
+            "`--conn_timeout_secs` was removed in 1.0. Use `--conn-timeout-secs` instead.",
+        ),
+    ] {
+        let (_, output) = check_file("renamed-flags", "", &args, "select 1;\n");
+        assert!(output.contains(message), "{output}");
+    }
 }
 
 #[test]
@@ -1881,6 +2470,42 @@ fn check_stdin_applies_fixes() {
     );
 }
 
+/// `check` and `format` print the code from stdin as it is if the settings skip its file. An editor
+/// replaces its buffer with the output.
+#[test]
+fn stdin_of_a_skipped_file_is_printed_as_it_is() {
+    const CODE: &str = "reindex   index my_index;\n";
+    for configuration in [
+        r#""files": { "ignore": ["a.sql"] }"#,
+        r#""files": { "include": ["b.sql"] }"#,
+        r#""files": { "maxSize": 5 }"#,
+        r#""linter": { "enabled": false }, "format": { "enabled": false }"#,
+        r#""linter": { "ignore": ["a.sql"] }, "format": { "ignore": ["a.sql"] }"#,
+    ] {
+        let configuration =
+            format!(r#"{{ "db": {{ "disableConnection": true }}, {configuration} }}"#);
+        let root = write_tree(&[("postgres-language-server.jsonc", &configuration)]);
+        for args in [
+            &["check"][..],
+            &["check", "--fix"],
+            &["check", "--fix", "--unsafe"],
+            &["check", "--fix", "--skip-errors"],
+            &["format"],
+            &["format", "--skip-errors"],
+        ] {
+            let output = cargo_bin_cmd!("postgres-language-server")
+                .current_dir(root.path())
+                .args(args)
+                .args(["--log-level", "none", "--stdin-file-path", "a.sql"])
+                .write_stdin(CODE)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(stdout, CODE, "{args:?} with {configuration}: {output:?}");
+        }
+    }
+}
+
 /// The traversal skips the folders of version control, dependencies and build output, like the
 /// search for nested configuration files: `target` too.
 #[test]
@@ -1901,4 +2526,89 @@ fn check_skips_build_output_and_dependencies() {
     let (success, output) = check_in(root.path(), &["--reporter", "github"], &[]);
     assert!(success, "{output}");
     assert!(!output.contains("banDropColumn"), "{output}");
+}
+
+/// With `--disable-db`, `check` type-checks against the schema file of `--schema-file`, relative
+/// to the working directory, or of `db.schemaFile`, relative to the configuration file.
+#[cfg(target_os = "linux")]
+#[pgls_test_utils::db_test]
+async fn check_type_checks_against_a_schema_file_without_a_database(test_db: PgPool) {
+    sqlx::query("create table items (id int, name text)")
+        .execute(&test_db)
+        .await
+        .unwrap();
+    let root = write_tree(&[
+        ("sql/a.sql", "select nmae from items;\nselect length(1);\n"),
+        (
+            "sql/postgres-language-server.jsonc",
+            r#"{ "db": { "schemaFile": "../schema.json" } }"#,
+        ),
+    ]);
+    let output = cargo_bin_cmd!("postgres-language-server")
+        .args(["schema-export", "--connection-string"])
+        .arg(get_database_url(&test_db))
+        .arg("--output")
+        .arg(root.path().join("schema.json"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let checks: [(&Path, &[&str]); 2] = [
+        (
+            root.path(),
+            &["--disable-db", "--schema-file", "schema.json", "sql/a.sql"],
+        ),
+        (&root.path().join("sql"), &["--disable-db", "a.sql"]),
+    ];
+    for (cwd, args) in checks {
+        let (success, output) = check_in(cwd, args, &[]);
+        assert!(!success, "{output}");
+        assert!(output.contains("lint/unknownColumn"), "{output}");
+        assert!(output.contains("lint/functionArgumentMismatch"), "{output}");
+        assert!(!output.contains("database/connection"), "{output}");
+    }
+}
+
+/// A schema file that is missing or was exported before 0.27 fails `check` with an error that
+/// says why. `dblint` needs a database connection, which a schema file doesn't replace.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_schema_file_that_cannot_be_loaded_fails_check() {
+    let root = write_tree(&[
+        ("a.sql", "select 1;\n"),
+        ("old.json", r#"{ "schemas": [] }"#),
+        ("empty.json", r#"{ "typing_metadata": true }"#),
+    ]);
+    for (schema_file, reason) in [
+        ("missing.json", "os error 2"),
+        ("old.json", "exported by a version before 0.27"),
+    ] {
+        let (success, output) = check_in(
+            root.path(),
+            &["--disable-db", "--schema-file", schema_file, "a.sql"],
+            &[],
+        );
+        assert!(!success, "{output}");
+        assert!(output.contains("db.schemaFile"), "{output}");
+        assert!(output.contains(reason), "{output}");
+    }
+
+    let output = cargo_bin_cmd!("postgres-language-server")
+        .current_dir(root.path())
+        .args([
+            "dblint",
+            "--log-level",
+            "none",
+            "--disable-db",
+            "--schema-file",
+            "empty.json",
+        ])
+        .output()
+        .unwrap();
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.contains("needs a database connection"), "{output}");
 }

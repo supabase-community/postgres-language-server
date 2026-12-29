@@ -7,8 +7,8 @@ use pgls_query::{
 use crate::catalog::Catalog;
 use crate::lookup::ColumnInfo;
 
-/// `ALTER ... RENAME`. Models [`ExecRenameStmt`], with [`RenameRelation`] for relations and
-/// [`renameatt`] for columns.
+/// `ALTER ... RENAME`. Models [`ExecRenameStmt`], with [`RenameRelation`] for relations,
+/// [`renameatt`] for columns and [`Catalog::rename_schema`] for schemas.
 ///
 /// [`ExecRenameStmt`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/alter.c#L373
 /// [`RenameRelation`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L4215
@@ -23,9 +23,11 @@ pub(super) fn apply_rename_stmt(c: &mut Catalog, n: &RenameStmt, search_path: &[
         | ObjectType::ObjectSequence => {
             if let Some(range_var) = &n.relation {
                 // `ALTER TABLE` can rename indexes too.
-                if c.relation_of(range_var, search_path).found().is_some() {
+                let relation = c.relation_of(range_var, search_path);
+                if !relation.is_missing() {
                     c.move_relation(range_var, None, Some(&n.newname), search_path);
-                } else {
+                }
+                if relation.found().is_none() {
                     c.rename_index(range_var, &n.newname, search_path);
                 }
             }
@@ -80,8 +82,7 @@ pub(super) fn apply_rename_stmt(c: &mut Catalog, n: &RenameStmt, search_path: &[
                 c.move_function(function, None, Some(&n.newname), search_path);
             }
         }
-        // Moving every object of a schema to a new name is not modelled.
-        ObjectType::ObjectSchema => c.tainted = true,
+        ObjectType::ObjectSchema => c.rename_schema(&n.subname, &n.newname),
         _ => {}
     }
 }

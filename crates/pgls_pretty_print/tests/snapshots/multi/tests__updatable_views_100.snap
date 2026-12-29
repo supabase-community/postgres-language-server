@@ -2094,7 +2094,7 @@ create table t1 (
   c text
 );
 
-create index t1_a_idx on t1 using btree (a);
+create index t1_a_idx on t1 (a);
 
 insert into t1 select i, i, 't1' from generate_series(1, 10) as g (i);
 
@@ -2103,7 +2103,7 @@ analyze t1;
 create table t11 (d text)
 inherits (t1);
 
-create index t11_a_idx on t11 using btree (a);
+create index t11_a_idx on t11 (a);
 
 insert into t11 select i, i, 't11', 't11d' from generate_series(1, 10) as g (i);
 
@@ -2112,7 +2112,7 @@ analyze t11;
 create table t12 (e int[])
 inherits (t1);
 
-create index t12_a_idx on t12 using btree (a);
+create index t12_a_idx on t12 (a);
 
 insert into t12 select i, i, 't12', cast('{1,2}' as int[]) from generate_series(1, 10) as g (i);
 
@@ -2121,7 +2121,7 @@ analyze t12;
 create table t111 ()
 inherits (t11, t12);
 
-create index t111_a_idx on t111 using btree (a);
+create index t111_a_idx on t111 (a);
 
 insert into t111
 select i, i, 't111', 't111d', cast('{1,1,1}' as int[]) from generate_series(1, 10) as g (i);

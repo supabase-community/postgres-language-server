@@ -1,0 +1,20 @@
+---
+source: crates/pgls_statement_splitter/src/plpgsql.rs
+expression: "PlpgsqlSplit::new(body).outline(body)"
+---
+Statement(Block) "begin\n  select 'a; end; return', $q$ ; begin $q$ /* ; end */ -- ; end\n    from t;\n  x := case\n         when a then 1\n         else 2\n       end;\n  merge into t using s on t.id = s.id\n    when matched then update set\n      a = 1,\n      b := 2\n    when not matched then insert values (1);\n  select a,\n    close\n    from prices;\n  create table\n    if not exists t ();\n  create function f() returns int begin atomic\n    select 1;\n  end;\nend"
+  Keyword(Begin) "begin"
+  Statement(ExecSql) "select 'a; end; return', $q$ ; begin $q$ /* ; end */ -- ; end\n    from t;"
+    Query "select 'a; end; return', $q$ ; begin $q$ /* ; end */ -- ; end\n    from t"
+  Statement(Assign) "x := case\n         when a then 1\n         else 2\n       end;"
+    Target "x"
+    Expression "case\n         when a then 1\n         else 2\n       end"
+  Statement(ExecSql) "merge into t using s on t.id = s.id\n    when matched then update set\n      a = 1,\n      b := 2\n    when not matched then insert values (1);"
+    Query "merge into t using s on t.id = s.id\n    when matched then update set\n      a = 1,\n      b := 2\n    when not matched then insert values (1)"
+  Statement(ExecSql) "select a,\n    close\n    from prices;"
+    Query "select a,\n    close\n    from prices"
+  Statement(ExecSql) "create table\n    if not exists t ();"
+    Query "create table\n    if not exists t ()"
+  Statement(ExecSql) "create function f() returns int begin atomic\n    select 1;\n  end;"
+    Query "create function f() returns int begin atomic\n    select 1;\n  end"
+  Keyword(End) "end"

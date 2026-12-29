@@ -119,7 +119,10 @@ impl Catalog {
             NodeEnum::AlterObjectSchemaStmt(n) => apply_alter_object_schema_stmt(c, n, search_path),
             NodeEnum::DropStmt(n) => apply_drop_stmt(c, n, search_path),
             NodeEnum::CreateCastStmt(_) => c.casts_incomplete = true,
-            NodeEnum::AlterOperatorStmt(_) => c.operators_incomplete = true,
+            // `ALTER OPERATOR ... SET` changes its estimators, commutator and negator, which we
+            // don't model, and makes no shells: `AlterOperator` rejects a commutator or negator
+            // that doesn't exist.
+            NodeEnum::AlterOperatorStmt(_) => {}
             NodeEnum::TransactionStmt(n) => apply_transaction_stmt(c, n),
             NodeEnum::CreateExtensionStmt(n) => apply_create_extension_stmt(c, n),
             // These run arbitrary code or create objects we can't see.

@@ -47,11 +47,11 @@ pub enum SemanticTokenKind {
     Property,
     Function,
     Type,
-    /// A parameter of a SQL function, in its body.
+    /// A parameter of a function, in its body.
     Parameter,
     /// A string literal that is coerced to an enum type.
     EnumMember,
-    /// The alias of a FROM item, or a role.
+    /// The alias of a FROM item, a role, or a variable of a PL/pgSQL function.
     Variable,
 }
 

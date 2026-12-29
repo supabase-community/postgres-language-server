@@ -28,7 +28,7 @@ declare_lint_rule! {
     ///
     /// ### Invalid
     ///
-    /// ```sql,expect_diagnostic
+    /// ```sql,expect_diagnostic,no_catalog
     /// ALTER TABLE "core_recipe" ADD COLUMN "foo" integer DEFAULT 10;
     /// ```
     ///

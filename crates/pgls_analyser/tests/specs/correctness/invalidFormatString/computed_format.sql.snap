@@ -1,0 +1,80 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- Format strings written as a concatenation of literals, or with COLLATE.
+-- expect_lint/invalidFormatString
+select format('%' || 'd', 1);
+-- expect_lint/invalidFormatString
+select format('drop table %I' || ' cascade %s', 'users');
+-- expect_lint/invalidFormatString
+select format(('%s ' || '%s ') || '%s'::text, 1, 2);
+-- expect_lint/invalidFormatString
+select format('%s ' operator(pg_catalog.||) '%s', 1);
+-- expect_lint/invalidFormatString
+select format('%d' collate "C", 1);
+-- expect_lint/invalidFormatString
+select format('%s ' || '%s' collate "C", 1);
+
+```
+
+# Diagnostics
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Unrecognized format() specifier %d.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i The specifiers are %s, %I and %L. For a single %, write %%.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Too few arguments for format(): specifier %s reads argument 2, but the call passes 1.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i Pass an argument for each specifier.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Too few arguments for format(): specifier %s reads argument 3, but the call passes 2.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i Pass an argument for each specifier.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Too few arguments for format(): specifier %s reads argument 2, but the call passes 1.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i Pass an argument for each specifier.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Unrecognized format() specifier %d.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i The specifiers are %s, %I and %L. For a single %, write %%.
+  
+
+
+lint/invalidFormatString ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Too few arguments for format(): specifier %s reads argument 2, but the call passes 1.
+  
+  i Postgres raises an error when it runs the call.
+  
+  i Pass an argument for each specifier.

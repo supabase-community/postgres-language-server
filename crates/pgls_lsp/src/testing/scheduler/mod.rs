@@ -18,15 +18,15 @@
 //!   with the line index of that text (I10);
 //! - whenever the server has nothing left to do, the client shows what a fresh session and
 //!   workspace publish for its texts (I5);
-//! - #1371: a probe that finds the database reachable after a run didn't, or after the session's
-//!   task learned that a request didn't, comes with a refresh: every document is checked again
-//!   and the client requests inlay hints and semantic tokens again. Whenever the server has
-//!   nothing left to do and the last probe found the database, nothing is left to refresh.
+//! - #1371: whenever the server has nothing left to do and the database is up, no open document shows
+//!   a run or a request without it.
+//! - #1692: a new version of the schema checks each document at most once again, and only one that
+//!   ran with another version. So a database that stays down checks nothing again endlessly.
 //!
 //! The database is not real: whether a run or request finds it is the choice of when it goes down
-//! or comes back. A run that doesn't find it backs the workspace off, so the probe after it
-//! doesn't find it either, as the workspace's backoff guarantees. A request's backoff may expire
-//! before the next probe, so a request doesn't.
+//! or comes back. The world does what the workspace does for its clients: a schema that a run or
+//! request missed is loaded by a retry, or by the next run or request that finds the database, and
+//! has a new version then.
 
 #![allow(
     clippy::unwrap_used,
@@ -46,6 +46,7 @@ use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use arbitrary::Unstructured;
@@ -54,6 +55,7 @@ use pgls_configuration::{PartialConfiguration, PartialLinterConfiguration};
 use pgls_fs::PgLSPath;
 use pgls_line_index::{LineIndex, PositionEncoding, WideEncoding};
 use pgls_workspace::Workspace;
+use pgls_workspace::workspace::maintenance::{DatabaseId, SchemaState, SchemaVersion};
 use pgls_workspace::workspace::server::WorkspaceServer;
 use pgls_workspace::workspace::{
     CloseFileParams, FindProjectParams, OpenFileParams, ProjectKey, RegisterProjectFolderParams,
@@ -66,11 +68,12 @@ pub(super) mod faults;
 
 use super::Server;
 use super::simulation::{
-    Action, ClientDocument, ClientText, DOCUMENTS, DatabaseFault, DocumentSlot, Session, SplitMix64,
+    Action, ClientDocument, ClientText, DOCUMENTS, DatabaseFault, DocumentSlot, Session, Setting,
+    SplitMix64,
 };
 use crate::documents::Document;
 use crate::session::{DebounceDurations, document_path};
-use crate::session_state::{Analyse, Effect, Event, SessionState, Write};
+use crate::session_state::{Analyse, Effect, Event, Found, SessionState, Write};
 
 /// The version of every open, so that a reopen repeats a version (#1008).
 const OPEN_VERSION: i32 = 1;
@@ -126,10 +129,6 @@ enum Message {
     Snapshot {
         request: usize,
     },
-    /// A request of `doc` answered without the database.
-    AnsweredWithoutDatabase {
-        doc: usize,
-    },
 }
 
 /// One thing that can happen next.
@@ -152,8 +151,10 @@ enum Choice {
     AdvanceTo,
     /// The database comes back.
     DatabaseUp,
-    /// The probe in flight finds the database reachable or not.
-    Probed,
+    /// The session asks for the state of the databases, after a change or at its time.
+    Poll,
+    /// A retry of the workspace returns.
+    Retry(usize),
     /// A request reads the workspace with its snapshot's generation, and converts what it read.
     Read(usize),
     /// The client, the configuration, the database or the clock of [`faults`] do something.
@@ -175,6 +176,8 @@ struct Request {
     doc: usize,
     text: Arc<str>,
     snapshot: Option<Document>,
+    /// The value of [`World::refreshes`] when it was sent.
+    refreshes: u64,
 }
 
 impl Request {
@@ -211,10 +214,13 @@ struct Workspaces {
     /// text.
     fresh: [FxHashMap<String, Vec<String>>; 2],
     /// What the runs found, which a run refers to by its index.
-    results: Vec<(Option<Vec<pgls_diagnostics::serde::Diagnostic>>, bool)>,
+    results: Vec<RunResult>,
     /// The index of the result of a run of the exhaustive exploration, by what it depends on.
     analyses: FxHashMap<AnalysisKey, usize>,
 }
+
+/// What a run found, and whether it missed the schema, which only the world without [`faults`] knows.
+type RunResult = (Found, bool);
 
 /// What the result of a run of the exhaustive exploration depends on, see
 /// [`Workspaces::analyses`].
@@ -223,6 +229,10 @@ struct AnalysisKey {
     /// The text that the workspace holds, if it has the document.
     file: Option<Arc<str>>,
     linter: bool,
+    /// The version of the schema.
+    version: u64,
+    /// Whether the run didn't find the database.
+    without_database: bool,
 }
 
 impl Workspaces {
@@ -308,7 +318,7 @@ impl Workspaces {
         analyse: &Analyse,
         file: Option<&str>,
         linter: bool,
-    ) -> (Option<Vec<pgls_diagnostics::serde::Diagnostic>>, bool) {
+    ) -> Option<Vec<pgls_diagnostics::serde::Diagnostic>> {
         let (workspace, key) = &self.scratch;
         let path = PgLSPath::new(document_path(&analyse.uri));
         Self::set_linter(workspace, *key, linter);
@@ -330,7 +340,7 @@ impl Workspaces {
                 });
             }
         }
-        analyse.execute(&**workspace, *key)
+        analyse.execute(&**workspace, *key).diagnostics
     }
 
     /// The diagnostics that a fresh session and workspace publish for `text`.
@@ -367,13 +377,17 @@ impl Workspaces {
         while let Some(effect) = effects.pop_front() {
             match effect {
                 Effect::Analyse(analyse) => {
+                    // This loop doesn't run what brings the schema.
+                    let analyse = Analyse {
+                        early: false,
+                        ..analyse
+                    };
                     let key = Self::project_key(workspace, *project_key, &analyse.uri);
-                    let (diagnostics, without_database) = analyse.execute(&**workspace, key);
+                    let found = analyse.execute(&**workspace, key);
                     let analysed = Event::Analysed {
                         slot: analyse.slot,
                         run: analyse.run,
-                        diagnostics,
-                        without_database,
+                        found,
                     };
                     core.step(Duration::ZERO, analysed, write, &mut next);
                     effects.extend(next.drain(..));
@@ -381,7 +395,7 @@ impl Workspaces {
                 Effect::Send { diagnostics, .. } => {
                     published = Some(ClientDocument::sorted(&diagnostics));
                 }
-                Effect::Probe { .. } | Effect::RefreshEditorFeatures => {}
+                Effect::Recheck(_) | Effect::RefreshEditorFeatures => {}
             }
         }
         let diagnostics = published.expect("a fresh session publishes");
@@ -412,21 +426,37 @@ struct World {
     now: Duration,
     /// Whether the database is reachable.
     database: bool,
-    /// Whether a run didn't find the database since the last probe, which then doesn't find it
-    /// either.
-    backoff: bool,
-    /// Whether a probe is in flight.
-    probing: bool,
-    /// The document whose database the probe in flight checks.
-    probe: Option<Uri>,
-    /// Whether a probe finds the database as soon as it starts: when the database can't go
-    /// down, the order of the probes only multiplies the states.
-    probes_at_once: bool,
-    /// Whether a run didn't find the database, or the task learned that a request didn't, since
-    /// the last refresh.
-    without_database: bool,
-    /// Whether the last probe found the database.
-    probed: bool,
+    /// Whether a run or request missed the schema since its version changed.
+    missed: bool,
+    /// The version of the schema.
+    version: u64,
+    /// Whether the state of the database may have changed since the last poll.
+    changed: bool,
+    /// Like `changed`, set by the live workspace of [`faults`].
+    woken: Arc<AtomicBool>,
+    /// Whether a poll follows a change at once: when the database can't go down, the order of the
+    /// polls only multiplies the states.
+    polls_at_once: bool,
+    /// The databases of the open documents, as the workspace knows them.
+    interest: Vec<DatabaseId>,
+    /// When the session polls again, also if nothing changes.
+    poll_at: Option<Duration>,
+    /// The retries in flight of the live workspace of [`faults`].
+    retries: usize,
+    /// Whether the newest run of each document whose diagnostics the session published didn't
+    /// find the database.
+    ran_without: Vec<bool>,
+    /// The runs in flight whose diagnostics the session drops: a newer run of their document
+    /// started, or it changed or closed since.
+    superseded: Vec<u64>,
+    /// Whether a request of each open document answered without the database since the client
+    /// last requested inlay hints and semantic tokens again.
+    answered_without: Vec<bool>,
+    /// How often the client was asked to request them again. It then ignores the answers to the
+    /// requests before.
+    refreshes: u64,
+    /// The runs of each document that reported back.
+    completed: Vec<usize>,
     /// The requests sent, `None` once answered.
     requests: Vec<Option<Request>>,
     /// The choices so far, for the report of a failure.
@@ -451,12 +481,19 @@ impl World {
             handled_opens: vec![0; documents],
             now: Duration::ZERO,
             database: true,
-            backoff: false,
-            probing: false,
-            probe: None,
-            probes_at_once: false,
-            without_database: false,
-            probed: false,
+            missed: false,
+            version: 0,
+            changed: false,
+            woken: Arc::default(),
+            polls_at_once: false,
+            interest: Vec::new(),
+            poll_at: None,
+            retries: 0,
+            ran_without: vec![false; documents],
+            superseded: Vec::new(),
+            answered_without: vec![false; documents],
+            refreshes: 0,
+            completed: vec![0; documents],
             requests: Vec::new(),
             trace: Vec::new(),
             log: VecDeque::new(),
@@ -506,7 +543,7 @@ impl World {
                         .snapshot
                         .as_ref()
                         .map(|d| d.generation.map(|g| rank(&generations, g)));
-                    (r.doc, &r.text, generation)
+                    (r.doc, &r.text, generation, r.refreshes == self.refreshes)
                 })
                 .hash(&mut state);
         }
@@ -522,8 +559,16 @@ impl World {
                 .hash(&mut state);
         }
         (self.linter, self.configured).hash(&mut state);
-        (self.database, self.backoff, self.probing).hash(&mut state);
-        (self.without_database, self.probed).hash(&mut state);
+        (self.database, self.missed, self.version, self.changed).hash(&mut state);
+        self.interest.hash(&mut state);
+        (&self.ran_without, &self.answered_without).hash(&mut state);
+        let mut superseded: Vec<_> = self
+            .superseded
+            .iter()
+            .map(|&run| rank(&runs, run))
+            .collect();
+        superseded.sort_unstable();
+        superseded.hash(&mut state);
         (&self.client, &self.handled_opens).hash(&mut state);
         state.finish()
     }
@@ -544,20 +589,19 @@ impl World {
             Event::Analysed {
                 slot,
                 run,
-                diagnostics,
-                without_database,
+                found:
+                    Found {
+                        diagnostics,
+                        schema,
+                        early,
+                        ..
+                    },
             } => format!(
-                "run {run} in slot {slot} found {:?} without database {without_database}",
+                "run {run} in slot {slot} found {:?} with {schema:?}, early {early}",
                 diagnostics.as_ref().map(Vec::len)
             ),
             Event::Sent => "sent".to_string(),
-            Event::Probed {
-                reachable,
-                retry_after,
-            } => format!("probed reachable {reachable} retry {retry_after:?}"),
-            Event::AnsweredWithoutDatabase { uri } => {
-                format!("answered without the database {}", doc(uri))
-            }
+            Event::Schemas(schemas) => format!("schemas {schemas:?}"),
         }
     }
 
@@ -574,12 +618,13 @@ impl World {
             });
         }
         choices.extend((0..self.in_flight.len()).map(Choice::Publish));
-        if self.core.next_deadline().is_some() {
+        if self.next_deadline().is_some() {
             choices.push(Choice::AdvanceTo);
         }
-        if self.probing {
-            choices.push(Choice::Probed);
+        if self.is_changed() {
+            choices.push(Choice::Poll);
         }
+        choices.extend((0..self.retries_in_flight()).map(Choice::Retry));
         for (index, request) in self.requests.iter().enumerate() {
             let Some(request) = request else {
                 continue;
@@ -658,6 +703,7 @@ impl World {
             doc,
             text: self.client[doc].open().unwrap().text().0.as_str().into(),
             snapshot: None,
+            refreshes: self.refreshes,
         }));
         self.send(Message::Snapshot {
             request: self.requests.len() - 1,
@@ -692,15 +738,20 @@ impl World {
                 self.deliver(message, workspaces);
             }
             Choice::Execute(index) => {
-                // What the database adds to the diagnostics isn't simulated.
-                self.backoff |= !self.reaches_database();
-                self.without_database |= self.backoff;
+                // What the database adds to the diagnostics isn't simulated, only the version of
+                // its schema when the run began.
+                let schema = Some(self.schema());
+                let without_database = !self.uses_database();
                 let analyse = &self.runs[index].0;
                 let doc = workspaces.doc(&analyse.uri);
                 let result = match &workspaces.live {
                     Some((live, key)) => {
                         let key = Workspaces::project_key(live, *key, &analyse.uri);
-                        let result = analyse.execute(&**live, key);
+                        let found = analyse.execute(&**live, key);
+                        let result = match &workspaces.faults {
+                            Some(_) => (found, false),
+                            None => (Found { schema, ..found }, without_database),
+                        };
                         workspaces.results.push(result);
                         workspaces.results.len() - 1
                     }
@@ -709,13 +760,20 @@ impl World {
                         let key = AnalysisKey {
                             file,
                             linter: self.linter,
+                            version: schema.map_or(0, |schema| schema.version),
+                            without_database,
                         };
                         match workspaces.analyses.get(&key) {
                             Some(&result) => result,
                             None => {
                                 let file = key.file.as_deref();
-                                let result = workspaces.scratch_run(analyse, file, self.linter);
-                                workspaces.results.push(result);
+                                let found = workspaces.scratch_run(analyse, file, self.linter);
+                                let found = Found {
+                                    diagnostics: found,
+                                    schema,
+                                    ..Found::default()
+                                };
+                                workspaces.results.push((found, without_database));
                                 let index = workspaces.results.len() - 1;
                                 workspaces.analyses.insert(key, index);
                                 index
@@ -727,12 +785,19 @@ impl World {
             }
             Choice::Complete(index) => {
                 let (analyse, result) = self.runs.remove(index);
-                let (diagnostics, without_database) = workspaces.results[result.unwrap()].clone();
+                let (found, without_database) = workspaces.results[result.unwrap()].clone();
+                let doc = workspaces.doc(&analyse.uri);
+                let published =
+                    !self.superseded.contains(&analyse.run) && found.diagnostics.is_some();
+                self.superseded.retain(|run| *run != analyse.run);
+                self.completed[doc] += 1;
+                if published {
+                    self.ran_without[doc] = without_database;
+                }
                 let event = Event::Analysed {
                     slot: analyse.slot,
                     run: analyse.run,
-                    diagnostics,
-                    without_database,
+                    found,
                 };
                 self.step(event, workspaces);
             }
@@ -742,59 +807,131 @@ impl World {
                 self.step(Event::Sent, workspaces);
             }
             Choice::AdvanceTo => {
-                let deadline = self.core.next_deadline().unwrap();
+                let deadline = self.next_deadline().unwrap();
                 self.advance_to(deadline, workspaces);
-                self.step(Event::Timer, workspaces);
+                if self.poll_at == Some(deadline) {
+                    self.poll(workspaces);
+                } else {
+                    self.step(Event::Timer, workspaces);
+                }
             }
             Choice::DatabaseUp => self.database = true,
-            Choice::Probed if workspaces.faults.is_some() => {
-                let uri = self.start_probe();
-                let probed = workspaces.probe(&uri);
-                self.probed_with(probed, workspaces);
+            Choice::Poll => self.poll(workspaces),
+            Choice::Retry(index) if workspaces.faults.is_some() => {
+                self.start_retry(index, workspaces).run();
+            }
+            // It finds the database.
+            Choice::Retry(_) => {
+                self.uses_database();
             }
             Choice::Read(index) if workspaces.faults.is_some() => {
                 let request = self.requests[index].take().unwrap();
                 if self.start_read(&request) {
                     let without_database = workspaces.read(&request);
-                    self.read_with(&request, without_database);
+                    self.answered(&request, without_database);
                 }
             }
             Choice::Act(act) => self.act_with_faults(act, workspaces),
-            Choice::Probed => {
-                self.probing = false;
-                let reachable = self.database && !std::mem::take(&mut self.backoff);
-                self.probed = reachable;
-                let probed = Event::Probed {
-                    reachable,
-                    retry_after: None,
-                };
-                self.step(probed, workspaces);
-                self.check_refreshed();
-            }
             Choice::Read(index) => {
                 let request = self.requests[index].take().unwrap();
-                let doc = request.doc;
                 // The workspace refuses a read of another generation before it needs the database.
-                if request.read(self.workspace[doc].as_ref()).is_some() && !self.reaches_database()
-                {
-                    self.send(Message::AnsweredWithoutDatabase { doc });
+                if request.read(self.workspace[request.doc].as_ref()).is_some() {
+                    let without_database = !self.uses_database();
+                    self.answered(&request, without_database);
                 }
             }
         }
     }
 
-    /// Whether a run or request finds the database now.
-    fn reaches_database(&self) -> bool {
-        self.database && !self.backoff
+    /// The database of every document, without [`faults`].
+    const DATABASE: DatabaseId = DatabaseId(0);
+
+    /// The version of its schema.
+    fn schema(&self) -> SchemaVersion {
+        SchemaVersion {
+            database: Self::DATABASE,
+            version: self.version,
+        }
     }
 
-    /// #1371: once a probe found the database, nothing checked without it is left, unless a run
-    /// didn't find it since, whose probe won't either.
-    fn check_refreshed(&self) {
-        assert!(
-            !(self.probed && !self.backoff && self.without_database),
-            "#1371: the database is back, but what was checked without it isn't again"
-        );
+    /// A run, request or retry needs the schema, as in the workspace: if it is missed, it has a new
+    /// version once somebody finds the database. Whether this one does.
+    fn uses_database(&mut self) -> bool {
+        if !self.database {
+            self.missed = true;
+        } else if std::mem::take(&mut self.missed) {
+            self.version += 1;
+            self.changed = true;
+        }
+        self.database
+    }
+
+    /// Whether the session's task has a poll to do. A change that no open document is interested in
+    /// waits until one is.
+    fn is_changed(&self) -> bool {
+        (self.changed || self.woken.load(Ordering::Relaxed)) && !self.interest.is_empty()
+    }
+
+    /// The retries that can return.
+    fn retries_in_flight(&self) -> usize {
+        let is_retried = self.missed && self.database && !self.interest.is_empty();
+        self.retries + usize::from(is_retried)
+    }
+
+    /// When the session's timer fires.
+    fn next_deadline(&self) -> Option<Duration> {
+        self.core
+            .next_deadline()
+            .into_iter()
+            .chain(self.poll_at)
+            .min()
+    }
+
+    /// The session asks for the state of the databases.
+    fn poll(&mut self, workspaces: &mut Workspaces) {
+        self.changed = false;
+        self.woken.store(false, Ordering::Relaxed);
+        let schemas = match &mut workspaces.faults {
+            Some(faults) => self.poll_live(faults),
+            None if self.interest.is_empty() => Vec::new(),
+            None => vec![SchemaState {
+                schema: self.schema(),
+                is_first: self.version == 0,
+                is_failed: false,
+            }],
+        };
+        self.step(Event::Schemas(schemas), workspaces);
+    }
+
+    /// `request` answered, without the database if `without_database`.
+    fn answered(&mut self, request: &Request, without_database: bool) {
+        self.answered_without[request.doc] |= without_database
+            && self.client[request.doc].is_open
+            && request.refreshes == self.refreshes;
+    }
+
+    /// #1371: whenever the server has nothing left to do and the database is up, no open document
+    /// shows a request without it, nor a run without it. With [`faults`], whose settles compare
+    /// every open document with a fresh workspace's (I5), only the requests are checked.
+    fn check_checked_again(&self) {
+        if !self.database {
+            return;
+        }
+        for (doc, client) in self.client.iter().enumerate() {
+            assert!(
+                !client.is_open || !(self.ran_without[doc] || self.answered_without[doc]),
+                "#1371: the database is back, but document {doc}, checked without it, isn't again"
+            );
+        }
+    }
+
+    /// Marks the runs in flight of `uri` as dropped, see [`World::superseded`].
+    fn supersede(&mut self, uri: &Uri) {
+        for (analyse, _) in &self.runs {
+            if analyse.uri == *uri && !self.superseded.contains(&analyse.run) {
+                self.superseded.push(analyse.run);
+            }
+        }
     }
 
     /// The task handles `message`.
@@ -815,12 +952,11 @@ impl World {
                 text: text.to_string(),
             },
             Message::Save { doc } => Event::DidSave { uri: uri(doc) },
-            Message::Close { doc } => Event::DidClose { uri: uri(doc) },
-            Message::Refresh => Event::Refresh,
-            Message::AnsweredWithoutDatabase { doc } => {
-                self.without_database = true;
-                Event::AnsweredWithoutDatabase { uri: uri(doc) }
+            Message::Close { doc } => {
+                self.answered_without[doc] = false;
+                Event::DidClose { uri: uri(doc) }
             }
+            Message::Refresh => Event::Refresh,
             Message::Snapshot { request } => {
                 let request = self.requests[request].as_mut().unwrap();
                 let snapshot = self.core.snapshot(&uri(request.doc));
@@ -835,6 +971,9 @@ impl World {
     /// Steps the core with `event`, with the writes of the simulated workspace and the live one,
     /// and does its effects as the session's task would start them.
     fn step(&mut self, event: Event, workspaces: &mut Workspaces) {
+        if let Event::DidChange { uri, .. } | Event::DidClose { uri } = &event {
+            self.supersede(uri);
+        }
         let logged = workspaces
             .faults
             .is_some()
@@ -866,7 +1005,7 @@ impl World {
                     Effect::Send { uri, version, .. } => {
                         format!("send {version:?} of {}", workspaces.doc(uri))
                     }
-                    Effect::Probe { uri } => format!("probe {}", workspaces.doc(uri)),
+                    Effect::Recheck(database) => format!("recheck {database:?}"),
                     Effect::RefreshEditorFeatures => "refresh features".to_string(),
                 })
                 .collect();
@@ -878,7 +1017,10 @@ impl World {
         }
         for effect in effects {
             match effect {
-                Effect::Analyse(analyse) => self.runs.push((analyse, None)),
+                Effect::Analyse(analyse) => {
+                    self.supersede(&analyse.uri);
+                    self.runs.push((analyse, None));
+                }
                 Effect::Send {
                     uri,
                     version,
@@ -894,21 +1036,24 @@ impl World {
                         diagnostics,
                     });
                 }
-                Effect::Probe { uri } => {
-                    assert!(!self.probing, "a probe started while another was in flight");
-                    self.probing = true;
-                    self.probe = Some(uri);
+                Effect::Recheck(database) => {
+                    if let Some(faults) = &workspaces.faults {
+                        faults.recheck(database);
+                    }
                 }
-                Effect::RefreshEditorFeatures => self.without_database = false,
+                Effect::RefreshEditorFeatures => {
+                    self.answered_without.fill(false);
+                    self.refreshes += 1;
+                }
             }
         }
-        if self.probing && self.probes_at_once {
-            self.probing = false;
-            let probed = Event::Probed {
-                reachable: true,
-                retry_after: None,
-            };
-            self.step(probed, workspaces);
+        let databases = self.core.databases();
+        if databases != self.interest {
+            self.interest = databases;
+            self.changed = true;
+        }
+        if self.polls_at_once && self.is_changed() {
+            self.poll(workspaces);
         }
         for (doc, uri) in workspaces.uris.iter().enumerate() {
             let snapshot = self.core.snapshot(uri).map(|doc| doc.generation);
@@ -961,15 +1106,16 @@ impl World {
         self.messages.is_empty()
             && self.runs.is_empty()
             && self.in_flight.is_empty()
-            && self.core.next_deadline().is_none()
-            && !self.probing
+            && self.next_deadline().is_none()
+            && !self.is_changed()
+            && self.retries_in_flight() == 0
             && self.requests.iter().all(Option::is_none)
     }
 
     /// I5: the client shows what a fresh workspace finds for its texts, and the clear of every
     /// time a closed document was open.
     fn check_converged(&mut self, workspaces: &mut Workspaces) {
-        self.check_refreshed();
+        self.check_checked_again();
         for (doc, slot) in self.client.iter().enumerate() {
             let expected = slot
                 .open()
@@ -988,7 +1134,7 @@ impl World {
         let mut workspaces = Workspaces::new(1, false);
         let mut world = World::new(1);
         world.database = !bounds.database;
-        world.probes_at_once = !bounds.database;
+        world.polls_at_once = !bounds.database;
         let mut seen = FxHashSet::from_iter([world.fingerprint()]);
         let mut stack = vec![world];
         while let Some(mut world) = stack.pop() {
@@ -1098,7 +1244,7 @@ impl World {
                     self.request(doc);
                 }
             }
-            Action::SetLinter { enabled } => self.configure(enabled, workspaces),
+            Action::Configure(Setting::Linter(enabled)) => self.configure(enabled, workspaces),
             Action::SetDatabase(fault) => self.database = matches!(fault, DatabaseFault::None),
             Action::ReloadConfiguration => self.send(Message::Refresh),
             _ => {}
@@ -1125,7 +1271,11 @@ impl World {
 /// - #1503: a request converted the offsets of a text that a change gave the workspace after its
 ///   snapshot with the snapshot's line index. The workspace refuses a read of another generation.
 /// - #1371: a document checked while the database was down wasn't checked again once it was back.
-///   A probe that finds the database after something was checked without it refreshes everything.
+///   The schema has a new version then, and a document whose last run began with another one runs
+///   again.
+/// - #1692: with two databases, one down, the return of the other checked every document again,
+///   which checked the first's without it again, for as long as it stayed down. Each database has
+///   its own version.
 #[cfg(test)]
 mod tests {
     use super::{Bounds, World};

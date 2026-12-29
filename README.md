@@ -5,7 +5,7 @@ ____
 
   A collection of language tools and a Language Server Protocol (LSP) implementation for Postgres, focusing on developer experience and reliable SQL tooling.
 
-  [Documentation](https://pg-language-server.com/latest/) | [Installation](https://pg-language-server.com/latest/getting_started/) | [CLI Releases](https://github.com/supabase-community/postgres-language-server/releases)
+  [Documentation](https://pg-language-server.com/latest/) | [Installation](https://pg-language-server.com/latest/getting_started/) | [Coding Agents](https://pg-language-server.com/latest/guides/coding_agents/) | [Upgrading to 1.0](https://pg-language-server.com/latest/guides/upgrading_to_1_0/) | [CLI Releases](https://github.com/supabase-community/postgres-language-server/releases)
 
   [VSCode](https://marketplace.visualstudio.com/items?itemName=Supabase.postgrestools) | [Cursor](https://open-vsx.org/extension/supabase/postgrestools) | [Neovim](https://github.com/neovim/nvim-lspconfig/blob/master/doc/configs.md#postgres_lsp) | [Emacs](https://pg-language-server.com/latest/guides/ide_setup/#emacs) | [Helix](https://pg-language-server.com/latest/guides/ide_setup/#helix) | [Zed](https://github.com/LoamStudios/zed-postgres-language-server) | [Sublime Text](https://lsp.sublimetext.io/language_servers/#postgresql)
 </div>
@@ -46,4 +46,4 @@ A big thanks to the following projects, without which this project wouldn't have
 - [Biome](https://github.com/biomejs/biome): For implementing a toolchain infrastructure we could copy from
 - [Squawk](https://github.com/sbdchd/squawk), [Eugene](https://github.com/kaaveland/eugene) and [pgfence](https://github.com/flvmnt/pgfence): For the migration lint rules many of ours are ported from
 - [Splinter](https://github.com/supabase/splinter) and [pglinter](https://github.com/pmpetit/pglinter): For the database lint rules
-- [plpgsql_check](https://github.com/okbob/plpgsql_check): For checking PL/pgSQL function bodies
+- [plpgsql_check](https://github.com/okbob/plpgsql_check): For the PL/pgSQL checks many of our rules are ported from

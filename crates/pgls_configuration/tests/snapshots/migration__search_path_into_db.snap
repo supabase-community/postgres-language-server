@@ -1,0 +1,18 @@
+---
+source: crates/pgls_configuration/tests/migration.rs
+expression: snapshot
+---
+{
+  "$schema": "https://pg-language-server.com/latest/schema.json",
+  "db": {
+    "host": "127.0.0.1",
+    "port": 5432, // the local database
+    "searchPath": [
+      "app",
+      "public"
+    ]
+  },
+  "typecheck": {
+    "enabled": true
+  }
+}

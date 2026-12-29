@@ -1,0 +1,12 @@
+---
+source: crates/pgls_pretty_print/tests/plpgsql.rs
+input_file: crates/pgls_pretty_print/tests/data/plpgsql/empty_body.sql
+---
+create function noop()
+returns void
+language plpgsql
+as $$
+begin
+  null;
+end;
+$$;

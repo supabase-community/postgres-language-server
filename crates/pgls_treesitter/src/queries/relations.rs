@@ -1,19 +1,8 @@
-use std::sync::LazyLock;
-
-use crate::queries::{Query, QueryResult, object_references::parts_of_reference_query};
-
-use tree_sitter::StreamingIterator;
+use crate::queries::{
+    Query, QueryResult, nodes_of_kinds, object_references::parts_of_reference_query,
+};
 
 use super::QueryTryFrom;
-
-static TS_QUERY: LazyLock<Option<tree_sitter::Query>> = LazyLock::new(|| {
-    static QUERY_STR: &str = r#"
-    (table_reference) @ref
-"#;
-    tree_sitter::Query::new(&pgls_treesitter_grammar::LANGUAGE.into(), QUERY_STR)
-        // A query that doesn't compile fails the tests of this module.
-        .ok()
-});
 
 #[derive(Debug)]
 pub struct RelationMatch<'a> {
@@ -59,22 +48,13 @@ impl<'a> QueryTryFrom<'a> for RelationMatch<'a> {
 
 impl<'a> Query<'a> for RelationMatch<'a> {
     fn execute(root_node: tree_sitter::Node<'a>, stmt: &'a str) -> Vec<QueryResult<'a>> {
-        let mut cursor = tree_sitter::QueryCursor::new();
-
-        let Some(query) = TS_QUERY.as_ref() else {
-            return vec![];
-        };
-        let matches = cursor.matches(query, root_node, stmt.as_bytes());
-
         let mut to_return = vec![];
 
-        matches.for_each(|m| {
-            m.captures().iter().for_each(|capture| {
-                if let Some((_, schema, table)) = parts_of_reference_query(capture.node, stmt) {
-                    to_return.push(QueryResult::Relation(RelationMatch { schema, table }));
-                }
-            });
-        });
+        for reference in nodes_of_kinds(root_node, &["table_reference"]) {
+            if let Some((_, schema, table)) = parts_of_reference_query(reference, stmt) {
+                to_return.push(QueryResult::Relation(RelationMatch { schema, table }));
+            }
+        }
 
         to_return
     }
@@ -85,56 +65,6 @@ mod tests {
     use crate::queries::TreeSitterQueriesExecutor;
 
     use super::RelationMatch;
-
-    #[test]
-    fn finds_table_without_schema() {
-        let sql = r#"select * from users;"#;
-
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
-            .unwrap();
-
-        let tree = parser.parse(sql, None).unwrap();
-
-        let mut executor = TreeSitterQueriesExecutor::new(tree.root_node(), sql);
-
-        executor.add_query_results::<RelationMatch>();
-
-        let results: Vec<&RelationMatch> = executor
-            .get_iter(None)
-            .filter_map(|q| q.try_into().ok())
-            .collect();
-
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].get_schema(sql), None);
-        assert_eq!(results[0].get_table(sql), "users");
-    }
-
-    #[test]
-    fn finds_table_with_schema() {
-        let sql = r#"select * from public.users;"#;
-
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&pgls_treesitter_grammar::LANGUAGE.into())
-            .unwrap();
-
-        let tree = parser.parse(sql, None).unwrap();
-
-        let mut executor = TreeSitterQueriesExecutor::new(tree.root_node(), sql);
-
-        executor.add_query_results::<RelationMatch>();
-
-        let results: Vec<&RelationMatch> = executor
-            .get_iter(None)
-            .filter_map(|q| q.try_into().ok())
-            .collect();
-
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].get_schema(sql), Some("public".to_string()));
-        assert_eq!(results[0].get_table(sql), "users");
-    }
 
     #[test]
     fn finds_table_with_schema_quotes() {

@@ -1,6 +1,6 @@
 use std::iter::{Enumerate, Peekable};
 
-use pgls_diagnostics::MessageAndDescription;
+use pgls_diagnostics::{MessageAndDescription, Severity};
 use pgls_line_index::{LineCol, LineIndex, Lines};
 use pgls_text_size::{TextRange, TextSize};
 
@@ -60,6 +60,7 @@ impl<'a> SuppressionsParser<'a> {
             range_suppressions: parser.range_suppressions,
             diagnostics: parser.diagnostics,
             statements: Vec::new(),
+            plpgsql_check_scopes: Vec::new(),
         }
     }
 
@@ -122,10 +123,7 @@ impl<'a> SuppressionsParser<'a> {
             };
 
             match Suppression::from_line(line, &offset) {
-                Ok(suppr) => {
-                    self.diagnostics.extend(suppr.to_legacy_diagnostic());
-                    self.file_suppressions.push(suppr);
-                }
+                Ok(suppr) => self.file_suppressions.push(suppr),
                 Err(diag) => self.diagnostics.push(diag),
             }
         }
@@ -144,7 +142,6 @@ impl<'a> SuppressionsParser<'a> {
                     continue;
                 }
             };
-            self.diagnostics.extend(suppr.to_legacy_diagnostic());
 
             match suppr.kind {
                 SuppressionKind::File => {
@@ -153,6 +150,7 @@ impl<'a> SuppressionsParser<'a> {
                         message: MessageAndDescription::from(
                             "File suppressions should be at the top of the file.".to_string(),
                         ),
+                        severity: Severity::Warning,
                     });
                 }
 
@@ -193,6 +191,7 @@ impl<'a> SuppressionsParser<'a> {
                             message: MessageAndDescription::from(
                                 "This end suppression does not have a matching start.".to_string(),
                             ),
+                            severity: Severity::Warning,
                         });
                     }
                 }
@@ -200,7 +199,7 @@ impl<'a> SuppressionsParser<'a> {
         }
     }
 
-    /// If we have `pgt-ignore-start` suppressions without matching end tags after parsing the entire file,
+    /// If we have `pgls-ignore-start` suppressions without matching end tags after parsing the entire file,
     /// we'll report diagnostics for those.
     fn handle_unmatched_start_suppressions(&mut self) {
         let start_suppressions = std::mem::take(&mut self.start_suppressions_stack);
@@ -211,6 +210,7 @@ impl<'a> SuppressionsParser<'a> {
                 message: MessageAndDescription::from(
                     "This start suppression does not have a matching end.".to_string(),
                 ),
+                severity: Severity::Warning,
             });
         }
     }
@@ -252,7 +252,7 @@ mod tests {
     fn test_parse_line_suppressions() {
         let doc = r#"
 SELECT 1;
--- pgt-ignore banDropColumn
+-- pgls-ignore banDropColumn
 SELECT 2;
 "#;
         let suppressions = SuppressionsParser::parse(doc);
@@ -279,9 +279,9 @@ SELECT 2;
     fn test_parse_multiple_line_suppressions() {
         let doc = r#"
 SELECT 1;
--- pgt-ignore banDropColumn
--- pgt-ignore banDropTable
--- pgt-ignore banDropNotNull
+-- pgls-ignore banDropColumn
+-- pgls-ignore banDropTable
+-- pgls-ignore banDropNotNull
 "#;
 
         let suppressions = SuppressionsParser::parse(doc);
@@ -316,154 +316,6 @@ SELECT 1;
     #[test]
     fn parses_file_level_suppressions() {
         let doc = r#"
--- pgt-ignore-all lint
--- pgt-ignore-all typecheck
-
-SELECT 1;
--- pgt-ignore-all safety
-"#;
-
-        let suppressions = SuppressionsParser::parse(doc);
-
-        assert_eq!(suppressions.diagnostics.len(), 1);
-        assert_eq!(suppressions.file_suppressions.len(), 2);
-
-        assert_eq!(
-            suppressions.file_suppressions[0].rule_specifier,
-            RuleSpecifier::Category("lint".to_string())
-        );
-        assert_eq!(
-            suppressions.file_suppressions[1].rule_specifier,
-            RuleSpecifier::Category("typecheck".to_string())
-        );
-
-        assert_eq!(
-            suppressions.diagnostics[0].message.to_string(),
-            String::from("File suppressions should be at the top of the file.")
-        );
-    }
-
-    #[test]
-    fn parses_range_suppressions() {
-        let doc = r#"
--- pgt-ignore-start banDropTable
-drop table users;
-drop table auth;
-drop table posts;
--- pgt-ignore-end banDropTable
-"#;
-
-        let suppressions = SuppressionsParser::parse(doc);
-
-        assert_eq!(suppressions.range_suppressions.len(), 1);
-
-        assert_eq!(
-            suppressions.range_suppressions[0],
-            RangeSuppression {
-                suppressed_range: TextRange::new(1.into(), 117.into()),
-                start_suppression: Suppression {
-                    kind: SuppressionKind::Start,
-                    rule_specifier: RuleSpecifier::Rule(
-                        "lint".to_string(),
-                        "".to_string(),
-                        "banDropTable".to_string()
-                    ),
-                    suppression_range: TextRange::new(1.into(), 33.into()),
-                    explanation: None,
-                    legacy_replacement: None,
-                },
-            }
-        );
-    }
-
-    #[test]
-    fn range_pairs_match_normalized_flat_and_legacy_ids() {
-        let suppressions = SuppressionsParser::parse(
-            "-- pgls-ignore-start banDropColumn\nALTER TABLE t DROP COLUMN x;\n-- pgls-ignore-end lint/banDropColumn\n",
-        );
-        assert_eq!(suppressions.range_suppressions.len(), 1);
-        assert!(suppressions.diagnostics.is_empty());
-    }
-
-    #[test]
-    fn parses_range_suppressions_with_errors() {
-        let doc = r#"
--- pgt-ignore-start banDropTable
-drop table users;
--- pgt-ignore-start banDropTable
-drop table auth;
-drop table posts;
--- pgt-ignore-end banDropTable
--- pgt-ignore-end banDropColumn
-"#;
-
-        let suppressions = SuppressionsParser::parse(doc);
-
-        assert_eq!(suppressions.range_suppressions.len(), 1);
-        assert_eq!(suppressions.diagnostics.len(), 2);
-
-        // the inner, nested start/end combination is recognized.
-        assert_eq!(
-            suppressions.range_suppressions[0],
-            RangeSuppression {
-                suppressed_range: TextRange::new(52.into(), 150.into()),
-                start_suppression: Suppression {
-                    kind: SuppressionKind::Start,
-                    rule_specifier: RuleSpecifier::Rule(
-                        "lint".to_string(),
-                        "".to_string(),
-                        "banDropTable".to_string()
-                    ),
-                    suppression_range: TextRange::new(52.into(), 84.into()),
-                    explanation: None,
-                    legacy_replacement: None,
-                },
-            }
-        );
-
-        // the outer end is an error
-        assert_eq!(
-            suppressions.diagnostics[0].message.to_string(),
-            String::from("This end suppression does not have a matching start.")
-        );
-
-        // the outer start is an error
-        assert_eq!(
-            suppressions.diagnostics[1].message.to_string(),
-            String::from("This start suppression does not have a matching end.")
-        );
-    }
-
-    #[test]
-    fn test_parse_pgls_prefix_line_suppressions() {
-        let doc = r#"
-SELECT 1;
--- pgls-ignore banDropColumn
-SELECT 2;
-"#;
-        let suppressions = SuppressionsParser::parse(doc);
-
-        // Should have a line suppression on line 2 (0-based index)
-        let suppression = suppressions
-            .line_suppressions
-            .first()
-            .map(|line| &line.suppression)
-            .expect("no suppression found");
-
-        assert_eq!(suppression.kind, SuppressionKind::Line);
-        assert_eq!(
-            suppression.rule_specifier,
-            RuleSpecifier::Rule(
-                "lint".to_string(),
-                "".to_string(),
-                "banDropColumn".to_string()
-            )
-        );
-    }
-
-    #[test]
-    fn test_parse_pgls_prefix_file_suppressions() {
-        let doc = r#"
 -- pgls-ignore-all lint
 -- pgls-ignore-all typecheck
 
@@ -482,12 +334,17 @@ SELECT 1;
         );
         assert_eq!(
             suppressions.file_suppressions[1].rule_specifier,
-            RuleSpecifier::Category("typecheck".to_string())
+            RuleSpecifier::Group("lint".to_string(), "typecheck".to_string())
+        );
+
+        assert_eq!(
+            suppressions.diagnostics[0].message.to_string(),
+            String::from("File suppressions should be at the top of the file.")
         );
     }
 
     #[test]
-    fn test_parse_pgls_prefix_range_suppressions() {
+    fn parses_range_suppressions() {
         let doc = r#"
 -- pgls-ignore-start banDropTable
 drop table users;
@@ -499,27 +356,91 @@ drop table posts;
         let suppressions = SuppressionsParser::parse(doc);
 
         assert_eq!(suppressions.range_suppressions.len(), 1);
+
         assert_eq!(
-            suppressions.range_suppressions[0]
-                .start_suppression
-                .rule_specifier,
-            RuleSpecifier::Rule(
-                "lint".to_string(),
-                "".to_string(),
-                "banDropTable".to_string()
-            )
+            suppressions.range_suppressions[0],
+            RangeSuppression {
+                suppressed_range: TextRange::new(1.into(), 119.into()),
+                start_suppression: Suppression {
+                    kind: SuppressionKind::Start,
+                    rule_specifier: RuleSpecifier::Rule(
+                        "lint".to_string(),
+                        "".to_string(),
+                        "banDropTable".to_string()
+                    ),
+                    suppression_range: TextRange::new(1.into(), 34.into()),
+                    explanation: None,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn range_pairs_match_normalized_flat_ids() {
+        let suppressions = SuppressionsParser::parse(
+            "-- pgls-ignore-start banDropColumn\nALTER TABLE t DROP COLUMN x;\n-- pgls-ignore-end lint/banDropColumn\n",
+        );
+        assert_eq!(suppressions.range_suppressions.len(), 1);
+        assert!(suppressions.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn parses_range_suppressions_with_errors() {
+        let doc = r#"
+-- pgls-ignore-start banDropTable
+drop table users;
+-- pgls-ignore-start banDropTable
+drop table auth;
+drop table posts;
+-- pgls-ignore-end banDropTable
+-- pgls-ignore-end banDropColumn
+"#;
+
+        let suppressions = SuppressionsParser::parse(doc);
+
+        assert_eq!(suppressions.range_suppressions.len(), 1);
+        assert_eq!(suppressions.diagnostics.len(), 2);
+
+        // the inner, nested start/end combination is recognized.
+        assert_eq!(
+            suppressions.range_suppressions[0],
+            RangeSuppression {
+                suppressed_range: TextRange::new(53.into(), 153.into()),
+                start_suppression: Suppression {
+                    kind: SuppressionKind::Start,
+                    rule_specifier: RuleSpecifier::Rule(
+                        "lint".to_string(),
+                        "".to_string(),
+                        "banDropTable".to_string()
+                    ),
+                    suppression_range: TextRange::new(53.into(), 86.into()),
+                    explanation: None,
+                },
+            }
+        );
+
+        // the outer end is an error
+        assert_eq!(
+            suppressions.diagnostics[0].message.to_string(),
+            String::from("This end suppression does not have a matching start.")
+        );
+
+        // the outer start is an error
+        assert_eq!(
+            suppressions.diagnostics[1].message.to_string(),
+            String::from("This start suppression does not have a matching end.")
         );
     }
 
     #[test]
     fn test_parse_mixed_prefix_suppressions() {
         let doc = r#"
--- pgt-ignore-all lint
+-- pgls-ignore-all lint
 
 SELECT 1;
 -- pgls-ignore banDropColumn
 SELECT 2;
--- pgt-ignore typecheck
+-- pgls-ignore typecheck
 "#;
 
         let suppressions = SuppressionsParser::parse(doc);

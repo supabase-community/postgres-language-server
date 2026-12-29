@@ -1,3 +1,4 @@
+-- catalog: none
 -- The unqualified table is created in the first schema of the search path.
 -- expect_no_diagnostics
 SET search_path = app;

@@ -28,16 +28,19 @@ upgrade-tools:
 	cargo binstall cargo-insta taplo-cli sqlx-cli --force
 	cargo binstall --git "https://github.com/astral-sh/uv" uv --force
 
-# Generates code generated files for the linter
+# `--bin` instead of `-p`: with `-p`, Cargo enables only the features each tool asks for, and compiles the crates they
+# share again for the next tool. `--bin` takes the features of the whole workspace for all of them.
+# Generates code generated files for the linter. The configuration, the bindings and the docs read the rules
+# compiled into the binary, so the generators that write the rules run first.
 gen-lint:
-  cargo run -p xtask_codegen -- analyser
-  cargo run -p xtask_codegen -- configuration
-  cargo run -p xtask_codegen -- bindings
-  cargo run -p xtask_codegen -- schema-types
-  cargo run -p xtask_codegen -- splinter
-  cargo run -p xtask_codegen -- pglinter
-  cargo run -p rules_check
-  cargo run -p docs_codegen
+  cargo run --bin xtask_codegen -- analyser
+  cargo run --bin xtask_codegen -- splinter
+  cargo run --bin xtask_codegen -- pglinter
+  cargo run --bin xtask_codegen -- configuration
+  cargo run --bin xtask_codegen -- bindings
+  cargo run --bin xtask_codegen -- schema-types
+  cargo run --bin rules_check
+  cargo run --bin docs_codegen
   just format
 
 # Creates a new lint rule in the given path, with the given name. Name has to be camel case. Group should be lowercase.
@@ -80,17 +83,23 @@ record-regress major *args:
 db:
 	docker compose up -d --build --wait
 
-# Removes target/, which takes about 6 GB per checkout or worktree once every test is built
+# Removes the target directory of this checkout (a link into mbx's cache) and its incremental state; the
+# compilations stay in mbx's store for the other checkouts
 clean:
-	cargo clean
+	mbx clean
 
 # Run tests of all crates
 test:
 	cargo test --workspace --no-fail-fast
 
-# Run tests for the crate passed as argument e.g. just test-crate pgls_cli
-test-crate name:
-	cargo test -p {{name}} --no-fail-fast
+# How long `just test-crate` lets the tests of a crate run before it stops them. They took up to
+# four minutes in past sessions, on a machine that several worktrees kept busy.
+test_limit := env("PGLS_TEST_LIMIT", "15m")
+
+# Runs the tests of a crate, e.g. just test-crate pgls_cli or just test-crate pgls_lsp --test server, and stops them after 15 minutes (PGLS_TEST_LIMIT), so that a deadlocked test can't hang forever. The build doesn't count.
+test-crate name *args:
+	cargo test -p {{name}} --no-fail-fast --no-run {{args}}
+	timeout --verbose --kill-after=10s {{test_limit}} cargo test -p {{name}} --no-fail-fast {{args}}
 
 # Run doc tests
 test-doc:
@@ -100,7 +109,7 @@ test-doc:
 corpus:
 	cargo test -p pgls_cli --release --test corpus -- --ignored
 
-# Fuzzes a target of fuzz/ (splitter_vs_parser, formatter_roundtrip, lexer_vs_scan, lsp_messages, lsp_sessions, lsp_steps) for the given seconds, with debug assertions, e.g. just fuzz splitter_vs_parser 600.
+# Fuzzes a target of fuzz/ (splitter_vs_parser, formatter_roundtrip, lexer_vs_scan, lsp_messages, lsp_sessions, lsp_steps, plpgsql_parse) for the given seconds, with debug assertions, e.g. just fuzz splitter_vs_parser 600.
 # With CC=$PWD/fuzz/asan-cc RUSTFLAGS="-Clinker=clang -Clink-arg=-fsanitize=address", libpg_query and the tree-sitter grammar run under AddressSanitizer.
 # Seeded from the regression SQL and the corpus test's sources if fetched (target/tmp/corpus), with a dictionary of Postgres' keywords and the target's tokens if the seeds generator writes one (fuzz/seeds/<target>.dict); extra arguments go to libFuzzer. A crash is saved in fuzz/artifacts/<target>/ and reruns with
 # cargo fuzz run --fuzz-dir fuzz -s none -a <target> <file>. The target is the host's: a prebuilt cargo-fuzz builds for its own (musl) otherwise.
@@ -108,11 +117,12 @@ corpus:
 # Its coverage is the edges only: how often the server's threads run a piece of code depends on the timing, so the hit counts would keep adding inputs to its corpus.
 # lsp_messages runs a few hundred inputs a second, so it starts from a sample of the SQL seeds (fuzz/seeds/lsp_messages): all of them took its whole nightly time to replay.
 # lsp_steps reads the choices of the seeded simulation's walk from its input, one or two bytes each, so it also starts from random inputs (fuzz/seeds/lsp_steps). Its walk ends after 256 choices, about 700 bytes, so its inputs are at most 1024 bytes.
+# plpgsql_parse reads a PL/pgSQL function body, so it starts from the bodies of the regression SQL and of libpg_query's PL/pgSQL tests (fuzz/seeds/plpgsql_parse).
 fuzz target seconds="300" *args:
 	cp Cargo.lock fuzz/Cargo.lock
 	env -u CC -u RUSTFLAGS cargo run --manifest-path fuzz/Cargo.toml --example seeds -- target/tmp/corpus
 	mkdir -p fuzz/corpus/{{target}}
-	cargo fuzz run --fuzz-dir fuzz -s none -a --target "$(rustc -vV | sed -n 's/^host: //p')" {{target}} fuzz/corpus/{{target}} {{ if target == "lsp_sessions" { "fuzz/seeds/lsp_sessions -- -len_control=0 -use_counters=0" } else if target == "lsp_steps" { "fuzz/seeds/lsp_steps --" } else if target == "lsp_messages" { "fuzz/seeds/lsp_messages --" } else { "fuzz/seeds/inputs crates/pgls_statement_splitter/tests/data --" } }} $(test -f fuzz/seeds/{{target}}.dict && echo -dict=fuzz/seeds/{{target}}.dict) -max_len={{ if target == "lsp_steps" { "1024" } else { "4096" } }} -timeout=30 -max_total_time={{seconds}} {{args}}
+	cargo fuzz run --fuzz-dir fuzz -s none -a --target "$(rustc -vV | sed -n 's/^host: //p')" {{target}} fuzz/corpus/{{target}} {{ if target == "lsp_sessions" { "fuzz/seeds/lsp_sessions -- -len_control=0 -use_counters=0" } else if target == "lsp_steps" { "fuzz/seeds/lsp_steps --" } else if target == "lsp_messages" { "fuzz/seeds/lsp_messages --" } else if target == "plpgsql_parse" { "fuzz/seeds/plpgsql_parse --" } else { "fuzz/seeds/inputs crates/pgls_statement_splitter/tests/data --" } }} $(test -f fuzz/seeds/{{target}}.dict && echo -dict=fuzz/seeds/{{target}}.dict) -max_len={{ if target == "lsp_steps" { "1024" } else { "4096" } }} -timeout=30 -max_total_time={{seconds}} {{args}}
 
 # Alias for `cargo clippy`, it runs clippy on the whole codebase
 lint:

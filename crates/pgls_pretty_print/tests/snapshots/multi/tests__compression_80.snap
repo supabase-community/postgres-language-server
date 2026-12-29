@@ -10,7 +10,7 @@ set default_toast_compression = pglz;
 
 create table cmdata (f1 text compression pglz);
 
-create index idx on cmdata using btree (f1);
+create index idx on cmdata (f1);
 
 insert into cmdata values (repeat('1234567890', 1000));
 

@@ -5,7 +5,12 @@
 //! printer that drops `DEFAULT` from `SET STATISTICS DEFAULT` passes them. A rule like
 //! `set_statistics_value: DEFAULT` is such a value, and its sentence fails the round trip. A pair
 //! is a value in a place, like a qualified table in `COMMENT ON CONSTRAINT c ON s.t`, which no
-//! regression statement has (#1582).
+//! regression statement has (#1582). `LrParser::keyword_list_sentences` goes a level further in
+//! lists of keyword options, like `INCLUDING ALL EXCLUDING COMMENTS`, and
+//! `LrParser::nested_pair_sentences` puts the pairs of a statement inside each statement that
+//! takes it, like a SELECT in `CREATE VIEW a AS` or `COPY (...) TO`, and
+//! `LrParser::rule_chain_sentences` goes a level further through a unit rule or a list, like `.*`
+//! after the target of `UPDATE a SET`.
 //!
 //! A refusal of the printer fails the test too: it leaves a statement as written for a comment it
 //! can't place or an empty string `''` the AST doesn't keep (`FormatError`), and a sentence has
@@ -13,7 +18,8 @@
 //!
 //! A sentence of the grammar that Postgres doesn't parse as one statement in any of the spellings
 //! `LrParser::rule_sentences` tries is skipped: the precedences and the actions of `gram.y` reject
-//! some. Takes about a second in debug for the rules and two for the pairs.
+//! some. Takes about a second in debug for the rules, two for the pairs, three for the nested
+//! pairs and five for the chains.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -40,6 +46,21 @@ fn a_sentence_of_every_rule_round_trips() {
 #[test]
 fn a_sentence_of_every_rule_pair_round_trips() {
     Sentences(LrParser::rule_pair_sentences()).assert_round_trip();
+}
+
+#[test]
+fn a_sentence_of_every_keyword_list_round_trips() {
+    Sentences(LrParser::keyword_list_sentences()).assert_round_trip();
+}
+
+#[test]
+fn a_sentence_of_every_nested_rule_pair_round_trips() {
+    Sentences(LrParser::nested_pair_sentences()).assert_round_trip();
+}
+
+#[test]
+fn a_sentence_of_every_rule_chain_round_trips() {
+    Sentences(LrParser::rule_chain_sentences()).assert_round_trip();
 }
 
 struct Sentences(Vec<RuleSentence>);

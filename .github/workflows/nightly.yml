@@ -12,6 +12,10 @@ on:
 env:
   RUST_BACKTRACE: 1
 
+# On a schedule, every job but corpus-sources, which the fuzz jobs wait for, runs on Blacksmith's flex
+# scheduling: 40% cheaper, but it may start up to 24 hours late
+# (https://docs.blacksmith.sh/blacksmith-runners/flex-scheduling). actionlint can't check a label with an
+# expression, so a typo in one only shows as a job that stays queued.
 jobs:
   # Fetches the corpus test's sources (crates/pgls_cli/tests/corpus.toml) for the fuzz jobs' seeds,
   # and keeps them in the Actions cache until a pin moves. Building the test takes a while, so it
@@ -40,7 +44,7 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       - name: Fetch the sources
         if: steps.cache.outputs.cache-hit != 'true'
         run: cargo test -p pgls_cli --test corpus -- --ignored --exact corpus_sources
@@ -51,7 +55,7 @@ jobs:
   # (crates/pgls_cli/tests/grammar_positions.rs). The pull requests check a sample of it.
   grammar-positions:
     name: Grammar Positions
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -70,9 +74,41 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       - name: Sweep
         run: cargo test -p pgls_cli --release --test grammar_positions -- --ignored --exact grammar_positions
+
+  # Puts a statement keyword without a `;` after a shortest token sequence for each pair of states
+  # at the top of the parser's stack, synthesised from Postgres' parse tables (about 456,000), and
+  # checks that the splitter cuts where the grammar forces a cut
+  # (crates/pgls_postgres_regress/tests/splitter.rs). It takes two minutes; the pull requests check
+  # the prefixes of the regression statements, which reach fewer states.
+  synthesised-cuts:
+    name: Synthesised Cuts
+    runs-on: blacksmith-4vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install toolchain
+        uses: moonrepo/setup-rust@v1
+        with:
+          cache: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-synthesised-cuts
+      - name: Setup tree-sitter
+        uses: tree-sitter/setup-action/cli@v2
+        with:
+          tree-sitter-ref: v0.27.1
+      - name: Build
+        run: cargo test --release -p pgls_postgres_regress --test splitter --no-run
+      - name: Sweep
+        run: cargo test --release -p pgls_postgres_regress --test splitter -- --ignored --exact splitter_cuts_where_the_grammar_does_after_synthesised_prefixes
 
   # Checks every text of up to 6 characters of a small alphabet against Postgres' scanner
   # (crates/pgls_lexer/tests/exhaustive.rs), and that formatting every statement of up to 6 or 7
@@ -80,7 +116,7 @@ jobs:
   # (crates/pgls_workspace/tests/exhaustive.rs). The pull requests check shorter ones.
   exhaustive:
     name: Exhaustive
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: blacksmith-2vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -99,19 +135,21 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       - name: Check
         run: cargo test --release -p pgls_lexer -p pgls_workspace --test exhaustive -- --ignored
 
   # Runs the checks that the lexer, the splitter, the formatter, formatting a file and an edit take
   # linear time (crates/pgls_postgres_regress/tests/scaling.rs,
-  # crates/pgls_workspace/tests/time_scaling.rs) on inputs calibrated to 30 times the time the pull
-  # requests use. A quadratic part much cheaper than the work per statement, like a substring search
-  # of the file per line, only shows on these. They are optimized: unoptimized, the slow work per
-  # statement hides such a part at any affordable size.
+  # crates/pgls_workspace/tests/time_scaling.rs), and the `linear_time` tests of the walk, the
+  # analyser, the document, the PL/pgSQL flow and the CLI's format diffs, on inputs calibrated to 30
+  # times the time the pull requests use. A quadratic part much cheaper than the work per statement,
+  # like a substring search of the file per line, only shows on these. They are optimized:
+  # unoptimized, the slow work per statement hides such a part at any affordable size. Pull requests
+  # run the ones in the files they change once the same way, in "Build Release".
   scaling:
     name: Scaling
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-4vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -130,12 +168,13 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       - name: Build
-        run: cargo test --release -p pgls_postgres_regress -p pgls_workspace --test scaling --test time_scaling --no-run
-      # One test at a time, so that they don't slow each other down.
+        run: cargo test --release -p pgls_analyser -p pgls_cli -p pgls_postgres_regress -p pgls_query_ext -p pgls_walk -p pgls_workspace --lib --test scaling --test time_scaling --no-run
+      # One test at a time, so that they don't slow each other down. Without stopping at the first
+      # failing test binary, which would hide the results of the ones after it.
       - name: Check
-        run: cargo test --release -p pgls_postgres_regress -p pgls_workspace --test scaling --test time_scaling -- --nocapture --test-threads 1
+        run: cargo test --release -p pgls_analyser -p pgls_cli -p pgls_postgres_regress -p pgls_query_ext -p pgls_walk -p pgls_workspace --lib --test scaling --test time_scaling --no-fail-fast -- linear_time --nocapture --test-threads 1
         env:
           SCALING_CALIBRATION_FACTOR: 30
 
@@ -147,7 +186,7 @@ jobs:
   simulation:
     name: LSP Simulation
     if: github.event_name != 'pull_request'
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -166,7 +205,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       - name: Build
         run: cargo test -p pgls_lsp --test simulation --no-run
       # One simulation per core, each with its own random sessions; the job fails if one does.
@@ -191,39 +230,64 @@ jobs:
   seeded-simulation:
     name: Seeded Simulation
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Free Disk Space
-        uses: ./.github/actions/free-disk-space
       - name: Install toolchain
         uses: moonrepo/setup-rust@v1
         with:
-          cache-base: main
+          cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Rust build
+        uses: ./.github/actions/cargo-cache
+        with:
+          name: nightly-seeded-simulation
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
+      # One package at a time, as the steps below test them: built together, they unify the
+      # features of pgls_workspace's dev-dependencies into a build that no step runs, and the walks
+      # then built their own.
       - name: Build
-        run: cargo test --release -p pgls_lsp -p pgls_workspace --lib --no-run
-      # 2,000 seeds a core, about 0.3 s each.
+        run: |
+          cargo test --release -p pgls_lsp --lib --no-run
+          cargo test --release -p pgls_workspace --lib --no-run
+      # 2,000 seeds a core, about 0.3 s each. A walk that fails prints its exit status and the end
+      # of its log, which shows a failure that panics neither (a signal, an abort, a kill), and the
+      # logs are uploaded.
       - name: Walk
         run: |
           seeds=2000
           start=$(( GITHUB_RUN_NUMBER * 100000 ))
+          pids=()
           for i in $(seq 0 $(( $(nproc) - 1 ))); do
             from=$(( start + i * seeds ))
             PGLS_FAULT_SEEDS="$from..$(( from + seeds ))" cargo test --release -p pgls_lsp --lib -- --exact testing::scheduler::faults::tests::seeded_walks_with_faults > "walk-$i.log" 2>&1 &
+            pids[i]=$!
           done
           status=0
-          for job in $(jobs -p); do wait "$job" || status=1; done
+          for i in "${!pids[@]}"; do
+            wait "${pids[i]}" || {
+              code=$?
+              status=1
+              echo "walk-$i exited with status $code, the end of its log:"
+              tail -n 60 "walk-$i.log"
+            }
+          done
           grep -h -E "seed [0-9]+ failed|panicked" walk-*.log || true
           exit $status
+      - name: Upload the walk logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: seeded-simulation-walks
+          path: walk-*.log
+          retention-days: 7
       - name: Explore
         run: |
           cargo test --release -p pgls_lsp --lib -- --ignored --exact testing::scheduler::tests::every_order_of_a_session_with_a_request_and_a_configuration_change --nocapture
@@ -236,7 +300,7 @@ jobs:
   split-edited:
     name: Split Edited
     if: github.event_name != 'pull_request'
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -255,7 +319,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       - name: Build
         run: cargo test --release -p pgls_lsp --test split_edited --no-run
       - name: Search
@@ -270,7 +334,7 @@ jobs:
   # call every 25th.
   generated-calls:
     name: Generated Calls (Postgres ${{ matrix.postgres }})
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-4vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -298,7 +362,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       - name: Build
         run: cargo test -p pgls_resolve --lib --no-run
       - name: Check
@@ -312,7 +376,7 @@ jobs:
   fuzz:
     name: Fuzz ${{ matrix.target }}
     needs: corpus-sources
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-4vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 60
     # AddressSanitizer keeps the stack of every allocation and free, 30 frames by default, and
     # never frees one. The formatter's recursion makes most of them unique, so formatter_roundtrip
@@ -323,7 +387,7 @@ jobs:
       ASAN_OPTIONS: malloc_context_size=8
     strategy:
       fail-fast: false
-      # 40 minutes in all. lexer_vs_scan and lsp_messages found nothing in 24 local rounds, so most
+      # 45 minutes in all. lexer_vs_scan and lsp_messages found nothing in 24 local rounds, so most
       # of their time goes to the targets that find bugs, the most to the slowest,
       # formatter_roundtrip. The grammar-positions job checks the positions where
       # splitter_vs_parser and formatter_roundtrip found most of their bugs. lsp_steps walks the
@@ -334,6 +398,7 @@ jobs:
       # actions, and lsp_messages 21. So most of lsp_sessions' time went to lsp_steps:
       # lsp_sessions keeps what only the transport reaches (ordering on the wire, cancellation,
       # the blocking pool), and lsp_messages the parameters.
+      # plpgsql_parse runs libpg_query's PL/pgSQL parser, which upstream fuzzes too.
       matrix:
         include:
           - { target: splitter_vs_parser, seconds: 600 }
@@ -342,6 +407,7 @@ jobs:
           - { target: lsp_messages, seconds: 180, cmin: -use_counters=0 -max_len=4096 -timeout=30 }
           - { target: lsp_sessions, seconds: 240, cmin: -use_counters=0 -len_control=0 -max_len=4096 -timeout=30 }
           - { target: lsp_steps, seconds: 420, cmin: -max_len=1024 -timeout=30 }
+          - { target: plpgsql_parse, seconds: 300 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -364,7 +430,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.25.9
+          tree-sitter-ref: v0.27.1
       - name: Setup Just
         uses: extractions/setup-just@v3
       - uses: actions/cache@v5

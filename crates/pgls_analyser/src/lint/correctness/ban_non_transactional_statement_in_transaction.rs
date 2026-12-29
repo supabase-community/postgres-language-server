@@ -12,11 +12,14 @@ declare_lint_rule! {
     /// on a partitioned table, `REINDEX INDEX` on a partitioned index, `DISCARD ALL`,
     /// `COMMIT PREPARED`, `ROLLBACK PREPARED`, `CREATE SUBSCRIPTION` that creates a replication
     /// slot, and `ALTER SUBSCRIPTION ... REFRESH PUBLICATION` fail in a transaction block and in
-    /// the body of a function. The statements with `CONCURRENTLY` are covered by
-    /// `banConcurrentIndexCreationInTransaction`.
+    /// the body of a function, procedure or `DO` block, also as a constant string of `EXECUTE`.
+    /// Postgres never runs the statements of a body at the top level, so they fail there even
+    /// when the caller runs outside of a transaction block. The statements with `CONCURRENTLY`
+    /// are covered by `banConcurrentIndexCreationInTransaction`, and `COMMIT PREPARED` and
+    /// `ROLLBACK PREPARED` in PL/pgSQL by `noTransactionControlInFunction`.
     ///
     /// The rule only reports statements that surely run in a transaction block: between `BEGIN`
-    /// and `COMMIT`, in a function body, or in a migration section that runs in a transaction
+    /// and `COMMIT`, in a body, or in a migration section that runs in a transaction
     /// (see `migrations.tool`). Without a migration tool, we don't know whether the
     /// migration tool runs the file in a transaction, so the other statements aren't reported.
     ///
@@ -46,6 +49,8 @@ declare_lint_rule! {
 
 impl LinterRule for BanNonTransactionalStatementInTransaction {
     type Options = ();
+
+    const IN_PLPGSQL_BODIES: bool = true;
 
     fn run(ctx: &LinterRuleContext<Self>) -> Vec<LinterDiagnostic> {
         // The statements with `CONCURRENTLY` are left to `banConcurrentIndexCreationInTransaction`.

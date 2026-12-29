@@ -21,7 +21,6 @@ use pgls_catalog::typing::{Selection, TypedColumn, select_common_type};
 /// [`transformJoinOnClause`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_clause.c#L365
 pub(super) fn resolve_join_expr(r: &mut Resolver, n: &JoinExpr, preceding: &Level) -> Level {
     let (Some(left), Some(right)) = (n.larg.as_deref(), n.rarg.as_deref()) else {
-        r.depends_on_file();
         return Level::default();
     };
 

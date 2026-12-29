@@ -87,6 +87,8 @@ EXPORTED_FUNCTIONS="[
   '_pgls_format_sql',
   '_pgls_complete',
   '_pgls_hover',
+  '_pgls_definition',
+  '_pgls_references',
   '_pgls_parse',
   '_pgls_split_statements',
   '_pgls_version',

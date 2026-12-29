@@ -6,7 +6,7 @@ select pg_catalog.set_config('search_path', ' ', false);
 
 create schema test_ns_schema_1;
 
-create unique index abc_a_idx on abc using btree (a);
+create unique index abc_a_idx on abc (a);
 
 create view abc_view
 as select a + 1 as a, b + 1 as b from abc;
@@ -115,7 +115,7 @@ insert into test_maint values (1), (2);
 
 create materialized view test_maint_mv as select fn(i) from test_maint;
 
-create index test_maint_idx on test_maint_search_path.test_maint using btree ((fn(i)));
+create index test_maint_idx on test_maint_search_path.test_maint ((fn(i)));
 
 reindex table test_maint_search_path.test_maint;
 

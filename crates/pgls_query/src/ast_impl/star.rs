@@ -1,6 +1,6 @@
 use crate::{
     NodeEnum,
-    protobuf::{AIndirection, ColumnRef, Node},
+    protobuf::{AIndirection, ColumnRef, Node, ResTarget},
 };
 
 impl NodeEnum {
@@ -12,6 +12,16 @@ impl NodeEnum {
             NodeEnum::AIndirection(indirection) => indirection.star_qualifier().is_some(),
             _ => false,
         }
+    }
+}
+
+impl ResTarget {
+    /// Whether the select list entry is a `*`, see [`NodeEnum::is_star`].
+    pub fn is_star(&self) -> bool {
+        self.val
+            .as_deref()
+            .and_then(|val| val.node.as_ref())
+            .is_some_and(NodeEnum::is_star)
     }
 }
 

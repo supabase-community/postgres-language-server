@@ -14,9 +14,9 @@ use tracing::debug;
 use crate::diagnostics::DatabaseConnectionError;
 use crate::{
     WorkspaceError,
-    settings::{PathSettings, Settings, WorkspaceSettings},
+    settings::{NestedSettings, PathSettings, SchemaFiles, Settings, WorkspaceSettings},
     workspace::{
-        NestedSettingsError, ProjectKey, SchemaCacheScope, UpdateNestedSettingsParams,
+        NestedSettingsError, ProjectKey, SnapshotScope, UpdateNestedSettingsParams,
         UpdateNestedSettingsResult, UpdateSettingsParams,
     },
 };
@@ -25,55 +25,37 @@ use super::catalogs::Catalogs;
 #[cfg(feature = "db")]
 use super::{
     backoff::BackoffDurations,
-    catalogs::{CatalogError, CatalogStatus, LoadId},
+    catalogs::{CatalogError, CatalogStatus, LoadId, LoadedCatalog},
     connection_key::ConnectionKey,
-    document_cache::DatabaseResults,
 };
 use super::{
-    document::{Document, DocumentSettings, Generations},
+    document::{Document, DocumentSettings, Generations, ReadDocument},
     document_cache::StaleEntries,
 };
 
 /// What the shell learned, for [`WorkspaceState::step`].
 pub(super) enum Event {
-    /// A request uses the connection of `key` with the settings of `fingerprint` (see
-    /// [`ConnectionKey::fingerprint`]), and its catalog if `catalog`.
+    /// A request uses the connection of `key`, and its catalog if `catalog`.
     #[cfg(feature = "db")]
-    Connect {
-        key: ConnectionKey,
-        fingerprint: u64,
-        catalog: bool,
-    },
+    Connect { key: ConnectionKey, catalog: bool },
     /// The catalog load `load` of [`Effect::LoadCatalog`] returned.
     #[cfg(feature = "db")]
     CatalogLoaded {
         key: ConnectionKey,
         load: LoadId,
-        result: Result<Arc<Snapshot>, CatalogError>,
+        result: Result<LoadedCatalog, CatalogError>,
     },
-    /// An operation on the connection of `key` with the settings of `fingerprint` returned.
+    /// An operation on the connection of `key` returned.
     #[cfg(feature = "db")]
     ConnectionResult {
         key: ConnectionKey,
-        fingerprint: u64,
         result: Result<(), DatabaseConnectionError>,
     },
     /// A statement executed on the connection of `key` may have changed its schema.
     #[cfg(feature = "db")]
     SchemaMayHaveChanged { key: ConnectionKey },
-    /// A request asks to check the document at `path` of `generation` against the database.
-    #[cfg(feature = "db")]
-    Check { path: PgLSPath, generation: u64 },
-    /// The checks of [`Effect::CheckDatabase`] of the document at `path` of `generation` found
-    /// `results`. They're dropped if the document changed since.
-    #[cfg(feature = "db")]
-    DatabaseChecked {
-        path: PgLSPath,
-        generation: u64,
-        results: DatabaseResults,
-    },
     /// The client asked to load the catalogs of `scope` again.
-    InvalidateCatalog { scope: SchemaCacheScope },
+    InvalidateCatalog { scope: SnapshotScope },
     /// The catalog from JSON was set or cleared.
     SchemaJson(Option<Arc<Snapshot>>),
     /// A deadline of [`WorkspaceState::next_deadline`] passed.
@@ -91,11 +73,10 @@ pub(super) enum Effect {
     /// Close the pools of the connection of `key`: no settings use it, or it was idle.
     #[cfg(feature = "db")]
     DropConnection { key: ConnectionKey },
-    /// Check the document at `path` of `generation` against the database (typecheck and
-    /// plpgsql_check), and step [`Event::DatabaseChecked`]. The checks stop starting statements
-    /// once the document changed.
+    /// Drop the pools of the connection of `key` without closing them: the server rejected their
+    /// login. A statement that still runs on them keeps them, since its cancel needs a connection.
     #[cfg(feature = "db")]
-    CheckDatabase { path: PgLSPath, generation: u64 },
+    ForgetPools { key: ConnectionKey },
 }
 
 /// The documents, the settings and the catalogs of a workspace. Plain data, without locks, I/O
@@ -177,49 +158,19 @@ impl WorkspaceState {
         let _ = (now, effects);
         match event {
             #[cfg(feature = "db")]
-            Event::Connect {
-                key,
-                fingerprint,
-                catalog,
-            } => self
-                .catalogs
-                .connect(now, key, fingerprint, catalog, effects),
+            Event::Connect { key, catalog } => self.catalogs.connect(now, key, catalog, effects),
             #[cfg(feature = "db")]
             Event::CatalogLoaded { key, load, result } => {
                 self.catalogs.loaded(now, &key, load, result);
                 self.drop_unused_connections(effects);
             }
             #[cfg(feature = "db")]
-            Event::ConnectionResult {
-                key,
-                fingerprint,
-                result,
-            } => {
-                self.catalogs
-                    .connection_result(now, key, fingerprint, result, effects);
+            Event::ConnectionResult { key, result } => {
+                self.catalogs.connection_result(now, key, result, effects);
                 self.drop_unused_connections(effects);
             }
             #[cfg(feature = "db")]
             Event::SchemaMayHaveChanged { key } => self.catalogs.schema_may_have_changed(&key),
-            #[cfg(feature = "db")]
-            Event::Check { path, generation } => {
-                if self.has_generation(&path, generation) {
-                    effects.push(Effect::CheckDatabase { path, generation });
-                }
-            }
-            #[cfg(feature = "db")]
-            Event::DatabaseChecked {
-                path,
-                generation,
-                results,
-            } => {
-                // Results of a previous content would be reused for the statements of this one.
-                if let Some(doc) = self.documents.get_mut(&path)
-                    && doc.generation() == generation
-                {
-                    Arc::make_mut(doc).set_database_results(results);
-                }
-            }
             Event::InvalidateCatalog { scope } => self.catalogs.invalidate(scope),
             Event::SchemaJson(json) => self.catalogs.set_json(json),
             #[cfg(feature = "db")]
@@ -241,10 +192,25 @@ impl WorkspaceState {
         self.catalogs.status(key, now)
     }
 
+    /// Whether the schema may have changed since the load `load` of `key` in flight started. Not if
+    /// no settings use the connection any more: the load is as current as another one would be.
+    ///
+    /// Cost: O(settings), a handful, once per load.
+    #[cfg(feature = "db")]
+    pub(super) fn is_overtaken(&self, key: &ConnectionKey, load: LoadId) -> bool {
+        self.catalogs.is_overtaken(key, load) && self.used_connections().contains(key)
+    }
+
     /// When a request at `now` may use the connection of `key` again, if it is backed off.
     #[cfg(feature = "db")]
     pub(super) fn retry_at(&self, key: &ConnectionKey, now: Duration) -> Option<Duration> {
         self.catalogs.retry_at(key, now)
+    }
+
+    /// What the clients know of the schemas of the connections, see [`super::maintenance`].
+    #[cfg(feature = "db")]
+    pub(super) fn catalogs_mut(&mut self) -> &mut Catalogs {
+        &mut self.catalogs
     }
 
     /// The catalog set from JSON.
@@ -309,8 +275,6 @@ impl WorkspaceState {
             )
                 .hash(state);
             std::mem::discriminant(&doc.migration_tool()).hash(state);
-            let results = doc.database_results().reuse(doc.top_level_statements());
-            (results.plpgsql_checked, results.unchecked).hash(state);
         }
         self.catalogs.fingerprint(state, loads);
     }
@@ -329,6 +293,12 @@ impl WorkspaceState {
         }
         #[cfg(not(feature = "db"))]
         let _ = effects;
+    }
+
+    /// Whether some settings use the connection of `key`.
+    #[cfg(all(test, feature = "db"))]
+    pub(super) fn uses(&self, key: &ConnectionKey) -> bool {
+        self.used_connections().contains(key)
     }
 
     /// The connections that some settings use.
@@ -398,11 +368,12 @@ impl WorkspaceState {
         self.drop_unused_connections(effects);
     }
 
-    /// Applies the configuration of `params` to the root settings of its project, and drops the
-    /// connections that no settings use any more.
+    /// Applies the configuration of `params` to the root settings of its project, with its schema
+    /// file from `schema_files`, and drops the connections that no settings use any more.
     pub(super) fn update_settings(
         &mut self,
         params: UpdateSettingsParams,
+        schema_files: &SchemaFiles,
         effects: &mut Vec<Effect>,
     ) -> Result<(), WorkspaceError> {
         let settings = self
@@ -410,6 +381,8 @@ impl WorkspaceState {
             .get_settings_mut(params.project_key)
             .ok_or_else(WorkspaceError::no_project)?;
 
+        let schema_file =
+            schema_files.get(&params.configuration, params.workspace_directory.as_deref())?;
         if params.replace {
             // A configuration that can't be applied leaves the settings as they were.
             let mut replacement = Settings::default();
@@ -428,15 +401,21 @@ impl WorkspaceState {
                 params.gitignore_matches.as_slice(),
             )?;
         }
+        // Merging the `db` section of the configuration replaced the schema file.
+        if schema_file.is_some() {
+            settings.db.schema_file = schema_file;
+        }
         self.drop_unused_connections(effects);
         Ok(())
     }
 
     /// Replaces the settings of the configuration files below the root of the project of
-    /// `params`, and drops the connections that no settings use any more.
+    /// `params`, with their schema files from `schema_files`, and drops the connections that no
+    /// settings use any more.
     pub(super) fn update_nested_settings(
         &mut self,
         params: UpdateNestedSettingsParams,
+        schema_files: &SchemaFiles,
         effects: &mut Vec<Effect>,
     ) -> Result<UpdateNestedSettingsResult, WorkspaceError> {
         let mut entries = params.nested;
@@ -447,7 +426,7 @@ impl WorkspaceState {
         });
 
         let mut result = UpdateNestedSettingsResult::default();
-        let mut nested: Vec<(PathBuf, Settings)> = Vec::new();
+        let mut nested = NestedSettings::default();
         let workspace = &self.settings;
         let project_path = workspace
             .get_project_path(params.project_key)
@@ -460,15 +439,11 @@ impl WorkspaceState {
             let directory = entry.directory;
             if directory == project_path.as_path()
                 || !directory.starts_with(project_path.as_path())
-                || nested.iter().any(|(applied, _)| applied == &directory)
+                || nested.contains(&directory)
             {
                 continue;
             }
-            let above = nested
-                .iter()
-                .rev()
-                .find(|(applied, _)| directory.starts_with(applied))
-                .map_or(root, |(_, settings)| settings);
+            let above = nested.nearest(&directory).unwrap_or(root);
             if above.files.is_ignored(&directory) {
                 continue;
             }
@@ -476,12 +451,19 @@ impl WorkspaceState {
             // A configuration that cannot be applied falls back to the defaults rather than to
             // the settings above it, which could point at another database.
             let mut settings = Settings::default();
-            if let Err(error) = settings.merge_with_configuration(
-                entry.configuration,
-                Some(directory.clone()),
-                entry.vcs_base_path,
-                entry.gitignore_matches.as_slice(),
-            ) {
+            let applied = schema_files
+                .get(&entry.configuration, Some(&directory))
+                .and_then(|schema_file| {
+                    settings.merge_with_configuration(
+                        entry.configuration,
+                        Some(directory.clone()),
+                        entry.vcs_base_path,
+                        entry.gitignore_matches.as_slice(),
+                    )?;
+                    settings.db.schema_file = schema_file;
+                    Ok(())
+                });
+            if let Err(error) = applied {
                 result.errors.push(NestedSettingsError {
                     directory: directory.clone(),
                     message: error.to_string(),
@@ -489,17 +471,21 @@ impl WorkspaceState {
                 settings = Settings::default();
             }
             result.applied.push(directory.clone());
-            nested.push((directory, settings));
+            nested.insert(directory, settings);
         }
 
         self.settings_mut()
-            .set_nested_settings(params.project_key, nested);
+            .set_nested_settings(params.project_key, nested.into_entries());
         self.drop_unused_connections(effects);
         Ok(result)
     }
 
     /// What the document at `path` takes from the current settings of `project_key`.
-    fn document_settings(&self, project_key: ProjectKey, path: &Path) -> DocumentSettings {
+    pub(super) fn document_settings(
+        &self,
+        project_key: ProjectKey,
+        path: &Path,
+    ) -> DocumentSettings {
         let path_settings = self.settings.get_settings_for_path(project_key, path);
         // The `include` and `ignore` globs match the path that the settings resolved.
         let template = path_settings.as_ref().map_or(Template::None, |settings| {
@@ -534,6 +520,26 @@ impl WorkspaceState {
     ) -> (u64, Option<Arc<Document>>) {
         let settings = self.document_settings(project_key, &path);
         let document = Document::open(settings, content, version, &mut self.generations);
+        let generation = document.content_generation();
+        (generation, self.documents.insert(path, Arc::new(document)))
+    }
+
+    /// Opens the document at `path` like [`Self::open`], with a content that was read without the
+    /// lock, see [`Document::read_content`]. If the settings changed since `document_settings`
+    /// gave the ones it was read with, it is read again with the current ones, so that no
+    /// document gets older settings than it had.
+    pub(super) fn open_read(
+        &mut self,
+        project_key: ProjectKey,
+        path: PgLSPath,
+        document: ReadDocument,
+    ) -> (u64, Option<Arc<Document>>) {
+        let document = if document.settings_version() == self.settings_version {
+            document
+        } else {
+            document.reread(self.document_settings(project_key, &path))
+        };
+        let document = document.open(&mut self.generations);
         let generation = document.content_generation();
         (generation, self.documents.insert(path, Arc::new(document)))
     }
@@ -663,103 +669,47 @@ impl WorkspaceState {
     }
 }
 
-#[cfg(all(test, feature = "db"))]
+#[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::PathBuf;
 
-    /// The results of the database checks are only kept for the content they checked: a check of
-    /// content that changed doesn't start, and results that arrive after a change are dropped.
-    /// Results of the current content are kept and reused for the statements that later edits
-    /// leave unchanged, while a read that took the document before keeps what it had.
+    use pgls_fs::PgLSPath;
+    use pgls_migrations::MigrationTool;
+
+    use super::WorkspaceState;
+    use crate::{settings::MigrationSettings, workspace::server::document::Document};
+
     #[test]
-    fn database_results_are_only_kept_for_the_checked_content() {
-        use pgls_text_size::TextRange;
-
-        use super::super::{StatementId, document_cache::StatementDatabaseResult};
-
-        let path = PgLSPath::new("file.sql");
+    fn a_document_read_without_the_lock_is_opened_with_the_current_settings() {
         let mut state = WorkspaceState::default();
-        let project_key = state.register_project(PathBuf::new(), None);
-        drop(
-            state
-                .open(project_key, path.clone(), "select a;".into(), 1)
-                .1,
-        );
+        let key = state.register_project(PathBuf::from("/project"), None);
+        let path = PgLSPath::new("/project/0001_init.sql");
+        let text = "-- migrate:up\ncreate table t (a int);\n-- migrate:down\ndrop table t;\n";
 
-        let generation = |state: &WorkspaceState| state.document(&path).unwrap().generation();
-        let check = |state: &mut WorkspaceState, generation: u64| {
-            let mut effects = Vec::new();
-            let check = Event::Check {
-                path: path.clone(),
-                generation,
-            };
-            state.step(Duration::ZERO, check, &mut effects);
-            effects
-        };
-        let checked = |state: &mut WorkspaceState, generation: u64| {
-            // plpgsql_check checked `select a;`.
-            let results = DatabaseResults::new([(
-                StatementId::new("select a;"),
-                TextRange::new(0.into(), 9.into()),
-                StatementDatabaseResult {
-                    diagnostics: Vec::new(),
-                    plpgsql_checked: true,
-                },
-            )]);
-            let checked = Event::DatabaseChecked {
-                path: path.clone(),
-                generation,
-                results,
-            };
-            state.step(Duration::ZERO, checked, &mut Vec::new());
-        };
-        let reused = |doc: &Document| {
-            doc.database_results()
-                .reuse(doc.top_level_statements())
-                .plpgsql_checked
-        };
-        let edit = |state: &mut WorkspaceState, content: &str, version: i32| {
-            for stale in state
-                .change(project_key, &path, content.into(), version)
-                .1
-                .into_iter()
-                .flatten()
-            {
-                stale.drop_in_background();
-            }
-        };
+        // Read with the settings as they are when it opens.
+        let read = Document::read_content(state.document_settings(key, &path), text.to_string(), 1);
+        let (generation, replaced) = state.open_read(key, path.clone(), read);
+        assert!(replaced.is_none());
+        let doc = state.document(&path).unwrap();
+        assert_eq!(doc.content_generation(), generation);
+        assert!(doc.has_migration_tool_of(key, state.settings_version));
+        assert!(doc.migration_sections().is_empty());
 
-        // An edit between the check and its results drops them.
-        let first = generation(&state);
-        assert_eq!(
-            check(&mut state, first),
-            [Effect::CheckDatabase {
-                path: path.clone(),
-                generation: first,
-            }]
-        );
-        edit(&mut state, "select a;\n", 2);
-        checked(&mut state, first);
-        assert!(reused(&state.document(&path).unwrap()).is_empty());
-        // A check of content that changed doesn't start.
-        assert!(check(&mut state, first).is_empty());
-
-        let current = generation(&state);
-        assert_eq!(check(&mut state, current).len(), 1);
-        let read = state.document(&path).unwrap();
-        checked(&mut state, current);
-        assert_eq!(
-            reused(&state.document(&path).unwrap()),
-            [TextRange::new(0.into(), 9.into())]
-        );
-        assert!(reused(&read).is_empty());
-        assert_eq!(generation(&state), current);
-
-        // An edit of another statement keeps them, at the statement's new place.
-        edit(&mut state, "select 1;\nselect a;\n", 3);
-        assert_eq!(
-            reused(&state.document(&path).unwrap()),
-            [TextRange::new(10.into(), 19.into())]
-        );
+        // The settings change while the document is read: it is read again with the new ones.
+        let read = Document::read_content(state.document_settings(key, &path), text.to_string(), 2);
+        state
+            .settings_mut()
+            .get_settings_mut(key)
+            .unwrap()
+            .migrations = Some(MigrationSettings {
+            tool: MigrationTool::Dbmate,
+            ..Default::default()
+        });
+        let (generation, replaced) = state.open_read(key, path.clone(), read);
+        assert!(replaced.is_some());
+        let doc = state.document(&path).unwrap();
+        assert!(generation > replaced.unwrap().content_generation());
+        assert!(doc.has_migration_tool_of(key, state.settings_version));
+        assert_eq!(doc.migration_sections().len(), 2);
     }
 }

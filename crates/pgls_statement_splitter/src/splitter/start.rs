@@ -184,6 +184,70 @@ static STATEMENT_STARTS: &[StatementStart] = &[
     },
 ];
 
+impl Splitter<'_> {
+    /// The keywords any statement can start with: those Postgres' grammar reads first, the first
+    /// keywords of `toplevel_stmt`. Most of them are names too, e.g. a column `comment`, so unlike
+    /// those of [`STATEMENT_STARTS`] they don't start a statement where a `;` is missing, only
+    /// after a blank line in a parenthesis that's never closed, see [`Splitter::parenthesis`].
+    ///
+    /// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L986
+    pub(crate) const FIRST_KEYWORDS: &[SyntaxKind] = &[
+        SyntaxKind::ABORT_KW,
+        SyntaxKind::ALTER_KW,
+        SyntaxKind::ANALYSE_KW,
+        SyntaxKind::ANALYZE_KW,
+        SyntaxKind::BEGIN_KW,
+        SyntaxKind::CALL_KW,
+        SyntaxKind::CHECKPOINT_KW,
+        SyntaxKind::CLOSE_KW,
+        SyntaxKind::CLUSTER_KW,
+        SyntaxKind::COMMENT_KW,
+        SyntaxKind::COMMIT_KW,
+        SyntaxKind::COPY_KW,
+        SyntaxKind::CREATE_KW,
+        SyntaxKind::DEALLOCATE_KW,
+        SyntaxKind::DECLARE_KW,
+        SyntaxKind::DELETE_KW,
+        SyntaxKind::DISCARD_KW,
+        SyntaxKind::DO_KW,
+        SyntaxKind::DROP_KW,
+        SyntaxKind::END_KW,
+        SyntaxKind::EXECUTE_KW,
+        SyntaxKind::EXPLAIN_KW,
+        SyntaxKind::FETCH_KW,
+        SyntaxKind::GRANT_KW,
+        SyntaxKind::IMPORT_KW,
+        SyntaxKind::INSERT_KW,
+        SyntaxKind::LISTEN_KW,
+        SyntaxKind::LOAD_KW,
+        SyntaxKind::LOCK_KW,
+        SyntaxKind::MERGE_KW,
+        SyntaxKind::MOVE_KW,
+        SyntaxKind::NOTIFY_KW,
+        SyntaxKind::PREPARE_KW,
+        SyntaxKind::REASSIGN_KW,
+        SyntaxKind::REFRESH_KW,
+        SyntaxKind::REINDEX_KW,
+        SyntaxKind::RELEASE_KW,
+        SyntaxKind::RESET_KW,
+        SyntaxKind::REVOKE_KW,
+        SyntaxKind::ROLLBACK_KW,
+        SyntaxKind::SAVEPOINT_KW,
+        SyntaxKind::SECURITY_KW,
+        SyntaxKind::SELECT_KW,
+        SyntaxKind::SET_KW,
+        SyntaxKind::SHOW_KW,
+        SyntaxKind::START_KW,
+        SyntaxKind::TABLE_KW,
+        SyntaxKind::TRUNCATE_KW,
+        SyntaxKind::UNLISTEN_KW,
+        SyntaxKind::UPDATE_KW,
+        SyntaxKind::VACUUM_KW,
+        SyntaxKind::VALUES_KW,
+        SyntaxKind::WITH_KW,
+    ];
+}
+
 #[cfg(feature = "testing")]
 impl crate::SplitResult {
     /// The keywords at which the splitter starts a statement, see [`STATEMENT_STARTS`], and those
@@ -227,6 +291,19 @@ impl Splitter<'_> {
             || match (kind, self.look_ahead()) {
                 // A keyword before a `.` qualifies a name, e.g. the schema in `alter.c`.
                 (_, SyntaxKind::DOT) => true,
+                // Only the `AS` of `PREPARE p AS` comes before an INSERT, UPDATE or DELETE, and
+                // `within` holds `PREPARE` up to it, see [`Splitter::unknown`]. After any other
+                // `AS`, the keyword is a column label, e.g. in `SELECT 1 AS insert INTO t`, a
+                // SELECT INTO, whose `INTO` doesn't make the `SELECT` after it a query of the
+                // statement. Unless that `AS` is a name itself, e.g. the label of `SELECT x AS
+                // as`, see [`Splitter::after_name_keyword`].
+                // https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L12107
+                (SyntaxKind::INSERT_KW | SyntaxKind::UPDATE_KW | SyntaxKind::DELETE_KW, _)
+                    if self.look_back() == Some(SyntaxKind::AS_KW)
+                        && !self.after_name_keyword() =>
+                {
+                    !within.contains(&SyntaxKind::PREPARE_KW)
+                }
                 // The unreserved statement keywords are names too, e.g. the type in `CREATE TYPE
                 // insert AS ...`, a table alias, hstore's delete() function, or in `ON COMMIT
                 // DELETE ROWS`. They start a statement only before the token that has to follow

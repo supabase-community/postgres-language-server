@@ -123,6 +123,7 @@ Constraint.old_pktable_oid
 Constraint.reset_default_tblspc
 CreateSeqStmt.for_identity
 CreateSeqStmt.owner_id
+CreateStatsStmt.owner
 CreateStatsStmt.stxcomment
 CreateStatsStmt.transformed
 CreateStmt.constraints

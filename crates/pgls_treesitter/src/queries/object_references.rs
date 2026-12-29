@@ -71,3 +71,8 @@ pub fn parts_of_reference_query<'a>(
         _ => None,
     }
 }
+
+/// Compiles the queries of this module, see [`super::compile_queries`]. Whether they compiled.
+pub(super) fn compile() -> bool {
+    PARTS_OF_REFERENCE_QUERY.is_some()
+}

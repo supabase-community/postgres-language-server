@@ -1,0 +1,26 @@
+---
+source: crates/pgls_hover/tests/plpgsql_hover_tests.rs
+expression: "FunctionHover ::\nnew(\"create function f() returns trigger language plpgsql as $$\nbegin\n  if tg_o{}p = 'INSERT' then\n    return new;\n  end if;\n  return null;\nend $$\").in_file(\"\",\n\"\").snapshot()"
+---
+# Input
+```sql
+create function f() returns trigger language plpgsql as $$
+begin
+  if tg_o↑p = 'INSERT' then
+    return new;
+  end if;
+  return null;
+end $$
+```
+
+# Hover Results
+**`tg_op`**  
+```plain  
+text - special variable
+  
+```  
+---    
+```plain  
+Declared by PL/pgSQL in function f
+  
+```

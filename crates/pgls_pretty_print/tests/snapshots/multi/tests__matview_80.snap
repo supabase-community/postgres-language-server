@@ -1,7 +1,6 @@
 ---
 source: crates/pgls_pretty_print/tests/tests.rs
 input_file: crates/pgls_pretty_print/tests/data/multi/matview.sql
-snapshot_kind: text
 ---
 create table mvtest_t (
   id int not null primary key,
@@ -33,7 +32,7 @@ refresh materialized view mvtest_tm;
 
 select relispopulated from pg_class where oid = cast('mvtest_tm' as regclass);
 
-create unique index mvtest_tm_type on mvtest_tm using btree (type);
+create unique index mvtest_tm_type on mvtest_tm (type);
 
 select * from mvtest_tm order by type;
 
@@ -51,11 +50,9 @@ create materialized view mvtest_tvmm
 as
   select sum(totamt) as grandtot from mvtest_tvm;
 
-create unique index mvtest_tvmm_expr on mvtest_tvmm using btree (
-  (grandtot > 0)
-);
+create unique index mvtest_tvmm_expr on mvtest_tvmm ((grandtot > 0));
 
-create unique index mvtest_tvmm_pred on mvtest_tvmm using btree (grandtot)
+create unique index mvtest_tvmm_pred on mvtest_tvmm (grandtot)
 where grandtot < 0;
 
 create view mvtest_tvv
@@ -70,7 +67,7 @@ as select * from mvtest_tvvm;
 
 create materialized view mvtest_bb as select * from mvtest_tvvmv;
 
-create index mvtest_aa on mvtest_bb using btree (grandtot);
+create index mvtest_aa on mvtest_bb (grandtot);
 
 create schema mvtest_mvschema;
 

@@ -1,0 +1,17 @@
+{
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "banTruncate": "warn",
+      "safety": {
+        "recommended": true,
+        // Off until the backfill is done.
+        "banDropColumn": "off",
+        "banTruncate": "off",
+        "preferBigintOverInt": "off",
+        "preferBigintOverSmallint": { "level": "error" },
+        "concurrentRefreshMatviewLock": "warn"
+      }
+    }
+  }
+}

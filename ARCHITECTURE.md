@@ -15,38 +15,34 @@ The client can submit a delta of input data (typically, a change to a single fil
 There are two main entry points, both thin frontends over the shared `pgls_workspace` API:
 
 - `crates/pgls_lsp` — the language server. It spawns the server and listens for incoming LSP messages.
-- `crates/pgls_cli` — the command-line interface, exposing commands like `check`. The published binary is `postgres-language-server` (legacy name `postgrestools`).
+- `crates/pgls_cli` — the command-line interface, exposing commands like `check`. The published binary is `postgres-language-server`.
 
 ### Layering
 
-Crates depend only on crates in a layer below them. This is the layering we're moving to; [CONTRIBUTING.md](./CONTRIBUTING.md#api-conventions) has the conventions that go with it.
+This is the layering we're moving to: a crate depends only on crates in its own layer or in one below it, never on one above. [CONTRIBUTING.md](./CONTRIBUTING.md#api-conventions) has the conventions that go with it. Crates marked with `*` don't exist yet.
 
 ```
-apps        pgls_cli ─► pgls_lsp ─┐                     pgls_wasm
-                                  │                         │
-                    pgls_lsp_converters (ls-types) ◄────────┤
-                                  ▼                         ▼
-service     pgls_workspace  (wire types, settings from configuration, documents, one database registry)
-                 │
+apps        pgls_cli ─► pgls_lsp    pgls_wasm
+            pgls_lsp_converters* (LSP types, for pgls_lsp and pgls_wasm)
+service     pgls_workspace (wire types, settings, documents, the databases and their schemas)
 features    pgls_completions  pgls_hover  pgls_inlay_hints  pgls_semantic_tokens
-                 │            (from the resolver's references; tree-sitter only for completions and unparsable hover)
-checks      pgls_analyser (+ rules) ─► pgls_walk ─► pgls_resolve ─► pgls_catalog
-            pgls_suppressions ─► pgls_analyse
-            pgls_typecheck, pgls_plpgsql_check, pgls_splinter, pgls_pglinter ─► pgls_analyse, pgls_catalog
-config      pgls_configuration ─► pgls_analyse (framework, generated rule table, rule options), pgls_format_options,
-                                  pgls_migrations, pgls_matcher, pgls_diagnostics (bpaf behind a feature)
-syntax      pgls_query_ext (statement source: bodies, offsets, tokens) ─► pgls_query (generated nodes, AST methods)
-            pgls_statement_splitter ─► pgls_lexer (tokenizer folded in; keywords and identifier rules; no diagnostics)
-format      pgls_pretty_print ─► pgls_query, pgls_lexer, pgls_format_options
-foundation  pgls_text_size  pgls_line_index  pgls_text_edit  pgls_console/pgls_markup  pgls_diagnostics  pgls_fs  pgls_env
+checks      pgls_analyser ─► pgls_walk ─► pgls_resolve ─► pgls_catalog
+            pgls_suppressions  pgls_splinter  pgls_pglinter
+config      pgls_configuration ─► pgls_analyse, pgls_migrations, pgls_matcher, pgls_format_options*
+format      pgls_pretty_print ─► pgls_format_options*
+syntax      pgls_query_ext ─► pgls_statement_splitter ─► pgls_lexer, pgls_query
+            pgls_templating ─► pgls_lexer    pgls_treesitter ─► pgls_treesitter_grammar, pgls_query
+foundation  pgls_diagnostics  pgls_console  pgls_markup  pgls_fs  pgls_env
+            pgls_line_index  pgls_text_edit  pgls_text_size
 ```
 
 Where the code still differs:
 
-- `pgls_configuration` depends on `pgls_analyser` and `pgls_pretty_print`, and `pgls_suppressions` and `pgls_splinter` depend on configuration or the analyser. So the frontends, the xtasks and the checks build the whole analysis stack and libpg_query. The rule table and rule options move to `pgls_analyse`, and the formatter options to a new leaf crate, `pgls_format_options`.
-- `pgls_lsp` and `pgls_wasm` depend on feature and analysis crates directly, and each converts LSP types on its own. The conversions move to a new `pgls_lsp_converters` crate on `ls-types`, which wasm can use too.
-- `pgls_lexer` and `pgls_query_ext` depend on `pgls_diagnostics` for one diagnostic each, and `pgls_treesitter` depends on `pgls_catalog`.
-- `pgls_tokenizer`, `pgls_query_macros`, `pgls_lexer_codegen`, `pgls_pretty_print_codegen` and `pgls_workspace_macros` are still separate crates. The first is folded into `pgls_lexer`, the codegen crates become `xtask` generators with checked-in output, and the workspace macro goes.
+- `pgls_configuration` depends on `pgls_analyser` and `pgls_pretty_print`, for the rules with their options and for the formatter's options. So everything that reads the configuration builds the whole analysis stack. The rule table and the rule options move to `pgls_analyse`, and the formatter's options to a new leaf crate, `pgls_format_options`.
+- `pgls_suppressions` depends on `pgls_analyser` for the names of the rules. It only needs `pgls_analyse` once the rule table is there.
+- The frontends use crates below the workspace directly, e.g. `pgls_lsp` and `pgls_wasm` the items of `pgls_completions`, and `pgls_cli` the parser. `pgls_lsp` and `pgls_wasm` also convert to LSP types on their own, one with `ls-types` and one with `lsp-types`. These conversions move to a new crate, `pgls_lsp_converters`.
+- `pgls_lexer` and `pgls_query_ext` depend on `pgls_diagnostics` for one diagnostic each.
+- `pgls_tokenizer` is folded into `pgls_lexer`. The code generators `pgls_query_macros`, `pgls_lexer_codegen` and `pgls_pretty_print_codegen` are proc macros; they become `xtask` generators with checked-in output. `pgls_workspace_macros` goes.
 
 ### Code Map
 
@@ -56,7 +52,7 @@ This section talks briefly about various important crates and data structures. A
 
 ##### `crates/pgls_workspace`
 
-The main API for consumers of the IDE (both the LSP and the CLI). It stores the internal state of the workspace — the database snapshots, the parsed documents and their per-feature analysis — and orchestrates the feature crates. Its `_macros` companion (`pgls_workspace_macros`) generates repetitive glue code.
+The main API for consumers of the IDE (both the LSP and the CLI). It stores the internal state of the workspace — the database snapshots, the parsed documents and their per-feature analysis — and orchestrates the feature crates. It also owns the connections to the databases: it loads their schemas, retries, and looks whether they changed. Each schema has a version, and the language server checks a file again when the version it was checked with is outdated (`workspace/maintenance.rs`). Its `_macros` companion (`pgls_workspace_macros`) generates repetitive glue code.
 
 ##### `crates/pgls_fs`
 
@@ -74,7 +70,7 @@ Environment variables and runtime configuration constants.
 
 ##### `crates/pgls_query`
 
-Wraps `libpg_query` to parse an SQL statement into a Postgres AST (`NodeEnum`). Also provides deparsing, normalization, fingerprinting, statement splitting hints, plpgsql parsing, and mutable/immutable node iterators, methods on the AST's types (`ast_impl/`), and names: identifiers as written (`Identifier`) and qualified names (`QualifiedName`). Much of the repetitive node code is generated by `pgls_query_macros` from the protobuf definitions shipped with `libpg_query`.
+Wraps `libpg_query` to parse an SQL statement into a Postgres AST (`NodeEnum`). Also provides deparsing, normalization, fingerprinting, statement splitting hints, plpgsql parsing, and mutable/immutable node iterators, methods on the AST's types (`ast_impl/`), and names: identifiers as written (`Identifier`) and qualified names (`QualifiedName`). Much of the repetitive node code is generated by `pgls_query_macros` from the protobuf definitions shipped with `libpg_query`. `build.rs` compiles the submodule as it is but for one file it patches in `OUT_DIR` (`PL_SCANNER_PATCHES`: line numbers of PL/pgSQL statements in linear time); the build fails if the text it patches changed.
 
 ##### `crates/pgls_query_ext`
 
@@ -86,7 +82,7 @@ Tokenize the input source code. `pgls_tokenizer` is the low-level scanner; `pgls
 
 ##### `crates/pgls_statement_splitter`
 
-Cuts the input source code into individual SQL statements.
+Cuts the input source code into individual SQL statements, and a PL/pgSQL body into its declarations, statements and the SQL in them (`plpgsql::PlpgsqlSplit`), also while it doesn't compile.
 
 ##### `crates/pgls_treesitter`
 
@@ -128,17 +124,9 @@ Integration with the `pglinter` Postgres extension for database-level linting.
 
 Runs Splinter rules against a live database connection to surface schema/security advisories.
 
-##### `crates/pgls_plpgsql_check`
-
-Integration with `plpgsql_check` to validate PL/pgSQL function bodies.
-
 ##### `crates/pgls_templating`
 
 SQL files that a host fills in before Postgres sees them: Go's `fmt.Sprintf` and Rust's `format!` templates, and goose's `ENVSUB`. The analysis reads `Preprocessed`, the text with each substitution replaced by a placeholder of the same length.
-
-##### `crates/pgls_typecheck`
-
-The fallback type check against the database: it `PREPARE`s a statement on a connection, after setting the search path, and turns Postgres' error into a diagnostic. It runs for statements that only reference objects that exist unchanged in the database. The static checks are the `typecheck` rules, built on `pgls_catalog` and `pgls_resolve`.
 
 ##### `crates/pgls_suppressions`
 
@@ -173,6 +161,6 @@ Inlay hints and semantic tokens of a single statement, built from the references
 
 Editor integrations and distribution live under `packages/`:
 
-- `@postgres-language-server/backend-jsonrpc` — JSON-RPC bridge to the workspace (legacy: `@postgrestools/backend-jsonrpc`).
-- `@postgres-language-server/cli` — the npm package of the CLI (legacy: `@postgrestools/postgrestools`).
+- `@postgres-language-server/backend-jsonrpc` — JSON-RPC bridge to the workspace.
+- `@postgres-language-server/cli` — the npm package of the CLI.
 - `@postgres-language-server/wasm` — the WASM build for browsers and editors.

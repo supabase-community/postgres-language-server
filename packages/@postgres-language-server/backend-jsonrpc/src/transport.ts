@@ -1,5 +1,7 @@
 interface Socket {
   on(event: "data", fn: (data: Buffer) => void): void;
+  on(event: "error", fn: (error: Error) => void): void;
+  on(event: "close", fn: () => void): void;
   write(data: Buffer): void;
   destroy(): void;
 }
@@ -11,6 +13,8 @@ enum ReaderStateKind {
 
 interface ReaderStateHeader {
   readonly kind: ReaderStateKind.Header;
+  /** Bytes of the header lines read so far */
+  length: number;
   contentLength?: number;
   contentType?: string;
 }
@@ -94,6 +98,12 @@ interface PendingRequest {
 
 const MIME_JSONRPC = "application/vscode-jsonrpc";
 
+/** The daemon sends two short header lines, about 80 bytes */
+const HEADER_BYTES_MAX = 8 * 1024;
+
+/** Below the longest string of V8 (512 MiB), into which the body is decoded */
+const BODY_BYTES_MAX = 256 * 1024 * 1024;
+
 /**
  * Implements the daemon server JSON-RPC protocol over a Socket instance
  */
@@ -109,9 +119,21 @@ export class Transport {
    */
   private pendingRequests: Map<number, PendingRequest> = new Map();
 
+  /**
+   * Why the socket closed, once it has: pending and later requests reject with it
+   */
+  private closedWith: Error | null = null;
+
   constructor(private socket: Socket) {
     socket.on("data", (data) => {
       this.processIncoming(data);
+    });
+    // A socket emits `close` after `error`, so the first one gives the reason
+    socket.on("error", (error) => {
+      this.rejectPending(error);
+    });
+    socket.on("close", () => {
+      this.rejectPending(new Error("the connection to the remote workspace closed"));
     });
   }
 
@@ -125,6 +147,11 @@ export class Transport {
   // oxlint-disable-next-line typescript/no-explicit-any -- if i change it to Promise<unknown> typescript breaks
   request(method: string, params: unknown): Promise<any> {
     return new Promise((resolve, reject) => {
+      if (this.closedWith) {
+        reject(this.closedWith);
+        return;
+      }
+
       const id = this.nextRequestId++;
       this.pendingRequests.set(id, { resolve, reject });
       this.sendMessage({
@@ -157,6 +184,14 @@ export class Transport {
     this.socket.destroy();
   }
 
+  private rejectPending(error: Error) {
+    this.closedWith ??= error;
+    for (const { reject } of this.pendingRequests.values()) {
+      reject(this.closedWith);
+    }
+    this.pendingRequests.clear();
+  }
+
   private sendMessage(message: JsonRpcMessage) {
     const body = Buffer.from(JSON.stringify(message));
     const headers = Buffer.from(
@@ -165,35 +200,60 @@ export class Transport {
     this.socket.write(Buffer.concat([headers, body]));
   }
 
-  private pendingData = Buffer.from("");
-  private readerState: ReaderState = {
-    kind: ReaderStateKind.Header,
-  };
+  /**
+   * The received chunks that aren't processed yet. They are only joined once the header or body
+   * they belong to can be read: joining them for every chunk takes quadratic time for a large body.
+   */
+  private pendingChunks: Buffer[] = [];
+  private pendingLength = 0;
+  private readerState: ReaderState = { kind: ReaderStateKind.Header, length: 0 };
 
   private processIncoming(data: Buffer) {
-    this.pendingData = Buffer.concat([this.pendingData, data]);
+    this.pendingChunks.push(data);
+    this.pendingLength += data.length;
 
-    while (this.pendingData.length > 0) {
-      if (this.readerState.kind === ReaderStateKind.Header) {
-        const lineBreakIndex = this.pendingData.indexOf("\n");
-        if (lineBreakIndex < 0) {
+    if (
+      this.readerState.kind === ReaderStateKind.Body &&
+      this.pendingLength < this.readerState.contentLength
+    ) {
+      return;
+    }
+
+    let pending =
+      this.pendingChunks.length === 1
+        ? data
+        : Buffer.concat(this.pendingChunks, this.pendingLength);
+
+    try {
+      while (pending.length > 0) {
+        if (this.readerState.kind === ReaderStateKind.Header) {
+          const lineBreakIndex = pending.indexOf("\n");
+          const lineLength = lineBreakIndex < 0 ? pending.length : lineBreakIndex + 1;
+          if (this.readerState.length + lineLength > HEADER_BYTES_MAX) {
+            throw new Error(
+              `the header of an incoming message from the remote workspace exceeds ${HEADER_BYTES_MAX} bytes`,
+            );
+          }
+          if (lineBreakIndex < 0) {
+            break;
+          }
+
+          const header = pending.subarray(0, lineLength);
+          pending = pending.subarray(lineLength);
+          this.readerState.length += lineLength;
+          this.processIncomingHeader(this.readerState, header.toString("utf-8"));
+        } else if (pending.length >= this.readerState.contentLength) {
+          const body = pending.subarray(0, this.readerState.contentLength);
+          pending = pending.subarray(this.readerState.contentLength);
+          this.readerState = { kind: ReaderStateKind.Header, length: 0 };
+          this.processIncomingBody(body);
+        } else {
           break;
         }
-
-        const header = this.pendingData.subarray(0, lineBreakIndex + 1);
-        this.pendingData = this.pendingData.subarray(lineBreakIndex + 1);
-        this.processIncomingHeader(this.readerState, header.toString("utf-8"));
-      } else if (this.pendingData.length >= this.readerState.contentLength) {
-        const body = this.pendingData.subarray(0, this.readerState.contentLength);
-        this.pendingData = this.pendingData.subarray(this.readerState.contentLength);
-        this.processIncomingBody(body);
-
-        this.readerState = {
-          kind: ReaderStateKind.Header,
-        };
-      } else {
-        break;
       }
+    } finally {
+      this.pendingChunks = pending.length > 0 ? [pending] : [];
+      this.pendingLength = pending.length;
     }
   }
 
@@ -224,7 +284,14 @@ export class Transport {
 
     switch (headerName) {
       case "Content-Length": {
-        const value = Number.parseInt(headerValue);
+        const value = /^\d+$/.test(headerValue) ? Number(headerValue) : Number.NaN;
+        // Also true for NaN
+        if (!(value <= BODY_BYTES_MAX)) {
+          throw new Error(
+            `invalid value for Content-Length expected at most ${BODY_BYTES_MAX} bytes, got "${headerValue}"`,
+          );
+        }
+
         readerState.contentLength = value;
         break;
       }

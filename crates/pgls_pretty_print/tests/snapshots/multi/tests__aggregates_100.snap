@@ -555,13 +555,13 @@ inherits (minmaxtest);
 create table minmaxtest3 ()
 inherits (minmaxtest);
 
-create index minmaxtesti on minmaxtest using btree (f1);
+create index minmaxtesti on minmaxtest (f1);
 
-create index minmaxtest1i on minmaxtest1 using btree (f1);
+create index minmaxtest1i on minmaxtest1 (f1);
 
-create index minmaxtest2i on minmaxtest2 using btree (f1 desc);
+create index minmaxtest2i on minmaxtest2 (f1 desc);
 
-create index minmaxtest3i on minmaxtest3 using btree (f1) where f1 is not null;
+create index minmaxtest3i on minmaxtest3 (f1) where f1 is not null;
 
 insert into minmaxtest values (11), (12);
 
@@ -675,7 +675,7 @@ create temporary table p_t1_2 partition of p_t1 for values in (2);
 
 select * from p_t1 group by a, b, c, d;
 
-create unique index t2_z_uidx on t2 using btree (z);
+create unique index t2_z_uidx on t2 (z);
 
 select y, z from t2 group by y, z;
 
@@ -690,7 +690,7 @@ select x, y, z from t2 group by z, x, y;
 
 drop index t2_z_uidx;
 
-create index t2_z_uidx on t2 using btree (z) where z > 0;
+create index t2_z_uidx on t2 (z) where z > 0;
 
 select y, z from t2 group by y, z;
 
@@ -699,7 +699,7 @@ drop index t2_z_uidx;
 alter table t2
   alter column z drop not null;
 
-create unique index t2_z_uidx on t2 using btree (z) nulls not distinct;
+create unique index t2_z_uidx on t2 (z) nulls not distinct;
 
 select y, z from t2 group by y, z;
 
@@ -1556,7 +1556,7 @@ create table btg
 as
   select i % 10 as x, i % 10 as y, 'abc' || i % 10 as z, i as w from generate_series(1, 100) as i;
 
-create index btg_x_y_idx on btg using btree (x, y);
+create index btg_x_y_idx on btg (x, y);
 
 analyze btg;
 
@@ -1590,7 +1590,7 @@ select count(*) from btg group by w, x, z, y order by y, x, z, w;
 
 select count(*) from btg group by w, x, y, z order by x * x, z;
 
-create index btg_y_x_w_idx on btg using btree (y, x, w);
+create index btg_y_x_w_idx on btg (y, x, w);
 
 select y, x, array_agg(distinct w) from btg where y < 0 group by x, y;
 
@@ -1647,7 +1647,7 @@ create table agg_sort_order (
   c2 int
 );
 
-create unique index agg_sort_order_c2_idx on agg_sort_order using btree (c2);
+create unique index agg_sort_order_c2_idx on agg_sort_order (c2);
 
 insert into agg_sort_order select i, i from generate_series(1, 100) as i;
 

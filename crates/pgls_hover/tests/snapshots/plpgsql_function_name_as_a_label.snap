@@ -1,0 +1,23 @@
+---
+source: crates/pgls_hover/tests/plpgsql_hover_tests.rs
+expression: "FunctionHover ::\nnew(\"create function f(n int) returns int language plpgsql as $$\nbegin\n  return f{}.n + 1;\nend $$\").in_file(\"\",\n\"\").snapshot()"
+---
+# Input
+```sql
+create function f(n int) returns int language plpgsql as $$
+begin
+  return f↑.n + 1;
+end $$
+```
+
+# Hover Results
+**`f`**  
+```plain  
+label of the function's block
+  
+```  
+---    
+```plain  
+The name of function f
+  
+```

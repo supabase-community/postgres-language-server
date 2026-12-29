@@ -1,0 +1,3 @@
+SELECT a,b FROM t;
+SELECT c,d FROM t;
+SELECT e,f FROM t;

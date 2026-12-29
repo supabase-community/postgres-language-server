@@ -84,6 +84,33 @@ const VARIANTS_PER_SYMBOL_MAX: usize = 3;
 /// [`Edit`] puts it in.
 const CONTEXTS_PER_STEP_MAX: usize = 4;
 
+/// The lists whose rules [`LrParser::keyword_list_sentences`] and the chains of
+/// [`LrParser::rule_chain_sentences`] through a list skip: an expression is a list of operators,
+/// and its sentences would be 1,098 of the 1,141 keyword lists.
+const KEYWORD_LISTS_AVOIDED: &[&str] = &["a_expr", "b_expr"];
+
+/// The most rules of a nonterminal whose rules are only keywords, in the order of the rules, that
+/// [`LrParser::keyword_list_sentences`] puts in. `TableLikeOption` has the most, 10.
+const KEYWORD_RULES_PER_SYMBOL_MAX: usize = 16;
+
+/// How many steps out from the left side of a pair, in its shortest context, the statement may be
+/// that [`LrParser::nested_pair_sentences`] puts in its other places: two reach `with_clause
+/// select_clause` in a SELECT. Three would add 3,800 sentences to the 5,600.
+const STATEMENT_STEPS_MAX: usize = 2;
+
+/// The most places of a statement other than its own that [`LrParser::nested_pair_sentences`]
+/// puts it in. A SELECT has the most, 22, 6 of them through a rule like `PreparableStmt:
+/// SelectStmt`.
+const PLACES_PER_STATEMENT_MAX: usize = 32;
+
+/// How many nonterminals [`Derivations::endings`] goes down through, from the one before the
+/// pair's symbol to its last: three reach the `SEARCH` clause at the end of a `WITH` clause.
+const ENDING_STEPS_MAX: usize = 3;
+
+/// The most endings of [`Derivations::endings`] per pair, the nearest to the pair's symbol first:
+/// four are the two `SEARCH` and two `CYCLE` clauses of a CTE.
+const ENDINGS_PER_PAIR_MAX: usize = 4;
+
 /// A sentence of Postgres' grammar whose derivation uses a given rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleSentence {
@@ -151,11 +178,13 @@ pub(super) enum Edit {
         rule: usize,
     },
     /// The context's `depth`-th step replaced by the nonterminal at `at` of `rule`, in the
-    /// shortest context of its left side.
+    /// shortest context of its left side. With a `unit`, a rule whose right side is the step's
+    /// nonterminal alone, like `PreparableStmt: SelectStmt`, its left side is at `at` of `rule`.
     Context {
         depth: usize,
         rule: usize,
         at: usize,
+        unit: Option<usize>,
     },
 }
 
@@ -178,7 +207,7 @@ impl LrParser {
     /// and per spelling tried, at most [`PARSES_PER_SENTENCE_MAX`]; about 0.5 s in debug.
     pub fn rule_sentences() -> Vec<RuleSentence> {
         let derivations = Derivations::new();
-        derivations.written((2..derivations.rules.lhs.len()).map(|rule| (rule, None)))
+        derivations.written((2..derivations.rules.lhs.len()).map(|rule| (rule, Vec::new(), None)))
     }
 
     /// One sentence per pair of a rule and a rule of a nonterminal on its right side, like
@@ -193,7 +222,75 @@ impl LrParser {
         derivations.written(
             derivations
                 .pairs()
-                .map(|(rule, at, inner)| (rule, Some((at, inner)))),
+                .map(|(rule, at, inner)| (rule, vec![(at, inner)], None)),
+        )
+    }
+
+    /// The pairs of [`LrParser::rule_pair_sentences`] in a statement, at most
+    /// [`STATEMENT_STEPS_MAX`] steps out in the shortest context of the pair's left side, with
+    /// the statement in each of its other places: inside each statement that takes it, like a
+    /// SELECT after `CREATE VIEW a AS`, `PREPARE a AS` or `INSERT INTO a`, where the shortest
+    /// context is the SELECT on its own. A statement is the symbol of a rule `stmt: symbol`, and
+    /// where a rule takes the statement alone, like `PreparableStmt: SelectStmt`, the places of
+    /// that rule's left side are the statement's too, like `COPY (...) TO` and a CTE. Then the
+    /// pairs with each of their [`Derivations::endings`], like `SEARCH` at the end of the `WITH`
+    /// clause before a query in parentheses, in the same places. About two fifths as many as the
+    /// pairs, spelled the same way but without [`Edit`]s.
+    ///
+    /// Cost: about 3 s in debug, most of it parsing each sentence.
+    pub fn nested_pair_sentences() -> Vec<RuleSentence> {
+        let derivations = Derivations::new();
+        let pairs = derivations
+            .pairs()
+            .map(|(rule, at, inner)| (rule, vec![(at, inner)]))
+            .collect::<Vec<_>>();
+        let ended = pairs
+            .iter()
+            .flat_map(|(rule, inner)| {
+                let endings = derivations.endings(*rule, inner).into_iter();
+                endings.map(move |ending| (*rule, [inner.as_slice(), &ending].concat()))
+            })
+            .collect::<Vec<_>>();
+        derivations.written(derivations.nested(pairs.into_iter().chain(ended)))
+    }
+
+    /// One sentence per chain of three rules: a pair of [`LrParser::rule_pair_sentences`] whose
+    /// second rule is a unit rule `A: B` or a rule of a left-recursive list `A: A ',' B`, with `B`
+    /// derived by each of its other rules than the shortest, at most [`VARIANTS_PER_SYMBOL_MAX`],
+    /// in its shortest context and in the places of [`LrParser::nested_pair_sentences`]: `TABLE
+    /// a` as the SELECT in parentheses after `EXPLAIN`, or after CTEs in a view, and `b.*` as the
+    /// target of `UPDATE a SET`, which no pair reaches, as their nonterminal in between is derived
+    /// to its shortest string, a `SELECT` and `b.c`. About 9,700 sentences.
+    ///
+    /// Cost: about 3 s in debug, most of it parsing each sentence.
+    pub fn rule_chain_sentences() -> Vec<RuleSentence> {
+        let derivations = Derivations::new();
+        let chains = derivations.chains().collect::<Vec<_>>();
+        let in_place = chains
+            .iter()
+            .map(|(rule, inner)| (*rule, inner.clone(), None))
+            .collect::<Vec<_>>();
+        derivations.written(
+            in_place
+                .into_iter()
+                .chain(derivations.nested(chains.into_iter())),
+        )
+    }
+
+    /// One sentence per pair of a rule of a left-recursive list and a rule of the list in its
+    /// first position, like [`LrParser::rule_pair_sentences`], with a nonterminal of the second
+    /// rule whose rules are only keywords derived by each of them other than the shortest: `ALL`
+    /// before `EXCLUDING` in `LIKE a INCLUDING ALL EXCLUDING COMMENTS`, two levels down. Not the
+    /// lists of [`KEYWORD_LISTS_AVOIDED`].
+    ///
+    /// Cost: about the time of [`LrParser::rule_sentences`] to derive, and a parse per sentence
+    /// and spelling of the few dozen.
+    pub fn keyword_list_sentences() -> Vec<RuleSentence> {
+        let derivations = Derivations::new();
+        derivations.written(
+            derivations
+                .keyword_lists()
+                .map(|(rule, inner)| (rule, inner, None)),
         )
     }
 }
@@ -212,22 +309,29 @@ impl Derivations {
         }
     }
 
-    /// The sentences of `rule`s, each with `None` or, for a pair, the position and the rule of
-    /// [`Derivations::sentence`], in the first spelling that Postgres parses as one statement.
+    /// The sentences of `rule`s, each with the positions and the rules put in of
+    /// [`Derivations::sentence`] and the place of its context, in the first spelling that Postgres
+    /// parses as one statement.
     fn written(
         &self,
-        rules: impl Iterator<Item = (usize, Option<(usize, usize)>)>,
+        rules: impl Iterator<Item = (usize, Vec<(usize, usize)>, Option<Edit>)>,
     ) -> Vec<RuleSentence> {
         let mut unparsed = 0;
         let sentences = rules
-            .filter_map(|(rule, inner)| {
-                let (sql, parsed) = self.spelled(rule, inner)?;
+            .filter_map(|(rule, inner, place)| {
+                let (sql, parsed) = self.spelled(rule, &inner, place)?;
                 unparsed += usize::from(!parsed);
-                let rule = match inner {
-                    Some((at, inner)) => self.describe_pair(rule, at, inner),
-                    None => self.rules.describe(rule),
-                };
-                Some(RuleSentence { rule, sql })
+                let mut described = self.describe_inner(rule, &inner);
+                if let Some(Edit::Context { rule, at, unit, .. }) = place {
+                    if let Some(unit) = unit {
+                        described.push_str(&format!(" in {}", self.rules.describe(unit)));
+                    }
+                    described.push_str(&format!(" in {} at {at}", self.rules.describe(rule)));
+                }
+                Some(RuleSentence {
+                    rule: described,
+                    sql,
+                })
             })
             .collect::<Vec<_>>();
         tracing::debug!(
@@ -243,8 +347,14 @@ impl Derivations {
     /// with each of [`Derivations::edits`] as is and then in the other spellings, in at most
     /// [`PARSES_PER_SENTENCE_MAX`] parses. Else the sentence as is and `false`. A sentence the
     /// tables reject is a reading the precedences of `gram.y` remove, which no other spelling or
-    /// context brings back.
-    fn spelled(&self, rule: usize, inner: Option<(usize, usize)>) -> Option<(String, bool)> {
+    /// context brings back. With a `place`, an [`Edit::Context`], each spelling has that edit and
+    /// none other.
+    fn spelled(
+        &self,
+        rule: usize,
+        inner: &[(usize, usize)],
+        place: Option<Edit>,
+    ) -> Option<(String, bool)> {
         let swaps = SWAPS
             .iter()
             .filter_map(|&(from, to)| Some((Rules::symbol(from)?, Rules::symbol(to)?)))
@@ -257,13 +367,14 @@ impl Derivations {
         let edits = std::cell::OnceCell::new();
         let each_edit = || {
             std::iter::once_with(|| edits.get_or_init(|| self.edits(rule, inner)))
+                .filter(|_| place.is_none())
                 .flatten()
                 .map(|&edit| Some(edit))
         };
         // Each edit as is first: most need no other spelling.
         let attempts = spellings
             .clone()
-            .map(|spelling| (None, spelling))
+            .map(|spelling| (place, spelling))
             .chain(each_edit().map(|edit| (edit, (&[][..], IDENTIFIERS))))
             .chain(each_edit().flat_map(|edit| {
                 spellings
@@ -309,15 +420,15 @@ impl Derivations {
     }
 
     /// The terminals of a sentence whose derivation uses `rule`: its left side in its shortest
-    /// context, with each symbol of its right side derived to its shortest string, or, with
-    /// `inner` as `(at, inner)`, the symbol at `at` derived by the rule `inner` instead, changed by
-    /// `edit`. With `swaps` of `(from, to)`, the terminal `from` is `to` in the context and the
-    /// shortest strings, but not on the right side of `rule` and `inner`. `None` if there's no
-    /// such sentence.
+    /// context, with each symbol of its right side derived to its shortest string but, for each
+    /// `(at, inner)` of `inner` in turn, the symbol at `at` of the right side so far derived by the
+    /// rule `inner`, changed by `edit`. With `swaps` of `(from, to)`, the terminal `from` is `to`
+    /// in the context and the shortest strings, but not on the right side of `rule` and `inner`.
+    /// `None` if there's no such sentence.
     pub(super) fn sentence(
         &self,
         rule: usize,
-        inner: Option<(usize, usize)>,
+        inner: &[(usize, usize)],
         swaps: &[(usize, usize)],
         edit: Option<Edit>,
     ) -> Option<Vec<usize>> {
@@ -351,7 +462,12 @@ impl Derivations {
         let body = self.body(rule, inner)?;
         let (mut steps, replaced) = match edit {
             Some(Edit::Sibling { depth, .. }) => (depth, None),
-            Some(Edit::Context { depth, rule, at }) => (depth.checked_sub(1)?, Some((rule, at))),
+            Some(Edit::Context {
+                depth,
+                rule,
+                at,
+                unit,
+            }) => (depth.checked_sub(1)?, Some((rule, at, unit))),
             Some(Edit::Operand { .. }) | None => (0, None),
         };
         let mut symbol = *self.rules.lhs.get(rule)?;
@@ -362,7 +478,14 @@ impl Derivations {
             symbol = *self.rules.lhs.get(rule)?;
             steps -= 1;
         }
-        if let Some((rule, at)) = replaced {
+        if let Some((rule, at, unit)) = replaced {
+            if let Some(unit) = unit {
+                if self.rules.rhs.get(unit)?.as_slice() != [symbol] {
+                    return None;
+                }
+                path.push((unit, 0));
+                symbol = *self.rules.lhs.get(unit)?;
+            }
             if self.rules.rhs.get(rule)?.get(at) != Some(&symbol) {
                 return None;
             }
@@ -412,65 +535,38 @@ impl Derivations {
     }
 
     /// The right side of `rule`, with the right side of the rule `inner` in place of the symbol
-    /// at `at` for `inner` as `(at, inner)`, if that's its left side.
-    fn body(&self, rule: usize, inner: Option<(usize, usize)>) -> Option<Vec<usize>> {
-        let rhs = self.rules.rhs.get(rule)?;
-        let Some((at, inner)) = inner else {
-            return Some(rhs.clone());
-        };
-        if self.rules.lhs.get(inner) != rhs.get(at) {
-            return None;
+    /// at `at` for each `(at, inner)` of `inner` in turn, if that's its left side.
+    fn body(&self, rule: usize, inner: &[(usize, usize)]) -> Option<Vec<usize>> {
+        let mut body = self.rules.rhs.get(rule)?.clone();
+        for &(at, inner) in inner {
+            if self.rules.lhs.get(inner) != body.get(at) {
+                return None;
+            }
+            body.splice(at..=at, self.rules.rhs.get(inner)?.iter().copied());
         }
-        Some(
-            [
-                rhs.get(..at)?,
-                self.rules.rhs.get(inner)?,
-                rhs.get(at + 1..)?,
-            ]
-            .concat(),
-        )
+        Some(body)
     }
 
     /// The [`Edit`]s of the sentence of `rule` and `inner`, the nearest to the rule first: the
     /// operands of its right side, then at each step of its context up to [`CONTEXT_DEPTH_MAX`]
     /// the other places of the step's nonterminal and the other rules of the step's siblings.
-    fn edits(&self, rule: usize, inner: Option<(usize, usize)>) -> Vec<Edit> {
+    fn edits(&self, rule: usize, inner: &[(usize, usize)]) -> Vec<Edit> {
         let mut edits = Vec::new();
         let variants = |symbol: usize| self.variants.get(symbol).into_iter().flatten().copied();
         for (at, &symbol) in self.body(rule, inner).iter().flatten().enumerate() {
             edits.extend(variants(symbol).map(|rule| Edit::Operand { at, rule }));
         }
-        let mut symbol = self.rules.lhs.get(rule).copied();
+        let Some(mut symbol) = self.rules.lhs.get(rule).copied() else {
+            return edits;
+        };
         for depth in 1..=CONTEXT_DEPTH_MAX {
-            let Some(context) = symbol.and_then(|symbol| self.contexts.get(symbol)?.as_ref())
-            else {
+            let Some(context) = self.contexts.get(symbol).and_then(Option::as_ref) else {
                 break;
             };
-            // The other places, the shortest context first, ties in the order of the rules.
-            let mut places = symbol
-                .and_then(|symbol| self.rules.uses.get(symbol))
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter(|&(rule, at)| {
-                    Some((rule, at)) != context.step && !self.rules.avoided.contains(&rule)
-                })
-                .filter_map(|(rule, at)| {
-                    let context = self.contexts.get(*self.rules.lhs.get(rule)?)?.as_ref()?;
-                    let siblings = self.rules.rhs.get(rule)?.iter().enumerate();
-                    let len = siblings.filter(|&(sibling, _)| sibling != at).try_fold(
-                        context.prefix.len() + context.suffix.len(),
-                        |len, (_, &symbol)| Some(len + self.shortest.get(symbol)?.as_ref()?.len()),
-                    )?;
-                    Some((len, Edit::Context { depth, rule, at }))
-                })
-                .collect::<Vec<_>>();
-            places.sort_by_key(|&(len, _)| len);
             edits.extend(
-                places
+                self.other_places(symbol, depth)
                     .into_iter()
-                    .take(CONTEXTS_PER_STEP_MAX)
-                    .map(|(_, edit)| edit),
+                    .take(CONTEXTS_PER_STEP_MAX),
             );
             let Some((step, step_at)) = context.step else {
                 break;
@@ -480,9 +576,265 @@ impl Derivations {
                     edits.extend(variants(symbol).map(|rule| Edit::Sibling { depth, at, rule }));
                 }
             }
-            symbol = self.rules.lhs.get(step).copied();
+            let Some(&lhs) = self.rules.lhs.get(step) else {
+                break;
+            };
+            symbol = lhs;
         }
         edits
+    }
+
+    /// The places of `symbol` other than the step of its shortest context, as
+    /// [`Edit::Context`]s at `depth`: the rules with `symbol` on their right side, without those
+    /// of [`AVOIDED_IN_SHORTEST`], the shortest context first, ties in the order of the rules.
+    fn other_places(&self, symbol: usize, depth: usize) -> Vec<Edit> {
+        let Some(context) = self.contexts.get(symbol).and_then(Option::as_ref) else {
+            return Vec::new();
+        };
+        let mut places = self
+            .rules
+            .uses
+            .get(symbol)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&(rule, at)| {
+                Some((rule, at)) != context.step && !self.rules.avoided.contains(&rule)
+            })
+            .filter_map(|(rule, at)| {
+                let context = self.contexts.get(*self.rules.lhs.get(rule)?)?.as_ref()?;
+                let siblings = self.rules.rhs.get(rule)?.iter().enumerate();
+                let len = siblings.filter(|&(sibling, _)| sibling != at).try_fold(
+                    context.prefix.len() + context.suffix.len(),
+                    |len, (_, &symbol)| Some(len + self.shortest.get(symbol)?.as_ref()?.len()),
+                )?;
+                Some((
+                    len,
+                    Edit::Context {
+                        depth,
+                        rule,
+                        at,
+                        unit: None,
+                    },
+                ))
+            })
+            .collect::<Vec<_>>();
+        places.sort_by_key(|&(len, _)| len);
+        places.into_iter().map(|(_, edit)| edit).collect()
+    }
+
+    /// The sentences of `rule`s with the positions and the rules put in of
+    /// [`Derivations::sentence`], with each place of [`LrParser::nested_pair_sentences`] as an
+    /// [`Edit::Context`]: the [`Derivations::statement_places`] of the statement the shortest
+    /// context of the rule's left side goes through, if it's at most [`STATEMENT_STEPS_MAX`] steps
+    /// out.
+    fn nested<'a>(
+        &'a self,
+        rules: impl Iterator<Item = (usize, Vec<(usize, usize)>)> + 'a,
+    ) -> impl Iterator<Item = (usize, Vec<(usize, usize)>, Option<Edit>)> + 'a {
+        let stmt = Rules::symbol("stmt");
+        rules.flat_map(move |(rule, inner)| {
+            let places = self
+                .rules
+                .lhs
+                .get(rule)
+                .zip(stmt)
+                .and_then(|(&lhs, stmt)| self.statement(lhs, stmt))
+                .map(|(statement, steps)| self.statement_places(statement, steps + 1))
+                .unwrap_or_default();
+            places
+                .into_iter()
+                .map(move |place| (rule, inner.clone(), Some(place)))
+        })
+    }
+
+    /// The places of `statement` other than its own, as [`Edit::Context`]s at `depth`, at most
+    /// [`PLACES_PER_STATEMENT_MAX`]: those of [`Derivations::other_places`], and for each of them
+    /// that is a rule with `statement` alone on its right side, like `PreparableStmt: SelectStmt`
+    /// after `PREPARE a AS`, the other places of its left side, like `COPY (...) TO` and a CTE.
+    fn statement_places(&self, statement: usize, depth: usize) -> Vec<Edit> {
+        let mut places = self.other_places(statement, depth);
+        let units = places.iter().filter_map(|&place| match place {
+            Edit::Context { rule, .. }
+                if self.rules.rhs.get(rule).map(Vec::as_slice) == Some(&[statement]) =>
+            {
+                Some(rule)
+            }
+            _ => None,
+        });
+        let through_units = units
+            .flat_map(|unit| {
+                let lhs = self.rules.lhs.get(unit).copied();
+                lhs.map(|lhs| self.other_places(lhs, depth))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(move |place| match place {
+                        Edit::Context {
+                            depth, rule, at, ..
+                        } => Edit::Context {
+                            depth,
+                            rule,
+                            at,
+                            unit: Some(unit),
+                        },
+                        other => other,
+                    })
+            })
+            .collect::<Vec<_>>();
+        places.extend(through_units);
+        if places.len() > PLACES_PER_STATEMENT_MAX {
+            tracing::warn!(
+                "rule_sentences: a statement in over {PLACES_PER_STATEMENT_MAX} places, the rules \
+                 are misread"
+            );
+            places.truncate(PLACES_PER_STATEMENT_MAX);
+        }
+        places
+    }
+
+    /// The optional clauses that end the symbol before the symbol of the last of `inner` in the
+    /// sentence of `rule`, each as the rules put in after `inner`, at most
+    /// [`ENDINGS_PER_PAIR_MAX`]: going down from that symbol into the rule of its shortest string,
+    /// and on into the last nonterminal whose shortest string isn't empty, at most
+    /// [`ENDING_STEPS_MAX`] times, each other rule of a nonterminal whose shortest string is empty
+    /// at the end, until a terminal. Like `SEARCH` and `CYCLE` at the end of a `WITH` clause
+    /// before a query in parentheses (#1767), where the pair has the shortest `WITH` clause. The
+    /// optional clauses of the pair's own rule are its siblings, which a pair leaves out.
+    ///
+    /// Only if the text from the symbol on starts with a `(`: what comes before it decides whether
+    /// the splitter reads it as a list or a query (#1767, #1796). Before any symbol, the optional
+    /// clauses of each SELECT would be 2,900 more sentences.
+    fn endings(&self, rule: usize, inner: &[(usize, usize)]) -> Vec<Vec<(usize, usize)>> {
+        let mut endings = Vec::new();
+        let Some((body, &(at, _))) = self.body(rule, inner).zip(inner.last()) else {
+            return endings;
+        };
+        let first = body
+            .get(at..)
+            .into_iter()
+            .flatten()
+            .flat_map(|&symbol| self.shortest.get(symbol).into_iter().flatten().flatten())
+            .next();
+        if first.is_none_or(|&first| Some(first) != Rules::symbol("'('")) {
+            return endings;
+        }
+        let mut before = body.get(..at).unwrap_or_default().to_vec();
+        let mut down = Vec::new();
+        let mut end = before.len();
+        while let Some(last) = end.checked_sub(1) {
+            let Some(&symbol) = before.get(last) else {
+                break;
+            };
+            end = last;
+            if symbol < YYNTOKENS as usize {
+                break;
+            }
+            let Some(shortest) = self.shortest.get(symbol).and_then(Option::as_ref) else {
+                break;
+            };
+            if shortest.is_empty() {
+                if !down.is_empty() {
+                    for &variant in self.variants.get(symbol).into_iter().flatten() {
+                        let mut ending = down.clone();
+                        ending.push((last, variant));
+                        endings.push(ending);
+                    }
+                }
+                if endings.len() >= ENDINGS_PER_PAIR_MAX {
+                    tracing::debug!(
+                        "rule_sentences: {} endings of {}, keeping {ENDINGS_PER_PAIR_MAX}",
+                        endings.len(),
+                        self.rules.describe(rule)
+                    );
+                    endings.truncate(ENDINGS_PER_PAIR_MAX);
+                    break;
+                }
+                continue;
+            }
+            if down.len() >= ENDING_STEPS_MAX {
+                break;
+            }
+            let Some(rule) = self.shortest_rule(symbol) else {
+                break;
+            };
+            let rhs = self.rules.rhs.get(rule).map_or(&[][..], Vec::as_slice);
+            before.splice(last..=last, rhs.iter().copied());
+            down.push((last, rule));
+            end = last + rhs.len();
+        }
+        endings
+    }
+
+    /// The rule of `symbol` that derives its shortest string, the first if there are several.
+    fn shortest_rule(&self, symbol: usize) -> Option<usize> {
+        let shortest = self.shortest.get(symbol)?.as_ref()?;
+        self.rules
+            .of
+            .get(symbol)?
+            .iter()
+            .copied()
+            .filter(|rule| !self.rules.avoided.contains(rule))
+            .find(|&rule| {
+                let string = self.rules.rhs.get(rule).into_iter().flatten().try_fold(
+                    Vec::new(),
+                    |mut string, &symbol| {
+                        string.extend(self.shortest.get(symbol)?.as_ref()?);
+                        Some(string)
+                    },
+                );
+                string.as_ref() == Some(shortest)
+            })
+    }
+
+    /// Each pair of [`Derivations::pairs`] whose second rule is a unit rule `A: B` or a rule of a
+    /// left-recursive list `A: A ',' B`, not one of [`KEYWORD_LISTS_AVOIDED`], with `B` derived by
+    /// each of its [`Derivations::variants`], those of [`LrParser::rule_chain_sentences`], with the
+    /// positions and the rules put in of [`Derivations::sentence`].
+    fn chains(&self) -> impl Iterator<Item = (usize, Vec<(usize, usize)>)> + '_ {
+        self.pairs()
+            .filter_map(|(rule, at, inner)| {
+                let list = *self.rules.lhs.get(inner)?;
+                let rhs = self.rules.rhs.get(inner)?;
+                let avoided = YYTNAME
+                    .get(list)
+                    .is_some_and(|name| KEYWORD_LISTS_AVOIDED.contains(name));
+                // The position of `B`, or of the symbols after `A` in a list.
+                let first = match rhs.as_slice() {
+                    [_] => 0,
+                    [head, rest @ ..] if *head == list && !rest.contains(&list) && !avoided => 1,
+                    _ => return None,
+                };
+                Some((rule, at, inner, rhs, first))
+            })
+            .flat_map(move |(rule, at, inner, rhs, first)| {
+                rhs.iter()
+                    .enumerate()
+                    .skip(first)
+                    .flat_map(move |(position, &symbol)| {
+                        self.variants
+                            .get(symbol)
+                            .into_iter()
+                            .flatten()
+                            .map(move |&variant| {
+                                (rule, vec![(at, inner), (at + position, variant)])
+                            })
+                    })
+            })
+    }
+
+    /// The statement that the shortest context of `symbol` goes through, the symbol of a rule
+    /// `stmt: statement`, and how many steps out it is, if at most [`STATEMENT_STEPS_MAX`].
+    fn statement(&self, symbol: usize, stmt: usize) -> Option<(usize, usize)> {
+        let mut symbol = symbol;
+        for steps in 0..=STATEMENT_STEPS_MAX {
+            let (rule, _) = self.contexts.get(symbol)?.as_ref()?.step?;
+            let lhs = *self.rules.lhs.get(rule)?;
+            if lhs == stmt {
+                return Some((symbol, steps));
+            }
+            symbol = lhs;
+        }
+        None
     }
 
     /// Each rule with the position of a nonterminal on its right side and a rule of that
@@ -506,14 +858,54 @@ impl Derivations {
         })
     }
 
+    /// Each rule of a left-recursive list with a rule of the list at its first position and a
+    /// rule of a nonterminal on the right side of that one, if all of the nonterminal's rules are
+    /// only keywords, other than the rule of its shortest string: those of
+    /// [`LrParser::keyword_list_sentences`], with the positions and the rules put in of
+    /// [`Derivations::sentence`].
+    fn keyword_lists(&self) -> impl Iterator<Item = (usize, Vec<(usize, usize)>)> + '_ {
+        let of = |symbol: usize| self.rules.of.get(symbol).into_iter().flatten().copied();
+        (2..self.rules.lhs.len())
+            .filter_map(move |rule| {
+                let list = *self.rules.lhs.get(rule)?;
+                let avoided = YYTNAME
+                    .get(list)
+                    .is_some_and(|name| KEYWORD_LISTS_AVOIDED.contains(name));
+                (self.rules.rhs.get(rule)?.first() == Some(&list) && !avoided)
+                    .then_some((rule, list))
+            })
+            .flat_map(move |(rule, list)| of(list).map(move |inner| (rule, inner)))
+            .flat_map(move |(rule, inner)| {
+                let rhs = self.rules.rhs.get(inner).into_iter().flatten().enumerate();
+                rhs.flat_map(move |(at, &symbol)| {
+                    let keywords = of(symbol).all(|option| self.rules.is_keywords(option));
+                    of(symbol)
+                        .filter(move |&option| {
+                            keywords
+                                && self.rules.rhs.get(option)
+                                    != self.shortest.get(symbol).and_then(Option::as_ref)
+                        })
+                        .take(KEYWORD_RULES_PER_SYMBOL_MAX)
+                        .map(move |option| (rule, vec![(0, inner), (at, option)]))
+                })
+            })
+    }
+
     /// A pair of [`Derivations::pairs`], like `any_name: ColId attrs in CommentStmt: COMMENT ON
     /// CONSTRAINT name ON any_name IS comment_text`.
     pub(super) fn describe_pair(&self, rule: usize, at: usize, inner: usize) -> String {
-        format!(
-            "{} at {at} of {}",
-            self.rules.describe(inner),
-            self.rules.describe(rule)
-        )
+        self.describe_inner(rule, &[(at, inner)])
+    }
+
+    /// `rule` with the rules put in of [`Derivations::sentence`], the last first, like a pair of
+    /// [`Derivations::describe_pair`].
+    fn describe_inner(&self, rule: usize, inner: &[(usize, usize)]) -> String {
+        inner
+            .iter()
+            .rev()
+            .map(|&(at, inner)| format!("{} at {at} of ", self.rules.describe(inner)))
+            .chain(std::iter::once(self.rules.describe(rule)))
+            .collect()
     }
 }
 
@@ -567,6 +959,21 @@ impl Rules {
     /// The number of the symbol named `name` in `gram.y`, like `PARAM`.
     fn symbol(name: &str) -> Option<usize> {
         YYTNAME.iter().position(|&symbol| symbol == name)
+    }
+
+    /// Whether the right side of `rule` is keywords, at least one.
+    fn is_keywords(&self, rule: usize) -> bool {
+        self.rhs.get(rule).is_some_and(|rhs| {
+            !rhs.is_empty()
+                && rhs.iter().all(|&symbol| {
+                    Self::terminal_text(symbol).is_some_and(|text| {
+                        !matches!(text, "IDENT" | "SCONST")
+                            && text
+                                .bytes()
+                                .all(|byte| byte.is_ascii_uppercase() || byte == b'_')
+                    })
+                })
+        })
     }
 
     /// The text of the terminal `symbol`, if it has one: see [`LrParser::rule_sentences`] for the
@@ -862,6 +1269,104 @@ mod tests {
         assert_eq!(
             statistics,
             Some("ALTER STATISTICS a SET STATISTICS DEFAULT")
+        );
+    }
+
+    /// `ALL` in the list before `EXCLUDING`, which a pair doesn't reach.
+    #[test]
+    fn a_keyword_option_two_levels_down() {
+        let rule = "TableLikeOption: ALL at 2 of TableLikeOptionList: TableLikeOptionList INCLUDING \
+                    TableLikeOption at 0 of TableLikeOptionList: TableLikeOptionList EXCLUDING \
+                    TableLikeOption";
+        let sentence = LrParser::keyword_list_sentences()
+            .into_iter()
+            .find(|sentence| sentence.rule == rule)
+            .map(|sentence| sentence.sql);
+        assert_eq!(
+            sentence.as_deref(),
+            Some("CREATE TABLE a ( LIKE \"MixedCase\" INCLUDING ALL EXCLUDING COMMENTS )")
+        );
+    }
+
+    /// The query after a WITH clause in parentheses in a view, which the splitter took the
+    /// statement after for (#1767): its shortest context is a SELECT on its own.
+    #[test]
+    fn a_pair_inside_each_statement_that_takes_it() {
+        let rule = "select_clause: select_with_parens at 1 of select_no_parens: with_clause \
+                    select_clause in ViewStmt: CREATE OptTemp VIEW qualified_name opt_column_list \
+                    opt_reloptions AS SelectStmt opt_check_option at 7";
+        let sentence = LrParser::nested_pair_sentences()
+            .into_iter()
+            .find(|sentence| sentence.rule == rule)
+            .map(|sentence| sentence.sql);
+        assert_eq!(
+            sentence.as_deref(),
+            Some("CREATE VIEW a AS WITH \"MixedCase\" AS ( SELECT ) ( SELECT )")
+        );
+    }
+
+    /// `TABLE a` as the SELECT in parentheses after `EXPLAIN`, which the splitter took for its
+    /// options (#1796): the pairs put only the shortest SELECT in the parentheses.
+    #[test]
+    fn a_chain_of_three_rules_in_another_statement() {
+        let rule = "simple_select: TABLE relation_expr at 1 of select_no_parens: simple_select at 1 \
+                    of select_with_parens: '(' select_no_parens ')' in ExplainableStmt: \
+                    SelectStmt at 0";
+        let sentence = LrParser::rule_chain_sentences()
+            .into_iter()
+            .find(|sentence| sentence.rule == rule)
+            .map(|sentence| sentence.sql);
+        assert_eq!(sentence.as_deref(), Some("EXPLAIN ( TABLE a )"));
+    }
+
+    /// `.*` after the target of `UPDATE a SET`, which the printer dropped the `.` of: the pairs
+    /// derive the item of `opt_indirection` to its shortest string, a field.
+    #[test]
+    fn a_chain_of_three_rules_through_a_list() {
+        let rule = "indirection_el: '.' '*' at 2 of opt_indirection: opt_indirection \
+                    indirection_el at 1 of set_target: ColId opt_indirection";
+        let sentence = LrParser::rule_chain_sentences()
+            .into_iter()
+            .find(|sentence| sentence.rule == rule)
+            .map(|sentence| sentence.sql);
+        assert_eq!(
+            sentence.as_deref(),
+            Some("UPDATE a SET \"MixedCase\" . * = $1")
+        );
+    }
+
+    /// A SELECT where `PreparableStmt: SelectStmt` puts it, in `COPY (...) TO`, which the pairs
+    /// put only after `PREPARE a AS`.
+    #[test]
+    fn a_pair_inside_the_places_of_a_unit_rule() {
+        let rule = "select_clause: select_with_parens at 1 of select_no_parens: with_clause \
+                    select_clause in PreparableStmt: SelectStmt in CopyStmt: COPY '(' \
+                    PreparableStmt ')' TO opt_program copy_file_name opt_with copy_options at 2";
+        let sentence = LrParser::nested_pair_sentences()
+            .into_iter()
+            .find(|sentence| sentence.rule == rule)
+            .map(|sentence| sentence.sql);
+        assert_eq!(
+            sentence.as_deref(),
+            Some("COPY ( WITH a AS ( SELECT ) ( SELECT ) ) TO STDIN")
+        );
+    }
+
+    /// The SEARCH variant of #1767: the clause that ends the `WITH` clause before the query in
+    /// parentheses, in a view.
+    #[test]
+    fn a_pair_after_a_clause_that_ends_the_symbol_before_it() {
+        let sql = "CREATE VIEW a AS WITH \"MixedCase\" AS ( SELECT ) SEARCH DEPTH FIRST BY \
+                   \"a\"\"b\" SET a ( SELECT )";
+        let rule = LrParser::nested_pair_sentences()
+            .into_iter()
+            .find(|sentence| sentence.sql == sql)
+            .map(|sentence| sentence.rule);
+        assert!(
+            rule.is_some_and(|rule| rule.starts_with(
+                "opt_search_clause: SEARCH DEPTH FIRST_P BY columnList SET ColId at 8 of"
+            )),
+            "no sentence {sql}"
         );
     }
 

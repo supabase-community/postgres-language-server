@@ -6,33 +6,26 @@ use pgls_query::protobuf::{KeywordKind, ScanToken, Token};
 use pgls_resolve::{Reference, StarColumn};
 use pgls_text_size::TextSize;
 use pgls_tokenizer::NamePosition;
+use pgls_walk::AnalysableStatement;
 
 use crate::features::code_actions::{
     ActionCategory, CodeAction, CodeActionKind, EditAction, RangeEdit, RefactorKind,
 };
 
-/// The action that replaces the `*` or `t.*` of `reference` with its columns. `content` is the
-/// text of the file, and the statement of the reference starts at `stmt_start`. `None` if a
-/// column can't be written as a name that references it.
+/// The action that replaces the `*` or `t.*` of `reference` in `stmt` with its columns, written
+/// as the source quotes the statement, like `''` for `'` in a `'...'` function body. `content` is
+/// the text of the file. `None` if a column can't be written as a name that references it.
 pub(crate) fn expand_star_action(
     reference: &Reference,
+    stmt: &AnalysableStatement,
     content: &str,
-    stmt_start: TextSize,
 ) -> Option<CodeAction> {
     let Reference::Star { span, columns, .. } = reference else {
         return None;
     };
-    let range = (*span)? + stmt_start;
+    let range = stmt.document_range((*span)?);
     let star = content.get(usize::from(range.start())..usize::from(range.end()))?;
-    let new_text = column_list(columns)?;
-    // In the body of a function quoted with `'`, a quote in a column name would end the body.
-    if new_text.contains('\'')
-        && content
-            .get(..usize::from(stmt_start))
-            .is_some_and(|before| before.ends_with('\''))
-    {
-        return None;
-    }
+    let new_text = stmt.offsets.escape(&column_list(columns)?).into_owned();
     Some(CodeAction {
         title: format!("Expand `{star}` into its columns"),
         kind: CodeActionKind::Edit(EditAction {

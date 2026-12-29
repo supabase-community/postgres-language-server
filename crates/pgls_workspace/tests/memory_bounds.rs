@@ -23,10 +23,8 @@ use pgls_text_size::{TextRange, TextSize};
 use pgls_workspace::{
     Workspace,
     features::{
-        code_actions::CodeActionsParams,
-        diagnostics::{DatabaseChecks, PullFileDiagnosticsParams},
-        inlay_hints::PullInlayHintsParams,
-        on_hover::OnHoverParams,
+        code_actions::CodeActionsParams, diagnostics::PullFileDiagnosticsParams,
+        inlay_hints::PullInlayHintsParams, on_hover::OnHoverParams,
     },
     workspace::server::DOCUMENT_CACHE_ENTRIES_MAX,
     workspace::{
@@ -91,7 +89,6 @@ fn use_document(
             max_diagnostics: u32::MAX,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .unwrap();
     let last = TextSize::try_from(content.rfind("select t.id").unwrap()).unwrap();
@@ -207,7 +204,6 @@ async fn open_documents_stay_within_the_budget(test_db: PgPool) {
                 max_diagnostics: u32::MAX,
                 only: vec![],
                 skip: vec![],
-                database_checks: DatabaseChecks::Run,
             })
             .unwrap();
         workspace
@@ -232,9 +228,10 @@ async fn open_documents_stay_within_the_budget(test_db: PgPool) {
         mib(cli_retained),
     );
 
-    // Every statement has a parse result and a tree, and so does the body of each function. The
-    // requests at the end of the file resolve a few statements and record a few checkpoints.
-    let entries_per_document = 2 * 5 * groups;
+    // Every statement has a parse result, and so does the body of each function. The requests at
+    // the end of the file parse a tree and resolve a few statements, and record a few
+    // checkpoints.
+    let entries_per_document = 5 * groups;
     let cached_documents = DOCUMENT_CACHE_ENTRIES_MAX / entries_per_document + 1;
     // A document whose caches were dropped still has its text, statement ranges and
     // suppressions.

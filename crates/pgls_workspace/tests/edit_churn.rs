@@ -23,10 +23,8 @@ use pgls_text_size::{TextRange, TextSize};
 use pgls_workspace::{
     Workspace,
     features::{
-        code_actions::CodeActionsParams,
-        diagnostics::{DatabaseChecks, PullFileDiagnosticsParams},
-        inlay_hints::PullInlayHintsParams,
-        on_hover::OnHoverParams,
+        code_actions::CodeActionsParams, diagnostics::PullFileDiagnosticsParams,
+        inlay_hints::PullInlayHintsParams, on_hover::OnHoverParams,
         semantic_tokens::PullSemanticTokensParams,
     },
     workspace::{
@@ -178,6 +176,8 @@ fn workspace(test_db: &PgPool) -> (WorkspaceServer, ProjectKey) {
                     .unwrap()
                     .to_string(),
             ),
+            // The default of 10 seconds is too short on a loaded machine.
+            conn_timeout_secs: Some(120),
             ..Default::default()
         }),
         ..Default::default()
@@ -215,7 +215,6 @@ fn diagnostics_and_code_actions(
             max_diagnostics: u32::MAX,
             only: vec![],
             skip: vec![],
-            database_checks: DatabaseChecks::Run,
         })
         .unwrap();
     workspace

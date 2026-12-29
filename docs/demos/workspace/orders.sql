@@ -7,8 +7,10 @@ select id, emial from users;
 create function ship(order_id bigint) returns void
 language plpgsql
 as $$
+declare
+  shipped_at timestamptz;
 begin
-  update orders set shipped_at = now() where id = order_id;
+  update orders set status = 'shipped' where id = order_id;
 end;
 $$;
 

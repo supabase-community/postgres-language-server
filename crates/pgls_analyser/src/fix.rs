@@ -1,6 +1,7 @@
 //! Helpers to compute the edits of rule fixes from the tokens of a statement.
 
 use pgls_line_index::LineBreak;
+use pgls_query::Identifier;
 use pgls_query::protobuf::{KeywordKind, ScanToken, Token};
 use pgls_text_size::{TextRange, TextSize};
 
@@ -73,6 +74,26 @@ impl<'a> StatementTokens<'a> {
         Some(self.range(self.at(offset)?))
     }
 
+    /// The range of the name after the first `FUNCTION` or `PROCEDURE` keyword, e.g. `app.f` in
+    /// `CREATE FUNCTION app.f(a int)`: its tokens up to the `(` of the parameters.
+    pub fn function_name(&self) -> Option<TextRange> {
+        let keyword = self.find_any(&[Token::Function, Token::Procedure])?;
+        let open = (keyword + 1..self.tokens.len())
+            .find(|&index| self.kind(index) == Some(Token::Ascii40))?;
+        let last = open.checked_sub(1).filter(|&last| last > keyword)?;
+        Some(self.range(keyword + 1).cover(self.range(last)))
+    }
+
+    /// The range of the identifier `name` at `offset` or in the token after it, e.g. the name of
+    /// a function parameter, whose location is that of its mode in `OUT a int`.
+    pub fn name_at(&self, offset: i32, name: &str) -> Option<TextRange> {
+        let index = self.at(offset)?;
+        (index..=index + 1)
+            .filter(|&index| index < self.tokens.len())
+            .find(|&index| Identifier::new(self.text(index)).name() == name)
+            .map(|index| self.range(index))
+    }
+
     /// The closing parenthesis that matches the opening one at `open`.
     pub fn closing_paren(&self, open: usize) -> Option<usize> {
         let mut depth = 0usize;
@@ -110,8 +131,9 @@ impl<'a> StatementTokens<'a> {
     }
 
     /// The ranges of the comma-separated elements of the tokens from `start` up to `end`,
-    /// exclusive, e.g. the names of a column list. Commas inside parentheses don't separate
-    /// elements. `None` if an element is empty, which the parser rejects.
+    /// exclusive, e.g. the names of a column list. Commas inside parentheses or brackets, like
+    /// those of `ARRAY[1, 2]`, don't separate elements. `None` if an element is empty, which the
+    /// parser rejects.
     pub fn list_elements(&self, start: usize, end: usize) -> Option<Vec<TextRange>> {
         let mut elements = Vec::new();
         let mut element: Option<TextRange> = None;
@@ -121,8 +143,8 @@ impl<'a> StatementTokens<'a> {
                 Token::Ascii44 if depth == 0 => elements.push(element.take()?),
                 kind => {
                     match kind {
-                        Token::Ascii40 => depth += 1,
-                        Token::Ascii41 => depth = depth.saturating_sub(1),
+                        Token::Ascii40 | Token::Ascii91 => depth += 1,
+                        Token::Ascii41 | Token::Ascii93 => depth = depth.saturating_sub(1),
                         _ => {}
                     }
                     let range = self.range(index);

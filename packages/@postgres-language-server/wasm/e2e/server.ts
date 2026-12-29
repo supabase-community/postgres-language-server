@@ -38,9 +38,7 @@ const _server = Bun.serve({
 
     // Map paths
     let filePath: string;
-    if (pathname.startsWith("/wasm/")) {
-      filePath = join(ROOT, pathname);
-    } else if (pathname.startsWith("/dist/")) {
+    if (pathname.startsWith("/dist/")) {
       filePath = join(ROOT, pathname);
     } else if (pathname.startsWith("/e2e/")) {
       filePath = join(ROOT, pathname);
