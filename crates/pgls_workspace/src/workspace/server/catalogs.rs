@@ -566,6 +566,14 @@ impl Catalogs {
             return false;
         };
         let has_retried = std::mem::take(&mut schema.retries) > 0;
+        // Without a mark there is nothing to compare with until the catalog is dropped.
+        let has_no_mark = self.connections.get(key).is_some_and(|connection| {
+            matches!(&connection.catalog, Catalog::Loaded { catalog, .. } if catalog.mark.is_none())
+        });
+        if has_no_mark {
+            schema.look_wanted = false;
+            return has_retried;
+        }
         !std::mem::replace(&mut schema.look_wanted, true) || has_retried
     }
 
@@ -808,6 +816,8 @@ impl Catalogs {
                 connection.catalog = Catalog::Absent;
                 if let Some(schema) = self.schemas.get_mut(key) {
                     schema.expired = true;
+                    // The look in flight can't install what it finds any more.
+                    schema.look_wanted |= schema.looking;
                 }
             }
             if let Some(used_at) = connection.used_at

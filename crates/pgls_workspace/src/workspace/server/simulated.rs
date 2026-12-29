@@ -12,7 +12,10 @@
 //! itself starts, so the operations in flight are at most two deep.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use parking_lot::Mutex;
 use pgls_catalog::{CatalogComparison, CatalogMark, Snapshot};
@@ -99,6 +102,8 @@ pub struct SimulatedDatabase {
     loading: Mutex<Vec<String>>,
     /// See [`Self::migrate`].
     migrated: Mutex<HashSet<String>>,
+    /// See [`Self::hide_marks`].
+    hides_marks: AtomicBool,
 }
 
 impl SimulatedDatabase {
@@ -112,6 +117,7 @@ impl SimulatedDatabase {
             hook: Mutex::default(),
             loading: Mutex::default(),
             migrated: Mutex::default(),
+            hides_marks: AtomicBool::default(),
         }
     }
 
@@ -147,6 +153,11 @@ impl SimulatedDatabase {
     /// The catalog `database` has now, the same `Arc` for each schema.
     pub fn catalog(&self, database: &str) -> Option<Arc<Snapshot>> {
         self.recording.catalogs.get(self.schema(database)).cloned()
+    }
+
+    /// From now on, loads don't tell the state that a catalog is from, as for a role that may not read it.
+    pub fn hide_marks(&self) {
+        self.hides_marks.store(true, Ordering::Relaxed);
     }
 
     /// Gives `database` the schema `schema` without the workspace, like a migration that runs outside of
@@ -266,7 +277,7 @@ impl SimulatedDatabase {
         loaded?;
         Ok(LoadedCatalog {
             snapshot: catalog.ok_or_else(Self::no_catalog)?,
-            mark: Some(mark),
+            mark: (!self.hides_marks.load(Ordering::Relaxed)).then_some(mark),
         })
     }
 
@@ -399,18 +410,26 @@ impl super::WorkspaceServer {
         });
     }
 
-    /// The workspace has to know the schemas of the databases `used` now. Nobody looks at the others, so
-    /// their catalogs may still be from before a migration.
+    /// The workspace has to know the schemas of the databases now. Nobody looks at those that aren't
+    /// `used`, so a catalog that it keeps of them may still be from before a migration.
     pub fn forget_migrations(&self, used: &[DatabaseId]) {
         let Some(simulated) = &self.database.simulated else {
             return;
         };
         let mut state = self.state.lock();
-        for (key, _) in state.catalogs_mut().connections() {
-            if used.contains(&DatabaseId::from(key)) {
-                simulated.migrated.lock().remove(&key.database);
-            }
-        }
+        let catalogs = state.catalogs_mut();
+        simulated.migrated.lock().retain(|database| {
+            let current = simulated.catalog(database);
+            catalogs.connections().any(|(key, catalog)| {
+                key.database == *database
+                    && !used.contains(&DatabaseId::from(key))
+                    && catalog.is_some_and(|catalog| {
+                        !current
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, catalog))
+                    })
+            })
+        });
     }
 
     /// Checks what holds once no request has anything left to do (W5). A simulated workspace
