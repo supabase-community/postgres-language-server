@@ -139,25 +139,13 @@ select a, lower(x collate "C"), lower(y collate "C") from collate_test10;
 
 select a, x, y from collate_test10 order by lower(y), a;
 
-select
-  lower(
-    'AbCd 123 #$% Ä±iIÄ° áº Ã ÇÇÇ Î£ÏÏ' collate "en-x-icu"
-  );
+select lower('AbCd 123 #$% Ä±iIÄ° áº Ã ÇÇÇ Î£ÏÏ' collate "en-x-icu");
 
-select
-  casefold(
-    'AbCd 123 #$% Ä±iIÄ° áº Ã ÇÇÇ Î£ÏÏ' collate "en-x-icu"
-  );
+select casefold('AbCd 123 #$% Ä±iIÄ° áº Ã ÇÇÇ Î£ÏÏ' collate "en-x-icu");
 
-select
-  lower(
-    'AbCd 123 #$% Ä±iIÄ° áº Ã ÇÇÇ Î£ÏÏ' collate "tr-x-icu"
-  );
+select lower('AbCd 123 #$% Ä±iIÄ° áº Ã ÇÇÇ Î£ÏÏ' collate "tr-x-icu");
 
-select
-  casefold(
-    'AbCd 123 #$% Ä±iIÄ° áº Ã ÇÇÇ Î£ÏÏ' collate "tr-x-icu"
-  );
+select casefold('AbCd 123 #$% Ä±iIÄ° áº Ã ÇÇÇ Î£ÏÏ' collate "tr-x-icu");
 
 select * from collate_test1 where b like 'abc';
 
@@ -1094,13 +1082,9 @@ select x from test4c where x like 'ABC%' collate "case_insensitive";
 
 reset enable_seqscan;
 
-select
-  'á½Î´ÏÏÏÎµÏÏ' =
-  'á½ÎÎ¥Î£Î£ÎÎÎ£' collate "case_sensitive";
+select 'á½Î´ÏÏÏÎµÏÏ' = 'á½ÎÎ¥Î£Î£ÎÎÎ£' collate "case_sensitive";
 
-select
-  'á½Î´ÏÏÏÎµÏÏ' =
-  'á½ÎÎ¥Î£Î£ÎÎÎ£' collate "case_insensitive";
+select 'á½Î´ÏÏÏÎµÏÏ' = 'á½ÎÎ¥Î£Î£ÎÎÎ£' collate "case_insensitive";
 
 select
   relname
@@ -1171,8 +1155,7 @@ create table test4 (
   b text
 );
 
-insert into test4
-values (1, 'cote'), (2, 'cÃ´te'), (3, 'cotÃ©'), (4, 'cÃ´tÃ©');
+insert into test4 values (1, 'cote'), (2, 'cÃ´te'), (3, 'cotÃ©'), (4, 'cÃ´tÃ©');
 
 select * from test4 where b = 'cote';
 

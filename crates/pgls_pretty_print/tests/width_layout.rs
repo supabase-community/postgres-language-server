@@ -217,3 +217,21 @@ fn foreign_table_options_break_like_a_list() {
         "alter foreign table t\n  alter column c options (\n    add an_option_name 'some value',\n    set another_option_name 'some value'\n  );"
     );
 }
+
+#[test]
+fn the_width_counts_characters_not_bytes() {
+    // 58 and 60 columns, which fit, and 61, which don't, however many bytes a character takes.
+    for (length, lines) in [(38, 1), (40, 1), (41, 8)] {
+        for character in ["e", "é", "€"] {
+            let literal = character.repeat(length);
+            let output = format_idempotently(&format!("select '{literal}', b from t"));
+            assert_eq!(output.lines().count() > 1, lines > 1, "{output}");
+        }
+    }
+    // The same for the items that fill a line.
+    let list = |item: &str| {
+        let items = vec![format!("'{item}'"); 12].join(", ");
+        format_idempotently(&format!("select a in ({items})"))
+    };
+    assert_eq!(list("éé").replace('é', "e"), list("ee"));
+}
