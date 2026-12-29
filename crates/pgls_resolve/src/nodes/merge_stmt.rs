@@ -256,7 +256,7 @@ fn resolve_insert_action(r: &mut Resolver, n: &MergeWhenClause, target: &Item) {
         if let Some(Some(column)) = target_types.get(index)
             && let Some(column_type) = column.ty.clone()
         {
-            let location = node_location(value).unwrap_or_default();
+            let location = node_location(value).unwrap_or(-1);
             check_assignment(
                 r,
                 &column.name,

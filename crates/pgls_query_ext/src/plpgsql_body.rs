@@ -1503,7 +1503,7 @@ impl PlpgsqlBody {
     /// The arguments of the cursor that `stmt`, an `OPEN` or a `FOR` loop over a cursor at
     /// `piece` of the split, passes, in source order, see [`CursorArgument`]. PL/pgSQL checks the
     /// value of each like any other expression ([`read_cursor_args`]). An argument is a value or
-    /// `name := value`, up to a `,` or the `)` outside of parentheses, and its value runs from its
+    /// `name := value`, up to a `,` or the `)` outside of parentheses and brackets, and its value runs from its
     /// first token to its last. `None` if `stmt` passes no arguments, and if the values aren't
     /// those of the query that PL/pgSQL builds of them: the text of each value, in the order of
     /// the cursor's parameters, each followed by ` AS name` if any argument is named, separated
@@ -1536,9 +1536,11 @@ impl PlpgsqlBody {
             let mut depth = 0usize;
             let terminator = (start..end).find(|&i| {
                 match kind(i) {
-                    Some(SyntaxKind::L_PAREN) => depth += 1,
+                    Some(SyntaxKind::L_PAREN | SyntaxKind::L_BRACK) => depth += 1,
                     Some(SyntaxKind::R_PAREN) if depth == 0 => return true,
-                    Some(SyntaxKind::R_PAREN) => depth -= 1,
+                    Some(SyntaxKind::R_PAREN | SyntaxKind::R_BRACK) => {
+                        depth = depth.saturating_sub(1);
+                    }
                     Some(SyntaxKind::COMMA) => return depth == 0,
                     _ => {}
                 }
@@ -1547,8 +1549,8 @@ impl PlpgsqlBody {
             let mut first = self.skip_comments(start, terminator)?;
             let mut position = position;
             let mut name = None;
-            if kind(first) == Some(SyntaxKind::IDENT)
-                && let Some(operator) = self.skip_comments(first + 1, terminator)
+            // The name can be a keyword of SQL, like `name` or `value`, which PL/pgSQL doesn't know.
+            if let Some(operator) = self.skip_comments(first + 1, terminator)
                 && matches!(self.token_text(operator), ":=" | "=>")
             {
                 let parameter = Identifier::new(self.token_text(first)).name();
@@ -2745,6 +2747,39 @@ end $$";
                 &[("SELECT a", "a"), ("SELECT 'e'", "'e'")],
                 &[("SELECT 'f'", "'f'"), ("SELECT 2", "2")],
                 &[("SELECT a::text", "a::text"), ("SELECT a", "a")],
+            ])
+        );
+    }
+
+    /// The commas in brackets belong to a value, and PL/pgSQL doesn't know the keywords of SQL that
+    /// name a parameter.
+    #[test]
+    fn locates_cursor_arguments_with_brackets_and_keywords() {
+        let sql = "create function f() returns void language plpgsql as $$
+declare
+  c cursor (name int[], value int) for select name, value;
+begin
+  open c(array[2, 3], 1 + now());
+  close c;
+  open c(value => 1, name => array[[1, 2], [3, 4]]);
+  close c;
+  open c(VALUE := (array[1, 2])[1], name := '{}');
+end $$";
+        assert_eq!(
+            arguments(sql),
+            owned_arguments(&[
+                &[
+                    ("SELECT array[2, 3]", "array[2, 3]"),
+                    ("SELECT 1 + now()", "1 + now()")
+                ],
+                &[
+                    ("SELECT 1", "1"),
+                    ("SELECT array[[1, 2], [3, 4]]", "array[[1, 2], [3, 4]]")
+                ],
+                &[
+                    ("SELECT (array[1, 2])[1]", "(array[1, 2])[1]"),
+                    ("SELECT '{}'", "'{}'")
+                ],
             ])
         );
     }

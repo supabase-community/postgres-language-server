@@ -4,27 +4,36 @@ impl NodeEnum {
     /// The nodes of the statement that Postgres evaluates when it runs the statement, like the
     /// values and the `WHERE` of an `INSERT`, the arguments of a `CALL` or the query of
     /// `CREATE TABLE AS`. It stores the expressions of other statements for later without
-    /// evaluating them: the defaults, checks and generated columns of `CREATE TABLE` and
-    /// `CREATE DOMAIN`, the expressions of an index, the query of a view or a rule, the
-    /// expressions of a policy, the function of a trigger and the body of a function. Of an
+    /// evaluating them: the defaults, checks and generated columns of `CREATE TABLE`, `CREATE
+    /// FOREIGN TABLE` and `CREATE DOMAIN`, the default of `ALTER DOMAIN`, the expressions of an
+    /// index or of statistics, the query of a view, a rule or `PREPARE`, the expressions of a
+    /// policy, the function of a trigger and the body of a function. Of an
     /// `ALTER TABLE`, only the subcommands that evaluate their expressions on the table's rows,
     /// see [`AlterTableCmd::evaluates_on_rows`](crate::protobuf::AlterTableCmd::evaluates_on_rows).
     ///
     /// Cost: a step per node, like [`Self::iter`].
     pub fn evaluated_nodes(&self) -> impl Iterator<Item = NodeRef<'_>> {
-        let stores = matches!(
-            self,
+        let stores = match self {
+            // A new constraint is checked on the values stored already, unless it is `NOT VALID`.
+            NodeEnum::AlterDomainStmt(n) => !matches!(
+                n.def.as_deref().and_then(|def| def.node.as_ref()),
+                Some(NodeEnum::Constraint(constraint)) if !constraint.skip_validation
+            ),
             NodeEnum::CreateStmt(_)
-                | NodeEnum::CreateDomainStmt(_)
-                | NodeEnum::IndexStmt(_)
-                | NodeEnum::ViewStmt(_)
-                | NodeEnum::RuleStmt(_)
-                | NodeEnum::CreatePolicyStmt(_)
-                | NodeEnum::AlterPolicyStmt(_)
-                | NodeEnum::CreateTrigStmt(_)
-                | NodeEnum::CreateFunctionStmt(_)
-                | NodeEnum::AlterTableStmt(_)
-        );
+            | NodeEnum::CreateForeignTableStmt(_)
+            | NodeEnum::CreateStatsStmt(_)
+            | NodeEnum::PrepareStmt(_)
+            | NodeEnum::CreateDomainStmt(_)
+            | NodeEnum::IndexStmt(_)
+            | NodeEnum::ViewStmt(_)
+            | NodeEnum::RuleStmt(_)
+            | NodeEnum::CreatePolicyStmt(_)
+            | NodeEnum::AlterPolicyStmt(_)
+            | NodeEnum::CreateTrigStmt(_)
+            | NodeEnum::CreateFunctionStmt(_)
+            | NodeEnum::AlterTableStmt(_) => true,
+            _ => false,
+        };
         let statement = (!stores).then(|| self.to_ref());
         let commands = self
             .alter_table_commands()
@@ -70,6 +79,11 @@ mod tests {
             "create function h() returns int language sql return f()",
             "alter table t alter column a set default f()",
             "alter table t add constraint c check (f(a)) not valid",
+            "create foreign table t (id int default f()) server s",
+            "alter domain d set default f()",
+            "alter domain d add constraint c check (f(value)) not valid",
+            "create statistics s on (f(a)), b from t",
+            "prepare p as select f()",
         ] {
             assert_eq!(evaluated_calls(sql), Vec::<String>::new(), "{sql}");
         }
@@ -87,6 +101,7 @@ mod tests {
             "alter table t add column b uuid default f()",
             "alter table t alter column a type text using f(a)",
             "alter table t add constraint c check (f(a))",
+            "alter domain d add constraint c check (f(value))",
         ] {
             assert_eq!(evaluated_calls(sql), ["f"], "{sql}");
         }

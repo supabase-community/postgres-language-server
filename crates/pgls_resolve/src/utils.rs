@@ -224,7 +224,8 @@ pub(super) fn node_location(node: &Node) -> Option<i32> {
         NodeEnum::RowExpr(n) => n.location,
         NodeEnum::SqlvalueFunction(n) => n.location,
         NodeEnum::CollateClause(n) => n.location,
-        NodeEnum::AIndirection(_) => return None,
+        // Like in Postgres' `exprLocation`, that of what is subscripted.
+        NodeEnum::AIndirection(n) => return node_location(n.arg.as_deref()?),
         _ => return None,
     })
 }

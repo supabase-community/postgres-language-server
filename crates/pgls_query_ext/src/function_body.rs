@@ -811,7 +811,13 @@ fn atomic_body(
     let mut ranges = Vec::new();
     let mut statement_start: Option<&ScanToken> = None;
     let (mut parens, mut cases) = (0usize, 0usize);
+    let mut previous = Token::Atomic;
     for token in tokens.iter().skip(start + 2) {
+        // After `AS` and `.`, any keyword is a name, like in `select 1 as case`.
+        let is_name = matches!(previous, Token::As | Token::Ascii46);
+        if !matches!(token.token(), Token::SqlComment | Token::CComment) {
+            previous = token.token();
+        }
         let Some(first) = statement_start else {
             match token.token() {
                 Token::EndP => break,
@@ -826,8 +832,8 @@ fn atomic_body(
         match token.token() {
             Token::Ascii40 => parens += 1,
             Token::Ascii41 => parens = parens.saturating_sub(1),
-            Token::Case => cases += 1,
-            Token::EndP => cases = cases.saturating_sub(1),
+            Token::Case if !is_name => cases += 1,
+            Token::EndP if !is_name => cases = cases.saturating_sub(1),
             Token::Ascii59 if parens == 0 && cases == 0 => {
                 if let (Some(first), Some(last)) = (first.range(), token.range()) {
                     ranges.push(first.cover(last));
@@ -1248,6 +1254,21 @@ mod tests {
                     "select case when p > 0 then 1 else 2 end;".to_string()
                 ),
                 ("select (p);", "select (p);".to_string()),
+            ]
+        );
+        // After `AS` and `.`, the keywords of `CASE` are names.
+        assert_eq!(
+            bodies(
+                "create function f() returns int begin atomic select 1 as /* c */ case; \
+                 select case when t.case then 1 end as end from t; delete from t; end"
+            )
+            .into_iter()
+            .map(|(_, sql)| sql)
+            .collect::<Vec<_>>(),
+            [
+                "select 1 as /* c */ case;",
+                "select case when t.case then 1 end as end from t;",
+                "delete from t;"
             ]
         );
         // The language defaults to SQL.

@@ -454,8 +454,14 @@ impl PlpgsqlNames {
             .filter_map(|(index, variable)| {
                 let declared = self.variables.get(variable)?;
                 let shadowed = self.enclosing(index).skip(1).find_map(|(outer, _)| {
-                    if let Some(&shadowed) = by_name.get(&(outer, declared.name.as_str())) {
-                        return Some(self.variables.get(shadowed).map(PlpgsqlShadowed::Variable));
+                    // The arguments of a cursor see only the names of its block declared before
+                    // them, and then those of the blocks around it.
+                    let variable = by_name
+                        .get(&(outer, declared.name.as_str()))
+                        .and_then(|&shadowed| self.variables.get(shadowed))
+                        .filter(|shadowed| shadowed.dno < declared.dno);
+                    if let Some(variable) = variable {
+                        return Some(PlpgsqlShadowed::Variable(variable));
                     }
                     self.aliases
                         .as_deref()
@@ -463,21 +469,11 @@ impl PlpgsqlNames {
                         .iter()
                         .find(|alias| {
                             alias.name == declared.name
-                                && alias
-                                    .scope
-                                    .as_ref()
-                                    .is_some_and(|scope| scope.block == outer)
+                                && alias.scope.as_ref().is_some_and(|scope| {
+                                    scope.block == outer && scope.declared_before(declared.dno)
+                                })
                         })
-                        .map(|alias| Some(PlpgsqlShadowed::Alias(alias)))
-                });
-                // The arguments of a cursor see only the names of its block declared before
-                // them.
-                let shadowed = shadowed.flatten().filter(|shadowed| match shadowed {
-                    PlpgsqlShadowed::Variable(shadowed) => shadowed.dno < declared.dno,
-                    PlpgsqlShadowed::Alias(alias) => alias
-                        .scope
-                        .as_ref()
-                        .is_some_and(|scope| scope.declared_before(declared.dno)),
+                        .map(PlpgsqlShadowed::Alias)
                 });
                 Some((declared, shadowed))
             })

@@ -21,7 +21,9 @@ pub(super) fn infer_func_call(
 ) -> Option<Type> {
     {
         let QualifiedName { schema, name, .. } = QualifiedName::of(&n.funcname)?;
-        if n.agg_star {
+        // `pg_catalog` is searched first, so no other function hides its `count(*)`, whatever the
+        // file did. Other aggregates that take `(*)` are selected without arguments.
+        if n.agg_star && name == "count" && schema.is_none_or(|schema| schema == "pg_catalog") {
             return named(r, "int8");
         }
         // Ordered-set aggregates take more arguments than the call lists. Not modelled.

@@ -768,6 +768,7 @@ begin
   declare x int; a int; begin
     for x in 1..2 loop null; end loop;
   end;
+  declare d cursor (x int) for select x; x int; begin null; end;
 exception when others then
   declare sqlerrm text; begin null; end;
 end $$";
@@ -800,12 +801,16 @@ end $$";
             ("x@4".to_string(), Some(2)),
             ("a@4".to_string(), None),
             ("x@5".to_string(), Some(4)),
+            ("d@7".to_string(), None),
+            ("x@7".to_string(), Some(2)),
             // `SQLERRM` of the exception handler, declared on the line of `EXCEPTION`.
-            ("sqlerrm@8".to_string(), Some(7)),
+            ("sqlerrm@9".to_string(), Some(8)),
             // The argument of the cursor shadows the variable of the cursor's block declared
             // before it, not the one declared after it.
             ("x@2".to_string(), Some(2)),
             ("y@2".to_string(), None),
+            // Its block declares the name only later, so it shadows the variable around it.
+            ("x@7".to_string(), Some(2)),
         ]
     );
 }
