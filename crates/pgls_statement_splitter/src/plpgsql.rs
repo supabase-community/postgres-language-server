@@ -657,6 +657,22 @@ mod tests {
     }
 
     #[test]
+    fn a_meta_command_can_be_the_first_token() {
+        for start in [
+            "\n\\echo x\n",
+            "\\echo x\n",
+            "\n#print_strict_params on\n\\echo x\n",
+        ] {
+            let body = format!("{start}declare v int; begin perf| end");
+            assert_eq!(
+                PlpgsqlSplit::slot_at_cursor(&body),
+                Some((PlpgsqlSlot::Statement, "perf".to_owned())),
+                "{start:?}"
+            );
+        }
+    }
+
+    #[test]
     fn finds_the_starts_of_statements_and_the_types_of_declarations() {
         let in_block = |statements: &str| {
             PlpgsqlSplit::slot_at_cursor(&format!(

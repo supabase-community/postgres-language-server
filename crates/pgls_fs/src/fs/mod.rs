@@ -96,8 +96,8 @@ pub trait FileSystem: Send + Sync + RefUnwindSafe {
     ///
     /// ## Errors
     ///
-    /// The method returns an error if `should_error_if_file_not_found` is `true`,
-    /// and the file is not found or cannot be opened or read.
+    /// The method returns an error if a file exists but can't be read, e.g. because it isn't UTF-8,
+    /// and if `should_error_if_file_not_found` is `true` and the file is not found.
     ///
     fn auto_search(
         &self,
@@ -123,6 +123,7 @@ pub trait FileSystem: Send + Sync + RefUnwindSafe {
                         }
                         return Ok(Some(AutoSearchResult { content, file_path }));
                     }
+                    Err(error) if self.path_is_file(&file_path) => return Err(error),
                     Err(error) => {
                         // We don't return the error immediately because
                         // there're multiple valid file names to search for

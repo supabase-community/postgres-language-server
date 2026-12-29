@@ -400,11 +400,11 @@ impl Targets {
         }
 
         if since.is_some() {
-            if !changed {
-                return Err(CliDiagnostic::incompatible_arguments("since", "changed"));
-            }
             if staged {
                 return Err(CliDiagnostic::incompatible_arguments("since", "staged"));
+            }
+            if !changed {
+                return Err(CliDiagnostic::required_argument("--since", "--changed"));
             }
         }
 
@@ -577,7 +577,11 @@ mod tests {
             Targets::new(Vec::new(), None, false, true, since()),
             Ok(Targets::Changed { since: Some(_) })
         ));
-        for (staged, changed) in [(false, false), (true, false), (true, true)] {
+        assert!(matches!(
+            Targets::new(Vec::new(), None, false, false, since()),
+            Err(CliDiagnostic::RequiredArgument(_))
+        ));
+        for (staged, changed) in [(true, false), (true, true)] {
             assert!(matches!(
                 Targets::new(Vec::new(), None, staged, changed, since()),
                 Err(CliDiagnostic::IncompatibleArguments(_))

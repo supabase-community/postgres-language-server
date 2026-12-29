@@ -124,10 +124,11 @@ impl FileSystem for OsFileSystem {
             // R: renamed
             // Source: https://git-scm.com/docs/git-diff#Documentation/git-diff.txt---diff-filterACDMRTUXB82308203
             .arg("--diff-filter=ACMR")
+            .arg("-z")
             .arg(format!("{base}...HEAD"))
             .output()?;
 
-        git_output_lines(output)
+        git_output_paths(output)
     }
 
     fn get_staged_files(&self) -> io::Result<Vec<String>> {
@@ -142,9 +143,10 @@ impl FileSystem for OsFileSystem {
             // R: renamed
             // Source: https://git-scm.com/docs/git-diff#Documentation/git-diff.txt---diff-filterACDMRTUXB82308203
             .arg("--diff-filter=ACMR")
+            .arg("-z")
             .output()?;
 
-        git_output_lines(output)
+        git_output_paths(output)
     }
 
     fn resolve_configuration(
@@ -564,9 +566,10 @@ impl From<FileType> for ErrorKind {
     }
 }
 
-/// The lines git printed, or the first line of its error if it failed, e.g. for an unknown base.
-/// An empty list would otherwise read as "no files".
-fn git_output_lines(output: Output) -> io::Result<Vec<String>> {
+/// The paths git printed with `-z`, or the first line of its error if it failed, e.g. for an unknown
+/// base. An empty list would otherwise read as "no files". Without `-z`, git quotes the paths that
+/// aren't ASCII, like `"\303\244.sql"` for `ä.sql`.
+fn git_output_paths(output: Output) -> io::Result<Vec<String>> {
     if !output.status.success() {
         // Outside a repository, `git diff` compares files (`--no-index`) and complains about the
         // options instead, e.g. "unknown option `staged'".
@@ -582,8 +585,8 @@ fn git_output_lines(output: Output) -> io::Result<Vec<String>> {
     }
 
     Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(|l| l.to_string())
+        .split_terminator('\0')
+        .map(str::to_owned)
         .collect())
 }
 

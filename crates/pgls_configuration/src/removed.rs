@@ -38,7 +38,7 @@ impl RemovedSetting {
         Self {
             path: &["plpgsqlCheck"],
             replacement: "PL/pgSQL bodies are checked by the linter's rules (see \
-                docs/features/plpgsql.md). Remove it, and to keep plpgsql_check's other default \
+                docs/features/plpgsql.md). To keep plpgsql_check's other default \
                 warnings, turn on `noShadowedParameters`, `noShadowedVariables`, \
                 `noReservedKeywordNames`, `noQueryInExpression`, `noAutomaticVariableAssignment`, \
                 `noUnusedFormatArguments`, `noUnusedExecuteParameters`, `noUnreadParameters` and \
