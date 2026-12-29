@@ -135,11 +135,11 @@ fn node_volatility<'a>(
             Decision::Known(false)
         }
         NodeEnum::RangeVar(relation) => {
-            if relation.schemaname.is_empty() && ctes.contains(&relation.relname.as_str()) {
-                return Decision::Known(false);
-            }
             let name = QualifiedName::of_range_var(relation);
+            let is_cte = name.schema.is_none() && ctes.contains(&name.name);
             match r.catalog.relation(name.schema, name.name, r.search_path) {
+                // The CTE may not be in scope here, so the name may be that of a view.
+                Lookup::Missing | Lookup::Unknown if is_cte => Decision::Known(false),
                 Lookup::Found(relation)
                     if matches!(
                         relation.kind,
@@ -568,6 +568,13 @@ mod tests {
         );
         // A view runs its query, which isn't checked.
         assert_eq!(query_volatility("select a from w"), Decision::Unknown);
+        // Also where a CTE with its name isn't in scope.
+        for sql in [
+            "with w as (select * from w) select a from w",
+            "select a from w where exists (with w as (select 1) select from w)",
+        ] {
+            assert_eq!(query_volatility(sql), Decision::Unknown, "{sql}");
+        }
         assert_eq!(
             query_volatility("select a from t for update"),
             Decision::Unknown
