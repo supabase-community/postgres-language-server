@@ -1,6 +1,7 @@
 use std::fmt::Write;
 
 use pgls_catalog::{Function, Snapshot};
+use pgls_tokenizer::{TokenKind, tokenize};
 use pgls_treesitter::TreesitterContext;
 
 use crate::{contextual_priority::ContextualPriority, to_markdown::ToHoverMarkdown};
@@ -75,36 +76,7 @@ impl ToHoverMarkdown for Function {
              * If we have more than 30 lines, we'll only show the signature.
              */
             if def.lines().count() > 30 {
-                let without_boilerplate: String = def
-                    .split_ascii_whitespace()
-                    .skip_while(|elem| {
-                        ["create", "or", "replace", "function"]
-                            .contains(&elem.to_ascii_lowercase().as_str())
-                    })
-                    .collect::<Vec<&str>>()
-                    .join(" ");
-
-                for char in without_boilerplate.chars() {
-                    match char {
-                        '(' => {
-                            write!(writer, "(\n  ")?;
-                        }
-
-                        ')' => {
-                            write!(writer, "\n)\n")?;
-                            break;
-                        }
-
-                        ',' => {
-                            // one space already present
-                            write!(writer, ",\n ")?;
-                        }
-
-                        _ => {
-                            write!(writer, "{char}")?;
-                        }
-                    }
-                }
+                write_signature(writer, def)?;
             } else {
                 write!(writer, "\n{def}\n")?;
             }
@@ -114,6 +86,71 @@ impl ToHoverMarkdown for Function {
             Ok(false)
         }
     }
+}
+
+/// Writes the name and the parameters of a `CREATE FUNCTION` or `CREATE PROCEDURE` statement, one
+/// parameter per line. Reads the statement up to the end of the parameters.
+fn write_signature<W: Write>(writer: &mut W, definition: &str) -> Result<(), std::fmt::Error> {
+    let mut offset = 0;
+    let mut depth = 0;
+    let mut in_boilerplate = true;
+    let mut line_start = true;
+    let mut pending_space = false;
+
+    for token in tokenize(definition) {
+        let start = offset;
+        offset += token.len as usize;
+        let text = definition.get(start..offset).unwrap_or_default();
+
+        match token.kind {
+            TokenKind::Space
+            | TokenKind::Tab
+            | TokenKind::VerticalTab
+            | TokenKind::FormFeed
+            | TokenKind::LineEnding { .. }
+            | TokenKind::LineComment
+            | TokenKind::BlockComment { .. } => {
+                pending_space = true;
+                continue;
+            }
+            TokenKind::Ident
+                if in_boilerplate
+                    && ["create", "or", "replace", "function", "procedure"]
+                        .iter()
+                        .any(|word| text.eq_ignore_ascii_case(word)) =>
+            {
+                continue;
+            }
+            _ => in_boilerplate = false,
+        }
+
+        match token.kind {
+            TokenKind::OpenParen if depth == 0 => {
+                write!(writer, "(\n  ")?;
+                depth += 1;
+                line_start = true;
+                continue;
+            }
+            TokenKind::CloseParen if depth <= 1 => return write!(writer, "\n)\n"),
+            TokenKind::Comma if depth == 1 => {
+                write!(writer, ",\n  ")?;
+                line_start = true;
+                continue;
+            }
+            // `[1, 2]` in a default is one value too.
+            TokenKind::OpenParen | TokenKind::OpenBracket => depth += 1,
+            TokenKind::CloseParen | TokenKind::CloseBracket => depth -= 1,
+            _ => {}
+        }
+
+        if pending_space && !line_start {
+            write!(writer, " ")?;
+        }
+        line_start = false;
+        pending_space = false;
+        write!(writer, "{text}")?;
+    }
+    Ok(())
 }
 
 impl ContextualPriority for Function {
@@ -141,5 +178,34 @@ impl ContextualPriority for Function {
         }
 
         score
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_signature_has_one_parameter_per_line() {
+        for (definition, expected) in [
+            (
+                "CREATE OR REPLACE FUNCTION public.f(a timestamp with time zone DEFAULT now(), b integer DEFAULT 1)\n RETURNS int",
+                "public.f(\n  a timestamp with time zone DEFAULT now(),\n  b integer DEFAULT 1\n)\n",
+            ),
+            (
+                "CREATE OR REPLACE FUNCTION public.f(a text DEFAULT 'a,  b)'::text, b integer[] DEFAULT ARRAY[1, 2])\n",
+                "public.f(\n  a text DEFAULT 'a,  b)'::text,\n  b integer[] DEFAULT ARRAY[1, 2]\n)\n",
+            ),
+            (
+                "CREATE OR REPLACE FUNCTION public.\"f(x, y)\"(\"p,q\" numeric(10,2))\n",
+                "public.\"f(x, y)\"(\n  \"p,q\" numeric(10,2)\n)\n",
+            ),
+            (
+                "CREATE OR REPLACE PROCEDURE public.p(IN a integer)\n LANGUAGE sql",
+                "public.p(\n  IN a integer\n)\n",
+            ),
+        ] {
+            let mut signature = String::new();
+            super::write_signature(&mut signature, definition).expect("writes to a string");
+            assert_eq!(signature, expected);
+        }
     }
 }
