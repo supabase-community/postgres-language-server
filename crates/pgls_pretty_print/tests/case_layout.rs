@@ -369,3 +369,18 @@ fn json_table_column_types_follow_the_type_case() {
         "select\n  *\nfrom\n  json_table(a, '$' columns (b TEXT path '$', c VARCHAR(3) path '$', d \"char\" path '$'));"
     );
 }
+
+#[test]
+fn types_with_a_time_zone_follow_the_type_case() {
+    let config = FormatConfig {
+        type_case: KeywordCase::Upper,
+        ..Default::default()
+    };
+    assert_eq!(
+        format_idempotently(
+            "create table t (a timestamp(3) with time zone, b time with time zone)",
+            &config
+        ),
+        "create table t (\n  a TIMESTAMP(3) WITH TIME ZONE,\n  b TIME WITH TIME ZONE\n);"
+    );
+}
