@@ -202,3 +202,18 @@ fn cast_breaks_like_a_function_call() {
         "select cast(a as int) from t;"
     );
 }
+
+#[test]
+fn foreign_table_options_break_like_a_list() {
+    let options = "(add an_option_name 'some value', set another_option_name 'some value')";
+    assert_eq!(
+        assert_fits(&format!("alter foreign table t options {options}")),
+        "alter foreign table t\n  options (\n    add an_option_name 'some value',\n    set another_option_name 'some value'\n  );"
+    );
+    assert_eq!(
+        assert_fits(&format!(
+            "alter foreign table t alter column c options {options}"
+        )),
+        "alter foreign table t\n  alter column c options (\n    add an_option_name 'some value',\n    set another_option_name 'some value'\n  );"
+    );
+}
