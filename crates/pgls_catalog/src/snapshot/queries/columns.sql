@@ -28,7 +28,8 @@ with
       join pg_catalog.pg_index ix on c.oid = ix.indexrelid
       cross join lateral unnest (ix.indkey) with ordinality as keys (attnum, position)
     where
-      c.relkind = 'i'
+      -- i: indexes, I: partitioned indexes, whose table is a partitioned table
+      c.relkind in ('i', 'I')
       -- the columns of `include` follow the keys
       and keys.position <= ix.indnkeyatts
     group by ix.indrelid, keys.attnum
