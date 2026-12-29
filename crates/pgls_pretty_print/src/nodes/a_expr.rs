@@ -342,9 +342,7 @@ fn emit_aexpr_like(e: &mut EventEmitter, n: &AExpr) {
     // Like a comparison operator, the pattern wraps when the expression doesn't fit.
     e.line(LineType::SoftOrSpace);
 
-    if let Some(ref rexpr) = n.rexpr {
-        emit_operand_with_parens(e, rexpr, OperatorInfo::of_aexpr(n), OperandSide::Right);
-    }
+    emit_like_pattern(e, n);
 }
 
 // expr ILIKE pattern [ESCAPE escape]
@@ -367,8 +365,41 @@ fn emit_aexpr_ilike(e: &mut EventEmitter, n: &AExpr) {
     // Like a comparison operator, the pattern wraps when the expression doesn't fit.
     e.line(LineType::SoftOrSpace);
 
-    if let Some(ref rexpr) = n.rexpr {
-        emit_operand_with_parens(e, rexpr, OperatorInfo::of_aexpr(n), OperandSide::Right);
+    emit_like_pattern(e, n);
+}
+
+/// The parser stores `LIKE pattern ESCAPE escape` as a call of `pg_catalog.like_escape` at the
+/// location of the operator. A call written by hand starts after it, and stays a call.
+/// https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y#L15028
+fn emit_like_pattern(e: &mut EventEmitter, n: &AExpr) {
+    let Some(rexpr) = n.rexpr.as_deref() else {
+        return;
+    };
+    if let Some(NodeEnum::FuncCall(func)) = rexpr.node.as_ref()
+        && func.location == n.location
+        && let [_, name] = func.funcname.as_slice()
+        && name.string_value() == Some("like_escape")
+        && let [pattern, escape] = func.args.as_slice()
+    {
+        emit_pattern_with_escape(e, n, pattern, Some(escape));
+    } else {
+        emit_pattern_with_escape(e, n, rexpr, None);
+    }
+}
+
+fn emit_pattern_with_escape(
+    e: &mut EventEmitter,
+    n: &AExpr,
+    pattern: &Node,
+    escape: Option<&Node>,
+) {
+    emit_operand_with_parens(e, pattern, OperatorInfo::of_aexpr(n), OperandSide::Right);
+    if let Some(escape) = escape {
+        emit_comments_before_keyword(e, "escape", escape);
+        e.space();
+        e.token(TokenKind::ESCAPE_KW);
+        e.space();
+        emit_operand_with_parens(e, escape, OperatorInfo::of_aexpr(n), OperandSide::Right);
     }
 }
 
@@ -401,16 +432,9 @@ fn emit_aexpr_similar(e: &mut EventEmitter, n: &AExpr) {
             && func.funcname.iter().any(|n| {
                 matches!(n.node.as_ref(), Some(pgls_query::NodeEnum::String(s)) if s.sval == "similar_to_escape")
             }) {
-                // Emit just the pattern (first argument)
+                // The pattern, and the ESCAPE character if there is a second argument
                 if let Some(pattern) = func.args.first() {
-                    emit_operand_with_parens(e, pattern, OperatorInfo::of_aexpr(n), OperandSide::Right);
-                }
-                // If there's a second argument, it's the ESCAPE character
-                if let Some(escape) = func.args.get(1) {
-                    e.space();
-                    e.token(TokenKind::ESCAPE_KW);
-                    e.space();
-                    emit_operand_with_parens(e, escape, OperatorInfo::of_aexpr(n), OperandSide::Right);
+                    emit_pattern_with_escape(e, n, pattern, func.args.get(1));
                 }
                 return;
             }

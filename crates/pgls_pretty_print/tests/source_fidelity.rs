@@ -8,17 +8,22 @@
     reason = "a test fails on unexpected data; clippy exempts `#[test]` functions, not their helpers"
 )]
 
-use pgls_pretty_print::{FormatConfig, FormatError, FormatStatementParams, format_statement};
+use pgls_pretty_print::{
+    CastStyle, FormatConfig, FormatError, FormatStatementParams, format_statement,
+};
 
 fn format(sql: &str) -> String {
-    let config = FormatConfig::default();
+    format_with(sql, &FormatConfig::default())
+}
+
+fn format_with(sql: &str, config: &FormatConfig) -> String {
     let ast = pgls_query::parse(sql).unwrap().into_root().unwrap();
-    let first = format_statement(FormatStatementParams::new(&ast, sql, &config))
+    let first = format_statement(FormatStatementParams::new(&ast, sql, config))
         .unwrap()
         .formatted;
 
     let ast = pgls_query::parse(&first).unwrap().into_root().unwrap();
-    let second = format_statement(FormatStatementParams::new(&ast, &first, &config))
+    let second = format_statement(FormatStatementParams::new(&ast, &first, config))
         .unwrap()
         .formatted;
     assert_eq!(second, first, "formatting is not idempotent");
@@ -666,5 +671,23 @@ fn the_order_by_of_an_aggregate_is_kept() {
             )),
             format!("create aggregate a ({expected}) (sfunc = f, stype = internal);")
         );
+    }
+}
+
+/// The parser stores `ESCAPE` as a call of `pg_catalog.like_escape`.
+#[test]
+fn like_keeps_its_escape_clause() {
+    for sql in [
+        "select a like 'b' escape 'c';",
+        "select a not like 'b' || c escape 'c' and d;",
+        "select a ilike 'b' escape 'c';",
+        "select a not ilike 'b' escape (c = d);",
+        "select a like 'b' /* why */ escape 'c';",
+        "select a similar to 'b' /* why */ escape 'c';",
+        // Written as a call.
+        "select a like pg_catalog.like_escape('b', 'c');",
+        "select a ilike like_escape('b', 'c');",
+    ] {
+        assert_eq!(format(sql), sql);
     }
 }
