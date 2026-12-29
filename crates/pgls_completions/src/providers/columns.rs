@@ -1363,25 +1363,23 @@ mod tests {
 
     #[pgls_test_utils::db_test]
     async fn completes_the_columns_of_a_privilege(pool: PgPool) {
-        pool.execute("create table public.users (id int, name text);")
-            .await
-            .unwrap();
+        pool.execute(
+            "create table public.users (id int, name text); create table public.posts (title text);",
+        )
+        .await
+        .unwrap();
         let cursor = QueryWithCursorPosition::cursor_marker();
+        let users = &["id", "name"][..];
 
-        for (sql, offered) in [
-            ("grant select ({}) on users to bob", true),
-            ("grant select (id), update (id, {}) on users to bob", true),
-            ("revoke select ({}) on users from bob", true),
+        for (sql, expected) in [
+            ("grant select ({}) on users to bob", users),
+            ("grant select (id), update ({}) on users to bob", users),
+            ("revoke select ({}) on public.users from bob", users),
             // Not without parentheses.
-            ("grant select {} on users to bob", false),
+            ("grant select {} on users to bob", &[]),
         ] {
             let query = sql.replace("{}", &cursor.to_string());
-            let columns = columns_at(&query, &pool).await;
-            assert_eq!(
-                columns.contains(&"name".to_string()),
-                offered,
-                "{sql}: {columns:?}"
-            );
+            assert_eq!(columns_at(&query, &pool).await, expected, "{sql}");
         }
     }
 

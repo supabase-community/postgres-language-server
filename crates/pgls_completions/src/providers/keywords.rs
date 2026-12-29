@@ -1433,6 +1433,7 @@ mod tests {
                 &["committed", "uncommitted"],
             ),
             ("set transaction isolation level serializable {}", modes),
+            ("set transaction read {}", &["only", "write"]),
             ("set transaction read only, {}", modes),
         ] {
             let query = sql.replace("{}", &cursor.to_string());
