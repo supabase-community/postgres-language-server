@@ -70,12 +70,28 @@ impl LinterRule for RequireTypeSchema {
                     None,
                     "Without a schema, the type is resolved through the search_path: a type with the same name in a schema earlier on the search_path is used instead.",
                 )
-                .note(markup! {
-                    "Specify the schema, e.g. "<Emphasis>"pg_catalog."{name}</Emphasis>" for a built-in type."
+                .note(if is_serial(name) {
+                    markup! {
+                        "Specify the schema. Postgres has no type "<Emphasis>{name}</Emphasis>": it only stands for an integer type with a sequence in the columns of CREATE TABLE and ALTER TABLE ... ADD COLUMN."
+                    }
+                    .to_owned()
+                } else {
+                    markup! {
+                        "Specify the schema, e.g. "<Emphasis>"pg_catalog."{name}</Emphasis>" for a built-in type."
+                    }
+                    .to_owned()
                 })
             })
             .collect()
     }
+}
+
+/// Whether the name is one of the pseudo-types of [`pgls_catalog::serial_type`].
+fn is_serial(name: &str) -> bool {
+    matches!(
+        name,
+        "smallserial" | "serial2" | "serial" | "serial4" | "bigserial" | "serial8"
+    )
 }
 
 #[cfg(test)]

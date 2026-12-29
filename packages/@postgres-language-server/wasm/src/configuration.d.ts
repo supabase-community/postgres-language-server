@@ -581,7 +581,7 @@ export interface LinterRules {
    */
   banDropPolicy?: RuleConfiguration_for_Null;
   /**
-   * Dropping a schema will remove all objects within it and may break existing clients.
+   * Dropping a schema may break existing clients, and with CASCADE removes all objects in it.
    */
   banDropSchema?: RuleConfiguration_for_Null;
   /**

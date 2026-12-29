@@ -27,7 +27,7 @@ lint/requireTypeSchema ━━━━━━━━━━━━━━━━━━━
   
   i Without a schema, the type is resolved through the search_path: a type with the same name in a schema earlier on the search_path is used instead.
   
-  i Specify the schema, e.g. pg_catalog.serial for a built-in type.
+  i Specify the schema. Postgres has no type serial: it only stands for an integer type with a sequence in the columns of CREATE TABLE and ALTER TABLE ... ADD COLUMN.
   
 
 
@@ -37,7 +37,7 @@ lint/requireTypeSchema ━━━━━━━━━━━━━━━━━━━
   
   i Without a schema, the type is resolved through the search_path: a type with the same name in a schema earlier on the search_path is used instead.
   
-  i Specify the schema, e.g. pg_catalog.serial for a built-in type.
+  i Specify the schema. Postgres has no type serial: it only stands for an integer type with a sequence in the columns of CREATE TABLE and ALTER TABLE ... ADD COLUMN.
   
 
 
@@ -47,7 +47,7 @@ lint/requireTypeSchema ━━━━━━━━━━━━━━━━━━━
   
   i Without a schema, the type is resolved through the search_path: a type with the same name in a schema earlier on the search_path is used instead.
   
-  i Specify the schema, e.g. pg_catalog.serial for a built-in type.
+  i Specify the schema. Postgres has no type serial: it only stands for an integer type with a sequence in the columns of CREATE TABLE and ALTER TABLE ... ADD COLUMN.
   
 
 
@@ -57,7 +57,7 @@ lint/requireTypeSchema ━━━━━━━━━━━━━━━━━━━
   
   i Without a schema, the type is resolved through the search_path: a type with the same name in a schema earlier on the search_path is used instead.
   
-  i Specify the schema, e.g. pg_catalog.bigserial for a built-in type.
+  i Specify the schema. Postgres has no type bigserial: it only stands for an integer type with a sequence in the columns of CREATE TABLE and ALTER TABLE ... ADD COLUMN.
   
 
 
@@ -67,7 +67,7 @@ lint/requireTypeSchema ━━━━━━━━━━━━━━━━━━━
   
   i Without a schema, the type is resolved through the search_path: a type with the same name in a schema earlier on the search_path is used instead.
   
-  i Specify the schema, e.g. pg_catalog.serial for a built-in type.
+  i Specify the schema. Postgres has no type serial: it only stands for an integer type with a sequence in the columns of CREATE TABLE and ALTER TABLE ... ADD COLUMN.
   
 
 
@@ -77,4 +77,4 @@ lint/requireTypeSchema ━━━━━━━━━━━━━━━━━━━
   
   i Without a schema, the type is resolved through the search_path: a type with the same name in a schema earlier on the search_path is used instead.
   
-  i Specify the schema, e.g. pg_catalog.serial for a built-in type.
+  i Specify the schema. Postgres has no type serial: it only stands for an integer type with a sequence in the columns of CREATE TABLE and ALTER TABLE ... ADD COLUMN.

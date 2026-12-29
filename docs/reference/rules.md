@@ -78,7 +78,7 @@ Code that loses data or breaks existing clients.
 | [banDropGeneratedExpression](./rules/ban-drop-generated-expression.md) 🛠 | Dropping the expression of a generated column may break existing clients. | [squawk/ban-drop-generated-expression](https://squawkhq.com/docs/ban-drop-generated-expression) |
 | [banDropNotNull](./rules/ban-drop-not-null.md) ✅ 🛠 | Dropping a NOT NULL constraint may break existing clients. | [squawk/ban-drop-not-null](https://squawkhq.com/docs/ban-drop-not-null) |
 | [banDropPolicy](./rules/ban-drop-policy.md) 🛠 | Dropping a policy or rule may change behaviour for existing clients. | [squawk/ban-drop-policy](https://squawkhq.com/docs/ban-drop-policy) |
-| [banDropSchema](./rules/ban-drop-schema.md) ✅ 🛠 | Dropping a schema will remove all objects within it and may break existing clients. | [pgfence/drop-schema](https://github.com/flvmnt/pgfence) |
+| [banDropSchema](./rules/ban-drop-schema.md) ✅ 🛠 | Dropping a schema may break existing clients, and with `CASCADE` removes all objects in it. | [pgfence/drop-schema](https://github.com/flvmnt/pgfence) |
 | [banDropSequence](./rules/ban-drop-sequence.md) 🛠 | Dropping a sequence may break existing clients. | [squawk/ban-drop-sequence](https://squawkhq.com/docs/ban-drop-sequence) |
 | [banDropTable](./rules/ban-drop-table.md) ✅ 🛠 | Dropping a table may break existing clients. | [squawk/ban-drop-table](https://squawkhq.com/docs/ban-drop-table) |
 | [banDropType](./rules/ban-drop-type.md) 🛠 | Dropping a type, cast, operator, operator class, or operator family may break existing clients. | [squawk/ban-drop-type](https://squawkhq.com/docs/ban-drop-type) |

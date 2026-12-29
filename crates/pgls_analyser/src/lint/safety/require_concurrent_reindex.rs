@@ -51,6 +51,7 @@ impl LinterRule for RequireConcurrentReindex {
         if let pgls_query::NodeEnum::ReindexStmt(stmt) = &ctx.stmt()
             && !stmt.is_concurrent()
         {
+            let is_system_catalog = is_system_catalog(ctx, stmt);
             diagnostics.push(
                     LinterDiagnostic::new(
                         rule_category!(),
@@ -63,11 +64,17 @@ impl LinterRule for RequireConcurrentReindex {
                         None,
                         if ctx.in_do_block() {
                             "REINDEX CONCURRENTLY can't run in a DO block. Rebuild the index outside of it to rebuild it concurrently."
+                        } else if is_system_catalog {
+                            "Postgres can't reindex system catalogs concurrently. Reindex them when the database is little used, with a lock_timeout."
                         } else {
                             "Use REINDEX CONCURRENTLY to rebuild the index without blocking reads and writes."
                         },
                     )
-                    .maybe_fix(add_concurrently(ctx, stmt)),
+                    .maybe_fix(
+                        (!is_system_catalog)
+                            .then(|| add_concurrently(ctx, stmt))
+                            .flatten(),
+                    ),
                 );
         }
 
@@ -75,15 +82,15 @@ impl LinterRule for RequireConcurrentReindex {
     }
 }
 
-/// `REINDEX CONCURRENTLY` can't run in a transaction block, and not on system catalogs. An
-/// explicit `CONCURRENTLY` option in the parentheses is left alone.
+/// `REINDEX CONCURRENTLY` can't run in a transaction block. An explicit `CONCURRENTLY` option in
+/// the parentheses is left alone.
 fn add_concurrently(
     ctx: &LinterRuleContext<RequireConcurrentReindex>,
     stmt: &pgls_query::protobuf::ReindexStmt,
 ) -> Option<RuleFix> {
     use pgls_query::protobuf::Token;
 
-    if DefElem::find(&stmt.params, "concurrently").is_some() || is_system_catalog(ctx, stmt) {
+    if DefElem::find(&stmt.params, "concurrently").is_some() {
         return None;
     }
     fix::add_concurrently(

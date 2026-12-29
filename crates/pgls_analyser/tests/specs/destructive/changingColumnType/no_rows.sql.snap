@@ -1,0 +1,21 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- Foreign tables and composite types store no rows. With CASCADE, Postgres rewrites the tables of
+-- the type.
+alter foreign table ft alter column a type bigint;
+alter type address alter attribute zip type bigint;
+-- expect_lint/changingColumnType
+alter type address alter attribute zip type bigint cascade;
+
+```
+
+# Diagnostics
+lint/changingColumnType ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Changing a column type requires a table rewrite and blocks reads and writes.
+  
+  i Consider creating a new column with the desired type, migrating data, and then dropping the old column.

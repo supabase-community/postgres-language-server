@@ -89,7 +89,10 @@ impl LinterRule for RequireTableSchema {
                 .map(table)
                 .collect(),
             NodeEnum::RenameStmt(stmt)
-                if is_table(stmt.rename_type()) || is_table(stmt.relation_type()) =>
+                if is_table(stmt.rename_type())
+                    || is_table(stmt.relation_type())
+                    // `ALTER TABLE ... RENAME CONSTRAINT`, only possible for tables.
+                    || stmt.rename_type() == ObjectType::ObjectTabconstraint =>
             {
                 stmt.relation.iter().map(table).collect()
             }

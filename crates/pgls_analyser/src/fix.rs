@@ -85,9 +85,12 @@ impl<'a> StatementTokens<'a> {
     }
 
     /// The range of the identifier `name` at `offset` or in the token after it, e.g. the name of
-    /// a function parameter, whose location is that of its mode in `OUT a int`.
+    /// a function parameter, whose location is that of its mode in `OUT a int` and `IN OUT a int`.
     pub fn name_at(&self, offset: i32, name: &str) -> Option<TextRange> {
-        let index = self.at(offset)?;
+        let mut index = self.at(offset)?;
+        if self.kind(index) == Some(Token::InP) && self.kind(index + 1) == Some(Token::OutP) {
+            index += 1;
+        }
         (index..=index + 1)
             .filter(|&index| index < self.tokens.len())
             .find(|&index| Identifier::new(self.text(index)).name() == name)
@@ -113,15 +116,15 @@ impl<'a> StatementTokens<'a> {
     }
 
     /// The last token of the element that starts at `start`: everything up to the next `,` or
-    /// `;` that is not inside parentheses, e.g. a constraint in `ALTER TABLE`.
+    /// `;` that is not inside parentheses or brackets, e.g. a constraint in `ALTER TABLE`.
     pub fn element_end(&self, start: usize) -> usize {
         let mut depth = 0usize;
         let mut last = start;
         for (index, token) in self.tokens.iter().enumerate().skip(start) {
             match token.token() {
-                Token::Ascii40 => depth += 1,
+                Token::Ascii40 | Token::Ascii91 => depth += 1,
                 Token::Ascii41 if depth == 0 => break,
-                Token::Ascii41 => depth -= 1,
+                Token::Ascii41 | Token::Ascii93 => depth = depth.saturating_sub(1),
                 Token::Ascii44 | Token::Ascii59 if depth == 0 => break,
                 _ => {}
             }

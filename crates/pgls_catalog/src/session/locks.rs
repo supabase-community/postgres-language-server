@@ -6,7 +6,7 @@
 use pgls_query::{NodeEnum, protobuf};
 
 use super::{
-    lock_level::{LockMode, TableLock, relation_locks},
+    lock_level::{LockMode, TableLock, alter_table_lock, relation_locks},
     names::{ConstraintNames, QualifiedNames},
 };
 use crate::Catalog;
@@ -22,6 +22,9 @@ pub(super) struct Locks {
     not_valid_constraints: ConstraintNames,
     /// Tables holding ACCESS EXCLUSIVE locks in this transaction (for wide lock window detection)
     pub(super) access_exclusive_tables: QualifiedNames,
+    /// Those of them whose partitions may be locked too, by an `ALTER TABLE` that does more than
+    /// attach or detach one
+    pub(super) access_exclusive_trees: QualifiedNames,
 }
 
 // The parser folds unquoted names to lower case, so names are compared exactly: `"Users"` and
@@ -113,6 +116,7 @@ impl Locks {
     pub(super) fn release(&mut self) {
         self.holding_access_exclusive = false;
         self.access_exclusive_tables.clear();
+        self.access_exclusive_trees.clear();
         self.not_valid_constraints.clear();
     }
 
@@ -154,6 +158,14 @@ impl Locks {
                 }
             }
             NodeEnum::AlterTableStmt(s) => {
+                // `ALTER TABLE ONLY` doesn't lock the partitions.
+                if let Some(r) = s.relation.as_ref().filter(|r| r.inh)
+                    && alter_table_lock(s) == LockMode::AccessExclusive
+                    && !s.cmds.iter().all(only_moves_partition)
+                {
+                    let (schema, table) = name_of(r);
+                    self.access_exclusive_trees.insert(schema, table);
+                }
                 if let Some(r) = &s.relation {
                     let (schema, table) = name_of(r);
                     self.add_not_valid_constraints(s, &schema, &table);
@@ -198,4 +210,16 @@ impl Locks {
             }
         }
     }
+}
+
+/// Whether the command of an `ALTER TABLE` attaches or detaches a partition, which locks no other
+/// partition.
+fn only_moves_partition(cmd: &protobuf::Node) -> bool {
+    matches!(
+        &cmd.node,
+        Some(NodeEnum::AlterTableCmd(cmd)) if matches!(
+            cmd.subtype(),
+            protobuf::AlterTableType::AtAttachPartition | protobuf::AlterTableType::AtDetachPartition
+        )
+    )
 }

@@ -84,7 +84,7 @@ lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━�
 
 lint/plpgsqlReturnTypeMismatch ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-  × The query has 1 columns, but the function returns 2.
+  × The query has 1 column, but the function returns 2.
   
   i PL/pgSQL matches the columns by position, and each must be of exactly the declared type. It fails when the statement runs.
   

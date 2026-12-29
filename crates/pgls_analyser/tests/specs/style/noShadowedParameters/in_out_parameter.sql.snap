@@ -1,0 +1,24 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+create function f(in out total int) language plpgsql as $$
+declare
+  -- expect_lint/noShadowedParameters
+  total int;
+begin
+  total := 1;
+end $$;
+
+```
+
+# Diagnostics
+lint/noShadowedParameters ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × The variable total shadows the parameter of the same name.
+  
+  i The parameter is declared here.
+  
+  i Where the variable is in scope, the parameter can only be read qualified with the function's name. Rename the variable.

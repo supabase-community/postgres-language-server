@@ -11,6 +11,6 @@ drop schema my_schema;
 # Diagnostics
 lint/banDropSchema ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-  × Dropping a schema will remove all objects within it and may break existing clients.
+  × Dropping a schema may break existing clients.
   
   i Remove objects individually instead, or ensure all dependent applications have been updated.

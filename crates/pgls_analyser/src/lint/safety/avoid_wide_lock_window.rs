@@ -50,19 +50,30 @@ impl LinterRule for AvoidWideLockWindow {
             return diagnostics;
         }
 
-        // The first table that the statement locks ACCESS EXCLUSIVE.
+        // The first table that the statement locks ACCESS EXCLUSIVE and that isn't locked yet,
+        // e.g. the partition of `DETACH PARTITION` after the one of the table.
         let current_table = match ctx.stmt() {
-            pgls_query::NodeEnum::AlterTableStmt(_) => tx_state
-                .table_locks(ctx.stmt(), ctx.catalog())
-                .into_iter()
-                .find(|lock| lock.mode == LockMode::AccessExclusive)
-                .map(|lock| (lock.schema, lock.name)),
+            // Another ALTER TABLE of the parent locked the partitions that it detaches.
+            pgls_query::NodeEnum::AlterTableStmt(stmt)
+                if !(only_detaches(ctx.stmt())
+                    && stmt.relation.as_ref().is_some_and(|relation| {
+                        let (schema, name) = ctx
+                            .catalog()
+                            .relation_name_of(relation, tx_state.search_path());
+                        tx_state.may_hold_access_exclusive_on_partitions_of(&schema, &name)
+                    })) =>
+            {
+                tx_state
+                    .table_locks(ctx.stmt(), ctx.catalog())
+                    .into_iter()
+                    .filter(|lock| lock.mode == LockMode::AccessExclusive)
+                    .map(|lock| (lock.schema, lock.name))
+                    .find(|(schema, name)| !tx_state.holds_access_exclusive_on(schema, name))
+            }
             _ => None,
         };
 
-        if let Some((schema, name)) = current_table
-            && !tx_state.holds_access_exclusive_on(&schema, &name)
-        {
+        if let Some((schema, name)) = current_table {
             let full_name = format!("{schema}.{name}");
             diagnostics.push(
                     LinterDiagnostic::new(
@@ -81,4 +92,10 @@ impl LinterRule for AvoidWideLockWindow {
 
         diagnostics
     }
+}
+
+/// Whether the `ALTER TABLE` only detaches partitions.
+fn only_detaches(stmt: &pgls_query::NodeEnum) -> bool {
+    stmt.alter_table_commands()
+        .all(|cmd| cmd.subtype() == pgls_query::protobuf::AlterTableType::AtDetachPartition)
 }

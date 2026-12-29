@@ -1056,7 +1056,7 @@ pub struct Rules {
     #[doc = "Dropping a policy or rule may change behaviour for existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ban_drop_policy: Option<RuleConfiguration<pgls_analyser::options::BanDropPolicy>>,
-    #[doc = "Dropping a schema will remove all objects within it and may break existing clients."]
+    #[doc = "Dropping a schema may break existing clients, and with CASCADE removes all objects in it."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ban_drop_schema: Option<RuleConfiguration<pgls_analyser::options::BanDropSchema>>,
     #[doc = "Dropping a sequence may break existing clients."]

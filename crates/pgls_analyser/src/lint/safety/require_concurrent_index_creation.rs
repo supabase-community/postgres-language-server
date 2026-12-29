@@ -1,5 +1,6 @@
-use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, RuleFix, fix};
+use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, fix};
 use pgls_analyse::{FixKind, RuleSource, declare_lint_rule};
+use pgls_catalog::RelationKind;
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
 use pgls_query::protobuf::Token;
@@ -16,6 +17,9 @@ declare_lint_rule! {
     /// section markers, we don't know whether the migration tool runs the file in a transaction: a
     /// file with more than one statement gets no fix, and the fix is unsafe in a file with a single
     /// statement.
+    ///
+    /// Create the index of a large partitioned table with `ON ONLY`, which only takes a moment and
+    /// isn't reported, then build the index of each partition concurrently and attach it.
     ///
     /// ## Examples
     ///
@@ -64,6 +68,18 @@ impl LinterRule for RequireConcurrentIndexCreation {
         if ctx.is_new_relation(relation) {
             return diagnostics;
         }
+        let table = ctx
+            .catalog()
+            .relation_of(relation, ctx.session().search_path())
+            .found();
+        let is_partitioned = table
+            .as_ref()
+            .is_some_and(|table| table.kind == RelationKind::PartitionedTable);
+        // `ON ONLY` builds no index on the partitions, and the table itself has no rows. A table
+        // that isn't known is most likely partitioned, as `ONLY` has no effect on others.
+        if !relation.inh && (is_partitioned || table.is_none()) {
+            return diagnostics;
+        }
 
         diagnostics.push(
             LinterDiagnostic::new(
@@ -75,28 +91,18 @@ impl LinterRule for RequireConcurrentIndexCreation {
             )
             .detail(None, if ctx.in_do_block() {
                 "CREATE INDEX CONCURRENTLY can't run in a DO block. Create the index outside of it to build it concurrently."
+            } else if is_partitioned {
+                "Postgres can't create the index of a partitioned table concurrently. Create it with ON ONLY, then build the index of each partition concurrently and attach it with ALTER INDEX ... ATTACH PARTITION."
             } else {
                 "Use CREATE INDEX CONCURRENTLY to avoid blocking concurrent operations on the table."
             })
-            .maybe_fix(add_concurrently(ctx, stmt)),
+            .maybe_fix(
+                (!is_partitioned)
+                    .then(|| fix::add_concurrently(ctx, &[Token::Index]))
+                    .flatten(),
+            ),
         );
 
         diagnostics
     }
-}
-
-/// `CREATE INDEX CONCURRENTLY` can't run in a transaction block, and not on a partitioned
-/// table.
-fn add_concurrently(
-    ctx: &LinterRuleContext<RequireConcurrentIndexCreation>,
-    stmt: &pgls_query::protobuf::IndexStmt,
-) -> Option<RuleFix> {
-    let relation = stmt.relation.as_ref()?;
-    if ctx
-        .catalog()
-        .is_partitioned_table(relation, ctx.session().search_path())
-    {
-        return None;
-    }
-    fix::add_concurrently(ctx, &[Token::Index])
 }

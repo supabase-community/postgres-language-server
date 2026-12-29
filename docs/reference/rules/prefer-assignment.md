@@ -13,7 +13,10 @@ a simple assignment directly ([`exec_eval_simple_expr`](https://github.com/postg
 reports a `SELECT` of a single expression without any clause into a single variable.
 
 Unlike `SELECT ... INTO`, an assignment doesn't set `FOUND` and `ROW_COUNT`: keep the
-`SELECT` where the code after it reads them.
+`SELECT` where the code after it reads them. Expressions that call a function that returns a
+set, like `unnest`, are not reported: the `SELECT` takes the first row, while an assignment
+fails if there are several. Without a database, the
+rule only knows this of the built-in functions.
 
 ## Examples
 

@@ -1,0 +1,56 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- A variable or parameter can be assigned by its qualified name, and a quoted name can have a dot.
+create function a(tab text) returns void language plpgsql as $$
+<<blk>>
+declare
+  q text;
+  "a.b" text;
+begin
+  blk.q := 'select ' || tab;
+  -- expect_lint/noUnsafeDynamicSql
+  execute q;
+  "a.b" := 'select ' || tab;
+  -- expect_lint/noUnsafeDynamicSql
+  execute "a.b";
+  a.tab := lower(tab);
+  -- expect_lint/noUnsafeDynamicSql
+  execute 'select ' || tab;
+  a.tab := quote_ident(tab);
+  execute 'select ' || tab;
+end $$;
+
+```
+
+# Diagnostics
+lint/noUnsafeDynamicSql ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable q holds parameter tab without quoting, and is concatenated into dynamic SQL.
+  
+  i This statement runs the string as SQL, so a caller can pass SQL in the parameter.
+  
+  i Quote it with quote_ident for a name or quote_literal for a value, or pass a value with USING.
+  
+
+
+lint/noUnsafeDynamicSql ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable a.b holds parameter tab without quoting, and is concatenated into dynamic SQL.
+  
+  i This statement runs the string as SQL, so a caller can pass SQL in the parameter.
+  
+  i Quote it with quote_ident for a name or quote_literal for a value, or pass a value with USING.
+  
+
+
+lint/noUnsafeDynamicSql ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Parameter tab is concatenated into dynamic SQL without quoting.
+  
+  i This statement runs the string as SQL, so a caller can pass SQL in the parameter.
+  
+  i Quote it with quote_ident for a name or quote_literal for a value, or pass a value with USING.

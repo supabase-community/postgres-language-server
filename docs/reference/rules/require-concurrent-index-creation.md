@@ -18,6 +18,9 @@ section markers, we don't know whether the migration tool runs the file in a tra
 file with more than one statement gets no fix, and the fix is unsafe in a file with a single
 statement.
 
+Create the index of a large partitioned table with `ON ONLY`, which only takes a moment and
+isn't reported, then build the index of each partition concurrently and attach it.
+
 ## Examples
 
 ### Invalid

@@ -351,8 +351,8 @@ declare_lint_rule! {
     pub BanDropColumn {
         version: "next",
         name: "banDropColumn",
-        recommended: true,
         severity: Severity::Error,
+        recommended: true,
         sources: &[RuleSource::Squawk("ban-drop-column")],
     }
 }
@@ -477,8 +477,8 @@ declare_lint_rule! {
     pub BanDropColumn {
         version: "next",
         name: "banDropColumn",
-        recommended: true,
         severity: Severity::Error,
+        recommended: true,
         deprecated: true,
         sources: &[RuleSource::Squawk("ban-drop-column")],
     }
