@@ -145,16 +145,20 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2.9.3
 
+      # Not `.tree-sitter-cli-version`, here and in the build: newer binaries need a newer glibc than Ubuntu
+      # 22.04 has.
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.27.1
+          tree-sitter-ref: v0.25.9
 
       - name: Setup Postgres
         uses: ./.github/actions/setup-postgres
 
+      # The `linear_time` tests measure times, which fails by chance while other tests run. The nightly
+      # workflow runs them one at a time.
       - name: 🧪 Run Tests
-        run: cargo test --release
+        run: cargo test --release -- --skip linear_time
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
 
@@ -211,7 +215,7 @@ jobs:
       - name: Setup tree-sitter
         uses: tree-sitter/setup-action/cli@v2
         with:
-          tree-sitter-ref: v0.27.1
+          tree-sitter-ref: v0.25.9
 
       - name: 🛠️ Run Build
         run: cargo build -p pgls_cli --release --target ${{ matrix.config.target }}
