@@ -759,6 +759,88 @@ fn dropping_a_column_with_cascade_makes_generated_columns_unknown() {
     assert_eq!(columns(missing).unwrap(), ["a", "b", "c"]);
 }
 
+/// The snapshot has nothing of a database object that the file replaced, and the attributes that
+/// the file gave to one it altered.
+#[cfg(feature = "db")]
+#[pgls_test_utils::db_test]
+async fn snapshot_of_replaced_and_altered_database_objects(test_db: sqlx::PgPool) {
+    use sqlx::Executor;
+    test_db
+        .execute(
+            "create table users (id text primary key default 'x', note text);
+             comment on table users is 'old'; comment on column users.id is 'old';
+             create type address as (street text); create type status as enum ('on');
+             create sequence status_seq; create type status_seq as enum ('a');",
+        )
+        .await
+        .unwrap();
+    let base = Arc::new(CatalogBase::new(Arc::new(
+        Snapshot::load(&test_db).await.unwrap(),
+    )));
+    let search_path = path(&["public"]);
+    let after = |sql: &str| {
+        let catalog = catalog_of(Arc::clone(&base), sql, &search_path);
+        catalog.snapshot().unwrap()
+    };
+    let users = |snapshot: &Snapshot| {
+        let table = snapshot.tables.iter().find(|table| table.name == "users");
+        table.cloned().unwrap()
+    };
+
+    let snapshot = after("drop table users; create table users (id text)");
+    assert!(users(&snapshot).comment.is_none() && users(&snapshot).id < 0);
+    let columns: Vec<_> = snapshot
+        .columns
+        .iter()
+        .filter(|c| c.table_name == "users")
+        .collect();
+    assert_eq!(columns.len(), 1);
+    let id = columns[0];
+    assert!(id.is_nullable && !id.is_primary_key && !id.is_unique);
+    assert!(id.default_expr.is_none() && id.comment.is_none());
+    assert!(
+        !snapshot
+            .indexes
+            .iter()
+            .any(|index| index.table_name == "users")
+    );
+
+    let snapshot = after("drop table users; create view users as select 1 as id");
+    assert_eq!(users(&snapshot).table_kind, crate::TableKind::View);
+    // An altered table keeps its properties.
+    let snapshot = after("alter table users drop column note");
+    assert_eq!(users(&snapshot).comment.as_deref(), Some("old"));
+
+    let attributes = |snapshot: &Snapshot, name: &str| {
+        let type_ = snapshot
+            .types
+            .iter()
+            .find(|type_| type_.name == name)
+            .unwrap();
+        let attrs = type_.attributes.attrs.iter();
+        attrs
+            .map(|a| (a.name.clone(), a.type_id))
+            .collect::<Vec<_>>()
+    };
+    let snapshot = after("alter type address add attribute zip int");
+    let expected = [("street".to_owned(), 25), ("zip".to_owned(), 23)];
+    assert_eq!(attributes(&snapshot, "address"), expected);
+    let snapshot = after("drop type status; create type status as (a int)");
+    assert_eq!(attributes(&snapshot, "status"), [("a".to_owned(), 23)]);
+    let status = snapshot
+        .types
+        .iter()
+        .find(|type_| type_.name == "status")
+        .unwrap();
+    assert!(status.enums.values.is_empty());
+
+    // A sequence and a type can have the same name.
+    let snapshot = after("drop type status_seq");
+    assert!(snapshot.sequences.iter().any(|s| s.name == "status_seq"));
+    let snapshot = after("drop sequence status_seq");
+    assert!(snapshot.types.iter().any(|t| t.name == "status_seq"));
+}
+
 #[test]
 fn drops() {
     let search_path = path(&["public"]);

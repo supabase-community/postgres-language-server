@@ -139,6 +139,7 @@ impl Catalog {
             entry.change(|relation| new.clone_into(&mut relation.schema));
         });
         self.types.move_schema(old, new);
+        self.dropped_types.move_schema(old, new);
         self.indexes.move_schema(old, new, |entry| {
             entry.change(|index| new.clone_into(&mut index.schema));
         });
@@ -321,7 +322,10 @@ impl Catalog {
         for relation in dropped {
             self.drop_table_indexes(&relation.0, &relation.1);
             self.forget_edges(&relation, kind);
-            self.drop_type(relation.clone());
+            // A sequence has no row type, but a type may have its name.
+            if kind != RelationKind::Other {
+                self.drop_type(relation.clone());
+            }
             self.relations.insert(relation, Entry::Dropped);
         }
     }
@@ -855,11 +859,11 @@ impl Catalog {
             .type_in(&type_key.0, &type_key.1)
             .found()
             .and_then(|type_info| self.array_type(&type_info));
-        if let Some(array) = array {
-            self.types
-                .insert(key(&array.schema, &array.name), Entry::Dropped);
+        let array_key = array.map(|array| key(&array.schema, &array.name));
+        for dropped in std::iter::once(type_key).chain(array_key) {
+            self.types.insert(dropped.clone(), Entry::Dropped);
+            self.dropped_types.insert(dropped);
         }
-        self.types.insert(type_key, Entry::Dropped);
     }
 
     /// Moves a type to a new schema or name, and its array type with it, like

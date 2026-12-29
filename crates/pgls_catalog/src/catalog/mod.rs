@@ -87,6 +87,9 @@ pub struct Catalog {
     renamed_schemas: JournaledMap<String, String>,
     relations: JournaledMap<Key, Entry<RelationInfo>>,
     types: FileTypes,
+    /// The names of the tables and types that the file dropped, renamed or moved, also if it
+    /// created another object with the name since: the database's object of the name is gone.
+    dropped_types: JournaledSet<Key>,
     /// All overloads with a given name.
     functions: JournaledMap<Key, Entry<Vec<Arc<FunctionInfo>>>>,
     /// The operators with a schema and name that the file changed: those of the database it kept,
@@ -133,7 +136,7 @@ pub struct Catalog {
 }
 
 /// How many maps [`Catalog::journals`] returns.
-const JOURNALS: usize = 12;
+const JOURNALS: usize = 13;
 
 /// `BEGIN` (`name: None`) or `SAVEPOINT`: the length of each map's undo log and the flags at
 /// that point.
@@ -182,6 +185,7 @@ impl Catalog {
             renamed_schemas: JournaledMap::default(),
             relations: JournaledMap::default(),
             types: FileTypes::default(),
+            dropped_types: JournaledSet::default(),
             functions: JournaledMap::default(),
             operators: JournaledMap::default(),
             children: JournaledChildren::default(),
@@ -212,6 +216,7 @@ impl Catalog {
             &mut self.relations,
             types,
             type_keys,
+            &mut self.dropped_types,
             &mut self.functions,
             &mut self.operators,
             &mut self.children,

@@ -68,6 +68,7 @@ impl Catalog {
             renamed_schemas,
             relations,
             types,
+            dropped_types,
             functions,
             operators,
             children,
@@ -111,6 +112,11 @@ impl Catalog {
         map(&mut out, "renamed", renamed_schemas);
         map(&mut out, "relation", relations);
         map(&mut out, "type", types.iter());
+        map(
+            &mut out,
+            "dropped type",
+            dropped_types.into_iter().map(|key| (key, ())),
+        );
         map(&mut out, "function", functions);
         map(&mut out, "operator", operators);
         map(&mut out, "children", children.iter());
@@ -126,6 +132,7 @@ impl Catalog {
         undo(&mut out, "renamed", renamed_schemas.undo_log());
         undo(&mut out, "relation", relations.undo_log());
         undo(&mut out, "type", types.undo_log());
+        undo(&mut out, "dropped type", dropped_types.undo_log());
         undo(&mut out, "function", functions.undo_log());
         undo(&mut out, "operator", operators.undo_log());
         undo(&mut out, "children", children.undo_log());
