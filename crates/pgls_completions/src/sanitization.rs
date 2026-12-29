@@ -94,18 +94,19 @@ where
         let mut inserted = false;
 
         for (idx, c) in params.text.char_indices() {
-            if c == '"' {
-                opened_quote = !opened_quote;
-            }
-
             if idx == cursor_pos {
-                if opened_quote && has_uneven_quotes {
+                // A quote at the cursor closes the name before it, or opens one after the token.
+                if opened_quote && has_uneven_quotes && c != '"' {
                     sql.push_str(SANITIZED_TOKEN_WITH_QUOTE);
                     opened_quote = false;
                 } else {
                     sql.push_str(SANITIZED_TOKEN);
                 }
                 inserted = true;
+            }
+
+            if c == '"' {
+                opened_quote = !opened_quote;
             }
 
             sql.push(c);
@@ -260,30 +261,25 @@ fn cursor_before_semicolon(tree: &tree_sitter::Tree, position: TextSize) -> bool
 fn cursor_between_parentheses(sql: &str, position: TextSize) -> bool {
     let position: usize = position.into();
 
-    let mut level = 0;
-    let mut tracking_open_idx = None;
-
-    let mut matching_open_idx = None;
-    let mut matching_close_idx = None;
+    let mut open = Vec::new();
+    let mut within_parentheses = false;
 
     for (idx, char) in sql.char_indices() {
         if char == '(' {
-            tracking_open_idx = Some(idx);
-            level += 1;
+            open.push(idx);
         }
 
         if char == ')' {
-            level -= 1;
-
-            if tracking_open_idx.is_some_and(|it| it < position) && idx >= position {
-                matching_open_idx = tracking_open_idx;
-                matching_close_idx = Some(idx)
-            }
+            // invalid statement
+            let Some(open_idx) = open.pop() else {
+                return false;
+            };
+            within_parentheses |= open_idx < position && idx >= position;
         }
     }
 
     // invalid statement
-    if level != 0 {
+    if !open.is_empty() {
         return false;
     }
 
@@ -296,7 +292,7 @@ fn cursor_between_parentheses(sql: &str, position: TextSize) -> bool {
     }
 
     // not *within* parentheses
-    if matching_open_idx.is_none() || matching_close_idx.is_none() {
+    if !within_parentheses {
         return false;
     }
 
@@ -750,6 +746,49 @@ mod tests {
             r#"select "user_id", " from something;"#,
             TextSize::new(20)
         ));
+    }
+
+    #[test]
+    fn between_parentheses_before_another_opening_one() {
+        for sql in [
+            "select coalesce(id,|, lower(name)) from t",
+            "select coalesce(id,|, (z)) from t",
+            "select coalesce(lower(name),|, name) from t",
+            "select f(a(b), c(|, (d))) from t",
+        ] {
+            let position = TextSize::new(sql.find('|').unwrap() as u32);
+            assert!(
+                cursor_between_parentheses(&sql.replace('|', ""), position),
+                "{sql}"
+            );
+        }
+        let sql = "select lower(a),|, (b) from t";
+        let position = TextSize::new(sql.find('|').unwrap() as u32);
+        assert!(!cursor_between_parentheses(&sql.replace('|', ""), position));
+    }
+
+    #[test]
+    fn unpaired_quote_after_the_cursor() {
+        for (sql, expected) in [
+            (
+                r#"select * from public.|""#,
+                r#"select * from public.REPLACED_TOKEN""#,
+            ),
+            (
+                r#"select * from public.|"us"#,
+                r#"select * from public.REPLACED_TOKEN"us"#,
+            ),
+            // The quote closes the name that the cursor is in.
+            (
+                r#"select * from public."|" where a = "b"#,
+                r#"select * from public."REPLACED_TOKEN" where a = "b"#,
+            ),
+        ] {
+            let position = TextSize::new(sql.find('|').unwrap() as u32);
+            let sql = sql.replace('|', "");
+            let params = get_test_params(&sql, position);
+            assert_eq!(SanitizedCompletionParams::from(params).text, expected);
+        }
     }
 
     #[test]

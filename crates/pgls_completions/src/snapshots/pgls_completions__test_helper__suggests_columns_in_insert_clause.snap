@@ -149,11 +149,11 @@ insert into instruments (id, name) values (|
 insert into instruments (id, name) values (|)
 
 Results:
-z - public.instruments.z (Column)
-id - public.instruments.id (Column)
-name - public.instruments.name (Column)
 default - default (Keyword)
 a - public.others.a (Column)
+b - public.others.b (Column)
+id - public.others.id (Column)
+others - public.others (Table)
 
 --------------
 
@@ -161,11 +161,11 @@ insert into instruments (id, name) values (1|)
 insert into instruments (id, name) values (1, |)
 
 Results:
-z - public.instruments.z (Column)
-id - public.instruments.id (Column)
-name - public.instruments.name (Column)
 default - default (Keyword)
 a - public.others.a (Column)
+b - public.others.b (Column)
+id - public.others.id (Column)
+others - public.others (Table)
 
 --------------
 
@@ -337,11 +337,11 @@ insert into instruments ("id", "name") values (|
 insert into instruments ("id", "name") values (|)
 
 Results:
-z - public.instruments.z (Column)
-id - public.instruments.id (Column)
-name - public.instruments.name (Column)
 default - default (Keyword)
 a - public.others.a (Column)
+b - public.others.b (Column)
+id - public.others.id (Column)
+others - public.others (Table)
 
 --------------
 
@@ -349,11 +349,11 @@ insert into instruments ("id", "name") values (1|)
 insert into instruments ("id", "name") values (1, |)
 
 Results:
-z - public.instruments.z (Column)
-id - public.instruments.id (Column)
-name - public.instruments.name (Column)
 default - default (Keyword)
 a - public.others.a (Column)
+b - public.others.b (Column)
+id - public.others.id (Column)
+others - public.others (Table)
 
 --------------
 

@@ -47,7 +47,7 @@ impl CompletionFilter<'_> {
             self.check_mentioned_schema_or_alias(ctx)?;
             self.check_column_in_scope(ctx)?;
             self.check_sort_clause(ctx)?;
-            self.check_merge_visibility(ctx)?;
+            self.check_relation_visibility(ctx)?;
 
             Some(())
         }
@@ -605,14 +605,15 @@ impl CompletionFilter<'_> {
         is_allowed.then_some(())
     }
 
-    /// A `WHEN` clause of MERGE sees only the target, only the source, or both.
-    fn check_merge_visibility(&self, ctx: &TreesitterContext) -> Option<()> {
+    /// A `WHEN` clause of MERGE sees only the target, only the source, or both, and the `VALUES` of
+    /// INSERT don't see its target.
+    fn check_relation_visibility(&self, ctx: &TreesitterContext) -> Option<()> {
         let hidden = match self.data {
             CompletionRelevanceData::Column(column) => {
-                ctx.is_hidden_merge_relation(&column.schema_name, &column.table_name)
+                ctx.is_hidden_relation(&column.schema_name, &column.table_name)
             }
             CompletionRelevanceData::Table(table) => {
-                ctx.is_hidden_merge_relation(&table.schema, &table.name)
+                ctx.is_hidden_relation(&table.schema, &table.name)
             }
             _ => false,
         };

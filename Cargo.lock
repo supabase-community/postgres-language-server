@@ -2231,6 +2231,7 @@ dependencies = [
  "pgls_resolve",
  "pgls_test_utils",
  "pgls_text_size",
+ "pgls_tokenizer",
  "pgls_treesitter",
  "pgls_treesitter_grammar",
  "pgls_walk",
