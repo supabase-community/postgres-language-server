@@ -114,6 +114,9 @@ struct Schema {
     retrying: bool,
     /// Whether the last load failed.
     failed: bool,
+    /// Whether the catalog was dropped as nobody used it. The database may have changed since, so the
+    /// next one has a new version.
+    expired: bool,
     /// Whether a client asked for a look whether the schema changed.
     look_wanted: bool,
     /// Whether a look is in flight.
@@ -255,6 +258,7 @@ impl Schema {
         *next_version += 1;
         self.version = *next_version;
         self.missed = Missed::No;
+        self.expired = false;
         self.retries = 0;
     }
 }
@@ -463,7 +467,7 @@ impl Catalogs {
         }
         if let Some(schema) = self.schemas.get_mut(key) {
             let is_outdated = match schema.missed {
-                Missed::No => false,
+                Missed::No => is_installed && schema.expired,
                 Missed::Yes => is_installed,
                 // An early answer left out what a complete one has also without the database.
                 Missed::AnsweredEarly => true,
@@ -657,7 +661,8 @@ impl Catalogs {
     }
 
     /// When the catalog of `key` is loaded again without a request that needs it, `now` if at once.
-    /// `None` if no request missed it, it loads, or its retries ended.
+    /// `None` if it loads, its retries ended, or nobody needs it: no request missed it, and no client
+    /// asked whether it changed since it was dropped.
     #[cfg(feature = "db")]
     pub(super) fn next_retry(&self, key: &ConnectionKey, now: Duration) -> Option<Duration> {
         let schema = self.schemas.get(key)?;
@@ -666,7 +671,8 @@ impl Catalogs {
             .get(key)
             .is_some_and(|connection| matches!(connection.catalog, Catalog::Loading { .. }));
         let has_retries = schema.retries < RETRIES_MAX || self.is_refused(key);
-        let is_due = schema.missed != Missed::No && !schema.retrying && has_retries;
+        let is_needed = schema.missed != Missed::No || (schema.expired && schema.look_wanted);
+        let is_due = is_needed && !schema.retrying && has_retries;
         (is_due && !is_loading).then(|| self.retry_at(key, now).unwrap_or(now))
     }
 
@@ -800,6 +806,9 @@ impl Catalogs {
                     now.saturating_sub(used_at)
                 );
                 connection.catalog = Catalog::Absent;
+                if let Some(schema) = self.schemas.get_mut(key) {
+                    schema.expired = true;
+                }
             }
             if let Some(used_at) = connection.used_at
                 && now >= used_at.saturating_add(POOL_IDLE_TIMEOUT)
