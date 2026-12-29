@@ -15,8 +15,7 @@ version              = "0.0.0"
 bpaf                      = { workspace = true }
 indexmap                  = { workspace = true }
 oxc_resolver              = { workspace = true }
-pgls_analyse              = { workspace = true }
-pgls_analyser             = { workspace = true }
+pgls_analyse              = { workspace = true, features = ["serde"] }
 pgls_configuration_macros = { workspace = true }
 pgls_console              = { workspace = true }
 pgls_diagnostics          = { workspace = true }
@@ -24,7 +23,6 @@ pgls_env                  = { workspace = true }
 pgls_line_index           = { workspace = true }
 pgls_matcher              = { workspace = true }
 pgls_migrations           = { workspace = true }
-pgls_pretty_print         = { workspace = true }
 pgls_templating           = { workspace = true }
 pgls_text_edit            = { workspace = true }
 pgls_text_size            = { workspace = true }
@@ -41,7 +39,13 @@ json-strip-comments = { workspace = true }
 doctest = false
 
 [features]
-schema = ["dep:schemars", "pgls_migrations/schema", "pgls_templating/schema", "schemars/indexmap"]
+schema = [
+  "dep:schemars",
+  "pgls_analyse/schema",
+  "pgls_migrations/schema",
+  "pgls_templating/schema",
+  "schemars/indexmap",
+]
 
 [lints]
 workspace = true

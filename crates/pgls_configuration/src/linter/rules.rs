@@ -2,7 +2,7 @@
 
 #![doc = r" Generated file, do not edit by hand, see `xtask/codegen`"]
 use crate::rules::{RuleConfiguration, RulePlainConfiguration};
-use pgls_analyser::RuleOptions;
+use pgls_analyse::RuleOptions;
 use pgls_configuration_macros::Merge;
 use pgls_diagnostics::Severity;
 #[cfg(feature = "schema")]
@@ -913,522 +913,439 @@ pub struct Rules {
     pub all: Option<bool>,
     #[doc = "Adding a column with a SERIAL type or GENERATED ALWAYS AS ... STORED causes a full table rewrite."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub add_serial_column: Option<RuleConfiguration<pgls_analyser::options::AddSerialColumn>>,
+    pub add_serial_column: Option<RuleConfiguration<()>>,
     #[doc = "Adding a column with a DEFAULT value may lead to a table rewrite while holding an ACCESS EXCLUSIVE lock."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub adding_field_with_default:
-        Option<RuleConfiguration<pgls_analyser::options::AddingFieldWithDefault>>,
+    pub adding_field_with_default: Option<RuleConfiguration<()>>,
     #[doc = "Adding a foreign key constraint requires a table scan and a SHARE ROW EXCLUSIVE lock on both tables, which blocks writes."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub adding_foreign_key_constraint:
-        Option<RuleConfiguration<pgls_analyser::options::AddingForeignKeyConstraint>>,
+    pub adding_foreign_key_constraint: Option<RuleConfiguration<()>>,
     #[doc = "Setting a column NOT NULL blocks reads while the table is scanned."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub adding_not_null_field:
-        Option<RuleConfiguration<pgls_analyser::options::AddingNotNullField>>,
+    pub adding_not_null_field: Option<RuleConfiguration<()>>,
     #[doc = "Adding a primary key constraint results in locks and table rewrites."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub adding_primary_key_constraint:
-        Option<RuleConfiguration<pgls_analyser::options::AddingPrimaryKeyConstraint>>,
+    pub adding_primary_key_constraint: Option<RuleConfiguration<()>>,
     #[doc = "Adding a new column that is NOT NULL and has no default value to an existing table effectively makes it required."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub adding_required_field:
-        Option<RuleConfiguration<pgls_analyser::options::AddingRequiredField>>,
+    pub adding_required_field: Option<RuleConfiguration<()>>,
     #[doc = "An unqualified column name matches columns of more than one relation in scope."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ambiguous_column: Option<RuleConfiguration<pgls_analyser::options::AmbiguousColumn>>,
+    pub ambiguous_column: Option<RuleConfiguration<()>>,
     #[doc = "An expression assigned to a column or a PL/pgSQL variable cannot be coerced to its type."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub assignment_type_mismatch:
-        Option<RuleConfiguration<pgls_analyser::options::AssignmentTypeMismatch>>,
+    pub assignment_type_mismatch: Option<RuleConfiguration<()>>,
     #[doc = "Adding an exclusion constraint acquires an ACCESS EXCLUSIVE lock."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub avoid_adding_exclusion_constraint:
-        Option<RuleConfiguration<pgls_analyser::options::AvoidAddingExclusionConstraint>>,
+    pub avoid_adding_exclusion_constraint: Option<RuleConfiguration<()>>,
     #[doc = "ALTER TYPE ... ADD VALUE cannot run inside a transaction block in older Postgres versions."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub avoid_alter_enum_add_value:
-        Option<RuleConfiguration<pgls_analyser::options::AvoidAlterEnumAddValue>>,
+    pub avoid_alter_enum_add_value: Option<RuleConfiguration<()>>,
     #[doc = "Attaching a partition acquires an ACCESS EXCLUSIVE lock on the partition."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub avoid_attaching_partition:
-        Option<RuleConfiguration<pgls_analyser::options::AvoidAttachingPartition>>,
+    pub avoid_attaching_partition: Option<RuleConfiguration<()>>,
     #[doc = "Creating a trigger acquires a SHARE ROW EXCLUSIVE lock on the table."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub avoid_create_trigger: Option<RuleConfiguration<pgls_analyser::options::AvoidCreateTrigger>>,
+    pub avoid_create_trigger: Option<RuleConfiguration<()>>,
     #[doc = "Enabling or disabling a trigger acquires a SHARE ROW EXCLUSIVE lock."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub avoid_enable_disable_trigger:
-        Option<RuleConfiguration<pgls_analyser::options::AvoidEnableDisableTrigger>>,
+    pub avoid_enable_disable_trigger: Option<RuleConfiguration<()>>,
     #[doc = "Acquiring ACCESS EXCLUSIVE locks on multiple tables widens the lock window."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub avoid_wide_lock_window:
-        Option<RuleConfiguration<pgls_analyser::options::AvoidWideLockWindow>>,
+    pub avoid_wide_lock_window: Option<RuleConfiguration<()>>,
     #[doc = "Changing the options or settings of a database may change behaviour for existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_alter_database_options:
-        Option<RuleConfiguration<pgls_analyser::options::BanAlterDatabaseOptions>>,
+    pub ban_alter_database_options: Option<RuleConfiguration<()>>,
     #[doc = "Adding a constraint to a domain has poor support for online migrations."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_alter_domain_with_add_constraint:
-        Option<RuleConfiguration<pgls_analyser::options::BanAlterDomainWithAddConstraint>>,
+    pub ban_alter_domain_with_add_constraint: Option<RuleConfiguration<()>>,
     #[doc = "Updating an extension or removing an object from it may break existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_alter_extension: Option<RuleConfiguration<pgls_analyser::options::BanAlterExtension>>,
+    pub ban_alter_extension: Option<RuleConfiguration<()>>,
     #[doc = "Changing the options of a function, procedure or routine may change behaviour for existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_alter_function_options:
-        Option<RuleConfiguration<pgls_analyser::options::BanAlterFunctionOptions>>,
+    pub ban_alter_function_options: Option<RuleConfiguration<()>>,
     #[doc = "Adding a generated column or changing its expression may break existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_alter_generated_expression:
-        Option<RuleConfiguration<pgls_analyser::options::BanAlterGeneratedExpression>>,
+    pub ban_alter_generated_expression: Option<RuleConfiguration<()>>,
     #[doc = "Changing the identity of a column may break inserts from existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_alter_identity: Option<RuleConfiguration<pgls_analyser::options::BanAlterIdentity>>,
+    pub ban_alter_identity: Option<RuleConfiguration<()>>,
     #[doc = "Changing the condition of a policy may change access for existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_alter_policy_condition:
-        Option<RuleConfiguration<pgls_analyser::options::BanAlterPolicyCondition>>,
+    pub ban_alter_policy_condition: Option<RuleConfiguration<()>>,
     #[doc = "Changing the roles of a policy may change access for existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_alter_policy_roles:
-        Option<RuleConfiguration<pgls_analyser::options::BanAlterPolicyRoles>>,
+    pub ban_alter_policy_roles: Option<RuleConfiguration<()>>,
     #[doc = "Changing the options or settings of a role may change access or behaviour for existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_alter_role_options:
-        Option<RuleConfiguration<pgls_analyser::options::BanAlterRoleOptions>>,
+    pub ban_alter_role_options: Option<RuleConfiguration<()>>,
     #[doc = "Changing row level security on a table may change access for existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_alter_row_level_security:
-        Option<RuleConfiguration<pgls_analyser::options::BanAlterRowLevelSecurity>>,
+    pub ban_alter_row_level_security: Option<RuleConfiguration<()>>,
     #[doc = "Changing the server configuration may change behaviour for existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_alter_system_options:
-        Option<RuleConfiguration<pgls_analyser::options::BanAlterSystemOptions>>,
+    pub ban_alter_system_options: Option<RuleConfiguration<()>>,
     #[doc = "Changing the options of a view may change behaviour for existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_alter_view_options:
-        Option<RuleConfiguration<pgls_analyser::options::BanAlterViewOptions>>,
+    pub ban_alter_view_options: Option<RuleConfiguration<()>>,
     #[doc = "Using CHAR(n) or CHARACTER(n) types is discouraged."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_char_field: Option<RuleConfiguration<pgls_analyser::options::BanCharField>>,
+    pub ban_char_field: Option<RuleConfiguration<()>>,
     #[doc = "Concurrent index operations are not allowed within a transaction."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_concurrent_index_creation_in_transaction:
-        Option<RuleConfiguration<pgls_analyser::options::BanConcurrentIndexCreationInTransaction>>,
+    pub ban_concurrent_index_creation_in_transaction: Option<RuleConfiguration<()>>,
     #[doc = "Domains with constraints have poor support for online migrations."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_create_domain_with_constraint:
-        Option<RuleConfiguration<pgls_analyser::options::BanCreateDomainWithConstraint>>,
+    pub ban_create_domain_with_constraint: Option<RuleConfiguration<()>>,
     #[doc = "A DELETE statement without a WHERE clause will remove all rows from the table."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_delete_without_where:
-        Option<RuleConfiguration<pgls_analyser::options::BanDeleteWithoutWhere>>,
+    pub ban_delete_without_where: Option<RuleConfiguration<()>>,
     #[doc = "Dropping a column may break existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_drop_column: Option<RuleConfiguration<pgls_analyser::options::BanDropColumn>>,
+    pub ban_drop_column: Option<RuleConfiguration<()>>,
     #[doc = "Dropping a constraint may break existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_drop_constraint: Option<RuleConfiguration<pgls_analyser::options::BanDropConstraint>>,
+    pub ban_drop_constraint: Option<RuleConfiguration<()>>,
     #[doc = "Dropping a database may break existing clients (and everything else, really)."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_drop_database: Option<RuleConfiguration<pgls_analyser::options::BanDropDatabase>>,
+    pub ban_drop_database: Option<RuleConfiguration<()>>,
     #[doc = "Dropping a column or domain default may break existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_drop_default: Option<RuleConfiguration<pgls_analyser::options::BanDropDefault>>,
+    pub ban_drop_default: Option<RuleConfiguration<()>>,
     #[doc = "Dropping a domain may break existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_drop_domain: Option<RuleConfiguration<pgls_analyser::options::BanDropDomain>>,
+    pub ban_drop_domain: Option<RuleConfiguration<()>>,
     #[doc = "Dropping an extension may break existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_drop_extension: Option<RuleConfiguration<pgls_analyser::options::BanDropExtension>>,
+    pub ban_drop_extension: Option<RuleConfiguration<()>>,
     #[doc = "Dropping a function, procedure, routine, or aggregate may break existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_drop_function: Option<RuleConfiguration<pgls_analyser::options::BanDropFunction>>,
+    pub ban_drop_function: Option<RuleConfiguration<()>>,
     #[doc = "Dropping the expression of a generated column may break existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_drop_generated_expression:
-        Option<RuleConfiguration<pgls_analyser::options::BanDropGeneratedExpression>>,
+    pub ban_drop_generated_expression: Option<RuleConfiguration<()>>,
     #[doc = "Dropping a NOT NULL constraint may break existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_drop_not_null: Option<RuleConfiguration<pgls_analyser::options::BanDropNotNull>>,
+    pub ban_drop_not_null: Option<RuleConfiguration<()>>,
     #[doc = "Dropping a policy or rule may change behaviour for existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_drop_policy: Option<RuleConfiguration<pgls_analyser::options::BanDropPolicy>>,
+    pub ban_drop_policy: Option<RuleConfiguration<()>>,
     #[doc = "Dropping a schema may break existing clients, and with CASCADE removes all objects in it."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_drop_schema: Option<RuleConfiguration<pgls_analyser::options::BanDropSchema>>,
+    pub ban_drop_schema: Option<RuleConfiguration<()>>,
     #[doc = "Dropping a sequence may break existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_drop_sequence: Option<RuleConfiguration<pgls_analyser::options::BanDropSequence>>,
+    pub ban_drop_sequence: Option<RuleConfiguration<()>>,
     #[doc = "Dropping a table may break existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_drop_table: Option<RuleConfiguration<pgls_analyser::options::BanDropTable>>,
+    pub ban_drop_table: Option<RuleConfiguration<()>>,
     #[doc = "Dropping a trigger acquires an ACCESS EXCLUSIVE lock on the table."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_drop_trigger: Option<RuleConfiguration<pgls_analyser::options::BanDropTrigger>>,
+    pub ban_drop_trigger: Option<RuleConfiguration<()>>,
     #[doc = "Dropping a type, cast, operator, operator class, or operator family may break existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_drop_type: Option<RuleConfiguration<pgls_analyser::options::BanDropType>>,
+    pub ban_drop_type: Option<RuleConfiguration<()>>,
     #[doc = "Dropping a view or materialized view may break existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_drop_view: Option<RuleConfiguration<pgls_analyser::options::BanDropView>>,
+    pub ban_drop_view: Option<RuleConfiguration<()>>,
     #[doc = "A column is assigned or declared more than once."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_duplicate_column_assignments:
-        Option<RuleConfiguration<pgls_analyser::options::BanDuplicateColumnAssignments>>,
+    pub ban_duplicate_column_assignments: Option<RuleConfiguration<()>>,
     #[doc = "Statements that Postgres can't run inside a transaction block."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_non_transactional_statement_in_transaction: Option<
-        RuleConfiguration<pgls_analyser::options::BanNonTransactionalStatementInTransaction>,
-    >,
+    pub ban_non_transactional_statement_in_transaction: Option<RuleConfiguration<()>>,
     #[doc = "Replacing a view, function, procedure, trigger, rule or aggregate may change behaviour for existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_replace_view_function:
-        Option<RuleConfiguration<pgls_analyser::options::BanReplaceViewFunction>>,
+    pub ban_replace_view_function: Option<RuleConfiguration<()>>,
     #[doc = "Changing the replica identity of a table or a publication may break logical replication consumers."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_replica_identity: Option<RuleConfiguration<pgls_analyser::options::BanReplicaIdentity>>,
+    pub ban_replica_identity: Option<RuleConfiguration<()>>,
     #[doc = "Moving an object to another schema may break existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_set_schema: Option<RuleConfiguration<pgls_analyser::options::BanSetSchema>>,
+    pub ban_set_schema: Option<RuleConfiguration<()>>,
     #[doc = "Truncating a table removes all rows and can cause data loss in production."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_truncate: Option<RuleConfiguration<pgls_analyser::options::BanTruncate>>,
+    pub ban_truncate: Option<RuleConfiguration<()>>,
     #[doc = "Using TRUNCATE's CASCADE option will truncate any tables that are also foreign-keyed to the specified tables."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_truncate_cascade: Option<RuleConfiguration<pgls_analyser::options::BanTruncateCascade>>,
+    pub ban_truncate_cascade: Option<RuleConfiguration<()>>,
     #[doc = "A transaction is started but never committed or rolled back."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_uncommitted_transaction:
-        Option<RuleConfiguration<pgls_analyser::options::BanUncommittedTransaction>>,
+    pub ban_uncommitted_transaction: Option<RuleConfiguration<()>>,
     #[doc = "An UPDATE statement without a WHERE clause will modify all rows in the table."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_update_without_where:
-        Option<RuleConfiguration<pgls_analyser::options::BanUpdateWithoutWhere>>,
+    pub ban_update_without_where: Option<RuleConfiguration<()>>,
     #[doc = "VACUUM FULL rewrites the entire table and acquires an ACCESS EXCLUSIVE lock."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_vacuum_full: Option<RuleConfiguration<pgls_analyser::options::BanVacuumFull>>,
+    pub ban_vacuum_full: Option<RuleConfiguration<()>>,
     #[doc = "Changing a column type may require a table rewrite and break existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub changing_column_type: Option<RuleConfiguration<pgls_analyser::options::ChangingColumnType>>,
+    pub changing_column_type: Option<RuleConfiguration<()>>,
     #[doc = "Adding constraints without NOT VALID blocks all reads and writes."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub constraint_missing_not_valid:
-        Option<RuleConfiguration<pgls_analyser::options::ConstraintMissingNotValid>>,
+    pub constraint_missing_not_valid: Option<RuleConfiguration<()>>,
     #[doc = "Creating enum types is not recommended for new applications."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub creating_enum: Option<RuleConfiguration<pgls_analyser::options::CreatingEnum>>,
+    pub creating_enum: Option<RuleConfiguration<()>>,
     #[doc = "Disallow adding a UNIQUE constraint without using an existing index."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub disallow_unique_constraint:
-        Option<RuleConfiguration<pgls_analyser::options::DisallowUniqueConstraint>>,
+    pub disallow_unique_constraint: Option<RuleConfiguration<()>>,
     #[doc = "A function name and argument count exist, but its argument types do not select exactly one overload, or CALL selects a function that isn't a procedure."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub function_argument_mismatch:
-        Option<RuleConfiguration<pgls_analyser::options::FunctionArgumentMismatch>>,
+    pub function_argument_mismatch: Option<RuleConfiguration<()>>,
     #[doc = "The final statement of a SQL function doesn't return what the function is declared to return."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub function_return_type_mismatch:
-        Option<RuleConfiguration<pgls_analyser::options::FunctionReturnTypeMismatch>>,
+    pub function_return_type_mismatch: Option<RuleConfiguration<()>>,
     #[doc = "An INSERT or UPDATE assigns a value to a generated column or a GENERATED ALWAYS identity column."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub generated_column_assignment:
-        Option<RuleConfiguration<pgls_analyser::options::GeneratedColumnAssignment>>,
+    pub generated_column_assignment: Option<RuleConfiguration<()>>,
     #[doc = "Identifiers longer than 63 bytes are silently truncated."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub identifier_too_long: Option<RuleConfiguration<pgls_analyser::options::IdentifierTooLong>>,
+    pub identifier_too_long: Option<RuleConfiguration<()>>,
     #[doc = "An INSERT has a different number of target columns than values."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub insert_column_mismatch:
-        Option<RuleConfiguration<pgls_analyser::options::InsertColumnMismatch>>,
+    pub insert_column_mismatch: Option<RuleConfiguration<()>>,
     #[doc = "A query of a PL/pgSQL function or DO block returns more or fewer columns than the variables it is assigned to."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub into_target_mismatch: Option<RuleConfiguration<pgls_analyser::options::IntoTargetMismatch>>,
+    pub into_target_mismatch: Option<RuleConfiguration<()>>,
     #[doc = "A CALL in a PL/pgSQL function or DO block passes something other than a variable to an output parameter of the procedure."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub invalid_call_argument:
-        Option<RuleConfiguration<pgls_analyser::options::InvalidCallArgument>>,
+    pub invalid_call_argument: Option<RuleConfiguration<()>>,
     #[doc = "An explicit cast is not permitted between the source and target types."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub invalid_cast: Option<RuleConfiguration<pgls_analyser::options::InvalidCast>>,
+    pub invalid_cast: Option<RuleConfiguration<()>>,
     #[doc = "DROP TYPE and DROP DOMAIN don't take a parameter list."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub invalid_drop_type_signature:
-        Option<RuleConfiguration<pgls_analyser::options::InvalidDropTypeSignature>>,
+    pub invalid_drop_type_signature: Option<RuleConfiguration<()>>,
     #[doc = "A format() call whose format string Postgres rejects."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub invalid_format_string:
-        Option<RuleConfiguration<pgls_analyser::options::InvalidFormatString>>,
+    pub invalid_format_string: Option<RuleConfiguration<()>>,
     #[doc = "A MERGE, or merge_action(), that Postgres rejects."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub invalid_merge: Option<RuleConfiguration<pgls_analyser::options::InvalidMerge>>,
+    pub invalid_merge: Option<RuleConfiguration<()>>,
     #[doc = "A SELECT ... INTO that Postgres rejects."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub invalid_select_into: Option<RuleConfiguration<pgls_analyser::options::InvalidSelectInto>>,
+    pub invalid_select_into: Option<RuleConfiguration<()>>,
     #[doc = "nextval, currval or setval of a relation that isn't a sequence."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub invalid_sequence_reference:
-        Option<RuleConfiguration<pgls_analyser::options::InvalidSequenceReference>>,
+    pub invalid_sequence_reference: Option<RuleConfiguration<()>>,
     #[doc = "Taking a dangerous lock without setting a lock timeout can cause indefinite blocking."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub lock_timeout_warning: Option<RuleConfiguration<pgls_analyser::options::LockTimeoutWarning>>,
+    pub lock_timeout_warning: Option<RuleConfiguration<()>>,
     #[doc = "A column is qualified with a name that is not in the FROM clause."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub missing_from_clause_entry:
-        Option<RuleConfiguration<pgls_analyser::options::MissingFromClauseEntry>>,
+    pub missing_from_clause_entry: Option<RuleConfiguration<()>>,
     #[doc = "Multiple ALTER TABLE statements on the same table should be combined into a single statement."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub multiple_alter_table: Option<RuleConfiguration<pgls_analyser::options::MultipleAlterTable>>,
+    pub multiple_alter_table: Option<RuleConfiguration<()>>,
     #[doc = "Assignments to the variables that PL/pgSQL sets itself: the variable of an integer FOR loop, FOUND and the TG_ variables."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_automatic_variable_assignment:
-        Option<RuleConfiguration<pgls_analyser::options::NoAutomaticVariableAssignment>>,
+    pub no_automatic_variable_assignment: Option<RuleConfiguration<()>>,
     #[doc = "Composite OUT parameters of a PL/pgSQL function or procedure with other OUT parameters."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_composite_out_parameter:
-        Option<RuleConfiguration<pgls_analyser::options::NoCompositeOutParameter>>,
+    pub no_composite_out_parameter: Option<RuleConfiguration<()>>,
     #[doc = "A CONSTANT variable passed to an output parameter of a procedure, or opened as a cursor without a name."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_constant_assignment:
-        Option<RuleConfiguration<pgls_analyser::options::NoConstantAssignment>>,
+    pub no_constant_assignment: Option<RuleConfiguration<()>>,
     #[doc = "A PL/pgSQL EXECUTE of a string constant without parameters, which can be a plain SQL statement."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_constant_execute: Option<RuleConfiguration<pgls_analyser::options::NoConstantExecute>>,
+    pub no_constant_execute: Option<RuleConfiguration<()>>,
     #[doc = "COPY FROM STDIN or COPY TO STDOUT in PL/pgSQL."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_copy_client_in_function:
-        Option<RuleConfiguration<pgls_analyser::options::NoCopyClientInFunction>>,
+    pub no_copy_client_in_function: Option<RuleConfiguration<()>>,
     #[doc = "A value of a PL/pgSQL function or DO block that is converted to the type of the variable it is assigned to each time it runs."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_implicit_assignment_cast:
-        Option<RuleConfiguration<pgls_analyser::options::NoImplicitAssignmentCast>>,
+    pub no_implicit_assignment_cast: Option<RuleConfiguration<()>>,
     #[doc = "INTO on an INSERT, UPDATE, DELETE or MERGE without RETURNING, RETURN QUERY or a cursor over a statement that returns no rows, or EXECUTE of a SELECT INTO."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_into_without_returning:
-        Option<RuleConfiguration<pgls_analyser::options::NoIntoWithoutReturning>>,
+    pub no_into_without_returning: Option<RuleConfiguration<()>>,
     #[doc = "An expression of a PL/pgSQL function or DO block that ends in a word Postgres reads as a label."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_labeled_expression:
-        Option<RuleConfiguration<pgls_analyser::options::NoLabeledExpression>>,
+    pub no_labeled_expression: Option<RuleConfiguration<()>>,
     #[doc = "An expression of a PL/pgSQL function or DO block that returns several columns, like x := 1, 2."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_multi_column_expression:
-        Option<RuleConfiguration<pgls_analyser::options::NoMultiColumnExpression>>,
+    pub no_multi_column_expression: Option<RuleConfiguration<()>>,
     #[doc = "An expression of a PL/pgSQL function or DO block that is a query, like x := a from t."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_query_in_expression:
-        Option<RuleConfiguration<pgls_analyser::options::NoQueryInExpression>>,
+    pub no_query_in_expression: Option<RuleConfiguration<()>>,
     #[doc = "A cursor name given as a string in a PL/pgSQL function or DO block, like curs := 'mycursor'."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_refcursor_name: Option<RuleConfiguration<pgls_analyser::options::NoRefcursorName>>,
+    pub no_refcursor_name: Option<RuleConfiguration<()>>,
     #[doc = "RAISE without parameters outside an exception handler."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_reraise_outside_handler:
-        Option<RuleConfiguration<pgls_analyser::options::NoReraiseOutsideHandler>>,
+    pub no_reraise_outside_handler: Option<RuleConfiguration<()>>,
     #[doc = "A parameter, variable, alias or label of a PL/pgSQL function or DO block whose name is a reserved keyword of SQL."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_reserved_keyword_names:
-        Option<RuleConfiguration<pgls_analyser::options::NoReservedKeywordNames>>,
+    pub no_reserved_keyword_names: Option<RuleConfiguration<()>>,
     #[doc = "A variable of a PL/pgSQL function that has the name of a parameter of the function."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_shadowed_parameters:
-        Option<RuleConfiguration<pgls_analyser::options::NoShadowedParameters>>,
+    pub no_shadowed_parameters: Option<RuleConfiguration<()>>,
     #[doc = "A variable of a PL/pgSQL function or DO block that has the name of a variable of an enclosing block."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_shadowed_variables:
-        Option<RuleConfiguration<pgls_analyser::options::NoShadowedVariables>>,
+    pub no_shadowed_variables: Option<RuleConfiguration<()>>,
     #[doc = "GET STACKED DIAGNOSTICS outside an exception handler."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_stacked_diagnostics_outside_handler:
-        Option<RuleConfiguration<pgls_analyser::options::NoStackedDiagnosticsOutsideHandler>>,
+    pub no_stacked_diagnostics_outside_handler: Option<RuleConfiguration<()>>,
     #[doc = "Transaction control that PL/pgSQL rejects when it runs."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_transaction_control_in_function:
-        Option<RuleConfiguration<pgls_analyser::options::NoTransactionControlInFunction>>,
+    pub no_transaction_control_in_function: Option<RuleConfiguration<()>>,
     #[doc = "OUT parameters of a PL/pgSQL function or procedure that its body never assigns."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_unassigned_out_parameters:
-        Option<RuleConfiguration<pgls_analyser::options::NoUnassignedOutParameters>>,
+    pub no_unassigned_out_parameters: Option<RuleConfiguration<()>>,
     #[doc = "A record variable of a PL/pgSQL function or DO block whose fields are used before it is assigned."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_unassigned_record: Option<RuleConfiguration<pgls_analyser::options::NoUnassignedRecord>>,
+    pub no_unassigned_record: Option<RuleConfiguration<()>>,
     #[doc = "A $n in the SQL of a PL/pgSQL EXECUTE that its USING clause passes no value for."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_undefined_execute_parameters:
-        Option<RuleConfiguration<pgls_analyser::options::NoUndefinedExecuteParameters>>,
+    pub no_undefined_execute_parameters: Option<RuleConfiguration<()>>,
     #[doc = "Statements that control can never reach in a PL/pgSQL function or DO block."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_unreachable_code: Option<RuleConfiguration<pgls_analyser::options::NoUnreachableCode>>,
+    pub no_unreachable_code: Option<RuleConfiguration<()>>,
     #[doc = "Parameters of a PL/pgSQL function or procedure that its body assigns but never reads."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_unread_parameters: Option<RuleConfiguration<pgls_analyser::options::NoUnreadParameters>>,
+    pub no_unread_parameters: Option<RuleConfiguration<()>>,
     #[doc = "Variables of a PL/pgSQL function or DO block that are assigned but never read."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_unread_variables: Option<RuleConfiguration<pgls_analyser::options::NoUnreadVariables>>,
+    pub no_unread_variables: Option<RuleConfiguration<()>>,
     #[doc = "A parameter that a PL/pgSQL function concatenates into dynamic SQL without quoting it."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_unsafe_dynamic_sql:
-        Option<RuleConfiguration<pgls_analyser::options::NoUnsafeDynamicSql>>,
+    pub no_unsafe_dynamic_sql: Option<RuleConfiguration<()>>,
     #[doc = "A value of the USING clause of a PL/pgSQL EXECUTE that its SQL never reads."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_unused_execute_parameters:
-        Option<RuleConfiguration<pgls_analyser::options::NoUnusedExecuteParameters>>,
+    pub no_unused_execute_parameters: Option<RuleConfiguration<()>>,
     #[doc = "A format() call passes an argument that its format string never reads."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_unused_format_arguments:
-        Option<RuleConfiguration<pgls_analyser::options::NoUnusedFormatArguments>>,
+    pub no_unused_format_arguments: Option<RuleConfiguration<()>>,
     #[doc = "Parameters of a PL/pgSQL function or procedure that its body never uses."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_unused_parameters: Option<RuleConfiguration<pgls_analyser::options::NoUnusedParameters>>,
+    pub no_unused_parameters: Option<RuleConfiguration<()>>,
     #[doc = "Variables that a PL/pgSQL function or DO block declares but never uses."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_unused_variables: Option<RuleConfiguration<pgls_analyser::options::NoUnusedVariables>>,
+    pub no_unused_variables: Option<RuleConfiguration<()>>,
     #[doc = "A statement that writes in a STABLE or IMMUTABLE PL/pgSQL function."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_write_in_stable_function:
-        Option<RuleConfiguration<pgls_analyser::options::NoWriteInStableFunction>>,
+    pub no_write_in_stable_function: Option<RuleConfiguration<()>>,
     #[doc = "An operator exists by name but cannot be resolved for the operand types, or has multiple equally suitable candidates."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub operator_type_mismatch:
-        Option<RuleConfiguration<pgls_analyser::options::OperatorTypeMismatch>>,
+    pub operator_type_mismatch: Option<RuleConfiguration<()>>,
     #[doc = "A PL/pgSQL function returns a row that doesn't match its declared result."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub plpgsql_return_type_mismatch:
-        Option<RuleConfiguration<pgls_analyser::options::PlpgsqlReturnTypeMismatch>>,
+    pub plpgsql_return_type_mismatch: Option<RuleConfiguration<()>>,
     #[doc = "A FOREACH loop of a PL/pgSQL function or DO block over a value that isn't an array, or with a loop variable that doesn't match its SLICE."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub plpgsql_type_mismatch:
-        Option<RuleConfiguration<pgls_analyser::options::PlpgsqlTypeMismatch>>,
+    pub plpgsql_type_mismatch: Option<RuleConfiguration<()>>,
     #[doc = "SELECT expr INTO variable without a FROM in a PL/pgSQL function or DO block, where an assignment variable := expr does the same."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub prefer_assignment: Option<RuleConfiguration<pgls_analyser::options::PreferAssignment>>,
+    pub prefer_assignment: Option<RuleConfiguration<()>>,
     #[doc = "Prefer BIGINT over smaller integer types."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub prefer_big_int: Option<RuleConfiguration<pgls_analyser::options::PreferBigInt>>,
+    pub prefer_big_int: Option<RuleConfiguration<pgls_analyse::options::PreferBigIntOptions>>,
     #[doc = "Prefer using IDENTITY columns over serial columns."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub prefer_identity: Option<RuleConfiguration<pgls_analyser::options::PreferIdentity>>,
+    pub prefer_identity: Option<RuleConfiguration<()>>,
     #[doc = "Prefer JSONB over JSON types."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub prefer_jsonb: Option<RuleConfiguration<pgls_analyser::options::PreferJsonb>>,
+    pub prefer_jsonb: Option<RuleConfiguration<()>>,
     #[doc = "A PL/pgSQL function that could be declared STABLE or IMMUTABLE."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub prefer_lower_volatility:
-        Option<RuleConfiguration<pgls_analyser::options::PreferLowerVolatility>>,
+    pub prefer_lower_volatility: Option<RuleConfiguration<()>>,
     #[doc = "Prefer statements with guards for robustness in migrations."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub prefer_robust_stmts: Option<RuleConfiguration<pgls_analyser::options::PreferRobustStmts>>,
+    pub prefer_robust_stmts: Option<RuleConfiguration<()>>,
     #[doc = "Prefer using TEXT over VARCHAR(n) types."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub prefer_text_field: Option<RuleConfiguration<pgls_analyser::options::PreferTextField>>,
+    pub prefer_text_field: Option<RuleConfiguration<()>>,
     #[doc = "Prefer TIMESTAMPTZ over TIMESTAMP types."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub prefer_timestamptz: Option<RuleConfiguration<pgls_analyser::options::PreferTimestamptz>>,
+    pub prefer_timestamptz: Option<RuleConfiguration<()>>,
     #[doc = "Renaming columns may break existing queries and application code."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub renaming_column: Option<RuleConfiguration<pgls_analyser::options::RenamingColumn>>,
+    pub renaming_column: Option<RuleConfiguration<()>>,
     #[doc = "Renaming an object or an enum value may break existing clients."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub renaming_object: Option<RuleConfiguration<pgls_analyser::options::RenamingObject>>,
+    pub renaming_object: Option<RuleConfiguration<()>>,
     #[doc = "Renaming tables may break existing queries and application code."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub renaming_table: Option<RuleConfiguration<pgls_analyser::options::RenamingTable>>,
+    pub renaming_table: Option<RuleConfiguration<()>>,
     #[doc = "Columns in queries should be qualified with their table."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub require_column_qualifier:
-        Option<RuleConfiguration<pgls_analyser::options::RequireColumnQualifier>>,
+    pub require_column_qualifier: Option<RuleConfiguration<()>>,
     #[doc = "Detaching a partition without CONCURRENTLY acquires an ACCESS EXCLUSIVE lock."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub require_concurrent_detach_partition:
-        Option<RuleConfiguration<pgls_analyser::options::RequireConcurrentDetachPartition>>,
+    pub require_concurrent_detach_partition: Option<RuleConfiguration<()>>,
     #[doc = "Creating indexes non-concurrently can lock the table for writes."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub require_concurrent_index_creation:
-        Option<RuleConfiguration<pgls_analyser::options::RequireConcurrentIndexCreation>>,
+    pub require_concurrent_index_creation: Option<RuleConfiguration<()>>,
     #[doc = "Dropping indexes non-concurrently can lock the table for reads."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub require_concurrent_index_deletion:
-        Option<RuleConfiguration<pgls_analyser::options::RequireConcurrentIndexDeletion>>,
+    pub require_concurrent_index_deletion: Option<RuleConfiguration<()>>,
     #[doc = "REFRESH MATERIALIZED VIEW without CONCURRENTLY acquires an ACCESS EXCLUSIVE lock."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub require_concurrent_refresh_matview:
-        Option<RuleConfiguration<pgls_analyser::options::RequireConcurrentRefreshMatview>>,
+    pub require_concurrent_refresh_matview: Option<RuleConfiguration<()>>,
     #[doc = "REINDEX without CONCURRENTLY acquires an ACCESS EXCLUSIVE lock on the table."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub require_concurrent_reindex:
-        Option<RuleConfiguration<pgls_analyser::options::RequireConcurrentReindex>>,
+    pub require_concurrent_reindex: Option<RuleConfiguration<()>>,
     #[doc = "ALTER TYPE ... ADD VALUE without BEFORE or AFTER appends the value to the end of the enum."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub require_enum_value_ordering:
-        Option<RuleConfiguration<pgls_analyser::options::RequireEnumValueOrdering>>,
+    pub require_enum_value_ordering: Option<RuleConfiguration<()>>,
     #[doc = "Function calls should be schema-qualified."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub require_function_schema:
-        Option<RuleConfiguration<pgls_analyser::options::RequireFunctionSchema>>,
+    pub require_function_schema: Option<RuleConfiguration<()>>,
     #[doc = "A SQL or PL/pgSQL function or procedure without a safe search_path of its own."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub require_function_search_path:
-        Option<RuleConfiguration<pgls_analyser::options::RequireFunctionSearchPath>>,
+    pub require_function_search_path: Option<RuleConfiguration<()>>,
     #[doc = "Dangerous lock statements should be preceded by SET idle_in_transaction_session_timeout."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub require_idle_in_transaction_timeout:
-        Option<RuleConfiguration<pgls_analyser::options::RequireIdleInTransactionTimeout>>,
+    pub require_idle_in_transaction_timeout: Option<RuleConfiguration<()>>,
     #[doc = "Operators should be schema-qualified."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub require_operator_schema:
-        Option<RuleConfiguration<pgls_analyser::options::RequireOperatorSchema>>,
+    pub require_operator_schema: Option<RuleConfiguration<()>>,
     #[doc = "Relations in queries should be schema-qualified."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub require_relation_schema:
-        Option<RuleConfiguration<pgls_analyser::options::RequireRelationSchema>>,
+    pub require_relation_schema: Option<RuleConfiguration<()>>,
     #[doc = "PL/pgSQL functions whose control reaches the end of the body without a RETURN."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub require_return: Option<RuleConfiguration<pgls_analyser::options::RequireReturn>>,
+    pub require_return: Option<RuleConfiguration<pgls_analyse::options::RequireReturnOptions>>,
     #[doc = "A query in PL/pgSQL whose rows go nowhere."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub require_select_into: Option<RuleConfiguration<pgls_analyser::options::RequireSelectInto>>,
+    pub require_select_into: Option<RuleConfiguration<()>>,
     #[doc = "Validating a constraint in the same transaction it was added as NOT VALID defeats the purpose."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub require_separate_constraint_validation:
-        Option<RuleConfiguration<pgls_analyser::options::RequireSeparateConstraintValidation>>,
+    pub require_separate_constraint_validation: Option<RuleConfiguration<()>>,
     #[doc = "Dangerous lock statements should be preceded by SET statement_timeout."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub require_statement_timeout:
-        Option<RuleConfiguration<pgls_analyser::options::RequireStatementTimeout>>,
+    pub require_statement_timeout: Option<RuleConfiguration<()>>,
     #[doc = "Table names in DDL should be schema-qualified."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub require_table_schema: Option<RuleConfiguration<pgls_analyser::options::RequireTableSchema>>,
+    pub require_table_schema: Option<RuleConfiguration<()>>,
     #[doc = "Type names should be schema-qualified."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub require_type_schema: Option<RuleConfiguration<pgls_analyser::options::RequireTypeSchema>>,
+    pub require_type_schema: Option<RuleConfiguration<()>>,
     #[doc = "Running additional statements while holding an ACCESS EXCLUSIVE lock blocks all table access."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub running_statement_while_holding_access_exclusive: Option<
-        RuleConfiguration<pgls_analyser::options::RunningStatementWhileHoldingAccessExclusive>,
-    >,
+    pub running_statement_while_holding_access_exclusive: Option<RuleConfiguration<()>>,
     #[doc = "Detects problematic transaction nesting that could lead to unexpected behavior."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub transaction_nesting: Option<RuleConfiguration<pgls_analyser::options::TransactionNesting>>,
+    pub transaction_nesting: Option<RuleConfiguration<()>>,
     #[doc = "A column does not exist on the relation or record it is taken from."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub unknown_column: Option<RuleConfiguration<pgls_analyser::options::UnknownColumn>>,
+    pub unknown_column: Option<RuleConfiguration<()>>,
     #[doc = "No function with this name accepts this number of arguments."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub unknown_function: Option<RuleConfiguration<pgls_analyser::options::UnknownFunction>>,
+    pub unknown_function: Option<RuleConfiguration<()>>,
     #[doc = "A table, view, or materialized view does not exist."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub unknown_relation: Option<RuleConfiguration<pgls_analyser::options::UnknownRelation>>,
+    pub unknown_relation: Option<RuleConfiguration<()>>,
     #[doc = "A schema does not exist."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub unknown_schema: Option<RuleConfiguration<pgls_analyser::options::UnknownSchema>>,
+    pub unknown_schema: Option<RuleConfiguration<()>>,
     #[doc = "A type does not exist."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub unknown_type: Option<RuleConfiguration<pgls_analyser::options::UnknownType>>,
+    pub unknown_type: Option<RuleConfiguration<()>>,
     #[doc = "A query in an IMMUTABLE or STABLE function that is more volatile than the function."]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub volatility_mismatch: Option<RuleConfiguration<pgls_analyser::options::VolatilityMismatch>>,
+    pub volatility_mismatch: Option<RuleConfiguration<()>>,
 }
 impl Rules {
     #[doc = r" The level configured for a rule, if any."]

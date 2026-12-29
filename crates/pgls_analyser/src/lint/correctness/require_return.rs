@@ -1,4 +1,5 @@
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, RuleScope};
+use pgls_analyse::options::{RequireReturnOptions, RequireReturnReport};
 use pgls_analyse::{RuleSource, declare_lint_rule};
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
@@ -66,38 +67,6 @@ declare_lint_rule! {
         recommended: true,
         sources: &[RuleSource::PlpgsqlCheck("missing-return")],
     }
-}
-
-/// Which functions `requireReturn` reports.
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Default,
-    Eq,
-    PartialEq,
-    serde::Serialize,
-    serde::Deserialize,
-    schemars::JsonSchema,
-)]
-#[serde(rename_all = "camelCase")]
-pub enum RequireReturnReport {
-    /// Functions in which no `RETURN` of the body can be reached, like plpgsql_check's error.
-    Certain,
-    /// Also functions in which some path reaches the end of the body, like plpgsql_check's
-    /// warning.
-    #[default]
-    Possible,
-}
-
-#[derive(
-    Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
-pub struct RequireReturnOptions {
-    /// Which functions to report: `"certain"`, those in which no `RETURN` of the body can be
-    /// reached, or `"possible"`, also those in which some path reaches the end (the default).
-    pub report: RequireReturnReport,
 }
 
 impl LinterRule for RequireReturn {
@@ -190,12 +159,5 @@ mod tests {
             ),
             ["begin"]
         );
-    }
-
-    #[test]
-    fn unknown_options_are_rejected() {
-        let options = |json| serde_json::from_str::<super::RequireReturnOptions>(json);
-        assert!(options(r#"{ "report": "certain" }"#).is_ok());
-        assert!(options(r#"{ "nope": 1 }"#).is_err());
     }
 }

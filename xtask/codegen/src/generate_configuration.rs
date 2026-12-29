@@ -406,7 +406,7 @@ fn generate_flat_linter_rules_file(
 
     for (name, (group, metadata)) in &rules {
         let ident = Ident::new(&to_snake_case(name), Span::call_site());
-        let options = Ident::new(&to_capitalized(name), Span::call_site());
+        let options = linter_rule_options(group, name)?;
         let name_literal = Literal::string(name);
         let group_literal = Literal::string(group);
         let summary = extract_summary_from_docs(metadata.docs);
@@ -416,7 +416,7 @@ fn generate_flat_linter_rules_file(
         rule_fields.push(quote! {
             #[doc = #summary]
             #[serde(skip_serializing_if = "Option::is_none")]
-            pub #ident: Option<RuleConfiguration<pgls_analyser::options::#options>>
+            pub #ident: Option<RuleConfiguration<#options>>
         });
         rule_metadata.push(quote! {
             LinterRuleMetadata {
@@ -456,7 +456,7 @@ fn generate_flat_linter_rules_file(
         //! Generated file, do not edit by hand, see `xtask/codegen`
 
         use crate::rules::{RuleConfiguration, RulePlainConfiguration};
-        use pgls_analyser::RuleOptions;
+        use pgls_analyse::RuleOptions;
         use pgls_configuration_macros::Merge;
         use pgls_diagnostics::Severity;
         #[cfg(feature = "schema")]
@@ -544,6 +544,29 @@ fn severity_tokens(severity: Severity) -> TokenStream {
         Severity::Error => quote! { Severity::Error },
         Severity::Fatal => quote! { Severity::Fatal },
     }
+}
+
+/// The type of the options of a linter rule, from its `type Options`. The types are in
+/// `pgls_analyse::options`, so that the configuration doesn't depend on the analyser.
+fn linter_rule_options(group: &str, rule: &str) -> Result<TokenStream> {
+    let path = project_root().join(format!(
+        "crates/pgls_analyser/src/lint/{group}/{}.rs",
+        to_snake_case(rule)
+    ));
+    let source = std::fs::read_to_string(&path)?;
+    let options = source
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("type Options = ")?
+                .strip_suffix(';')
+        })
+        .ok_or_else(|| anyhow::anyhow!("no `type Options = ...;` in {}", path.display()))?;
+    if options == "()" {
+        return Ok(quote! { () });
+    }
+    let options = Ident::new(options, Span::call_site());
+    Ok(quote! { pgls_analyse::options::#options })
 }
 
 /// Generate the rules.rs file for a Lint tool
@@ -639,8 +662,7 @@ fn generate_lint_rules_file(
 
         use crate::rules::{RuleConfiguration, RulePlainConfiguration};
         use pgls_configuration_macros::Merge;
-        use pgls_analyse::RuleFilter;
-        use pgls_analyser::RuleOptions;
+        use pgls_analyse::{RuleFilter, RuleOptions};
         use pgls_diagnostics::{Category, Severity};
         use rustc_hash::FxHashSet;
         #[cfg(feature = "schema")]
@@ -794,7 +816,7 @@ fn generate_lint_rules_file(
         pub fn push_to_analyser_rules(
             rules: &Rules,
             metadata: &pgls_analyse::MetadataRegistry,
-            analyser_rules: &mut pgls_analyser::LinterRules,
+            analyser_rules: &mut pgls_analyse::LinterRules,
         ) {
             #(
                 if let Some(rules) = rules.#group_idents.as_ref() {
@@ -843,7 +865,6 @@ fn generate_lint_group_struct(
     for (rule, metadata) in rules {
         let summary = extract_summary_from_docs(metadata.docs);
         let rule_identifier = quote::format_ident!("{}", to_snake_case(rule));
-        let rule_name = Ident::new(&to_capitalized(rule), Span::call_site());
 
         if metadata.recommended {
             lines_recommended_rule_as_filter.push(quote! {
@@ -880,13 +901,10 @@ fn generate_lint_group_struct(
 
         // For splinter rules, use SplinterRuleOptions for the shared ignore patterns
         // For pglinter rules, use () as options since they don't have configurable options
-        // For linter rules, use pgls_analyser::options::#rule_name
         let rule_option_type = if tool_name == "splinter" {
             quote! { crate::splinter::SplinterRuleOptions }
-        } else if tool_name == "pglinter" {
-            quote! { () }
         } else {
-            quote! { pgls_analyser::options::#rule_name }
+            quote! { () }
         };
         let rule_option = quote! { Option<RuleConfiguration<#rule_option_type>> };
 

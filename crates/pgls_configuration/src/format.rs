@@ -84,15 +84,6 @@ impl FromStr for IndentStyle {
     }
 }
 
-impl From<IndentStyle> for pgls_pretty_print::IndentStyle {
-    fn from(style: IndentStyle) -> Self {
-        match style {
-            IndentStyle::Spaces => Self::Spaces,
-            IndentStyle::Tabs => Self::Tabs,
-        }
-    }
-}
-
 /// Keyword casing style for the formatter.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Merge, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -113,15 +104,6 @@ impl FromStr for KeywordCase {
             "upper" => Ok(Self::Upper),
             "lower" => Ok(Self::Lower),
             _ => Err("expected 'upper' or 'lower'"),
-        }
-    }
-}
-
-impl From<KeywordCase> for pgls_pretty_print::KeywordCase {
-    fn from(case: KeywordCase) -> Self {
-        match case {
-            KeywordCase::Upper => Self::Upper,
-            KeywordCase::Lower => Self::Lower,
         }
     }
 }
@@ -148,15 +130,6 @@ impl FromStr for CommaStyle {
     }
 }
 
-impl From<CommaStyle> for pgls_pretty_print::CommaStyle {
-    fn from(style: CommaStyle) -> Self {
-        match style {
-            CommaStyle::Trailing => Self::Trailing,
-            CommaStyle::Leading => Self::Leading,
-        }
-    }
-}
-
 /// Where a boolean operator sits when a condition breaks across lines.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Merge, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -175,15 +148,6 @@ impl FromStr for LogicalOperatorPlacement {
             "trailing" => Ok(Self::Trailing),
             "leading" => Ok(Self::Leading),
             _ => Err("expected 'trailing' or 'leading'"),
-        }
-    }
-}
-
-impl From<LogicalOperatorPlacement> for pgls_pretty_print::LogicalOperatorPlacement {
-    fn from(placement: LogicalOperatorPlacement) -> Self {
-        match placement {
-            LogicalOperatorPlacement::Trailing => Self::Trailing,
-            LogicalOperatorPlacement::Leading => Self::Leading,
         }
     }
 }
@@ -210,15 +174,6 @@ impl FromStr for Layout {
     }
 }
 
-impl From<Layout> for pgls_pretty_print::Layout {
-    fn from(layout: Layout) -> Self {
-        match layout {
-            Layout::Fit => Self::Fit,
-            Layout::Expanded => Self::Expanded,
-        }
-    }
-}
-
 /// How an explicit cast is spelled.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Merge, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -241,15 +196,6 @@ impl FromStr for CastStyle {
     }
 }
 
-impl From<CastStyle> for pgls_pretty_print::CastStyle {
-    fn from(style: CastStyle) -> Self {
-        match style {
-            CastStyle::Cast => Self::Cast,
-            CastStyle::Operator => Self::Operator,
-        }
-    }
-}
-
 /// Where the body of a clause starts.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Merge, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -268,15 +214,6 @@ impl FromStr for ClauseBodyStyle {
             "break" => Ok(Self::Break),
             "compact" => Ok(Self::Compact),
             _ => Err("expected 'break' or 'compact'"),
-        }
-    }
-}
-
-impl From<ClauseBodyStyle> for pgls_pretty_print::ClauseBodyStyle {
-    fn from(style: ClauseBodyStyle) -> Self {
-        match style {
-            ClauseBodyStyle::Break => Self::Break,
-            ClauseBodyStyle::Compact => Self::Compact,
         }
     }
 }

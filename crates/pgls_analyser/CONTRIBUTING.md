@@ -101,7 +101,7 @@ We would like to set the options in the `postgres-language-server.jsonc` configu
 }
 ```
 
-The first step is to create the Rust data representation of the rule's options.
+The first step is to create the Rust data representation of the rule's options, in `crates/pgls_analyse/src/options.rs`. The configuration reads the options from there, so that it doesn't depend on the rules.
 
 ```rust
 #[derive(Clone, Debug, Default)]

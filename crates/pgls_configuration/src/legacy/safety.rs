@@ -1,7 +1,7 @@
 //! `linter.rules.safety`, where the rules were configured before they moved to `linter.rules`,
 //! under their names before 1.0.
 
-use pgls_analyser::REMOVED_RULES;
+use pgls_analyse::REMOVED_RULES;
 use pgls_text_edit::RangeEdit;
 use pgls_text_size::{TextRange, TextSize};
 

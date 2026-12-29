@@ -2,8 +2,7 @@
 
 #![doc = r" Generated file, do not edit by hand, see `xtask/codegen`"]
 use crate::rules::{RuleConfiguration, RulePlainConfiguration};
-use pgls_analyse::RuleFilter;
-use pgls_analyser::RuleOptions;
+use pgls_analyse::{RuleFilter, RuleOptions};
 use pgls_configuration_macros::Merge;
 use pgls_diagnostics::{Category, Severity};
 use rustc_hash::FxHashSet;
@@ -991,7 +990,7 @@ impl Schema {
 pub fn push_to_analyser_rules(
     rules: &Rules,
     metadata: &pgls_analyse::MetadataRegistry,
-    analyser_rules: &mut pgls_analyser::LinterRules,
+    analyser_rules: &mut pgls_analyse::LinterRules,
 ) {
     if let Some(rules) = rules.base.as_ref() {
         for rule_name in Base::GROUP_RULES {

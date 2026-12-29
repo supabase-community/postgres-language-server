@@ -96,7 +96,15 @@ impl FromStr for RuleSelector {
         // `safety` group. Selecting only the group now would silently select fewer rules.
         let replacement = match selector {
             "safety" => Some("lint".to_string()),
-            _ => pgls_analyser::replacement_of_removed_id(selector),
+            _ => pgls_analyse::replacement_of_removed_id(
+                selector,
+                crate::linter::LINTER_GROUPS,
+                |name| {
+                    crate::linter::LINTER_RULES
+                        .iter()
+                        .any(|rule| rule.name == name)
+                },
+            ),
         };
         if let Some(replacement) = replacement {
             return Err(format!(

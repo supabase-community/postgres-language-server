@@ -1,5 +1,5 @@
 use crate::Merge;
-use pgls_analyser::RuleOptions;
+use pgls_analyse::RuleOptions;
 use pgls_diagnostics::Severity;
 #[cfg(feature = "schema")]
 use schemars::JsonSchema;
