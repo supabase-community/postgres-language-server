@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 use std::sync::LazyLock;
 
@@ -6,8 +7,8 @@ use regex::Regex;
 
 use crate::bindings::*;
 use crate::error::*;
-use crate::protobuf::{self, FunctionParameterMode, PLpgSqlFunction};
-use crate::{NodeEnum, parse};
+use crate::protobuf::{self, FunctionParameterMode, KeywordKind, PLpgSqlFunction, Token};
+use crate::{NodeEnum, parse, scan};
 
 /// Parses the PL/pgSQL functions of the `CREATE FUNCTION`, `CREATE PROCEDURE` and `DO` statements
 /// in `stmt`, one per statement, and returns libpg_query's parse trees of them. Their SQL
@@ -39,7 +40,7 @@ use crate::{NodeEnum, parse};
 /// ```
 pub fn parse_plpgsql(stmt: &str) -> Result<PlpgsqlParseResult> {
     reject_too_many_arguments(stmt)?;
-    let input = CString::new(stmt)?;
+    let input = CString::new(without_schemas(stmt).as_ref())?;
     let result = unsafe { pg_query_parse_plpgsql_protobuf(input.as_ptr()) };
     let parse_result = if !result.error.is_null() {
         let message = unsafe { CStr::from_ptr((*result.error).message) }
@@ -60,6 +61,69 @@ pub fn parse_plpgsql(stmt: &str) -> Result<PlpgsqlParseResult> {
     };
     unsafe { pg_query_free_plpgsql_protobuf_parse_result(result) };
     parse_result
+}
+
+/// `stmt` with the functions and procedures it creates named without their schema: `f` for `app.f`.
+/// PL/pgSQL qualifies the parameters with the name of the function, like `f.a := 1`, and
+/// libpg_query takes the [first part] of the name for it, `app`. It then rejects `f.a`, which
+/// Postgres accepts, and accepts `app.a`, which Postgres rejects.
+///
+/// The bodies stay as they are, so the lines of statements and errors in them do too.
+///
+/// Cost: a scan of `stmt`, in which a body is a single token.
+///
+/// [first part]: https://github.com/pganalyze/libpg_query/blob/18.1.0/src/pg_query_parse_plpgsql.c#L302
+fn without_schemas(stmt: &str) -> Cow<'_, str> {
+    // libpg_query reports the error of a text that doesn't scan.
+    let Ok(scanned) = scan(stmt) else {
+        return Cow::Borrowed(stmt);
+    };
+    let tokens: Vec<_> = scanned
+        .tokens
+        .iter()
+        .filter(|token| !matches!(token.token(), Token::SqlComment | Token::CComment))
+        .collect();
+    let mut output = String::new();
+    let mut copied = 0;
+    for (index, pair) in tokens.windows(2).enumerate() {
+        // `CREATE FUNCTION` or `CREATE OR REPLACE FUNCTION`, not `EXECUTE FUNCTION`.
+        let [before, keyword] = pair else { continue };
+        if !matches!(before.token(), Token::Create | Token::Replace)
+            || !matches!(keyword.token(), Token::Function | Token::Procedure)
+        {
+            continue;
+        }
+        let mut name = tokens.iter().skip(index + 2);
+        let Some(first) = name.next() else { continue };
+        let mut last = None;
+        while name.next().is_some_and(|dot| dot.token() == Token::Ascii46) {
+            last = name.next();
+        }
+        let (Some(first), Some(last)) = (first.range(), last) else {
+            continue;
+        };
+        let (Some(range), Some(text)) = (last.range(), last.text(stmt)) else {
+            continue;
+        };
+        let Some(before) = stmt.get(copied..first.start().into()) else {
+            continue;
+        };
+        output.push_str(before);
+        // After a dot, a reserved keyword is a name without quotes too.
+        if last.keyword_kind() == KeywordKind::NoKeyword {
+            output.push_str(text);
+        } else {
+            output.push('"');
+            output.push_str(&text.to_ascii_lowercase());
+            output.push('"');
+        }
+        copied = range.end().into();
+    }
+    if copied == 0 {
+        return Cow::Borrowed(stmt);
+    }
+    output.push_str(stmt.get(copied..).unwrap_or_default());
+    Cow::Owned(output)
 }
 
 /// The most input arguments of a function, Postgres' [`FUNC_MAX_ARGS`]. libpg_query is compiled
@@ -289,6 +353,61 @@ mod tests {
     /// `count` parameters of type `int`, each after `mode`.
     fn parameters(mode: &str, count: usize) -> String {
         vec![format!("{mode} int"); count].join(", ")
+    }
+
+    /// The function's name qualifies its parameters, not its schema, checked with Postgres 15.
+    #[test]
+    fn parameters_are_qualified_with_the_name_of_a_function_in_a_schema() {
+        let function = |name: &str, qualifier: &str| {
+            parse_plpgsql(&format!(
+                "create or replace function {name}(a int) returns int language plpgsql as $$
+                begin
+                  {qualifier}.a := 1;
+                  return a;
+                end$$"
+            ))
+        };
+        for (name, qualifier) in [
+            ("f", "f"),
+            ("app.f", "f"),
+            ("db.app.f", "f"),
+            ("app /* c */ . -- d\n f", "f"),
+            ("\"My App\".\"F.x\"", "\"F.x\""),
+            ("app.SELECT", "\"select\""),
+            ("app.F", "f"),
+        ] {
+            let parsed = function(name, qualifier).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(parsed.functions().len(), 1, "{name}");
+        }
+        let error = function("app.f", "app").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("\"app.a\" is not a known variable")
+        );
+        // Lines count from the start of the body, also after a name over several lines.
+        let lineno = |name: &str| match function(name, "g").unwrap_err() {
+            Error::Plpgsql { lineno, .. } => lineno,
+            error => panic!("{name}: {error}"),
+        };
+        assert!(lineno("f").is_some());
+        assert_eq!(lineno("app\n\n.f"), lineno("f"));
+    }
+
+    #[test]
+    fn only_created_functions_lose_their_schema() {
+        assert_eq!(
+            without_schemas(
+                "create function a.f() returns int as 'x.y'; create procedure b.p() as 'z'; \
+                 create trigger t before insert on c.t execute function c.f();"
+            ),
+            "create function f() returns int as 'x.y'; create procedure p() as 'z'; \
+             create trigger t before insert on c.t execute function c.f();"
+        );
+        assert!(matches!(
+            without_schemas("do $$begin end$$"),
+            Cow::Borrowed(_)
+        ));
     }
 
     /// PL/pgSQL's compiler writes past the end of an array of 100 arguments, which crashed the
