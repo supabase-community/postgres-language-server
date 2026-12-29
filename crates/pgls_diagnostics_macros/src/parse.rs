@@ -141,7 +141,11 @@ impl DeriveStructInput {
         for (index, field) in data.fields.into_iter().enumerate() {
             let ident = match field.ident {
                 Some(ident) => quote! { #ident },
-                None => quote! { #index },
+                // An index without a suffix, for `self.0`.
+                None => {
+                    let index = syn::Index::from(index);
+                    quote! { #index }
+                }
             };
 
             for attr in field.attrs {

@@ -137,14 +137,14 @@ fn normalize_sql_values(content: &str) -> String {
     result
 }
 
-/// Parse ARRAY['fix1', 'fix2'] into Vec<String>
+/// Parse ARRAY['fix1', 'fix2'] into Vec<String>. A quote in a fix is written twice.
 fn parse_fixes_array(s: &str) -> Result<Vec<String>> {
-    let fix_pattern = Regex::new(r#"'([^']+)'"#)?;
+    let fix_pattern = Regex::new(r#"'((?:[^']|'')+)'"#)?;
     Ok(fix_pattern
         .captures_iter(s)
         .map(|cap| {
             let (_, [fix]) = cap.extract();
-            fix.to_string()
+            fix.replace("''", "'")
         })
         .collect())
 }
@@ -681,4 +681,18 @@ fn replace_between_markers(
     result.push_str(&content[end_pos..]);
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_fixes_array;
+
+    #[test]
+    fn a_fix_can_have_quotes() {
+        assert_eq!(
+            parse_fixes_array("ARRAY['for user <schema''s owner>', 'set to ''md5'' or (x)']")
+                .unwrap(),
+            ["for user <schema's owner>", "set to 'md5' or (x)"]
+        );
+    }
 }

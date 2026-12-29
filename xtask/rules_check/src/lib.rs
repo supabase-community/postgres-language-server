@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::{fmt::Write, slice};
 
 use anyhow::{bail, Context};
@@ -8,6 +9,7 @@ use pgls_analyse::{
     RuleMetadata,
 };
 use pgls_analyser::{Analyser, AnalyserConfig, LinterOptions};
+use pgls_catalog::CatalogBase;
 use pgls_console::{markup, Console};
 use pgls_diagnostics::{Diagnostic, DiagnosticExt, PrintDiagnostic};
 use pgls_query_ext::diagnostics::SyntaxDiagnostic;
@@ -53,9 +55,17 @@ pub fn check_rules() -> anyhow::Result<()> {
 
     let LintRulesVisitor { groups } = visitor;
 
+    // The catalog that `docs_codegen` runs the examples against.
+    let version = pgls_postgres_regress::versions()
+        .pop()
+        .context("no recorded catalog")?;
+    let snapshot: pgls_catalog::Snapshot =
+        serde_json::from_str(&version.catalog_json()).context("parse the built-in catalog")?;
+    let catalog = Arc::new(CatalogBase::new(Arc::new(snapshot)));
+
     for (group, rules) in groups {
         for (_, meta) in rules {
-            parse_documentation(group, meta.name, meta.docs)?;
+            parse_documentation(group, meta.name, meta.docs, &catalog)?;
         }
     }
 
@@ -70,6 +80,7 @@ fn assert_lint(
     rule: &'static str,
     test: &CodeBlockTest,
     code: &str,
+    catalog: &Arc<CatalogBase>,
 ) -> anyhow::Result<()> {
     let file_path = format!("code-block.{}", test.tag);
     let mut diagnostic_count = 0;
@@ -151,14 +162,12 @@ fn assert_lint(
     }
 
     // Every rule gets the database, like in the workspace, and the typecheck rules only run with
-    // one. Examples run against one with empty `public` and `pg_catalog` schemas and create
-    // everything else themselves.
+    // one. Examples run against the built-in catalog and create everything else themselves.
     let is_typecheck = group == pgls_analyser::TYPECHECK_GROUP;
     let diagnostics = analyser
         .analyse(pgls_analyser::AnalyserParams {
             stmts: stmts.into(),
-            catalog_base: (!test.no_catalog)
-                .then(|| std::sync::Arc::new(pgls_catalog::CatalogBase::empty())),
+            catalog_base: (!test.no_catalog).then(|| Arc::clone(catalog)),
             search_path: vec!["public".into()],
             typecheck: is_typecheck,
             ..Default::default()
@@ -191,6 +200,9 @@ fn assert_lint(
             );
         }
         bail!("Analysis of '{group}/{rule}' on the following code block returned a scan diagnostic.\n\n{code}");
+    }
+    if test.expect_diagnostic && diagnostic_count == 0 {
+        bail!("Analysis of '{group}/{rule}' on the following code block returned no diagnostic, but it is marked with `expect_diagnostic`.\n\n{code}");
     }
 
     Ok(())
@@ -242,6 +254,7 @@ fn parse_documentation(
     group: &'static str,
     rule: &'static str,
     docs: &'static str,
+    catalog: &Arc<CatalogBase>,
 ) -> anyhow::Result<()> {
     let parser = Parser::new(docs);
 
@@ -258,7 +271,7 @@ fn parse_documentation(
             }
             Event::End(TagEnd::CodeBlock) => {
                 if let Some((test, block)) = language.take() {
-                    assert_lint(group, rule, &test, &block)?;
+                    assert_lint(group, rule, &test, &block, catalog)?;
                 }
             }
             Event::Text(text) => {

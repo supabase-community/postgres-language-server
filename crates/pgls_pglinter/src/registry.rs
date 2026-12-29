@@ -225,9 +225,7 @@ pub fn get_rule_metadata(name: &str) -> Option<RuleMetadata> {
             scope: "CLUSTER",
             description: "This configuration is not secure anymore and will prevent an upgrade to Postgres 18. Warning, you will need to reset all passwords after this is changed to scram-sha-256.",
             fixes: &[
-                "change password_encryption parameter to scram-sha-256 (ALTER SYSTEM SET password_encryption = ",
-                "scram-sha-256",
-                " ). Warning, you will need to reset all passwords after this parameter is updated.",
+                "change password_encryption parameter to scram-sha-256 (ALTER SYSTEM SET password_encryption = 'scram-sha-256' ). Warning, you will need to reset all passwords after this parameter is updated.",
             ],
         }),
         "pgHbaEntriesWithMethodTrustOrPasswordShouldNotExists" => Some(RuleMetadata {
@@ -266,8 +264,7 @@ pub fn get_rule_metadata(name: &str) -> Option<RuleMetadata> {
             scope: "SCHEMA",
             description: "The schema has no default role. Means that futur table will not be granted through a role. So you will have to re-execute grants on it.",
             fixes: &[
-                "add a default privilege=> ALTER DEFAULT PRIVILEGES IN SCHEMA <schema> for user <schema",
-                "s owner>",
+                "add a default privilege=> ALTER DEFAULT PRIVILEGES IN SCHEMA <schema> for user <schema's owner>",
             ],
         }),
         "severalTableOwnerInSchema" => Some(RuleMetadata {
@@ -399,9 +396,7 @@ pub fn get_rule_metadata_by_code(code: &str) -> Option<RuleMetadata> {
             scope: "CLUSTER",
             description: "This configuration is not secure anymore and will prevent an upgrade to Postgres 18. Warning, you will need to reset all passwords after this is changed to scram-sha-256.",
             fixes: &[
-                "change password_encryption parameter to scram-sha-256 (ALTER SYSTEM SET password_encryption = ",
-                "scram-sha-256",
-                " ). Warning, you will need to reset all passwords after this parameter is updated.",
+                "change password_encryption parameter to scram-sha-256 (ALTER SYSTEM SET password_encryption = 'scram-sha-256' ). Warning, you will need to reset all passwords after this parameter is updated.",
             ],
         }),
         "C002" => Some(RuleMetadata {
@@ -440,8 +435,7 @@ pub fn get_rule_metadata_by_code(code: &str) -> Option<RuleMetadata> {
             scope: "SCHEMA",
             description: "The schema has no default role. Means that futur table will not be granted through a role. So you will have to re-execute grants on it.",
             fixes: &[
-                "add a default privilege=> ALTER DEFAULT PRIVILEGES IN SCHEMA <schema> for user <schema",
-                "s owner>",
+                "add a default privilege=> ALTER DEFAULT PRIVILEGES IN SCHEMA <schema> for user <schema's owner>",
             ],
         }),
         "B011" => Some(RuleMetadata {
