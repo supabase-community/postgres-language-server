@@ -1,6 +1,6 @@
 # Database Connection
 
-The language server requires a database connection for schema-dependent features. Type checking, completions and hover can use a schema file instead, see [Type checking without a database](<https://pg-language-server.com/main/features/type_checking/#without-a-database>).
+The language server requires a database connection for schema-dependent features, to Postgres 14 or later. Type checking, completions and hover can use a schema file instead, see [Type checking without a database](<https://pg-language-server.com/main/features/type_checking/#without-a-database>).
 
 ## Features requiring database connection
 

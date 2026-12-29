@@ -94,6 +94,8 @@ Code that loses data or breaks existing clients.
 
 ## Performance
 
+Code that works, but runs slower than it needs to.
+
 | Rule | Description | Source |
 | --- | --- | --- |
 | [noCompositeOutParameter](<https://pg-language-server.com/main/reference/rules/no-composite-out-parameter/index.md>) | Composite `OUT` parameters of a PL/pgSQL function or procedure with other `OUT` parameters. | [plpgsql\_check/composite-out-not-single](<https://github.com/okbob/plpgsql_check>) |

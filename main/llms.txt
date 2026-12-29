@@ -10,6 +10,7 @@ One binary, `postgres-language-server`, runs both the CLI and the language serve
 - [Installation](<https://pg-language-server.com/main/installation/index.md>): Install the CLI with a package manager, Homebrew, Nix or a binary
 - [Quick Start](<https://pg-language-server.com/main/getting_started/index.md>): Create a configuration file and run the first check
 - [Use in your IDE](<https://pg-language-server.com/main/guides/ide_setup/index.md>): Set up VS Code, Neovim, Emacs, Helix, Zed, Sublime Text and others
+- [Use with Coding Agents](<https://pg-language-server.com/main/guides/coding_agents/index.md>): Let a coding agent set it up and check the SQL it writes
 
 ## Configuration
 
