@@ -97,6 +97,9 @@ pub struct Catalog {
     /// Inheritance children of [`Catalog::children`] whose inherited columns may also be their own,
     /// or inherited from another parent. They keep a column their parent drops.
     children_with_own_columns: JournaledSet<Key>,
+    /// The views that the file created, by the relations their queries name, and the typed tables
+    /// (`CREATE TABLE ... OF type`), by their composite type. The database's aren't known.
+    dependents: JournaledChildren,
     indexes: JournaledMap<Key, Entry<IndexInfo>>,
     /// Set once the file may have created an index whose name we don't know: one with a
     /// generated name, or one that comes with a constraint or a partition. From then on, no
@@ -105,6 +108,12 @@ pub struct Catalog {
     /// Set once the file changed the columns of a database table. Its partitions and
     /// inheritance children in the database changed too, but we don't know which they are.
     database_columns_changed: bool,
+    /// Set once the file dropped a database table with its partitions or inheritance children.
+    /// We don't know which those of the database are, so they are all unknown.
+    database_children_dropped: bool,
+    /// Set once the file dropped a database relation with `CASCADE`. We don't know which views of
+    /// the database use it, so they are all unknown.
+    database_views_dropped: bool,
     /// Set once the file ran a statement with effects the catalog can't model (`DO`, `CALL`,
     /// `CREATE EXTENSION` of a new extension, ...). From then on, nothing is known to be missing.
     tainted: bool,
@@ -124,7 +133,7 @@ pub struct Catalog {
 }
 
 /// How many maps [`Catalog::journals`] returns.
-const JOURNALS: usize = 11;
+const JOURNALS: usize = 12;
 
 /// `BEGIN` (`name: None`) or `SAVEPOINT`: the length of each map's undo log and the flags at
 /// that point.
@@ -140,6 +149,8 @@ struct Savepoint {
 struct Flags {
     indexes_incomplete: bool,
     database_columns_changed: bool,
+    database_children_dropped: bool,
+    database_views_dropped: bool,
     tainted: bool,
     skipped_existing: bool,
     casts_incomplete: bool,
@@ -175,9 +186,12 @@ impl Catalog {
             operators: JournaledMap::default(),
             children: JournaledChildren::default(),
             children_with_own_columns: JournaledSet::default(),
+            dependents: JournaledChildren::default(),
             indexes: JournaledMap::default(),
             indexes_incomplete: false,
             database_columns_changed: false,
+            database_children_dropped: false,
+            database_views_dropped: false,
             tainted: false,
             skipped_existing: false,
             best_effort: false,
@@ -202,6 +216,7 @@ impl Catalog {
             &mut self.operators,
             &mut self.children,
             &mut self.children_with_own_columns,
+            &mut self.dependents,
             &mut self.indexes,
         ]
     }
@@ -210,6 +225,8 @@ impl Catalog {
         Flags {
             indexes_incomplete: self.indexes_incomplete,
             database_columns_changed: self.database_columns_changed,
+            database_children_dropped: self.database_children_dropped,
+            database_views_dropped: self.database_views_dropped,
             tainted: self.tainted,
             skipped_existing: self.skipped_existing,
             casts_incomplete: self.casts_incomplete,
@@ -221,6 +238,8 @@ impl Catalog {
         let Flags {
             indexes_incomplete,
             database_columns_changed,
+            database_children_dropped,
+            database_views_dropped,
             tainted,
             skipped_existing,
             casts_incomplete,
@@ -228,6 +247,8 @@ impl Catalog {
         } = flags;
         self.indexes_incomplete = indexes_incomplete;
         self.database_columns_changed = database_columns_changed;
+        self.database_children_dropped = database_children_dropped;
+        self.database_views_dropped = database_views_dropped;
         self.tainted = tainted;
         self.skipped_existing = skipped_existing;
         self.casts_incomplete = casts_incomplete;
@@ -331,6 +352,17 @@ impl Catalog {
         match self.base_for(schema) {
             Some((base, database_schema)) => {
                 if let Some(relation) = base.relation(database_schema, name) {
+                    let is_view = matches!(
+                        relation.kind,
+                        RelationKind::View | RelationKind::MaterializedView
+                    );
+                    if !self.best_effort
+                        && (self.database_views_dropped && is_view
+                            || self.database_children_dropped
+                                && base.is_inheritance_child(database_schema, name))
+                    {
+                        return Lookup::Unknown;
+                    }
                     let mut relation = relation.clone();
                     if self.database_columns_changed
                         && base.is_inheritance_child(database_schema, name)
@@ -640,18 +672,6 @@ impl Catalog {
         index
             .found()
             .is_some_and(|index| self.index_is_partitioned(&index) == Lookup::Found(true))
-    }
-
-    /// Finds the schema of a relation, if the relation is known to exist.
-    fn relation_key(
-        &self,
-        schema: Option<&str>,
-        name: &str,
-        search_path: &[String],
-    ) -> Option<Key> {
-        self.relation(schema, name, search_path)
-            .found()
-            .map(|relation| (relation.schema, relation.name))
     }
 
     fn type_key(&self, schema: Option<&str>, name: &str, search_path: &[String]) -> Option<Key> {

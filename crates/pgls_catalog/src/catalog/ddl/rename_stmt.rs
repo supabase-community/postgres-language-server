@@ -1,11 +1,11 @@
 use pgls_query::QualifiedName;
 use pgls_query::{
     NodeEnum,
-    protobuf::{ObjectType, RangeVar, RenameStmt},
+    protobuf::{DropBehavior, ObjectType, RangeVar, RenameStmt},
 };
 
 use crate::catalog::Catalog;
-use crate::lookup::ColumnInfo;
+use crate::lookup::{ColumnInfo, RelationInfo};
 
 /// `ALTER ... RENAME`. Models [`ExecRenameStmt`], with [`RenameRelation`] for relations,
 /// [`renameatt`] for columns and [`Catalog::rename_schema`] for schemas.
@@ -58,13 +58,19 @@ pub(super) fn apply_rename_stmt(c: &mut Catalog, n: &RenameStmt, search_path: &[
         }
         ObjectType::ObjectAttribute => {
             if let Some(range_var) = &n.relation {
-                c.change_type(
-                    QualifiedName::of_range_var(range_var),
-                    search_path,
-                    |_, type_info| {
-                        rename_in(&mut type_info.attributes, &n.subname, &n.newname);
-                    },
-                );
+                let name = QualifiedName::of_range_var(range_var);
+                let type_key = c.type_key(name.schema, name.name, search_path);
+                c.change_type(name, search_path, |_, type_info| {
+                    rename_in(&mut type_info.attributes, &n.subname, &n.newname);
+                });
+                // Without `CASCADE`, Postgres rejects it if the type has typed tables.
+                if n.behavior() == DropBehavior::DropCascade
+                    && let Some(type_key) = type_key
+                {
+                    for table in c.typed_tables(&type_key) {
+                        rename_column_of(c, &table, &n.subname, &n.newname);
+                    }
+                }
             }
         }
         ObjectType::ObjectType | ObjectType::ObjectDomain => {
@@ -97,10 +103,14 @@ fn rename_column(
     let Some(relation) = c.relation_of(range_var, search_path).found() else {
         return;
     };
-    c.change_columns(&relation, |_, columns, _| {
+    rename_column_of(c, &relation, old_name, new_name);
+}
+
+fn rename_column_of(c: &mut Catalog, relation: &RelationInfo, old_name: &str, new_name: &str) {
+    c.change_columns(relation, |_, columns, _| {
         rename_in(columns, old_name, new_name)
     });
-    c.rename_index_column(&relation, old_name, new_name);
+    c.rename_index_column(relation, old_name, new_name);
 }
 
 fn rename_in(columns: &mut Option<Vec<ColumnInfo>>, old_name: &str, new_name: &str) {

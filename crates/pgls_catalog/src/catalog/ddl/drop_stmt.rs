@@ -1,7 +1,7 @@
 use pgls_query::QualifiedName;
 use pgls_query::{
     NodeEnum,
-    protobuf::{DropStmt, ObjectType},
+    protobuf::{DropBehavior, DropStmt, ObjectType},
 };
 
 use crate::catalog::{Catalog, Entry, key};
@@ -17,6 +17,7 @@ pub(super) fn apply_drop_stmt(c: &mut Catalog, n: &DropStmt, search_path: &[Stri
     if n.remove_type() == ObjectType::ObjectCast {
         c.casts_incomplete = true;
     }
+    let cascade = n.behavior() == DropBehavior::DropCascade;
     for object in &n.objects {
         let Some(object) = &object.node else {
             continue;
@@ -33,14 +34,12 @@ pub(super) fn apply_drop_stmt(c: &mut Catalog, n: &DropStmt, search_path: &[Stri
                 let Some(name) = QualifiedName::of(&list.items) else {
                     continue;
                 };
-                if let Some(key) = c
-                    .relation_key(name.schema, name.name, search_path)
-                    .filter(|key| key.0 != "pg_catalog")
+                if let Some(relation) = c
+                    .relation(name.schema, name.name, search_path)
+                    .found()
+                    .filter(|relation| relation.schema != "pg_catalog")
                 {
-                    c.drop_table_indexes(&key.0, &key.1);
-                    c.forget_inheritance(&key);
-                    c.drop_type(key.clone());
-                    c.relations.insert(key, Entry::Dropped);
+                    c.drop_relation(&relation, cascade);
                 }
             }
             ObjectType::ObjectIndex => {
@@ -72,6 +71,9 @@ pub(super) fn apply_drop_stmt(c: &mut Catalog, n: &DropStmt, search_path: &[Stri
                     continue;
                 };
                 if let Some(key) = c.type_key(name.schema, name.name, search_path) {
+                    if cascade {
+                        c.drop_dependents(&key);
+                    }
                     c.drop_type(key);
                     c.casts_incomplete = true;
                 }

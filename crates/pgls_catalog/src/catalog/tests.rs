@@ -615,6 +615,150 @@ async fn array_types_follow_their_types(test_db: sqlx::PgPool) {
     assert!(catalog.type_(Some("app"), "_color", &[]).is_missing());
 }
 
+/// Dropping a relation drops its partitions, and with `CASCADE` its inheritance children and the
+/// views that use it.
+#[test]
+fn dropped_relations_take_their_dependents_with_them() {
+    let search_path = path(&["public"]);
+    let state = |sql: &str, name: &str| {
+        let catalog = catalog_after(sql, &search_path);
+        match catalog.relation(None, name, &search_path) {
+            Lookup::Found(_) => "found",
+            Lookup::Missing => "missing",
+            Lookup::Unknown => "unknown",
+        }
+    };
+    let partitions = "create table p (a int) partition by list (a);
+        create table p1 partition of p for values in (1) partition by list (a);
+        create table p11 partition of p1 for values in (1);";
+    for name in ["p", "p1", "p11"] {
+        assert_eq!(
+            state(&format!("{partitions} drop table p"), name),
+            "missing"
+        );
+    }
+    assert_eq!(state(&format!("{partitions} drop table p1"), "p"), "found");
+
+    let views = "create table t (a int); create table child () inherits (t);
+        create view v as select a from t; create materialized view mv as select a from v;
+        create view other as select 1 as a; create view named as with t as (select 1) select * from t;";
+    let after = |drop: &str, name: &str| state(&format!("{views} {drop}"), name);
+    assert_eq!(after("drop table t cascade", "child"), "missing");
+    assert_eq!(after("drop table t cascade", "v"), "unknown");
+    assert_eq!(after("drop table t cascade", "mv"), "unknown");
+    assert_eq!(after("drop table t cascade", "other"), "found");
+    // The view names a `WITH` query, but the walk doesn't tell.
+    assert_eq!(after("drop table t cascade", "named"), "unknown");
+    assert_eq!(
+        after("alter table t rename to u; drop table u cascade", "v"),
+        "unknown"
+    );
+    assert_eq!(
+        after("alter view v rename to w; drop table t cascade", "w"),
+        "unknown"
+    );
+    assert_eq!(after("begin; drop table t cascade; rollback", "v"), "found");
+    // Without `CASCADE`, Postgres rejects it if anything depends on it.
+    assert_eq!(after("drop table t", "v"), "found");
+    // A new table doesn't have the dependents of the old one.
+    let recreated = "drop table t; create table t (a int); drop table t cascade";
+    assert_eq!(after(recreated, "v"), "found");
+}
+
+/// Which partitions and views of the database depend on a dropped relation isn't known.
+#[cfg(feature = "db")]
+#[pgls_test_utils::db_test]
+async fn database_dependents_of_dropped_relations_are_unknown(test_db: sqlx::PgPool) {
+    use sqlx::Executor;
+    test_db
+        .execute(
+            "create table p (a int) partition by list (a);
+             create table p1 partition of p for values in (1); create index p1_a on p1 (a);
+             create table t (a int); create view v as select a from t;",
+        )
+        .await
+        .unwrap();
+    let base = Arc::new(CatalogBase::new(Arc::new(
+        Snapshot::load(&test_db).await.unwrap(),
+    )));
+    let search_path = path(&["public"]);
+    let after = |sql: &str| catalog_of(Arc::clone(&base), sql, &search_path);
+    let unknown =
+        |catalog: &Catalog, name| catalog.relation(None, name, &search_path) == Lookup::Unknown;
+    let catalog = after("drop table p");
+    assert!(unknown(&catalog, "p1") && !unknown(&catalog, "v"));
+    assert_eq!(catalog.index(None, "p1_a", &search_path), Lookup::Unknown);
+    // Editor features still show what the database has.
+    assert!(!unknown(&catalog.best_effort(), "p1"));
+
+    assert!(!unknown(&after("drop table t"), "v"));
+    assert!(unknown(&after("drop table t cascade"), "v"));
+    assert!(!unknown(
+        &after("begin; drop table t cascade; rollback"),
+        "v"
+    ));
+    // One that only the file has takes nothing of the database with it.
+    let catalog = after("create table made (a int); drop table made cascade");
+    assert!(!unknown(&catalog, "v") && !unknown(&catalog, "p1"));
+}
+
+/// `CASCADE` changes the typed tables of a composite type, and their partitions, with it.
+#[test]
+fn typed_tables_follow_their_type() {
+    let search_path = path(&["public"]);
+    let columns = |sql: &str, table: &str| {
+        let sql = format!("create type rt as (a int); create table x of rt; {sql}");
+        let catalog = catalog_after(&sql, &search_path);
+        column_names(&catalog, None, table, &search_path).map(|names| names.join(" "))
+    };
+    let add = "alter type rt add attribute b int cascade";
+    assert_eq!(columns(add, "x").unwrap(), "a b");
+    assert_eq!(
+        columns("alter type rt add attribute b int", "x").unwrap(),
+        "a"
+    );
+    let rename = "alter type rt rename attribute a to z cascade";
+    assert_eq!(columns(rename, "x").unwrap(), "z");
+    let drop = "alter type rt add attribute b int cascade; alter type rt drop attribute a cascade";
+    assert_eq!(columns(drop, "x").unwrap(), "b");
+    let partition = "create table p of rt partition by list (a);
+        create table p1 partition of p for values in (1);";
+    assert_eq!(columns(&format!("{partition} {add}"), "p1").unwrap(), "a b");
+    // The type and the table keep their relation when they are renamed.
+    let renamed = "alter type rt rename to rt2; alter table x rename to y;
+        alter type rt2 add attribute b int cascade";
+    assert_eq!(columns(renamed, "y").unwrap(), "a b");
+    // `NOT OF` and `OF` change it.
+    assert_eq!(
+        columns(&format!("alter table x not of; {add}"), "x").unwrap(),
+        "a"
+    );
+    let made = "create table y (a int); alter table y of rt;";
+    assert_eq!(columns(&format!("{made} {add}"), "y").unwrap(), "a b");
+    let recreated = "drop table x; create table x (a int);";
+    assert_eq!(columns(&format!("{recreated} {add}"), "x").unwrap(), "a");
+}
+
+/// `DROP COLUMN ... CASCADE` drops the generated columns that use the column, which we don't know.
+#[test]
+fn dropping_a_column_with_cascade_makes_generated_columns_unknown() {
+    let search_path = path(&["public"]);
+    let columns = |sql: &str| {
+        let table = "create table g (a int, b int, c int generated always as (b * 2) stored);";
+        let catalog = catalog_after(&format!("{table} {sql}"), &search_path);
+        column_names(&catalog, None, "g", &search_path)
+    };
+    assert_eq!(columns("alter table g drop column b cascade"), None);
+    assert_eq!(columns("alter table g drop column b").unwrap(), ["a", "c"]);
+    // Nothing depends on a generated column, and there is no column to drop.
+    assert_eq!(
+        columns("alter table g drop column c cascade").unwrap(),
+        ["a", "b"]
+    );
+    let missing = "alter table g drop column if exists nope cascade";
+    assert_eq!(columns(missing).unwrap(), ["a", "b", "c"]);
+}
+
 #[test]
 fn drops() {
     let search_path = path(&["public"]);

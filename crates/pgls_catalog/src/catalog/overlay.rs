@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::{FunctionSignature, Generated, Identity, OperatorInfo};
 use pgls_query::QualifiedName;
-use pgls_query::{Node, NodeEnum, protobuf};
+use pgls_query::{Node, NodeEnum, NodeRef, protobuf};
 use rustc_hash::FxHashSet;
 
 use super::{Catalog, Entry, Key, KeyRef, explicit_schemas, key};
@@ -158,6 +158,7 @@ impl Catalog {
         });
         self.children.move_schema(old, new);
         self.children_with_own_columns.move_schema(old, new);
+        self.dependents.move_schema(old, new);
     }
 
     // ----- relations -----
@@ -286,12 +287,114 @@ impl Catalog {
             .collect()
     }
 
-    /// Removes the inheritance edges of a dropped relation, so that a relation that reuses its
-    /// name doesn't inherit them.
-    pub(super) fn forget_inheritance(&mut self, relation: &Key) {
+    /// Drops a relation, like [`RemoveRelations`]. The partitions of a partitioned table are
+    /// dropped with it, and with `cascade` also inheritance children and the views that use it.
+    /// Those of the file become unknown, since a query may name a `WITH` query instead of the
+    /// relation. Which partitions, children and views of the database depend on a database
+    /// relation isn't known, so all of them become unknown.
+    ///
+    /// Cost: O(descendants and dependents, times the edges between the relations of the file).
+    ///
+    /// [`RemoveRelations`]: https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L1547
+    pub(super) fn drop_relation(&mut self, relation: &RelationInfo, cascade: bool) {
+        let root = key(&relation.schema, &relation.name);
+        let drops_children = cascade || relation.kind == RelationKind::PartitionedTable;
+        let is_database_relation = self.is_database_relation(relation);
+        if drops_children && is_database_relation {
+            self.database_children_dropped = true;
+            self.mark_database_child_indexes_unknown();
+        }
+        self.database_views_dropped |= cascade && is_database_relation;
+
+        let dropped = if drops_children {
+            self.with_descendants(root)
+        } else {
+            vec![root]
+        };
+        if cascade {
+            for relation in &dropped {
+                self.drop_dependents(relation);
+            }
+        }
+        // Only a table has children, which are tables too.
+        let kind = relation.kind;
+        for relation in dropped {
+            self.drop_table_indexes(&relation.0, &relation.1);
+            self.forget_edges(&relation, kind);
+            self.drop_type(relation.clone());
+            self.relations.insert(relation, Entry::Dropped);
+        }
+    }
+
+    /// Makes the views and typed tables of the file that depend on `object` unknown, and those that
+    /// depend on them: `CASCADE` drops them with it.
+    pub(super) fn drop_dependents(&mut self, object: &Key) {
+        let mut seen = FxHashSet::default();
+        let mut pending = self.dependents.get(object).cloned().unwrap_or_default();
+        while let Some(dependent) = pending.pop() {
+            if !seen.insert(dependent.clone()) {
+                continue;
+            }
+            for edges in [&self.dependents, &self.children] {
+                pending.extend(edges.get(&dependent).into_iter().flatten().cloned());
+            }
+            for index in self.table_indexes(&dependent.0, &dependent.1) {
+                self.indexes
+                    .insert(key(&index.schema, &index.name), Entry::Unknown);
+            }
+            let array = self
+                .type_in(&dependent.0, &dependent.1)
+                .found()
+                .and_then(|row_type| self.array_type(&row_type));
+            if let Some(array) = array {
+                self.types
+                    .insert(key(&array.schema, &array.name), Entry::Unknown);
+            }
+            self.mark_relation_unknown(dependent);
+        }
+    }
+
+    /// Records that the view `view` uses the relations that `query` names, so that `CASCADE` drops
+    /// it with them. What an earlier view of the name used stays recorded, which can only make
+    /// this one unknown.
+    pub(super) fn add_view_dependencies(
+        &mut self,
+        view: &Key,
+        query: Option<&Node>,
+        search_path: &[String],
+    ) {
+        let query = query.and_then(|query| query.node.as_ref());
+        for node in query.into_iter().flat_map(NodeEnum::iter) {
+            if let NodeRef::RangeVar(range_var) = node
+                && let Some(used) = self.relation_of(range_var, search_path).found()
+            {
+                self.dependents
+                    .push(key(&used.schema, &used.name), view.clone());
+            }
+        }
+    }
+
+    /// The typed tables of the file with the composite type.
+    pub(super) fn typed_tables(&self, type_key: &Key) -> Vec<RelationInfo> {
+        self.dependents
+            .get(type_key)
+            .into_iter()
+            .flatten()
+            .filter_map(|(schema, name)| self.relation_in(schema, name).found())
+            .collect()
+    }
+
+    /// Removes the inheritance edges and dependents of a dropped relation, so that a relation that
+    /// reuses its name doesn't inherit them. A view stays a dependent of what it used, see
+    /// [`Catalog::add_view_dependencies`].
+    fn forget_edges(&mut self, relation: &Key, kind: RelationKind) {
         self.children.remove_list(relation);
         self.children.remove_everywhere(relation);
         self.children_with_own_columns.remove(relation);
+        self.dependents.remove_list(relation);
+        if !matches!(kind, RelationKind::View | RelationKind::MaterializedView) {
+            self.dependents.remove_everywhere(relation);
+        }
     }
 
     fn is_database_relation(&self, relation: &RelationInfo) -> bool {
@@ -368,10 +471,12 @@ impl Catalog {
                 }
             }
         }
-        // The inheritance follows the relation.
+        // The inheritance and the views that use it follow the relation.
         let new_key = key(&relation.schema, &relation.name);
         self.children.move_list(&old_key, new_key.clone());
         self.children.rename_everywhere(&old_key, &new_key);
+        self.dependents.move_list(&old_key, new_key.clone());
+        self.dependents.rename_everywhere(&old_key, &new_key);
         if self.children_with_own_columns.remove(&old_key) {
             self.children_with_own_columns.insert(new_key);
         }
@@ -495,11 +600,16 @@ impl Catalog {
             }
         }
         if recurse && self.is_database_relation(relation) {
-            for (schema, table) in self.database_inheritance_children() {
-                for index in self.table_indexes(&schema, &table) {
-                    self.indexes
-                        .insert(key(&index.schema, &index.name), Entry::Unknown);
-                }
+            self.mark_database_child_indexes_unknown();
+        }
+    }
+
+    /// Makes the indexes of all partitions and inheritance children of the database unknown.
+    fn mark_database_child_indexes_unknown(&mut self) {
+        for (schema, table) in self.database_inheritance_children() {
+            for index in self.table_indexes(&schema, &table) {
+                self.indexes
+                    .insert(key(&index.schema, &index.name), Entry::Unknown);
             }
         }
     }
@@ -772,7 +882,8 @@ impl Catalog {
             return;
         };
         let array = self.array_type(&type_info);
-        self.drop_type(key(&type_info.schema, &type_info.name));
+        let old_key = key(&type_info.schema, &type_info.name);
+        self.drop_type(old_key.clone());
         if let Some(schema) = new_schema {
             type_info.schema = schema.to_owned();
         }
@@ -784,6 +895,8 @@ impl Catalog {
             name: format!("_{}", type_info.name),
             ..array
         });
+        self.dependents
+            .move_list(&old_key, key(&type_info.schema, &type_info.name));
         for mut moved in std::iter::once(type_info).chain(array) {
             moved.origin = Origin::File;
             self.types
