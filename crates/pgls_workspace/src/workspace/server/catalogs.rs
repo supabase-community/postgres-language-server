@@ -85,6 +85,19 @@ pub(super) struct Catalogs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct LoadId(u64);
 
+/// Whether requests had to do without a catalog since it was last available.
+#[cfg(feature = "db")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Missed {
+    #[default]
+    No,
+    /// One did. The catalog is loaded again, and then has a new version.
+    Yes,
+    /// One also got an early answer. Its client waits for the end of the load that it caused, also if
+    /// that fails, see [`Catalogs::answer_early`].
+    AnsweredEarly,
+}
+
 /// See [`Catalogs::schemas`].
 #[cfg(feature = "db")]
 #[derive(Default)]
@@ -94,16 +107,11 @@ struct Schema {
     version: u64,
     /// Its first version.
     first: u64,
-    /// Whether a request had to do without the catalog since it was last available. It is loaded
-    /// again, and then has a new version.
-    missed: bool,
+    missed: Missed,
     /// The retries since the last request that missed it, at most [`RETRIES_MAX`].
     retries: u32,
     /// Whether a retry is in flight.
     retrying: bool,
-    /// Whether a client got an early answer and waits for the end of the load that it caused, see
-    /// [`Catalogs::answer_early`].
-    early: bool,
     /// Whether the last load failed.
     failed: bool,
     /// Whether a client asked for a look whether the schema changed.
@@ -246,8 +254,7 @@ impl Schema {
     fn change(&mut self, next_version: &mut u64) {
         *next_version += 1;
         self.version = *next_version;
-        self.missed = false;
-        self.early = false;
+        self.missed = Missed::No;
         self.retries = 0;
     }
 }
@@ -455,8 +462,13 @@ impl Catalogs {
             self.schema_version(key);
         }
         if let Some(schema) = self.schemas.get_mut(key) {
-            // An early answer left out what a complete one has also without the database.
-            if schema.early || (is_installed && schema.missed) {
+            let is_outdated = match schema.missed {
+                Missed::No => false,
+                Missed::Yes => is_installed,
+                // An early answer left out what a complete one has also without the database.
+                Missed::AnsweredEarly => true,
+            };
+            if is_outdated {
                 schema.change(&mut self.next_version);
             }
             schema.failed = !is_installed;
@@ -472,8 +484,7 @@ impl Catalogs {
         let Some(schema) = self.schemas.get_mut(key).filter(|schema| !schema.failed) else {
             return false;
         };
-        schema.missed = true;
-        schema.early = true;
+        schema.missed = Missed::AnsweredEarly;
         schema.retries = 0;
         true
     }
@@ -482,7 +493,9 @@ impl Catalogs {
     /// again, and then get complete answers without it.
     #[cfg(feature = "db")]
     pub(super) fn end_early_answer(&mut self, key: &ConnectionKey) {
-        if let Some(schema) = self.schemas.get_mut(key).filter(|schema| schema.early) {
+        if self.is_answered_early(key)
+            && let Some(schema) = self.schemas.get_mut(key)
+        {
             schema.change(&mut self.next_version);
             schema.failed = true;
         }
@@ -491,7 +504,9 @@ impl Catalogs {
     /// Whether a client got an early answer without the catalog of `key`.
     #[cfg(feature = "db")]
     pub(super) fn is_answered_early(&self, key: &ConnectionKey) -> bool {
-        self.schemas.get(key).is_some_and(|schema| schema.early)
+        self.schemas
+            .get(key)
+            .is_some_and(|schema| schema.missed == Missed::AnsweredEarly)
     }
 
     /// The version of the schema of `key`, which gets one if it has none.
@@ -527,12 +542,11 @@ impl Catalogs {
     #[cfg(feature = "db")]
     pub(super) fn missed(&mut self, key: &ConnectionKey) {
         self.schema_version(key);
-        let is_loaded = self
-            .connections
-            .get(key)
-            .is_some_and(|connection| matches!(connection.catalog, Catalog::Loaded { .. }));
+        let is_loaded = self.loaded_catalog(key).is_some();
         if let Some(schema) = self.schemas.get_mut(key) {
-            schema.missed = true;
+            if schema.missed == Missed::No {
+                schema.missed = Missed::Yes;
+            }
             schema.retries = 0;
             if is_loaded {
                 schema.change(&mut self.next_version);
@@ -652,7 +666,7 @@ impl Catalogs {
             .get(key)
             .is_some_and(|connection| matches!(connection.catalog, Catalog::Loading { .. }));
         let has_retries = schema.retries < RETRIES_MAX || self.is_refused(key);
-        let is_due = schema.missed && !schema.retrying && has_retries;
+        let is_due = schema.missed != Missed::No && !schema.retrying && has_retries;
         (is_due && !is_loading).then(|| self.retry_at(key, now).unwrap_or(now))
     }
 
@@ -869,6 +883,15 @@ impl Catalogs {
             Catalog::Absent | Catalog::Loading { .. } | Catalog::Failed(_) => {
                 CatalogStatus::Loading
             }
+        }
+    }
+
+    /// The catalog of `key` if it is loaded, also while its connection is backed off.
+    #[cfg(feature = "db")]
+    pub(super) fn loaded_catalog(&self, key: &ConnectionKey) -> Option<Arc<Snapshot>> {
+        match &self.connections.get(key)?.catalog {
+            Catalog::Loaded { catalog, .. } => Some(Arc::clone(&catalog.snapshot)),
+            _ => None,
         }
     }
 
