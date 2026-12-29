@@ -292,7 +292,7 @@ impl Catalog {
     /// dropped with it, and with `cascade` also inheritance children and the views that use it.
     /// Those of the file become unknown, since a query may name a `WITH` query instead of the
     /// relation. Which partitions, children and views of the database depend on a database
-    /// relation isn't known, so all of them become unknown.
+    /// relation isn't known, so the columns of all of them become unknown.
     ///
     /// Cost: O(descendants and dependents, times the edges between the relations of the file).
     ///
@@ -894,11 +894,19 @@ impl Catalog {
         if let Some(name) = new_name {
             type_info.name = name.to_owned();
         }
-        let array = array.map(|array| TypeInfo {
-            schema: type_info.schema.clone(),
-            name: format!("_{}", type_info.name),
-            ..array
-        });
+        // Postgres gives the array type another name if a type has this one.
+        let array_name = format!("_{}", type_info.name);
+        let array = array
+            .filter(|_| {
+                self.type_in(&type_info.schema, &array_name)
+                    .found()
+                    .is_none()
+            })
+            .map(|array| TypeInfo {
+                schema: type_info.schema.clone(),
+                name: array_name,
+                ..array
+            });
         self.dependents
             .move_list(&old_key, key(&type_info.schema, &type_info.name));
         for mut moved in std::iter::once(type_info).chain(array) {

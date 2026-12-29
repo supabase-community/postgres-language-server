@@ -611,6 +611,11 @@ async fn array_types_follow_their_types(test_db: sqlx::PgPool) {
             );
         }
     }
+    // An unrelated type keeps the name.
+    let sql = "create type _state as enum ('a'); alter type status rename to state";
+    let catalog = catalog_of(Arc::clone(&base), sql, &search_path);
+    let unrelated = catalog.type_(None, "_state", &search_path).found().unwrap();
+    assert_eq!(unrelated.kind, Some(crate::TypeKind::Enum));
     let catalog = catalog_of(base, "alter type app.color set schema public", &search_path);
     assert!(catalog.type_(Some("app"), "_color", &[]).is_missing());
 }
@@ -683,8 +688,10 @@ async fn database_dependents_of_dropped_relations_are_unknown(test_db: sqlx::PgP
     )));
     let search_path = path(&["public"]);
     let after = |sql: &str| catalog_of(Arc::clone(&base), sql, &search_path);
-    let unknown =
-        |catalog: &Catalog, name| catalog.relation(None, name, &search_path) == Lookup::Unknown;
+    let unknown = |catalog: &Catalog, name| {
+        let relation = catalog.relation(None, name, &search_path).found();
+        relation.unwrap().columns.is_none()
+    };
     let catalog = after("drop table p");
     assert!(unknown(&catalog, "p1") && !unknown(&catalog, "v"));
     assert_eq!(catalog.index(None, "p1_a", &search_path), Lookup::Unknown);

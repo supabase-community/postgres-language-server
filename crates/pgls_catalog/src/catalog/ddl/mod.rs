@@ -9,8 +9,8 @@
 //! Known gaps, which only hide errors unless the text says otherwise:
 //! - `CASCADE` makes dependents unknown only when they are the partitions, inheritance children or
 //!   views of a dropped relation, the typed tables of a dropped type, or in a table that drops a
-//!   column, its generated columns. Other dependents stay, like the columns of a dropped type or
-//!   the views of a dropped column, so an object that reuses the name of one may be reported.
+//!   column, its generated columns. Other dependents stay, like the columns of a dropped type,
+//!   the views of a dropped column or what uses the objects of a dropped schema, so an object that reuses the name of one may be reported.
 //! - `DROP EXTENSION` does not drop the extension's objects.
 //! - After a file changes the columns of a database table, the columns of every partition and
 //!   inheritance child in the database are unknown: we don't know which parent each belongs to.

@@ -112,10 +112,10 @@ pub struct Catalog {
     /// inheritance children in the database changed too, but we don't know which they are.
     database_columns_changed: bool,
     /// Set once the file dropped a database table with its partitions or inheritance children.
-    /// We don't know which those of the database are, so they are all unknown.
+    /// We don't know which those of the database are, so the columns of all are unknown.
     database_children_dropped: bool,
     /// Set once the file dropped a database relation with `CASCADE`. We don't know which views of
-    /// the database use it, so they are all unknown.
+    /// the database use it, so the columns of all are unknown.
     database_views_dropped: bool,
     /// Set once the file ran a statement with effects the catalog can't model (`DO`, `CALL`,
     /// `CREATE EXTENSION` of a new extension, ...). From then on, nothing is known to be missing.
@@ -361,16 +361,16 @@ impl Catalog {
                         relation.kind,
                         RelationKind::View | RelationKind::MaterializedView
                     );
-                    if !self.best_effort
+                    let mut relation = relation.clone();
+                    // It may be gone, and another one may have its name. It still is found, as a
+                    // lookup in the search path would go on to the next schema otherwise.
+                    let may_be_dropped = !self.best_effort
                         && (self.database_views_dropped && is_view
                             || self.database_children_dropped
-                                && base.is_inheritance_child(database_schema, name))
-                    {
-                        return Lookup::Unknown;
-                    }
-                    let mut relation = relation.clone();
-                    if self.database_columns_changed
-                        && base.is_inheritance_child(database_schema, name)
+                                && base.is_inheritance_child(database_schema, name));
+                    if may_be_dropped
+                        || self.database_columns_changed
+                            && base.is_inheritance_child(database_schema, name)
                     {
                         relation.columns = None;
                     }
