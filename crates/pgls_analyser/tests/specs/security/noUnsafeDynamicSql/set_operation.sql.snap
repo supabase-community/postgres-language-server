@@ -15,11 +15,29 @@ begin
   select t.name into q from app.t t union all (select u.name from app.u u union select null);
   -- expect_lint/noUnsafeDynamicSql
   execute q;
+  select quote_ident(t.name) into q from app.t t union all values ('x');
+  execute q;
+  -- The rows of EXCEPT come from its left query.
+  select t.name into q from app.t t except select 'x';
+  -- expect_lint/noUnsafeDynamicSql
+  execute q;
 end $$;
 
 ```
 
 # Diagnostics
+lint/noUnsafeDynamicSql ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Variable q holds a value from the database without quoting, and is concatenated into dynamic SQL.
+  
+  i This statement assigns it a value that the database returns, which can be SQL.
+  
+  i This statement runs the string as SQL.
+  
+  i Quote it with quote_ident for a name or quote_literal for a value, or pass a value with USING.
+  
+
+
 lint/noUnsafeDynamicSql ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
   × Variable q holds a value from the database without quoting, and is concatenated into dynamic SQL.

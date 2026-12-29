@@ -1,0 +1,19 @@
+---
+source: crates/pgls_analyser/tests/rules_tests.rs
+expression: snapshot
+---
+# Input
+```
+-- The table to attach isn't a partition yet, so ADD COLUMN didn't lock it.
+alter table app.parent add column note text;
+-- expect_lint/avoidWideLockWindow
+alter table app.parent attach partition app.p_new for values in (1);
+
+```
+
+# Diagnostics
+lint/avoidWideLockWindow ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Acquiring a lock on app.p_new while already holding ACCESS EXCLUSIVE locks on other tables.
+  
+  i This widens the lock window. Split into separate transactions to minimize lock duration.

@@ -9,4 +9,10 @@ begin
   select t.name into q from app.t t union all (select u.name from app.u u union select null);
   -- expect_lint/noUnsafeDynamicSql
   execute q;
+  select quote_ident(t.name) into q from app.t t union all values ('x');
+  execute q;
+  -- The rows of EXCEPT come from its left query.
+  select t.name into q from app.t t except select 'x';
+  -- expect_lint/noUnsafeDynamicSql
+  execute q;
 end $$;

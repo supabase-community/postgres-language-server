@@ -1,5 +1,6 @@
 use crate::{LinterDiagnostic, LinterRule, LinterRuleContext, fix};
 use pgls_analyse::{FixKind, RuleSource, declare_lint_rule};
+use pgls_catalog::RelationKind;
 use pgls_console::markup;
 use pgls_diagnostics::Severity;
 use pgls_query::protobuf::Token;
@@ -67,11 +68,16 @@ impl LinterRule for RequireConcurrentIndexCreation {
         if ctx.is_new_relation(relation) {
             return diagnostics;
         }
-        let is_partitioned = ctx
+        let table = ctx
             .catalog()
-            .is_partitioned_table(relation, ctx.session().search_path());
-        // `ON ONLY` builds no index on the partitions, and the table itself has no rows.
-        if is_partitioned && !relation.inh {
+            .relation_of(relation, ctx.session().search_path())
+            .found();
+        let is_partitioned = table
+            .as_ref()
+            .is_some_and(|table| table.kind == RelationKind::PartitionedTable);
+        // `ON ONLY` builds no index on the partitions, and the table itself has no rows. A table
+        // that isn't known is most likely partitioned, as `ONLY` has no effect on others.
+        if !relation.inh && (is_partitioned || table.is_none()) {
             return diagnostics;
         }
 

@@ -366,8 +366,9 @@ impl<'c, 'a> Values<'c, 'a> {
         branches.is_empty().then_some(operands)
     }
 
-    /// The [`Self::operands`] of each `SELECT` of `sql`, which can be a set operation, like the two
-    /// of `SELECT a UNION SELECT b`. `None` also if one has no such column, like a `VALUES`.
+    /// The [`Self::operands`] of each query of `sql` that its rows can come from, like the two of
+    /// `SELECT a UNION SELECT b`, the rows of a `VALUES`, and the left one of an `EXCEPT`. `None`
+    /// also if one has no such column.
     ///
     /// Cost: a parse and a resolution of `sql`.
     fn branch_operands(
@@ -385,7 +386,18 @@ impl<'c, 'a> Values<'c, 'a> {
         while let Some(select) = selects.pop() {
             if select.op() != SetOperation::SetopNone {
                 selects.extend(select.larg.as_deref());
-                selects.extend(select.rarg.as_deref());
+                if select.op() != SetOperation::SetopExcept {
+                    selects.extend(select.rarg.as_deref());
+                }
+                continue;
+            }
+            if !select.values_lists.is_empty() {
+                for row in &select.values_lists {
+                    let Some(NodeEnum::List(row)) = &row.node else {
+                        return None;
+                    };
+                    values.push(row.items.get(column)?);
+                }
                 continue;
             }
             let Some(NodeEnum::ResTarget(target)) = select
@@ -620,8 +632,8 @@ impl<'c, 'a> Values<'c, 'a> {
 
     /// The string that `execsql`, the statement `index`, assigns to `dno` with `INTO`, if its
     /// query is a `SELECT`: that of the column it assigns to `dno`, which comes from the database
-    /// if a column is in its string ([`exec_move_row`]). The row of a set operation can come from
-    /// any of its queries, so it is only unsafe if none of them may be safe. `None` for other
+    /// if a column is in its string ([`exec_move_row`]). The row of a `UNION` can come from any
+    /// of its queries, so it is only unsafe if none of them may be safe. `None` for other
     /// queries, and if it isn't known which column it is.
     ///
     /// [`exec_move_row`]: https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L6961
