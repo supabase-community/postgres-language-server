@@ -23,6 +23,7 @@ use sqlx::{
     PgPool, Postgres, SqlStr,
 };
 
+use super::changes::{self, CatalogMark};
 use super::{
     Column, Extension, Function, Index, Policy, PostgresCast, PostgresOperator, PostgresType, Role,
     Schema, Sequence, Snapshot, SnapshotItem, Table, Trigger, Version,
@@ -76,16 +77,18 @@ enum Source<'a> {
 }
 
 impl<'a> Rows<'a> {
-    /// Sends `queries` as one message.
+    /// Sends `queries` as one message, after the query for the server if `with_server`, whose result
+    /// [`Self::fetch_server`] takes first.
     fn of_batch(
         connection: &'a mut PgConnection,
         queries: &'static [LoadQuery],
+        with_server: bool,
         received: &'a AtomicU64,
     ) -> Self {
         // A newline ends a comment, which may be the last thing in a query.
-        let batch = queries
-            .iter()
-            .map(|query| query.sql.trim_end().trim_end_matches(';'))
+        let batch = (with_server.then_some(changes::SERVER).into_iter())
+            .chain(queries.iter().map(|query| query.sql))
+            .map(|sql| sql.trim_end().trim_end_matches(';'))
             .collect::<Vec<_>>()
             .join("\n;\n");
         Self {
@@ -104,6 +107,20 @@ impl<'a> Rows<'a> {
             source: Source::Connection(connection),
             received: None,
         }
+    }
+
+    /// The server that the batch runs on.
+    async fn fetch_server(&mut self) -> Result<String, sqlx::Error> {
+        let results = match &mut self.source {
+            Source::Batch { results, .. } => results,
+            #[cfg(test)]
+            Source::Connection(_) => return Err(not_in_a_batch()),
+        };
+        let mut server = None;
+        while let Some(Either::Right(row)) = results.try_next().await? {
+            server = Some(sqlx::Row::try_get(&row, "server")?);
+        }
+        server.ok_or(sqlx::Error::RowNotFound)
     }
 
     pub(super) async fn fetch_all<'q, F, O, A>(
@@ -319,7 +336,35 @@ impl Drop for LoadConnection {
 /// What a worker did last.
 enum Step {
     Connected(Result<LoadConnection, sqlx::Error>),
-    Queried(LoadConnection, Result<Vec<Store>, sqlx::Error>),
+    /// See [`Marking::Take`].
+    Marked(LoadConnection, Option<CatalogMark>),
+    Queried(LoadConnection, Result<Batch, sqlx::Error>),
+}
+
+/// What a batch returned.
+struct Batch {
+    stores: Vec<Store>,
+    /// The server that it ran on, if the load has a mark.
+    server: Option<String>,
+}
+
+/// How a load gets the [`CatalogMark`] that tells later whether the schema changed.
+pub(super) enum Marking {
+    None,
+    /// The first connection takes it before any query of the load starts.
+    Take,
+    /// A look before the load took it.
+    Since(CatalogMark),
+}
+
+/// Whether the queries of a load may start, see [`Marking::Take`].
+enum Phase {
+    /// The first connection takes the mark.
+    Unmarked,
+    /// The mark is being taken, and these connections wait for it.
+    Taking(Vec<LoadConnection>),
+    /// With the mark, if the load has one.
+    Loading(Option<CatalogMark>),
 }
 
 async fn connect(pool: &PgPool) -> Step {
@@ -329,27 +374,47 @@ async fn connect(pool: &PgPool) -> Step {
     }))
 }
 
+/// Takes the mark of a load. If that fails, the load goes on without it, see
+/// [`CatalogMark::after_error`]. If it failed because the connection died, the next query on it fails
+/// the load.
+async fn mark(mut connection: LoadConnection) -> Step {
+    let mark = CatalogMark::take(&mut connection.connection)
+        .await
+        .inspect_err(|error| {
+            tracing::debug!("Loading the snapshot without its mark: {error}");
+        })
+        .map_or_else(|error| CatalogMark::after_error(&error), Some);
+    Step::Marked(connection, mark)
+}
+
 async fn run(
     mut connection: LoadConnection,
     batch: &'static [LoadQuery],
+    with_server: bool,
     received: &AtomicU64,
 ) -> Step {
-    let result = load_batch(&mut connection.connection, batch, received).await;
+    let result = load_batch(&mut connection.connection, batch, with_server, received).await;
     Step::Queried(connection, result)
 }
 
 async fn load_batch(
     connection: &mut PgConnection,
     batch: &'static [LoadQuery],
+    with_server: bool,
     received: &AtomicU64,
-) -> Result<Vec<Store>, sqlx::Error> {
-    let mut rows = Rows::of_batch(connection, batch, received);
+) -> Result<Batch, sqlx::Error> {
+    let mut rows = Rows::of_batch(connection, batch, with_server, received);
+    let server = if with_server {
+        Some(rows.fetch_server().await?)
+    } else {
+        None
+    };
     let mut stores = Vec::with_capacity(batch.len());
     for query in batch {
         stores.push((query.load)(&mut rows).await?);
     }
     rows.finish().await?;
-    Ok(stores)
+    Ok(Batch { stores, server })
 }
 
 /// Returns once `received` didn't change for `max`.
@@ -394,7 +459,10 @@ async fn is_computing(pool: &PgPool) -> Result<bool, sqlx::Error> {
     let prefixes: Vec<String> = LOAD_BATCHES
         .iter()
         .filter_map(|batch| batch.first())
-        .map(|query| query.sql.chars().take(QUERY_PREFIX_LEN).collect())
+        .map(|query| query.sql)
+        // A load with a mark takes it with the first one, and starts its batches with the other.
+        .chain([changes::CHANGES, changes::SERVER])
+        .map(|sql| sql.chars().take(QUERY_PREFIX_LEN).collect())
         .collect();
     let mut connection = PgConnection::connect_with(&pool.connect_options()).await?;
     let computing = sqlx::query_scalar(IS_COMPUTING)
@@ -419,14 +487,20 @@ async fn is_computing(pool: &PgPool) -> Result<bool, sqlx::Error> {
 /// another can't, the rest runs all the batches. A query that fails, also because its connection
 /// died, fails the load at once.
 ///
+/// With [`Marking::Take`], no query starts before the first connection has the mark. So the snapshot
+/// has every change that the mark has. Without that order, a migration between a query and the mark
+/// would be in the mark only, and no look would ever find that the snapshot lacks it. The others
+/// still log in meanwhile, which takes longer unless the server is close.
+///
 /// With `silence_max`, the load also fails once no query received a row for that long, unless the
 /// server says that it works on one, see [`until_gone`]. The queries
 /// share the bandwidth, so one of them may get nothing for long while the others do. The time in
 /// which no query runs, as every worker waits for its connection, has the timeout of the pool.
 pub(super) async fn load(
     pool: &PgPool,
+    marking: Marking,
     silence_max: Option<Duration>,
-) -> Result<Snapshot, sqlx::Error> {
+) -> Result<(Snapshot, Option<CatalogMark>), sqlx::Error> {
     let received = AtomicU64::new(0);
     let workers_max = LOAD_CONNECTIONS_MAX.min(pool.options().get_max_connections());
     let mut steps: FuturesUnordered<BoxFuture<'_, Step>> = FuturesUnordered::new();
@@ -437,6 +511,12 @@ pub(super) async fn load(
     let mut running = 0_usize;
     let mut snapshot = Snapshot::default();
     let mut connect_error = None;
+    let mut phase = match marking {
+        Marking::None => Phase::Loading(None),
+        Marking::Take => Phase::Unmarked,
+        Marking::Since(mark) => Phase::Loading(Some(mark)),
+    };
+    let mut servers = Vec::new();
     loop {
         let step = match silence_max {
             Some(max) if running > 0 => tokio::select! {
@@ -453,12 +533,34 @@ pub(super) async fn load(
         let Some(step) = step else {
             break;
         };
-        let connection = match step {
+        // The connections that take the next batches.
+        let ready = match step {
             Step::Connected(Ok(connection)) => {
                 for _ in other_workers.by_ref() {
                     steps.push(Box::pin(connect(pool)));
                 }
-                connection
+                match &mut phase {
+                    Phase::Unmarked => {
+                        phase = Phase::Taking(Vec::new());
+                        running += 1;
+                        steps.push(Box::pin(mark(connection)));
+                        continue;
+                    }
+                    Phase::Taking(waiting) => {
+                        waiting.push(connection);
+                        continue;
+                    }
+                    Phase::Loading(_) => vec![connection],
+                }
+            }
+            Step::Marked(connection, mark) => {
+                running -= 1;
+                let mut ready = vec![connection];
+                if let Phase::Taking(waiting) = std::mem::replace(&mut phase, Phase::Loading(mark))
+                {
+                    ready.extend(waiting);
+                }
+                ready
             }
             Step::Connected(Err(error)) => {
                 tracing::debug!("Loading the snapshot with a connection less: {error}");
@@ -466,17 +568,28 @@ pub(super) async fn load(
                 continue;
             }
             Step::Queried(connection, result) => {
-                for store in result? {
+                let Batch { stores, server } = result?;
+                for store in stores {
                     store(&mut snapshot)?;
                 }
+                servers.extend(server);
                 running -= 1;
-                connection
+                vec![connection]
             }
         };
-        if let Some(batch) = queue.next() {
-            running += 1;
-            steps.push(Box::pin(run(connection, batch, &received)));
-        } else if running == 0 {
+        let with_server = matches!(phase, Phase::Loading(Some(_)));
+        let mut idle = None;
+        for connection in ready {
+            if let Some(batch) = queue.next() {
+                running += 1;
+                steps.push(Box::pin(run(connection, batch, with_server, &received)));
+            } else {
+                idle = Some(connection);
+            }
+        }
+        if running == 0
+            && let Some(connection) = idle
+        {
             // The workers that still wait for a connection aren't needed anymore.
             drop(steps);
             match silence_max {
@@ -487,7 +600,11 @@ pub(super) async fn load(
                 None => connection.keep().await,
             }
             snapshot.typing_metadata = true;
-            return Ok(snapshot);
+            let mark = match phase {
+                Phase::Loading(mark) => mark.map(|mark| mark.if_on_one_server(&servers)),
+                Phase::Unmarked | Phase::Taking(_) => None,
+            };
+            return Ok((snapshot, mark));
         }
     }
     // The first worker failed to connect: one that connects goes on until the queue is empty.
@@ -509,6 +626,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::{LOAD_CONNECTIONS_MAX, Snapshot};
+    use crate::snapshot::CatalogComparison;
     use crate::{Catalog, Lookup};
 
     /// How long a load may take that has to end, on a loaded machine.
@@ -888,6 +1006,35 @@ mod tests {
         }
     }
 
+    /// A migration that commits while the mark is taken, here as it waits for a lock, is in the mark and
+    /// also in the snapshot: the queries on the other connections wait for the mark.
+    #[pgls_test_utils::db_test]
+    async fn the_queries_of_a_load_start_after_its_mark(test_db: PgPool) {
+        let name = unique_name(&test_db);
+        let pool = client(options(&test_db), &name);
+        let locked = lock(&test_db, "pg_policy").await;
+        let load = Snapshot::load_marked(&pool, None, LOAD_TIMEOUT);
+        let migrate = async {
+            wait_for_connections(&test_db, &name, LOAD_CONNECTIONS_MAX.into()).await;
+            // Time for queries that wouldn't wait.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            test_db.execute("create schema migrated").await.unwrap();
+            locked.commit().await.unwrap();
+        };
+        let (loaded, ()) = join(load, migrate).await;
+        let (snapshot, mark) = loaded.unwrap();
+        let mut connection = test_db.acquire().await.unwrap();
+        let compared = mark.unwrap().compare(&mut connection).await.unwrap();
+        let has_schema = snapshot.schemas.iter().any(|s| s.name == "migrated");
+        // Tests on other databases may change the roles, which all databases share.
+        assert!(
+            has_schema || matches!(compared, CatalogComparison::Changed(_)),
+            "the mark hides the migration"
+        );
+        assert!(has_schema);
+        pool.close().await;
+    }
+
     /// A batch gets its values as text, a prepared statement as binary: both decode to the same,
     /// also names, comments and labels that Postgres quotes in the text of an array.
     #[pgls_test_utils::db_test]
@@ -927,8 +1074,8 @@ mod tests {
         let received = std::sync::atomic::AtomicU64::new(0);
         let (mut batched, mut single) = (Snapshot::default(), Snapshot::default());
         for batch in super::LOAD_BATCHES {
-            let stores = super::load_batch(&mut connection, batch, &received).await;
-            for store in stores.unwrap() {
+            let stores = super::load_batch(&mut connection, batch, false, &received).await;
+            for store in stores.unwrap().stores {
                 store(&mut batched).unwrap();
             }
             for query in batch {
@@ -937,6 +1084,14 @@ mod tests {
             }
         }
         assert_eq!(batched.policies.len(), 2);
+        // All databases share the roles too, which other tests create, named like their databases.
+        let is_of_a_test = |role: &String| role.starts_with("_sqlx_test_");
+        for roles in [&mut batched.roles, &mut single.roles] {
+            roles.retain(|role| !is_of_a_test(&role.name));
+            for role in roles {
+                role.has_member.retain(|member| !is_of_a_test(member));
+            }
+        }
         // All databases share `pg_database`, whose rows other tests change meanwhile.
         for table in batched.tables.iter_mut().chain(&mut single.tables) {
             (table.live_rows_estimate, table.dead_rows_estimate) = (0, 0);
