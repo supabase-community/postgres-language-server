@@ -115,7 +115,9 @@ impl<'a> PlpgsqlSplitter<'a> {
 
     pub(crate) fn split(mut self) -> PlpgsqlSplit {
         self.skip_trivia();
+        self.skip_psql_input();
         self.options();
+        self.skip_psql_input();
         while !self.at_eof() {
             let before = self.p.current_pos;
             match self.open.last().map(|open| open.kind) {

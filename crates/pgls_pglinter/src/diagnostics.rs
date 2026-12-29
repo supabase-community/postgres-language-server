@@ -174,7 +174,21 @@ impl PglinterDiagnostic {
             // Replace {object} placeholder with actual object name
             let msg = rm.message.replace("{object}", &obj_name);
             let advice = rm.advices.clone();
-            let fix_list = rm.infos.clone();
+            // The fixes are SQL, so the name isn't in quotes.
+            let object = db_object.as_ref().map_or_else(
+                || "<object>".to_string(),
+                |object| {
+                    object.schema.as_deref().map_or_else(
+                        || object.name.clone(),
+                        |schema| format!("{schema}.{}", object.name),
+                    )
+                },
+            );
+            let fix_list = rm
+                .infos
+                .iter()
+                .map(|info| info.replace("{object}", &object))
+                .collect();
             (msg, advice, fix_list)
         } else {
             // Fall back to hardcoded messages for older pglinter versions
@@ -291,5 +305,37 @@ fn violation_advice(rule_code: &str) -> String {
         "S005" => "Mismatched schema/table ownership can cause permission inconsistencies.".to_string(),
         "C001" | "C002" | "C003" => "Cluster configuration issues may affect database stability and performance.".to_string(),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DatabaseObject, PglinterDiagnostic};
+    use crate::extension::RuleMessage;
+
+    #[test]
+    fn fixes_name_the_object() {
+        let message = RuleMessage {
+            message: "{object} does not have a primary key.".into(),
+            infos: vec!["ALTER TABLE {object} ADD PRIMARY KEY (...);".into()],
+            ..Default::default()
+        };
+        let fix = |object| {
+            PglinterDiagnostic::from_violation("B001", object, Some(&message))
+                .map(|diagnostic| diagnostic.advices.fixes)
+        };
+        let table = DatabaseObject {
+            schema: Some("public".into()),
+            name: "t".into(),
+            object_type: Some("table".into()),
+        };
+        assert_eq!(
+            fix(Some(table)),
+            Some(vec!["ALTER TABLE public.t ADD PRIMARY KEY (...);".into()])
+        );
+        assert_eq!(
+            fix(None),
+            Some(vec!["ALTER TABLE <object> ADD PRIMARY KEY (...);".into()])
+        );
     }
 }

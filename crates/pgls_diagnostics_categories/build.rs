@@ -23,7 +23,8 @@ pub fn main() -> io::Result<()> {
         let meta_name = name.replace('/', "_").to_uppercase();
         let meta_ident = format_ident!("{meta_name}");
 
-        let link = if let Some(link) = link {
+        // The value of some database lints is how to fix them, not a link.
+        let link = if let Some(link) = link.filter(|link| link.starts_with("https://")) {
             quote! { Some(#link) }
         } else {
             quote! { None }
@@ -89,6 +90,10 @@ pub fn main() -> io::Result<()> {
         /// let category: &'static Category = category!("internalError/io");
         /// assert_eq!(category.name(), "internalError/io");
         /// assert_eq!(category.link(), None);
+        ///
+        /// // Without a page of its own, only with a remediation.
+        /// assert_eq!(category!("splinter/performance/tableBloat").link(), None);
+        /// assert!(category!("lint/banDropTable").link().is_some());
         /// ```
         #[macro_export]
         macro_rules! category {

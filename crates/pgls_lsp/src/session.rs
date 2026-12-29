@@ -149,6 +149,11 @@ pub(crate) struct Session {
     /// reloads the configuration.
     configuration_files: parking_lot::RwLock<FxHashSet<PathBuf>>,
 
+    /// Those of the configuration that is being loaded. Until the load is done, the files of the
+    /// last one count too: a change of one of them, which the load may have read before, needs
+    /// another load.
+    loading_configuration_files: parking_lot::Mutex<FxHashSet<PathBuf>>,
+
     /// Whether a reload for changed configuration files is scheduled and hasn't started yet.
     reload_scheduled: AtomicBool,
 
@@ -297,6 +302,7 @@ impl Session {
             folderless_project: OnceLock::new(),
             root_files: parking_lot::RwLock::default(),
             configuration_files: parking_lot::RwLock::default(),
+            loading_configuration_files: parking_lot::Mutex::default(),
             reload_scheduled: AtomicBool::new(false),
             file_stamps: Mutex::default(),
             unchecked_folders: Mutex::default(),
@@ -968,7 +974,7 @@ impl Session {
     /// gets the settings (and the database) of an unrelated folder. Without workspace folders or a
     /// root, or with a configuration file chosen by the user, the only project applies to every
     /// file. Before the configuration is loaded, the key of no project, for which the workspace
-    /// only reports what needs no settings.
+    /// only reports what needs no settings. An empty list of workspace folders has nothing to load.
     pub(crate) fn project_key(&self, path: &Path) -> ProjectKey {
         match self.workspace.find_project(FindProjectParams {
             path: PgLSPath::new(path),
@@ -981,14 +987,18 @@ impl Session {
                 error
             ),
         }
-        let projects = self.projects.read();
-        let Some((_, only_project)) = projects.last() else {
-            return ProjectKey::default();
-        };
-        if self.config_path.is_some()
-            || (self.get_workspace_folders().is_none() && self.base_path().is_none())
-        {
-            return *only_project;
+        let folders = self.get_workspace_folders();
+        let has_no_folders = folders.as_ref().is_some_and(Vec::is_empty);
+        let only_project = self.projects.read().last().map(|(_, project)| *project);
+        match only_project {
+            Some(project)
+                if self.config_path.is_some()
+                    || (folders.is_none() && self.base_path().is_none()) =>
+            {
+                return project;
+            }
+            None if self.config_path.is_some() || !has_no_folders => return ProjectKey::default(),
+            _ => {}
         }
         *self.folderless_project.get_or_init(|| {
             self.workspace
@@ -1048,7 +1058,7 @@ impl Session {
         };
 
         self.set_configuration_status(ConfigurationStatus::Loading);
-        let previous_files = std::mem::take(&mut *self.configuration_files.write());
+        self.loading_configuration_files.lock().clear();
         let mut status = ConfigurationStatus::Loaded;
         let mut projects = Vec::new();
         for root in roots {
@@ -1077,9 +1087,10 @@ impl Session {
 
         projects.sort_by_key(|(folder, _)| std::cmp::Reverse(folder.components().count()));
         *self.projects.write() = projects;
-        if !matches!(status, ConfigurationStatus::Loaded) {
-            // A broken file can't tell what it extends, so keep watching what it did before.
-            self.configuration_files.write().extend(previous_files);
+        let loaded_files = std::mem::take(&mut *self.loading_configuration_files.lock());
+        // A broken file can't tell what it extends, so keep watching what it did before.
+        if matches!(status, ConfigurationStatus::Loaded) {
+            *self.configuration_files.write() = loaded_files;
         }
         self.remember_configuration_files(std::iter::empty());
         self.set_configuration_status(status);
@@ -1124,7 +1135,7 @@ impl Session {
             notices,
             result,
         } = project;
-        self.configuration_files.write().extend(configuration_files);
+        self.add_configuration_files(configuration_files);
         for notice in notices {
             self.show_configuration_notice(notice).await;
         }
@@ -1152,6 +1163,15 @@ impl Session {
             None => ConfigurationStatus::Loaded,
         };
         (project, status)
+    }
+
+    /// Adds files that the configuration being loaded consists of, also while it is loading.
+    fn add_configuration_files(&self, files: impl IntoIterator<Item = PathBuf>) {
+        let files: Vec<PathBuf> = files.into_iter().collect();
+        self.configuration_files
+            .write()
+            .extend(files.iter().cloned());
+        self.loading_configuration_files.lock().extend(files);
     }
 
     /// The layers of the session that are laid over each configuration file: the environment and
@@ -1272,7 +1292,7 @@ impl Session {
             extended_files,
         } in nested.configurations
         {
-            self.configuration_files.write().extend(extended_files);
+            self.add_configuration_files(extended_files);
             match result {
                 Ok(()) => info!("Loaded the nested configuration in {}", directory.display()),
                 Err(error) => {

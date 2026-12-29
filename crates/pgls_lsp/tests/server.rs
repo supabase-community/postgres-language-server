@@ -5573,6 +5573,56 @@ async fn workspace_folders_can_be_added_and_removed() -> Result<()> {
     Ok(())
 }
 
+/// Without any workspace folder, a file gets the default settings, like outside of all folders.
+#[tokio::test]
+async fn documents_get_diagnostics_without_workspace_folders() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let folder = WorkspaceFolder {
+        uri: Uri::from_file_path(root.path()).unwrap(),
+        name: "one".to_string(),
+    };
+    for folders in [vec![], vec![folder.clone()]] {
+        let removed = folders.clone();
+        let factory = ServerFactory::default();
+        let (service, client) = factory
+            .create_with_fs(
+                None,
+                DynRef::Owned(Box::new(OsFileSystem::new(root.path().to_path_buf()))),
+            )
+            .into_inner();
+        let (stream, sink) = client.split();
+        let mut server = Server::new(service);
+        let (sender, mut receiver) = channel(Client::CHANNEL_BUFFER_SIZE);
+        let reader = tokio::spawn(Client::run(stream, sink, sender));
+        server
+            .initialize_with_folders(folder.uri.clone(), Some(folders))
+            .await?;
+        server.initialized().await?;
+        // Also after the last folder was removed.
+        if !removed.is_empty() {
+            server
+                .notify(
+                    "workspace/didChangeWorkspaceFolders",
+                    DidChangeWorkspaceFoldersParams {
+                        event: WorkspaceFoldersChangeEvent {
+                            added: vec![],
+                            removed,
+                        },
+                    },
+                )
+                .await?;
+        }
+        let document = Uri::from_file_path(root.path().join("a.sql")).unwrap();
+        assert_eq!(
+            open_and_check(&mut server, &mut receiver, document).await?,
+            [lsp::DiagnosticSeverity::WARNING]
+        );
+        server.shutdown().await?;
+        reader.abort();
+    }
+    Ok(())
+}
+
 /// A burst of configuration file changes, e.g. from a `git checkout`, reloads the configuration
 /// once, and a change in a folder the nested configuration search skips doesn't reload it.
 #[tokio::test]

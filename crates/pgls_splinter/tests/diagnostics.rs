@@ -735,3 +735,28 @@ async fn the_pooled_connection_keeps_its_search_path(test_db: PgPool) {
     assert_eq!(code.as_deref(), Some("42501"), "{error}");
     assert_eq!(session().await.expect("the session"), before);
 }
+
+/// The first query of the run names the columns of all, so the query of a rule that runs alone has
+/// to name them right.
+#[pgls_test_utils::db_test]
+async fn unsupported_reg_types_runs_alone(test_db: PgPool) {
+    sqlx::raw_sql("CREATE TABLE public.reg_t (id int primary key, c regcollation);")
+        .execute(&test_db)
+        .await
+        .expect("Failed to create test table");
+    let enabled = [RuleFilter::Rule("security", "unsupportedRegTypes")];
+    let filter = AnalysisFilter {
+        enabled_rules: Some(&enabled),
+        ..Default::default()
+    };
+    let diagnostics = run_splinter(
+        SplinterParams {
+            conn: &test_db,
+            config: None,
+        },
+        &filter,
+    )
+    .await
+    .expect("Failed to run splinter checks");
+    assert_eq!(diagnostics.len(), 1);
+}

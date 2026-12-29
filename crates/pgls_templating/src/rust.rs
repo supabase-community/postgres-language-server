@@ -97,7 +97,11 @@ impl Directives<'_> {
         // `[sign]['#']['0']`.
         rest = rest.strip_prefix(['+', '-']).unwrap_or(rest);
         rest = rest.strip_prefix('#').unwrap_or(rest);
-        rest = rest.strip_prefix('0').unwrap_or(rest);
+        // In `0$`, the `0` is the argument with the width.
+        rest = rest
+            .strip_prefix('0')
+            .filter(|rest| !rest.starts_with('$'))
+            .unwrap_or(rest);
         rest = Self::count(rest).unwrap_or(rest);
         let mut star = false;
         if let Some(precision) = rest.strip_prefix('.') {

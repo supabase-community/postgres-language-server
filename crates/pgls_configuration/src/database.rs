@@ -55,7 +55,11 @@ pub struct DatabaseConfiguration {
     pub allow_statement_executions_against: StringSet,
 
     /// The connection timeout in seconds.
-    #[partial(bpaf(long("conn-timeout-secs"), fallback(Some(10)), debug_fallback))]
+    #[partial(bpaf(
+        long("conn-timeout-secs"),
+        fallback(Some(10)),
+        format_fallback(format_seconds)
+    ))]
     pub conn_timeout_secs: u16,
 
     /// How long a statement executed from the editor may run, in seconds, before Postgres cancels
@@ -124,6 +128,15 @@ impl std::fmt::Debug for PartialDatabaseConfiguration {
             .field("disable_connection", &self.disable_connection)
             .finish()
     }
+}
+
+/// The default of `--conn-timeout-secs` in the help.
+#[allow(
+    clippy::ref_option,
+    reason = "bpaf passes the parsed value by reference"
+)]
+fn format_seconds(seconds: &Option<u16>, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    seconds.map_or(Ok(()), |seconds| write!(f, "{seconds}"))
 }
 
 impl Default for DatabaseConfiguration {

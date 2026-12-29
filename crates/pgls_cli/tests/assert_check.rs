@@ -2612,3 +2612,110 @@ fn a_schema_file_that_cannot_be_loaded_fails_check() {
     );
     assert!(output.contains("needs a database connection"), "{output}");
 }
+
+/// Git quotes these names, like `"\303\244.sql"`, unless it separates them with NUL.
+#[test]
+fn check_staged_and_changed_find_files_with_special_names() {
+    let repo = git_repo(&[("a.sql", "select 1;\n")]);
+    std::fs::write(repo.path().join("ä b.sql"), "drop table t;\n").unwrap();
+    git(repo.path(), &["add", "."]);
+    let args = ["--disable-db", "--reporter", "github"];
+
+    let (_, output) = check_in(repo.path(), &[&["--staged"], &args[..]].concat(), &[]);
+    assert!(output.contains("banDropTable,file=ä b.sql,"), "{output}");
+
+    git(repo.path(), &["commit", "--quiet", "-m", "add"]);
+    let changed = ["--changed", "--since", "HEAD~1"];
+    let (_, output) = check_in(repo.path(), &[&changed, &args[..]].concat(), &[]);
+    assert!(output.contains("banDropTable,file=ä b.sql,"), "{output}");
+}
+
+/// Its settings would otherwise be ignored without a word.
+#[test]
+fn check_fails_with_an_unreadable_configuration_file() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("postgres-language-server.jsonc"),
+        b"// \xe4\n{ \"linter\": { \"enabled\": false } }",
+    )
+    .unwrap();
+    std::fs::write(directory.path().join("a.sql"), "drop table t;\n").unwrap();
+
+    let (success, output) = check_in(directory.path(), &["--disable-db", "a.sql"], &[]);
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("postgres-language-server.jsonc"),
+        "{output}"
+    );
+    assert!(!output.contains("banDropTable"), "{output}");
+}
+
+#[test]
+fn check_finds_the_extended_file_of_a_configuration_two_folders_up() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("w").join("x");
+    let shared = root.path().join("shared");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(
+        shared.join("cfg.jsonc"),
+        r#"{ "extends": ["./base.jsonc"] }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        shared.join("base.jsonc"),
+        r#"{ "linter": { "enabled": false } }"#,
+    )
+    .unwrap();
+    std::fs::write(work.join("a.sql"), "drop table t;\n").unwrap();
+
+    let args = [
+        "--disable-db",
+        "--config-path",
+        "../../shared/cfg.jsonc",
+        "a.sql",
+    ];
+    let (success, output) = check_in(&work, &args, &[]);
+    assert!(success, "{output}");
+    assert!(!output.contains("banDropTable"), "{output}");
+}
+
+#[test]
+fn check_since_needs_changed() {
+    let directory = tempfile::tempdir().unwrap();
+    let (success, output) = check_in(directory.path(), &["--since", "main"], &[]);
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("The argument --since needs --changed"),
+        "{output}"
+    );
+}
+
+/// The log folder may not exist yet, nor its parent.
+#[test]
+fn clean_succeeds_without_logs() {
+    let directory = tempfile::tempdir().unwrap();
+    let logs = directory.path().join("cache").join("logs");
+    for _ in 0..2 {
+        cargo_bin_cmd!("postgres-language-server")
+            .arg("--clean")
+            .env("PGLS_LOG_PATH", &logs)
+            .assert()
+            .success();
+        assert!(logs.is_dir());
+        std::fs::write(logs.join("server.log"), "").unwrap();
+    }
+}
+
+#[test]
+fn help_shows_the_default_connection_timeout() {
+    let output = cargo_bin_cmd!("postgres-language-server")
+        .args(["check", "--help"])
+        .output()
+        .unwrap();
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        help.contains("[default: 10]") && !help.contains("Some("),
+        "{help}"
+    );
+}

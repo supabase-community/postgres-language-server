@@ -107,10 +107,6 @@ pub fn generate_cli_doc(docs_dir: &Path) -> anyhow::Result<()> {
         }
         if let Some(default) = line.trim_start().strip_prefix("[default: ") {
             let default = default.trim_end_matches(']');
-            let default = default
-                .strip_prefix("Some(")
-                .and_then(|d| d.strip_suffix(')'))
-                .unwrap_or(default);
             target.push_str(&format!("  Default: `{default}`.\n"));
             continue;
         }
