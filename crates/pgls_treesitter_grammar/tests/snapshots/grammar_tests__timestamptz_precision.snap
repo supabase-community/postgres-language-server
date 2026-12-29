@@ -1,0 +1,46 @@
+---
+source: crates/pgls_treesitter_grammar/tests/grammar_tests.rs
+expression: writer
+---
+create table t (a timestamptz(3), b timestamptz default now()::timestamptz(3));
+-----------------------
+program [0..79] 'create table t (a timestamptz(3), b timestamptz default now()::timestamptz(3));'
+  statement [0..78] 'create table t (a timestamptz(3), b timestamptz default now()::timestamptz(3))'
+    create_table [0..78] 'create table t (a timestamptz(3), b timestamptz default now()::timestamptz(3))'
+      keyword_create [0..6] 'create'
+      keyword_table [7..12] 'table'
+      object_reference [13..14] 't'
+        any_identifier [13..14] 't' (@object_reference_1of1)
+      column_definitions [15..78] '(a timestamptz(3), b timestamptz default now()::timestamptz(3))' (@end)
+        ( [15..16] '('
+        column_definition [16..32] 'a timestamptz(3)'
+          any_identifier [16..17] 'a'
+          type [18..32] 'timestamptz(3)' (@end)
+            timestamptz [18..32] 'timestamptz(3)'
+              keyword_timestamptz [18..29] 'timestamptz'
+              ( [29..30] '('
+              literal [30..31] '3' (@size)
+              ) [31..32] ')' (@end)
+        , [32..33] ','
+        column_definition [34..77] 'b timestamptz default now()::timestamptz(3)'
+          any_identifier [34..35] 'b'
+          type [36..47] 'timestamptz' (@end)
+            timestamptz [36..47] 'timestamptz'
+              keyword_timestamptz [36..47] 'timestamptz'
+          column_constraint [48..77] 'default now()::timestamptz(3)'
+            keyword_default [48..55] 'default'
+            cast [56..77] 'now()::timestamptz(3)' (@end)
+              invocation [56..61] 'now()'
+                function_reference [56..59] 'now'
+                  any_identifier [56..59] 'now' (@function_reference_1of1)
+                ( [59..60] '('
+                ) [60..61] ')'
+              :: [61..63] '::'
+              type [63..77] 'timestamptz(3)' (@end)
+                timestamptz [63..77] 'timestamptz(3)'
+                  keyword_timestamptz [63..74] 'timestamptz'
+                  ( [74..75] '('
+                  literal [75..76] '3' (@size)
+                  ) [76..77] ')' (@end)
+        ) [77..78] ')' (@end)
+  ; [78..79] ';'

@@ -1376,6 +1376,37 @@ mod tests {
     }
 
     #[pgls_test_utils::db_test]
+    async fn completes_after_literals_and_types(pool: PgPool) {
+        let cursor = QueryWithCursorPosition::cursor_marker();
+
+        // The same keywords as after the spelling that the grammar always read.
+        for (sql, reference) in [
+            (
+                "select a from t where b = 1E5 {}",
+                "select a from t where b = 1e5 {}",
+            ),
+            (
+                r"select E'a\\', {} from t where b = 'x'",
+                "select 'a', {} from t where b = 'x'",
+            ),
+            ("select E'it''s', {} from t", "select 'it''s', {} from t"),
+            (
+                "select $$costs $5$$, {} from t",
+                "select $$costs 5$$, {} from t",
+            ),
+            (
+                "create table t (a timestamptz(3), b i{})",
+                "create table t (a timestamp(3), b i{})",
+            ),
+        ] {
+            let sql = sql.replace("{}", &cursor.to_string());
+            let expected = keywords_at(&reference.replace("{}", &cursor.to_string()), &pool).await;
+            assert!(!expected.is_empty(), "{reference}");
+            assert_eq!(keywords_at(&sql, &pool).await, expected, "{sql}");
+        }
+    }
+
+    #[pgls_test_utils::db_test]
     async fn completes_overlaps(pool: PgPool) {
         let cursor = QueryWithCursorPosition::cursor_marker();
 

@@ -340,6 +340,30 @@ fn policy_expressions() {
 }
 
 #[test]
+fn timestamptz_precision() {
+    valid_snapshot(
+        "timestamptz_precision",
+        "create table t (a timestamptz(3), b timestamptz default now()::timestamptz(3));",
+    );
+}
+
+#[test]
+fn escape_strings() {
+    valid_snapshot(
+        "escape_strings",
+        r"select E'it''s', e'it\'s', E'a\\', b from t where c = 'x';",
+    );
+}
+
+#[test]
+fn upper_case_exponents() {
+    valid_snapshot(
+        "upper_case_exponents",
+        "select 1E5, 1.5E-3, .5E+3 from t where b = 1E5 and c = 2.E3;",
+    );
+}
+
+#[test]
 fn dollars_in_dollar_quoted_strings() {
     valid_snapshot(
         "dollars_in_dollar_quoted_strings",
