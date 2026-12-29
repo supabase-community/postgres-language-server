@@ -170,11 +170,11 @@ jobs:
         with:
           tree-sitter-ref: v0.27.1
       - name: Build
-        run: cargo test --release -p pgls_analyser -p pgls_cli -p pgls_postgres_regress -p pgls_query_ext -p pgls_walk -p pgls_workspace --lib --test scaling --test time_scaling --no-run
+        run: cargo test --release -p pgls_analyser -p pgls_catalog -p pgls_cli -p pgls_postgres_regress -p pgls_query_ext -p pgls_walk -p pgls_workspace --lib --test scaling --test time_scaling --no-run
       # One test at a time, so that they don't slow each other down. Without stopping at the first
       # failing test binary, which would hide the results of the ones after it.
       - name: Check
-        run: cargo test --release -p pgls_analyser -p pgls_cli -p pgls_postgres_regress -p pgls_query_ext -p pgls_walk -p pgls_workspace --lib --test scaling --test time_scaling --no-fail-fast -- linear_time --nocapture --test-threads 1
+        run: cargo test --release -p pgls_analyser -p pgls_catalog -p pgls_cli -p pgls_postgres_regress -p pgls_query_ext -p pgls_walk -p pgls_workspace --lib --test scaling --test time_scaling --no-fail-fast -- linear_time --nocapture --test-threads 1
         env:
           SCALING_CALIBRATION_FACTOR: 30
 

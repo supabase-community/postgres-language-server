@@ -7,8 +7,15 @@ on:
         type: string
         required: true
         description: Release Tag to Publish
+  # `published` also covers a pre-release that was a draft, which `prereleased` doesn't. `released` covers a
+  # pre-release that becomes a release.
   release:
-    types: [released, prereleased]
+    types: [published, released]
+
+# A draft that is published as a release triggers both. The second run finds every package published.
+concurrency:
+  group: publish-npm
+  cancel-in-progress: false
 
 jobs:
   validate_tag:
@@ -74,8 +81,10 @@ jobs:
       contents: write
       id-token: write
     steps:
+      # The release's own files, also when an older release is published by hand.
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.release_tag || github.ref }}
           submodules: true
 
       - name: Install Node
@@ -123,24 +132,20 @@ jobs:
       - name: Check that the packages ship their entry points
         run: node packages/@postgres-language-server/cli/scripts/check-packages.mjs --released packages/@postgres-language-server/*
 
-      - name: Publish npm packages as nightly
-        if: (github.event_name == 'workflow_dispatch' && needs.validate_tag.outputs.is-prerelease == 'true') || (github.event_name == 'release' && github.event.release.prerelease)
+      # The binaries first: if one of them can't be published, nobody gets a CLI without it. Skips what is
+      # published already, so that a run that failed halfway can be repeated.
+      - name: Publish npm packages
+        env:
+          PRERELEASE: ${{ github.event_name == 'workflow_dispatch' && needs.validate_tag.outputs.is-prerelease || github.event.release.prerelease }}
         run: |
-          for package in packages/@postgres-language-server/*; do
-            npm publish "$package" --tag nightly --access public --provenance
-          done
-
-      - name: Publish npm packages as latest
-        if: (github.event_name == 'workflow_dispatch' && needs.validate_tag.outputs.is-prerelease != 'true') || (github.event_name == 'release' && !github.event.release.prerelease)
-        run: |
-          for package in packages/@postgres-language-server/*; do
-            version="${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.event.release.tag_name }}"
-            npm_package_name=$(jq -r ".name" "$package/package.json")
-
-            if npm view "$npm_package_name@$version" version 2>/dev/null; then
-              echo "Package $npm_package_name@$version already exists, skipping..."
+          tag=latest
+          if [ "$PRERELEASE" = "true" ]; then tag=nightly; fi
+          for package in packages/@postgres-language-server/{postgres-language-server_*,wasm,backend-jsonrpc,cli}; do
+            spec="$(jq -r '"\(.name)@\(.version)"' "$package/package.json")"
+            if [ -n "$(npm view "$spec" version 2>/dev/null || true)" ]; then
+              echo "$spec already exists, skipping..."
             else
-              echo "Publishing $npm_package_name@$version..."
-              npm publish "$package" --tag latest --access public --provenance
+              echo "Publishing $spec as $tag..."
+              npm publish "$package" --tag "$tag" --access public --provenance
             fi
           done
