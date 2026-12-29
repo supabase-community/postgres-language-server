@@ -1214,6 +1214,15 @@ fn chained_transactions_roll_back_on_their_own() {
     );
 }
 
+/// The snapshot doesn't list the TOAST tables.
+#[test]
+fn toast_tables_are_unknown() {
+    let catalog = Catalog::from_base(base());
+    let toast = |name| catalog.relation(Some("pg_toast"), name, &[]);
+    assert_eq!(toast("pg_toast_1262"), Lookup::Unknown);
+    assert_eq!(toast("users"), Lookup::Missing);
+}
+
 #[test]
 fn rollback_to_nested_savepoints_undoes_their_changes() {
     let search_path = path(&["public"]);
