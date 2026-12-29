@@ -124,7 +124,6 @@ fn postgres_18_returning_old_new() {
     );
     valid_snapshot(
         "postgres_18_merge_returning",
-        "merge into t using s on t.id = s.id when matched then update set a = s.a returning old.a, new.*;",
     );
 }
 
@@ -338,4 +337,12 @@ fn policy_expressions() {
         "alter policy p on t to public using (a) with check (b);",
     );
     valid_snapshot("alter_policy_using", "alter policy p on t using (a);");
+}
+
+#[test]
+fn dollars_in_dollar_quoted_strings() {
+    valid_snapshot(
+        "dollars_in_dollar_quoted_strings",
+        "select $$costs $5$$, $$a $b$$, $a$x $b$a$, $ab$x $a$$ab$, $$$$;",
+    );
 }

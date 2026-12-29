@@ -125,34 +125,32 @@ bool tree_sitter_pgls_external_scanner_scan(void *payload, TSLexer *lexer, const
     }
 
     if (state->start_tag != NULL && strcmp(state->start_tag, start_tag) == 0) {
+      free(start_tag);
       return false;
     }
 
-    char* end_tag = NULL;
-    while (true) {
-      if (lexer->eof(lexer)) {
-        free(start_tag);
-        free(end_tag);
-        return false;
+    // How much of the closing tag was just read. The tag only has a `$` at its start and its end, so
+    // when a character doesn't continue it, only a `$` can start it again: `$b$a$` closes `$a$`.
+    size_t matched = 0;
+    const size_t tag_length = strlen(start_tag);
+    while (!lexer->eof(lexer)) {
+      if (lexer->lookahead == '$') {
+        matched = matched + 1 == tag_length ? tag_length : 1;
+      } else {
+        matched = matched > 0 && start_tag[matched] == (char)lexer->lookahead ? matched + 1 : 0;
       }
+      lexer->advance(lexer, false);
 
-      end_tag = scan_dollar_string_tag(lexer);
-      if (end_tag == NULL) {
-        lexer->advance(lexer, false);
-        continue;
-      }
-
-      if (strcmp(end_tag, start_tag) == 0) {
+      if (matched == tag_length) {
         free(start_tag);
-        free(end_tag);
         lexer->mark_end(lexer);
         lexer->result_symbol = DOLLAR_QUOTED_STRING;
         return true;
       }
-
-      free(end_tag);
-      end_tag = NULL;
     }
+
+    free(start_tag);
+    return false;
   }
 
   return false;
@@ -179,6 +177,8 @@ unsigned tree_sitter_pgls_external_scanner_serialize(void *payload, char *buffer
 
 void tree_sitter_pgls_external_scanner_deserialize(void *payload, const char *buffer, unsigned length) {
   LexerState *state = (LexerState *)payload;
+  // A scan that didn't succeed is never serialized, so its tag is still here.
+  free(state->start_tag);
   state->start_tag = NULL;
   // A length of 1 can't exists.
   if (length > 1) {
