@@ -133,5 +133,5 @@ The [formatter](../features/formatting.md) is no longer a preview in 1.0, and it
 ## CI and editors
 
 - **GitHub Actions**: [`supabase-community/postgres-language-server-cli-action`](https://github.com/supabase-community/postgres-language-server-cli-action) installs 1.0 with `version: latest`. A pinned `version` needs `1.0.0` or later, and a workflow that runs `postgrestools` has to run `postgres-language-server`. See [Continuous Integration](continuous_integration.md).
-- **VS Code and Cursor**: update the extension (its ID is still `Supabase.postgrestools`) to its latest version. Older versions call `pgls.invalidateSchemaCache`, which 1.0 removed.
+- **VS Code and Cursor**: update the extension (its ID is still `Supabase.postgrestools`) to its latest version.
 - **Other editors**: run `postgres-language-server lsp-proxy`. Rename `PGT_*` variables in the editor's settings. See [Use in your IDE](ide_setup.md).

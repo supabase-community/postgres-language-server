@@ -4,7 +4,7 @@ The language server provides static analysis through linting rules that detect p
 
 ## Rules
 
-Every rule has a flat name, like `banDropColumn`, and belongs to a group: `correctness`, `safety`, `destructive`, `style`, `typecheck`, or `nursery`. Rules can be configured individually, and groups in bulk.
+Every rule has a flat name, like `banDropColumn`, and belongs to a group: `correctness`, `safety`, `security`, `destructive`, `performance`, `style`, `typecheck`, or `nursery`. Rules can be configured individually, and groups in bulk.
 
 See the [Rules Reference](../reference/rules.md) for the complete list of available rules and their descriptions.
 
