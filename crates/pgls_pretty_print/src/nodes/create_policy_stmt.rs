@@ -26,9 +26,9 @@ pub(super) fn emit_create_policy_stmt(e: &mut EventEmitter, n: &CreatePolicyStmt
     e.token(TokenKind::AS_KW);
     e.space();
     if n.permissive {
-        e.token(TokenKind::IDENT("permissive".to_string()));
+        emit_keyword(e, "permissive");
     } else {
-        e.token(TokenKind::IDENT("restrictive".to_string()));
+        emit_keyword(e, "restrictive");
     }
 
     // Command: SELECT, INSERT, UPDATE, DELETE, ALL

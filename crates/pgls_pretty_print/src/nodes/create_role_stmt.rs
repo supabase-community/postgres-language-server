@@ -45,9 +45,9 @@ fn format_role_option(e: &mut EventEmitter, d: &pgls_query::protobuf::DefElem) {
                     && let Some(pgls_query::NodeEnum::Boolean(b)) = &arg.node
                 {
                     if b.boolval {
-                        e.token(TokenKind::IDENT("login".to_string()));
+                        emit_keyword(e, "login");
                     } else {
-                        e.token(TokenKind::IDENT("nologin".to_string()));
+                        emit_keyword(e, "nologin");
                     }
                     return;
                 }
@@ -59,7 +59,7 @@ fn format_role_option(e: &mut EventEmitter, d: &pgls_query::protobuf::DefElem) {
                     if b.boolval {
                         e.token(TokenKind::INHERIT_KW);
                     } else {
-                        e.token(TokenKind::IDENT("noinherit".to_string()));
+                        emit_keyword(e, "noinherit");
                     }
                     return;
                 }
@@ -69,9 +69,9 @@ fn format_role_option(e: &mut EventEmitter, d: &pgls_query::protobuf::DefElem) {
                     && let Some(pgls_query::NodeEnum::Boolean(b)) = &arg.node
                 {
                     if b.boolval {
-                        e.token(TokenKind::IDENT("createrole".to_string()));
+                        emit_keyword(e, "createrole");
                     } else {
-                        e.token(TokenKind::IDENT("nocreaterole".to_string()));
+                        emit_keyword(e, "nocreaterole");
                     }
                     return;
                 }
@@ -81,9 +81,9 @@ fn format_role_option(e: &mut EventEmitter, d: &pgls_query::protobuf::DefElem) {
                     && let Some(pgls_query::NodeEnum::Boolean(b)) = &arg.node
                 {
                     if b.boolval {
-                        e.token(TokenKind::IDENT("createdb".to_string()));
+                        emit_keyword(e, "createdb");
                     } else {
-                        e.token(TokenKind::IDENT("nocreatedb".to_string()));
+                        emit_keyword(e, "nocreatedb");
                     }
                     return;
                 }
@@ -93,9 +93,9 @@ fn format_role_option(e: &mut EventEmitter, d: &pgls_query::protobuf::DefElem) {
                     && let Some(pgls_query::NodeEnum::Boolean(b)) = &arg.node
                 {
                     if b.boolval {
-                        e.token(TokenKind::IDENT("replication".to_string()));
+                        emit_keyword(e, "replication");
                     } else {
-                        e.token(TokenKind::IDENT("noreplication".to_string()));
+                        emit_keyword(e, "noreplication");
                     }
                     return;
                 }
@@ -105,9 +105,9 @@ fn format_role_option(e: &mut EventEmitter, d: &pgls_query::protobuf::DefElem) {
                     && let Some(pgls_query::NodeEnum::Boolean(b)) = &arg.node
                 {
                     if b.boolval {
-                        e.token(TokenKind::IDENT("superuser".to_string()));
+                        emit_keyword(e, "superuser");
                     } else {
-                        e.token(TokenKind::IDENT("nosuperuser".to_string()));
+                        emit_keyword(e, "nosuperuser");
                     }
                     return;
                 }
@@ -117,9 +117,9 @@ fn format_role_option(e: &mut EventEmitter, d: &pgls_query::protobuf::DefElem) {
                     && let Some(pgls_query::NodeEnum::Boolean(b)) = &arg.node
                 {
                     if b.boolval {
-                        e.token(TokenKind::IDENT("bypassrls".to_string()));
+                        emit_keyword(e, "bypassrls");
                     } else {
-                        e.token(TokenKind::IDENT("nobypassrls".to_string()));
+                        emit_keyword(e, "nobypassrls");
                     }
                     return;
                 }

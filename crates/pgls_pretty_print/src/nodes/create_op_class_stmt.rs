@@ -41,7 +41,7 @@ pub(super) fn emit_create_op_class_stmt(e: &mut EventEmitter, n: &CreateOpClassS
     // FAMILY
     if !n.opfamilyname.is_empty() {
         e.line(LineType::SoftOrSpace);
-        e.token(TokenKind::IDENT("family".to_string()));
+        emit_keyword(e, "family");
         e.space();
         emit_dot_separated_list(e, &n.opfamilyname);
     }

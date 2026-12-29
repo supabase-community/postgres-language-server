@@ -294,3 +294,78 @@ fn deeply_nested_expanded_case_stays_within_the_width() {
     let widest = output.lines().map(str::len).max().unwrap();
     assert!(widest <= 100, "{widest} columns:\n{output}");
 }
+
+/// `NULL` is a constant as a value, and a keyword in `NOT NULL` and `ON NULL INPUT`.
+#[test]
+fn null_follows_the_constant_case_only_as_a_value() {
+    let config = FormatConfig {
+        keyword_case: KeywordCase::Lower,
+        constant_case: KeywordCase::Upper,
+        ..Default::default()
+    };
+    for (sql, expected) in [
+        ("select null, true", "select NULL, TRUE;"),
+        (
+            "create table t (a int not null default null)",
+            "create table t (a int not null default NULL);",
+        ),
+        (
+            "alter domain d set not null",
+            "alter domain d set not null;",
+        ),
+        (
+            "alter domain d drop not null",
+            "alter domain d drop not null;",
+        ),
+        (
+            "alter function f() called on null input",
+            "alter function f() called on null input;",
+        ),
+        ("select a is null", "select a is null;"),
+    ] {
+        assert_eq!(format_idempotently(sql, &config), expected);
+    }
+}
+
+#[test]
+fn every_keyword_follows_the_keyword_case() {
+    let config = FormatConfig {
+        keyword_case: KeywordCase::Upper,
+        line_width: 200,
+        ..Default::default()
+    };
+    for expected in [
+        "CREATE ROLE a SUPERUSER CREATEDB CREATEROLE LOGIN INHERIT REPLICATION BYPASSRLS;",
+        "CREATE ROLE a NOSUPERUSER NOCREATEDB NOCREATEROLE NOLOGIN NOINHERIT NOREPLICATION NOBYPASSRLS;",
+        "ALTER ROLE a SUPERUSER CREATEDB CREATEROLE LOGIN INHERIT REPLICATION BYPASSRLS;",
+        "ALTER ROLE a NOSUPERUSER NOCREATEDB NOCREATEROLE NOLOGIN NOINHERIT NOREPLICATION NOBYPASSRLS;",
+        "CREATE SEQUENCE s LOGGED;",
+        "ALTER FUNCTION f() SUPPORT foo;",
+        "CREATE OPERATOR CLASS o FOR TYPE int4 USING btree FAMILY fam AS OPERATOR 1 <;",
+        "CREATE STATISTICS s ON a, b FROM t;",
+        "CREATE POLICY p ON t AS RESTRICTIVE FOR SELECT TO public USING (true);",
+        "CREATE POLICY p ON t AS PERMISSIVE FOR SELECT TO public USING (true);",
+        "CREATE TYPE r AS RANGE (subtype = int4);",
+        "CREATE TEMPORARY TABLE x ON COMMIT PRESERVE ROWS AS SELECT 1;",
+    ] {
+        assert_eq!(
+            format_idempotently(&expected.to_ascii_lowercase(), &config),
+            expected
+        );
+    }
+}
+
+#[test]
+fn json_table_column_types_follow_the_type_case() {
+    let config = FormatConfig {
+        type_case: KeywordCase::Upper,
+        ..Default::default()
+    };
+    assert_eq!(
+        format_idempotently(
+            "select * from json_table(a, '$' columns (b text path '$', c varchar(3) path '$', d \"char\" path '$'))",
+            &config
+        ),
+        "select\n  *\nfrom\n  json_table(a, '$' columns (b TEXT path '$', c VARCHAR(3) path '$', d \"char\" path '$'));"
+    );
+}

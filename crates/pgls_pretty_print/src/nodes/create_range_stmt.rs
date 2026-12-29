@@ -15,7 +15,7 @@ pub(super) fn emit_create_range_stmt(e: &mut EventEmitter, n: &CreateRangeStmt) 
     e.space();
     e.token(TokenKind::AS_KW);
     e.space();
-    e.token(TokenKind::IDENT("range".to_string()));
+    emit_keyword(e, "range");
 
     if !n.params.is_empty() {
         e.space();
